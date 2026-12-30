@@ -31,12 +31,17 @@ import {
   HostRouteProfileSchema,
   TeamTopologySchema,
   type AnchorRoleSpec,
+  type AssistRecipeId,
+  type DryRunValidation,
   type DynamicRoleTemplate,
   type HostPolicySpec,
   type HostRole,
   type HostRouteProfile,
   type MergeStrategy,
   type RouteEndpoint,
+  type SemanticDiffEntry,
+  type SemanticDiffKind,
+  type SemanticDiffScope,
   type TeamTopology,
   type TierRouteSpec,
 } from "../../shared/contracts.js";
@@ -44,6 +49,7 @@ import {
   orchCatalogRpc,
   orchRoutesReadRpc,
   orchRoutesSaveRpc,
+  orchTeamsAssistApplyRpc,
   orchTeamsAssistRpc,
   orchTeamsAssistStatusRpc,
   orchTeamsReadRpc,
@@ -71,6 +77,88 @@ type TeamSubTab = "overview" | "tiers" | "anchors" | "dynamic";
 type Feedback = { ok: boolean; text: string };
 export type ChoiceOption<T extends string> = { value: T; label: string; sublabel?: string };
 type AssistTurnStatus = "completed" | "failed" | "canceled" | "timeout";
+type AssistDrawerState =
+  | "idle"
+  | "submitting"
+  | "polling"
+  | "preview_valid"
+  | "preview_blocked"
+  | "applying"
+  | "applied"
+  | "discarded"
+  | "legacy_completed"
+  | "error";
+
+type AssistPendingPatch = {
+  jobId: string;
+  mode: "patch";
+  diffSummary: SemanticDiffEntry[];
+  validation: DryRunValidation;
+  requiresApply: boolean;
+  teamsRevision: string | null;
+  routesRevision: string | null;
+  recipeId?: AssistRecipeId;
+};
+
+export const ASSIST_RECIPES: ReadonlyArray<{
+  readonly id: AssistRecipeId;
+  readonly labelKey:
+    | "assist.recipeCostSaver"
+    | "assist.recipeMaxQuality"
+    | "assist.recipeFastIteration"
+    | "assist.recipeEnableHeteroReview";
+  readonly descKey:
+    | "assist.recipeCostSaverDesc"
+    | "assist.recipeMaxQualityDesc"
+    | "assist.recipeFastIterationDesc"
+    | "assist.recipeEnableHeteroReviewDesc";
+}> = [
+  {
+    id: "cost_saver",
+    labelKey: "assist.recipeCostSaver",
+    descKey: "assist.recipeCostSaverDesc",
+  },
+  {
+    id: "max_quality",
+    labelKey: "assist.recipeMaxQuality",
+    descKey: "assist.recipeMaxQualityDesc",
+  },
+  {
+    id: "fast_iteration",
+    labelKey: "assist.recipeFastIteration",
+    descKey: "assist.recipeFastIterationDesc",
+  },
+  {
+    id: "enable_hetero_review",
+    labelKey: "assist.recipeEnableHeteroReview",
+    descKey: "assist.recipeEnableHeteroReviewDesc",
+  },
+];
+
+const DIFF_SCOPE_KEYS: Record<
+  SemanticDiffScope,
+  "assist.diffScopeTier" | "assist.diffScopeTeam" | "assist.diffScopeRole" | "assist.diffScopeStallTriage"
+> = {
+  tier: "assist.diffScopeTier",
+  team: "assist.diffScopeTeam",
+  role: "assist.diffScopeRole",
+  stallTriage: "assist.diffScopeStallTriage",
+};
+
+const DIFF_KIND_KEYS: Record<
+  SemanticDiffKind,
+  "assist.diffKindAdded" | "assist.diffKindUpdated" | "assist.diffKindRemoved"
+> = {
+  added: "assist.diffKindAdded",
+  updated: "assist.diffKindUpdated",
+  removed: "assist.diffKindRemoved",
+};
+
+const DIFF_KIND_TONES: Record<SemanticDiffKind, BadgeTone> = {
+  added: "success",
+  updated: "info",
+  removed: "danger",
+};
 
 const ASSIST_POLL_INTERVAL_MS = 1_000;
 const ASSIST_POLL_MAX_ERRORS = 3;
@@ -704,6 +792,11 @@ export function TeamsScreen({ theme, layout, navigation }: PluginScreenProps) {
   const [assistJobRunning, setAssistJobRunning] = useState(false);
   const [assistSubmitting, setAssistSubmitting] = useState(false);
   const [assistTurnStatus, setAssistTurnStatus] = useState<AssistTurnStatus | null>(null);
+  const [assistDrawerState, setAssistDrawerState] = useState<AssistDrawerState>("idle");
+  const [assistPendingPatch, setAssistPendingPatch] = useState<AssistPendingPatch | null>(null);
+  const [assistApplying, setAssistApplying] = useState(false);
+  const [assistApplyError, setAssistApplyError] = useState<string | null>(null);
+  const [assistActiveRecipe, setAssistActiveRecipe] = useState<AssistRecipeId | null>(null);
   const [assistMessages, setAssistMessages] = useState<
     Array<{ role: "user" | "assistant"; text: string }>
   >([]);
@@ -724,6 +817,7 @@ export function TeamsScreen({ theme, layout, navigation }: PluginScreenProps) {
   const assistPollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const assistPollSeqRef = useRef(0);
   const assistMountedRef = useRef(true);
+  const assistActiveRecipeRef = useRef<AssistRecipeId | null>(null);
   const stableIdSeqRef = useRef(0);
   const teamIdsRef = useRef<string[]>([]);
   const anchorIdsRef = useRef<Record<string, string[]>>({});
@@ -815,6 +909,7 @@ export function TeamsScreen({ theme, layout, navigation }: PluginScreenProps) {
   const saveTeamsRpc = useRpc(orchTeamsSaveRpc);
   const assistTeamsRpc = useRpc(orchTeamsAssistRpc);
   const assistStatusRpc = useRpc(orchTeamsAssistStatusRpc);
+  const assistApplyRpc = useRpc(orchTeamsAssistApplyRpc);
   const readRoutes = useRpc(orchRoutesReadRpc);
   const saveRoutesRpc = useRpc(orchRoutesSaveRpc);
   const readCatalog = useRpc(orchCatalogRpc);
@@ -823,10 +918,6 @@ export function TeamsScreen({ theme, layout, navigation }: PluginScreenProps) {
   const catalogQuery = useQuery({ queryKey: catalogKey(), queryFn: () => readCatalog({ refresh: true }) });
 
   const applyAssistResult = (result: OrchTeamsAssistOutput) => {
-    cancelPendingSaves();
-    const invalidateToken = ++saveSeqRef.current;
-    latestTeamsSaveSeqRef.current = invalidateToken;
-    latestRoutesSaveSeqRef.current = invalidateToken;
     const rawTurnStatus = result.turnStatus ?? result.status;
     const turnStatus: AssistTurnStatus =
       rawTurnStatus === "completed" ||
@@ -836,18 +927,93 @@ export function TeamsScreen({ theme, layout, navigation }: PluginScreenProps) {
         ? rawTurnStatus
         : "failed";
     setAssistTurnStatus(turnStatus);
-    setAssistAgentId(result.agentId);
+    if (result.agentId) setAssistAgentId(result.agentId);
     if (result.workspaceId) setAssistWorkspaceId(result.workspaceId);
     const reply = (result.reply ?? result.error ?? "").trim();
     const statusLabel = t(ASSIST_TURN_STATUS_KEYS[turnStatus]);
     const replyPart = reply
       ? t("assist.replySep", { reply })
       : t("teams.designerEmptyReply");
+
+    // Patch mode: NEVER auto-overwrite teamsDraft or routesDraft before explicit Apply.
+    // Always render deterministic assistant status bubbles via localized i18n keys.
+    if (result.mode === "patch") {
+      const diffSummary = result.diffSummary ?? [];
+      const validation: DryRunValidation = result.validation ?? {
+        ok: result.requiresApply === true && turnStatus === "completed",
+        errors: result.error ? [result.error] : [],
+        warnings: [],
+        attempts: 1,
+      };
+      const requiresApply = Boolean(result.requiresApply);
+      const activeRecipeId = assistActiveRecipeRef.current;
+      let messageText: string;
+      if (turnStatus !== "completed") {
+        messageText = t("teams.designerTurn", {
+          status: statusLabel,
+          reply: result.error?.trim()
+            ? t("assist.replySep", { reply: result.error.trim() })
+            : "",
+        });
+      } else if (validation.ok && requiresApply) {
+        if (activeRecipeId) {
+          const recipeMeta = ASSIST_RECIPES.find((item) => item.id === activeRecipeId);
+          const recipeLabel = recipeMeta ? t(recipeMeta.labelKey) : activeRecipeId;
+          messageText = t("assist.recipePreviewMsg", {
+            recipe: recipeLabel,
+            count: diffSummary.length,
+          });
+        } else {
+          messageText = t("assist.patchPreviewMsg", {
+            count: diffSummary.length,
+          });
+        }
+      } else {
+        messageText = t("assist.patchBlockedMsg", {
+          count: validation.errors.length,
+        });
+      }
+      setAssistMessages((prev) => [...prev, { role: "assistant", text: messageText }]);
+      setAssistApplyError(null);
+      setAssistPendingPatch({
+        jobId: result.jobId,
+        mode: "patch",
+        diffSummary,
+        validation,
+        requiresApply,
+        teamsRevision:
+          typeof result.teamsRevision === "string" && result.teamsRevision.length > 0
+            ? result.teamsRevision
+            : teamsRevisionRef.current,
+        routesRevision:
+          typeof result.routesRevision === "string" && result.routesRevision.length > 0
+            ? result.routesRevision
+            : routesRevisionRef.current,
+        ...(activeRecipeId ? { recipeId: activeRecipeId } : {}),
+      });
+      if (validation.ok && requiresApply && turnStatus === "completed") {
+        setAssistDrawerState("preview_valid");
+        notify(true, t("assist.previewReadyBanner", { count: diffSummary.length }));
+      } else {
+        setAssistDrawerState("preview_blocked");
+        notify(false, t("assist.previewBlockedBanner"));
+      }
+      return;
+    }
+
     const messageText =
       turnStatus === "completed"
         ? reply || t("teams.designerNoReply")
         : t("teams.designerTurn", { status: statusLabel, reply: replyPart });
     setAssistMessages((prev) => [...prev, { role: "assistant", text: messageText }]);
+
+    // Legacy full mode: preserve direct save sync path.
+    cancelPendingSaves();
+    const invalidateToken = ++saveSeqRef.current;
+    latestTeamsSaveSeqRef.current = invalidateToken;
+    latestRoutesSaveSeqRef.current = invalidateToken;
+    setAssistPendingPatch(null);
+    setAssistApplyError(null);
     if (result.updated && result.teams && result.profile) {
       lastSavedTeamsJsonRef.current = JSON.stringify(result.teams);
       lastSavedRoutesJsonRef.current = JSON.stringify(result.profile);
@@ -856,6 +1022,7 @@ export function TeamsScreen({ theme, layout, navigation }: PluginScreenProps) {
       setRoutesDraft(result.profile);
       setAutoSaveStatus({ kind: "saved" });
     }
+    setAssistDrawerState(turnStatus === "completed" ? "legacy_completed" : "error");
     if (turnStatus === "completed") {
       notify(true, result.updated ? t("assist.updatedBanner") : t("teams.designerDone"));
     } else {
@@ -898,6 +1065,7 @@ export function TeamsScreen({ theme, layout, navigation }: PluginScreenProps) {
           setAssistJobRunning(false);
           setAssistJobId(null);
           setAssistTurnStatus("failed");
+          setAssistDrawerState("error");
           setAssistMessages((prev) => [
             ...prev,
             { role: "assistant", text: t("assist.pollFailed", { error: msg }) },
@@ -913,7 +1081,11 @@ export function TeamsScreen({ theme, layout, navigation }: PluginScreenProps) {
       ...payload
     }: {
       requestSeq: number;
-      message: string;
+      message?: string;
+      mode?: "patch" | "full";
+      recipeId?: AssistRecipeId;
+      teamsRevision?: string | null;
+      routesRevision?: string | null;
       agentId?: string;
       workspaceId?: string;
       teamName?: string;
@@ -926,11 +1098,12 @@ export function TeamsScreen({ theme, layout, navigation }: PluginScreenProps) {
         assistPollTimerRef.current = null;
       }
       setAssistSubmitting(false);
-      setAssistAgentId(result.agentId);
+      if (result.agentId) setAssistAgentId(result.agentId);
       if (result.workspaceId) setAssistWorkspaceId(result.workspaceId);
       if (result.status === "running") {
         setAssistJobId(result.jobId);
         setAssistJobRunning(true);
+        setAssistDrawerState("polling");
         pollAssistJob(result.jobId, variables.requestSeq, 0);
         return;
       }
@@ -949,11 +1122,59 @@ export function TeamsScreen({ theme, layout, navigation }: PluginScreenProps) {
       setAssistJobRunning(false);
       const msg = errText(error);
       setAssistTurnStatus("failed");
+      setAssistDrawerState("error");
       setAssistMessages((prev) => [
         ...prev,
         { role: "assistant", text: t("teams.designerFailed", { error: msg }) },
       ]);
       notify(false, msg);
+    },
+  });
+
+  const applyAssistMutation = useMutation({
+    mutationFn: (payload: {
+      jobId: string;
+      teamsRevision?: string | null;
+      routesRevision?: string | null;
+    }) => assistApplyRpc(payload),
+    onSuccess: (applied) => {
+      if (!assistMountedRef.current) return;
+      // Strict RFC §3.5 race-free order against the 500ms debounced auto-save:
+      // 1. Cancel pending timers and bump saveSeqRef
+      cancelPendingSaves();
+      const invalidateToken = ++saveSeqRef.current;
+      latestTeamsSaveSeqRef.current = invalidateToken;
+      latestRoutesSaveSeqRef.current = invalidateToken;
+      // 2. Synchronously write lastSaved*JsonRef and *RevisionRef
+      lastSavedTeamsJsonRef.current = JSON.stringify(applied.teams);
+      lastSavedRoutesJsonRef.current = JSON.stringify(applied.profile);
+      teamsRevisionRef.current = applied.teamsRevision;
+      routesRevisionRef.current = applied.routesRevision;
+      // 3. Apply drafts and reset stable IDs
+      resetStableIds(applied.teams);
+      setTeamsDraft(applied.teams);
+      setRoutesDraft(applied.profile);
+      setTeamIndex((index) => Math.min(index, Math.max(0, applied.teams.length - 1)));
+      setAutoSaveStatus({ kind: "saved" });
+      setAssistApplying(false);
+      setAssistApplyError(null);
+      setAssistPendingPatch(null);
+      assistActiveRecipeRef.current = null;
+      setAssistActiveRecipe(null);
+      setAssistDrawerState("applied");
+      notify(true, t("assist.appliedBanner"));
+      // 4. Invalidate queries so caches refresh after local refs are updated
+      void queryClient.invalidateQueries({ queryKey: teamsKey() });
+      void queryClient.invalidateQueries({ queryKey: routesKey() });
+      void queryClient.invalidateQueries({ queryKey: catalogKey() });
+    },
+    onError: (error) => {
+      if (!assistMountedRef.current) return;
+      const msg = errText(error);
+      setAssistApplying(false);
+      setAssistApplyError(msg);
+      setAssistDrawerState("preview_valid");
+      notify(false, t("assist.applyFailed", { error: msg }));
     },
   });
 
@@ -1098,11 +1319,19 @@ export function TeamsScreen({ theme, layout, navigation }: PluginScreenProps) {
   if (assistMessages.length > 0) {
     assistBadges.push({ label: t("assist.messageCount", { count: assistMessages.length }), tone: "info" });
   }
-  if (assistJobRunning) {
+  if (assistJobRunning || assistSubmitting) {
     assistBadges.push({
       label: assistJobId ? `${t("assist.running")} (${assistJobId.slice(-6)})` : t("assist.running"),
       tone: "info",
     });
+  } else if (assistDrawerState === "preview_valid") {
+    assistBadges.push({ label: t("assist.statusPreviewValid"), tone: "info" });
+  } else if (assistDrawerState === "preview_blocked") {
+    assistBadges.push({ label: t("assist.statusPreviewBlocked"), tone: "danger" });
+  } else if (assistDrawerState === "applied") {
+    assistBadges.push({ label: t("assist.statusApplied"), tone: "success" });
+  } else if (assistDrawerState === "discarded") {
+    assistBadges.push({ label: t("assist.statusDiscarded"), tone: "neutral" });
   } else if (assistTurnStatus) {
     assistBadges.push({
       label: t("assist.designerStatusBadge", { status: t(ASSIST_TURN_STATUS_KEYS[assistTurnStatus]) }),
@@ -1588,21 +1817,96 @@ export function TeamsScreen({ theme, layout, navigation }: PluginScreenProps) {
 
   const sendAssistMessage = (overrideText?: string) => {
     const text = (overrideText ?? assistInput).trim();
-    if (!text || assistBusy) return;
+    if (!text || assistBusy || assistApplying) return;
     stopAssistPolling();
     const requestSeq = assistPollSeqRef.current;
     setAssistSubmitting(true);
     setAssistInput("");
     setAssistTurnStatus(null);
+    setAssistPendingPatch(null);
+    setAssistApplyError(null);
+    assistActiveRecipeRef.current = null;
+    setAssistActiveRecipe(null);
+    setAssistDrawerState("submitting");
     setAssistMessages((prev) => [...prev, { role: "user", text }]);
     assistTeams.mutate({
       requestSeq,
       message: text,
+      mode: "patch",
+      ...(teamsRevisionRef.current ? { teamsRevision: teamsRevisionRef.current } : {}),
+      ...(routesRevisionRef.current ? { routesRevision: routesRevisionRef.current } : {}),
       async: true,
       ...(assistAgentId ? { agentId: assistAgentId } : {}),
       ...(selectedWorkspaceId ? { workspaceId: selectedWorkspaceId } : {}),
       ...(team?.name ? { teamName: team.name } : {}),
     });
+  };
+
+  const sendAssistRecipe = (recipeId: AssistRecipeId) => {
+    if (assistBusy || assistApplying) return;
+    const recipe = ASSIST_RECIPES.find((item) => item.id === recipeId);
+    const label = recipe ? t(recipe.labelKey) : recipeId;
+    stopAssistPolling();
+    const requestSeq = assistPollSeqRef.current;
+    setAssistSubmitting(true);
+    setAssistTurnStatus(null);
+    setAssistPendingPatch(null);
+    setAssistApplyError(null);
+    assistActiveRecipeRef.current = recipeId;
+    setAssistActiveRecipe(recipeId);
+    setAssistDrawerState("submitting");
+    setAssistMessages((prev) => [
+      ...prev,
+      { role: "user", text: t("assist.recipeUserPrompt", { recipe: label }) },
+    ]);
+    assistTeams.mutate({
+      requestSeq,
+      recipeId,
+      mode: "patch",
+      ...(teamsRevisionRef.current ? { teamsRevision: teamsRevisionRef.current } : {}),
+      ...(routesRevisionRef.current ? { routesRevision: routesRevisionRef.current } : {}),
+      async: true,
+      ...(team?.name ? { teamName: team.name } : {}),
+    });
+  };
+
+  const triggerApplyAssistPatch = () => {
+    if (
+      !assistPendingPatch ||
+      !assistPendingPatch.validation.ok ||
+      !assistPendingPatch.requiresApply ||
+      assistApplying ||
+      assistBusy
+    ) {
+      return;
+    }
+    // Cancel any debounced auto-save timers and invalidate in-flight saves BEFORE dispatching apply.
+    cancelPendingSaves();
+    const preApplyToken = ++saveSeqRef.current;
+    latestTeamsSaveSeqRef.current = preApplyToken;
+    latestRoutesSaveSeqRef.current = preApplyToken;
+    setAssistApplying(true);
+    setAssistApplyError(null);
+    setAssistDrawerState("applying");
+    applyAssistMutation.mutate({
+      jobId: assistPendingPatch.jobId,
+      ...(assistPendingPatch.teamsRevision
+        ? { teamsRevision: assistPendingPatch.teamsRevision }
+        : {}),
+      ...(assistPendingPatch.routesRevision
+        ? { routesRevision: assistPendingPatch.routesRevision }
+        : {}),
+    });
+  };
+
+  const discardAssistPatch = () => {
+    if (assistApplying) return;
+    setAssistPendingPatch(null);
+    setAssistApplyError(null);
+    assistActiveRecipeRef.current = null;
+    setAssistActiveRecipe(null);
+    setAssistDrawerState("discarded");
+    notify(true, t("assist.discardedBanner"));
   };
 
   const modeLabel = (mode: (typeof RUN_MODES)[number]): string => {
@@ -1899,9 +2203,85 @@ export function TeamsScreen({ theme, layout, navigation }: PluginScreenProps) {
         <SectionCard
           theme={theme}
           layout={layout}
-          title={t("teams.aiDrawerTitle")}
-          subtitle={t("assist.subtitle")}
-          headerRight={
+          testID="teams-assist-card"
+        >
+        {layout.compact ? (
+          <View style={{ gap: 6 }}>
+            <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+              <Text
+                style={{
+                  flex: 1,
+                  minWidth: 0,
+                  color: resolveReadableTextOnSurface(theme.colors.foreground, theme.colors.surface1),
+                  fontSize: fs(theme, "lg", 16),
+                  fontWeight: "700",
+                }}
+              >
+                {t("teams.aiDrawerTitle")}
+              </Text>
+              <ActionButton
+                theme={theme}
+                layout={layout}
+                label={t("teams.aiDrawerClose")}
+                variant="ghost"
+                testID="teams-assist-close-btn"
+                style={{ minHeight: 44 }}
+                onPress={() => setAssistOpen(false)}
+              />
+            </View>
+            <Text
+              style={{
+                color: resolveReadableTextOnSurface(
+                  theme.colors.foregroundMuted,
+                  theme.colors.surface1,
+                  { fallback: theme.colors.foreground },
+                ),
+                fontSize: fs(theme, "sm", 12),
+                lineHeight: 17,
+              }}
+            >
+              {t("assist.subtitle")}
+            </Text>
+            {assistBadges.length > 0 ? (
+              <View style={chipRow}>
+                {assistBadges.map((badge, index) => (
+                  <StatusBadge
+                    key={`${badge.label}-${index}`}
+                    theme={theme}
+                    layout={layout}
+                    label={badge.label}
+                    tone={badge.tone ?? "neutral"}
+                  />
+                ))}
+              </View>
+            ) : null}
+          </View>
+        ) : (
+          <View style={{ flexDirection: "row", justifyContent: "space-between", gap: 8, alignItems: "flex-start" }}>
+            <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+              <Text
+                style={{
+                  color: resolveReadableTextOnSurface(theme.colors.foreground, theme.colors.surface1),
+                  fontSize: fs(theme, "lg", 16),
+                  fontWeight: "700",
+                }}
+              >
+                {t("teams.aiDrawerTitle")}
+              </Text>
+              <Text
+                style={{
+                  color: resolveReadableTextOnSurface(
+                    theme.colors.foregroundMuted,
+                    theme.colors.surface1,
+                    { fallback: theme.colors.foreground },
+                  ),
+                  fontSize: fs(theme, "sm", 12),
+                  lineHeight: 17,
+                }}
+              >
+                {t("assist.subtitle")}
+              </Text>
+            </View>
             <View style={chipRow}>
               {assistBadges.map((badge, index) => (
                 <StatusBadge
@@ -1918,12 +2298,75 @@ export function TeamsScreen({ theme, layout, navigation }: PluginScreenProps) {
                 label={t("teams.aiDrawerClose")}
                 variant="ghost"
                 testID="teams-assist-close-btn"
+                style={{ minHeight: 44 }}
                 onPress={() => setAssistOpen(false)}
               />
             </View>
-          }
-          testID="teams-assist-card"
+          </View>
+        )}
+        <View
+          testID="teams-assist-recipes"
+          style={{ gap: 6 }}
         >
+          <Text
+            style={{
+              color: resolveReadableTextOnSurface(
+                theme.colors.foregroundMuted,
+                theme.colors.surface1,
+                { fallback: theme.colors.foreground },
+              ),
+              fontSize: fs(theme, "sm"),
+              fontWeight: "600",
+            }}
+          >
+            {t("assist.recipesLabel")}
+          </Text>
+          <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
+            {ASSIST_RECIPES.map((recipe) => {
+              const selected = assistActiveRecipe === recipe.id && assistPendingPatch !== null;
+              const disabled = assistBusy || assistApplying;
+              const bg = selected ? theme.colors.accent : theme.colors.surface2;
+              const border = selected ? theme.colors.accent : theme.colors.border;
+              const fg = selected
+                ? resolveSolidButtonForeground(theme.colors.accent, theme.colors.accentForeground)
+                : resolveReadableTextOnSurface(theme.colors.foreground, theme.colors.surface2);
+              return (
+                <Pressable
+                  key={recipe.id}
+                  testID={`teams-assist-recipe-${recipe.id}`}
+                  accessibilityRole="button"
+                  accessibilityLabel={t(recipe.labelKey)}
+                  accessibilityState={{ disabled, selected }}
+                  disabled={disabled}
+                  onPress={() => sendAssistRecipe(recipe.id)}
+                  style={({ pressed }) => ({
+                    minHeight: 44,
+                    justifyContent: "center",
+                    paddingHorizontal: 12,
+                    paddingVertical: 8,
+                    borderRadius: 8,
+                    borderWidth: 1,
+                    borderColor: border,
+                    backgroundColor: bg,
+                    opacity: disabled ? 0.5 : pressed ? 0.78 : 1,
+                    maxWidth: "100%",
+                  })}
+                >
+                  <Text
+                    style={{
+                      color: fg,
+                      fontSize: fs(theme, "sm"),
+                      fontWeight: "600",
+                      flexShrink: 1,
+                    }}
+                  >
+                    {t(recipe.labelKey)}
+                  </Text>
+                </Pressable>
+              );
+            })}
+          </View>
+        </View>
         <View
           testID="teams-assist-workspace-slot"
           style={{ minHeight: layout.compact ? 64 : 62, gap: 6, justifyContent: "flex-start" }}
@@ -1940,12 +2383,27 @@ export function TeamsScreen({ theme, layout, navigation }: PluginScreenProps) {
                 setAssistWorkspaceId(workspaceId);
                 setAssistAgentId(null);
                 setAssistTurnStatus(null);
+                setAssistPendingPatch(null);
+                setAssistApplyError(null);
+                assistActiveRecipeRef.current = null;
+                setAssistActiveRecipe(null);
+                setAssistDrawerState("idle");
                 setAssistMessages([]);
               }}
             />
           ) : (
             <>
-              <Text style={{ color: theme.colors.foregroundMuted, fontSize: fs(theme, "sm"), fontWeight: "500" }}>
+              <Text
+                style={{
+                  color: resolveReadableTextOnSurface(
+                    theme.colors.foregroundMuted,
+                    theme.colors.surface1,
+                    { fallback: theme.colors.foreground },
+                  ),
+                  fontSize: fs(theme, "sm"),
+                  fontWeight: "500",
+                }}
+              >
                 {t("assist.workspaceLabel")}
               </Text>
               <View
@@ -1960,7 +2418,20 @@ export function TeamsScreen({ theme, layout, navigation }: PluginScreenProps) {
                   justifyContent: "center",
                 }}
               >
-                <Text numberOfLines={1} style={textSmall}>{t("assist.workspaceWaiting")}</Text>
+                <Text
+                  numberOfLines={1}
+                  style={{
+                    color: resolveReadableTextOnSurface(
+                      theme.colors.foregroundMuted,
+                      theme.colors.surface0,
+                      { fallback: theme.colors.foreground },
+                    ),
+                    fontSize: fs(theme, "sm"),
+                    lineHeight: Math.round(fs(theme, "sm") * 1.4),
+                  }}
+                >
+                  {t("assist.workspaceWaiting")}
+                </Text>
               </View>
             </>
           )}
@@ -2001,6 +2472,245 @@ export function TeamsScreen({ theme, layout, navigation }: PluginScreenProps) {
           </View>
         ) : null}
 
+        {assistPendingPatch ? (() => {
+          const validation = assistPendingPatch.validation;
+          const isBlocked = !validation.ok || Boolean(assistApplyError);
+          const hasWarnings = validation.ok && !assistApplyError && validation.warnings.length > 0;
+          const bannerToneColor = isBlocked
+            ? theme.colors.statusDanger
+            : hasWarnings
+              ? theme.colors.statusWarning
+              : theme.colors.statusSuccess;
+          const bannerTextColor = resolveReadableTextOnSurface(
+            bannerToneColor,
+            theme.colors.surface2,
+            { fallback: theme.colors.foreground },
+          );
+          const bodyOnSurface2 = resolveReadableTextOnSurface(
+            theme.colors.foreground,
+            theme.colors.surface2,
+          );
+          const mutedOnSurface2 = resolveReadableTextOnSurface(
+            theme.colors.foregroundMuted,
+            theme.colors.surface2,
+            { fallback: theme.colors.foreground },
+          );
+          const bodyOnSurface0 = resolveReadableTextOnSurface(
+            theme.colors.foreground,
+            theme.colors.surface0,
+          );
+          const mutedOnSurface0 = resolveReadableTextOnSurface(
+            theme.colors.foregroundMuted,
+            theme.colors.surface0,
+            { fallback: theme.colors.foreground },
+          );
+          const bannerTitle = !validation.ok
+            ? t("assist.validationBlocked", { count: validation.errors.length })
+            : hasWarnings
+              ? t("assist.validationWarnings", { count: validation.warnings.length })
+              : t("assist.validationPassed");
+          const canApply =
+            validation.ok &&
+            assistPendingPatch.requiresApply &&
+            !assistApplying &&
+            !assistBusy;
+
+          return (
+            <View style={{ gap: 8 }}>
+              <View
+                testID="teams-assist-validation-banner"
+                style={{
+                  backgroundColor: theme.colors.surface2,
+                  borderColor: bannerToneColor,
+                  borderWidth: 1,
+                  borderRadius: 10,
+                  padding: 10,
+                  gap: 4,
+                }}
+              >
+                <View style={{ flexDirection: "row", flexWrap: "wrap", justifyContent: "space-between", gap: 6 }}>
+                  <Text
+                    style={{
+                      color: bannerTextColor,
+                      fontSize: fs(theme, "sm"),
+                      fontWeight: "700",
+                      flexShrink: 1,
+                    }}
+                  >
+                    {bannerTitle}
+                  </Text>
+                  {validation.attempts > 1 ? (
+                    <Text style={{ color: mutedOnSurface2, fontSize: fs(theme, "sm") }}>
+                      {t("assist.validationAttempts", { count: validation.attempts })}
+                    </Text>
+                  ) : null}
+                </View>
+                {assistApplyError ? (
+                  <Text selectable style={{ color: bannerTextColor, fontSize: fs(theme, "sm"), lineHeight: 18 }}>
+                    {t("assist.applyFailed", { error: assistApplyError })}
+                  </Text>
+                ) : null}
+                {validation.errors.map((err, idx) => (
+                  <Text
+                    key={`err-${idx}`}
+                    selectable
+                    style={{ color: bodyOnSurface2, fontSize: fs(theme, "sm"), lineHeight: 18 }}
+                  >
+                    {`• ${err}`}
+                  </Text>
+                ))}
+                {validation.warnings.map((warn, idx) => (
+                  <Text
+                    key={`warn-${idx}`}
+                    selectable
+                    style={{ color: bodyOnSurface2, fontSize: fs(theme, "sm"), lineHeight: 18 }}
+                  >
+                    {`• ${warn}`}
+                  </Text>
+                ))}
+              </View>
+
+              <View
+                testID="teams-assist-diff-list"
+                style={{
+                  backgroundColor: theme.colors.surface2,
+                  borderColor: theme.colors.border,
+                  borderWidth: 1,
+                  borderRadius: 10,
+                  padding: 10,
+                  gap: 8,
+                }}
+              >
+                <Text
+                  style={{
+                    color: bodyOnSurface2,
+                    fontSize: fs(theme, "sm"),
+                    fontWeight: "700",
+                  }}
+                >
+                  {t("assist.diffTitle", { count: assistPendingPatch.diffSummary.length })}
+                </Text>
+                {assistPendingPatch.diffSummary.length === 0 ? (
+                  <Text style={{ color: mutedOnSurface2, fontSize: fs(theme, "sm") }}>
+                    {t("assist.diffEmpty")}
+                  </Text>
+                ) : (
+                  assistPendingPatch.diffSummary.map((entry, idx) => {
+                    const beforeVal = entry.before ?? t("assist.diffEmptyValue");
+                    const afterVal = entry.after ?? t("assist.diffEmptyValue");
+                    const showValues = entry.before !== undefined || entry.after !== undefined;
+                    const localizedSummary = entry.field
+                      ? t("assist.diffSummaryWithField", {
+                          kind: t(DIFF_KIND_KEYS[entry.kind]),
+                          scope: t(DIFF_SCOPE_KEYS[entry.scope]),
+                          target: entry.target,
+                          field: entry.field,
+                        })
+                      : t("assist.diffSummaryNoField", {
+                          kind: t(DIFF_KIND_KEYS[entry.kind]),
+                          scope: t(DIFF_SCOPE_KEYS[entry.scope]),
+                          target: entry.target,
+                        });
+                    const diffSummaryText =
+                      showValues || (entry.target && entry.target.trim().length > 0)
+                        ? localizedSummary
+                        : entry.summary;
+                    return (
+                      <View
+                        key={`diff-${idx}-${entry.scope}-${entry.target}-${entry.field ?? ""}`}
+                        style={{
+                          backgroundColor: theme.colors.surface0,
+                          borderColor: theme.colors.border,
+                          borderWidth: 1,
+                          borderRadius: 8,
+                          padding: 8,
+                          gap: 4,
+                        }}
+                      >
+                        <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
+                          <StatusBadge
+                            theme={theme}
+                            layout={layout}
+                            label={t(DIFF_KIND_KEYS[entry.kind])}
+                            tone={DIFF_KIND_TONES[entry.kind]}
+                          />
+                          <Text
+                            style={{
+                              color: mutedOnSurface0,
+                              fontSize: fs(theme, "sm"),
+                              fontWeight: "600",
+                              flexShrink: 1,
+                            }}
+                          >
+                            {t(DIFF_SCOPE_KEYS[entry.scope])}
+                          </Text>
+                          <Text
+                            selectable
+                            style={{
+                              color: bodyOnSurface0,
+                              fontSize: fs(theme, "sm"),
+                              fontWeight: "600",
+                              flexShrink: 1,
+                            }}
+                          >
+                            {entry.field ? `${entry.target} · ${entry.field}` : entry.target}
+                          </Text>
+                        </View>
+                        <Text
+                          selectable
+                          style={{
+                            color: bodyOnSurface0,
+                            fontSize: fs(theme, "sm"),
+                            lineHeight: 18,
+                          }}
+                        >
+                          {diffSummaryText}
+                        </Text>
+                        {showValues ? (
+                          <Text
+                            selectable
+                            style={{
+                              color: mutedOnSurface0,
+                              fontSize: fs(theme, "sm"),
+                              lineHeight: 18,
+                            }}
+                          >
+                            {`${beforeVal} ${t("assist.diffArrow")} ${afterVal}`}
+                          </Text>
+                        ) : null}
+                      </View>
+                    );
+                  })
+                )}
+              </View>
+
+              <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
+                <ActionButton
+                  theme={theme}
+                  layout={layout}
+                  label={assistApplying ? t("assist.applying") : t("assist.applyBtn")}
+                  variant="primary"
+                  disabled={!canApply}
+                  loading={assistApplying}
+                  testID="teams-assist-apply-btn"
+                  style={{ minHeight: 44 }}
+                  onPress={triggerApplyAssistPatch}
+                />
+                <ActionButton
+                  theme={theme}
+                  layout={layout}
+                  label={t("assist.discardBtn")}
+                  variant="ghost"
+                  disabled={assistApplying}
+                  testID="teams-assist-discard-btn"
+                  style={{ minHeight: 44 }}
+                  onPress={discardAssistPatch}
+                />
+              </View>
+            </View>
+          );
+        })() : null}
+
         <View
           style={{
             flexDirection: layout.compact ? "column" : "row",
@@ -2037,7 +2747,8 @@ export function TeamsScreen({ theme, layout, navigation }: PluginScreenProps) {
           </View>
           <View style={chipRow}>
             {(() => {
-              const assistSendDisabled = assistBusy || assistInput.trim().length === 0;
+              const assistSendDisabled =
+                assistBusy || assistApplying || assistInput.trim().length === 0;
               const assistSendLabel = assistBusy ? t("assist.sending") : t("assist.send");
               const assistSendBg = assistSendDisabled ? theme.colors.surface2 : theme.colors.accent;
               const assistSendBorder = assistSendDisabled ? theme.colors.border : theme.colors.accent;
@@ -2049,7 +2760,7 @@ export function TeamsScreen({ theme, layout, navigation }: PluginScreenProps) {
                   testID="teams-assist-send"
                   accessibilityRole="button"
                   accessibilityLabel={assistSendLabel}
-                  accessibilityState={{ disabled: assistSendDisabled, busy: assistBusy }}
+                  accessibilityState={{ disabled: assistSendDisabled, busy: assistBusy || assistApplying }}
                   disabled={assistSendDisabled}
                   onPress={() => {
                     if (!assistSendDisabled) sendAssistMessage();
@@ -2059,7 +2770,7 @@ export function TeamsScreen({ theme, layout, navigation }: PluginScreenProps) {
                     alignItems: "center",
                     justifyContent: "center",
                     gap: layout.compact ? 4 : 6,
-                    minHeight: layout.compact ? 44 : 38,
+                    minHeight: 44,
                     paddingHorizontal: layout.compact ? 10 : 14,
                     paddingVertical: layout.compact ? 6 : 8,
                     borderRadius: 8,
@@ -2085,26 +2796,35 @@ export function TeamsScreen({ theme, layout, navigation }: PluginScreenProps) {
                 </Pressable>
               );
             })()}
-            {assistAgentId && navigation?.openAgent ? (
+            {Boolean(assistAgentId) && navigation?.openAgent ? (
               <ActionButton
                 theme={theme}
                 layout={layout}
                 label={t("assist.openSession")}
                 variant="secondary"
-                onPress={() => navigation.openAgent({ agentId: assistAgentId })}
+                testID="teams-assist-open-session-btn"
+                style={{ minHeight: 44 }}
+                onPress={() => navigation.openAgent({ agentId: assistAgentId! })}
               />
             ) : null}
-            {assistMessages.length > 0 || assistAgentId || assistJobId ? (
+            {assistMessages.length > 0 || assistAgentId || assistJobId || assistPendingPatch ? (
               <ActionButton
                 theme={theme}
                 layout={layout}
                 label={t("assist.clear")}
                 variant="ghost"
+                testID="teams-assist-clear-btn"
+                style={{ minHeight: 44 }}
                 onPress={() => {
                   stopAssistPolling();
                   setAssistMessages([]);
                   setAssistAgentId(null);
                   setAssistTurnStatus(null);
+                  setAssistPendingPatch(null);
+                  setAssistApplyError(null);
+                  assistActiveRecipeRef.current = null;
+                  setAssistActiveRecipe(null);
+                  setAssistDrawerState("idle");
                 }}
               />
             ) : null}

@@ -47,6 +47,51 @@ test.describe("Wave 3 desktop 1280x800 light verification", () => {
       label: "Teams AI drawer (desktop)",
     });
 
+    // Stage 3B: quick recipe chips -> semantic diff preview -> validation banner -> discard loop.
+    const assistCard = page.getByTestId("teams-assist-card");
+    for (const recipeId of [
+      "cost_saver",
+      "max_quality",
+      "fast_iteration",
+      "enable_hetero_review",
+    ] as const) {
+      await expectAccessibleButton(
+        page.getByTestId(`teams-assist-recipe-${recipeId}`),
+        `Desktop assist recipe ${recipeId}`,
+      );
+    }
+    await page.getByTestId("teams-assist-recipe-cost_saver").click();
+    await expect(page.getByTestId("teams-assist-validation-banner")).toBeVisible({
+      timeout: 15_000,
+    });
+    await expect(page.getByTestId("teams-assist-diff-list")).toBeVisible();
+    await expect(page.getByTestId("teams-assist-open-session-btn")).toHaveCount(0);
+    await expectAccessibleButton(
+      page.getByTestId("teams-assist-apply-btn"),
+      "Desktop assist apply button",
+    );
+    await expectAccessibleButton(
+      page.getByTestId("teams-assist-discard-btn"),
+      "Desktop assist discard button",
+    );
+    await expectContainerNoHorizontalOverflow(
+      page,
+      assistCard,
+      "Teams AI drawer diff (desktop)",
+    );
+    await expectThemeReadable(page, assistCard, "light", {
+      label: "Teams AI drawer diff (desktop)",
+    });
+    // F-03/F-05: Assert zero CJK leakage inside desktop EN-US AI drawer preview.
+    const desktopAssistText = await assistCard.innerText();
+    expect(
+      desktopAssistText,
+      "Desktop EN-US Teams AI drawer must not contain CJK text",
+    ).not.toMatch(/[\u4e00-\u9fff]/);
+    await attachScreenshot(page, testInfo, "desktop-teams-assist-diff");
+    await page.getByTestId("teams-assist-discard-btn").click();
+    await expect(page.getByTestId("teams-assist-diff-list")).toHaveCount(0);
+
     // Switch to Host Routes tab while drawer stays open across tabs.
     await page.getByTestId("teams-tab-routes").click();
     await expect(page.getByTestId("teams-assist-card")).toBeVisible();

@@ -16,6 +16,34 @@ import {
 import type { HostInfo, ProviderCatalogEntry } from "./driver.js";
 
 /**
+ * Non-retryable abort error thrown by `generatePatchOps` when an LLM turn ends
+ * with a terminal abort status (`timeout` / `failed` / `canceled`).
+ * `runConfigAssistDryRun` immediately stops without retrying, preserving the
+ * original error message and accurate attempt count.
+ */
+export class ConfigAssistAbortError extends Error {
+  readonly retryable = false;
+  readonly turnStatus?: string;
+
+  constructor(message: string, turnStatus?: string) {
+    super(message);
+    this.name = "ConfigAssistAbortError";
+    if (turnStatus !== undefined) {
+      this.turnStatus = turnStatus;
+    }
+  }
+}
+
+function isNonRetryableAbortError(error: unknown): boolean {
+  if (error instanceof ConfigAssistAbortError) return true;
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    (error as { retryable?: unknown }).retryable === false
+  );
+}
+
+/**
  * Pure dependency-injected dry-run validator for `orch.teams.assist` patch mode
  * (RFC §3.3). Intentionally imports only `@baton/protocol`, `@baton/core`, and
  * local driver types — NEVER imports `@baton/paseo-plugin`.
@@ -351,6 +379,9 @@ export async function runConfigAssistDryRun(
         patchOps: [],
         diffSummary: [],
       };
+      if (isNonRetryableAbortError(error)) {
+        return lastResult;
+      }
       previousErrors = errors.slice(0, MAX_RETRY_ERRORS);
       continue;
     }

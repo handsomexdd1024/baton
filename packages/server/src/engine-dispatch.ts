@@ -47,9 +47,8 @@ import {
   type VerificationEvidence,
 } from "@baton/protocol";
 import {
-  HARD_BLOCKED_SECRET_GLOBS,
   captureDirtyFingerprints,
-  matchesSecretGlob,
+  isHardBlockedSecretPath,
 } from "@baton/isolation";
 import {
   normalizeDedupSegment,
@@ -123,7 +122,7 @@ function taskOwnInScopeCoversPath(task: TaskContract, relPath: string): boolean 
 }
 
 function matchesSecretGlobLocal(relPath: string): boolean {
-  return HARD_BLOCKED_SECRET_GLOBS.some((glob) => matchesSecretGlob(relPath, glob));
+  return isHardBlockedSecretPath(relPath);
 }
 
 export function getActiveSharedSoftWriterLeases(

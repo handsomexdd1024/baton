@@ -4,9 +4,13 @@ coverage/
 .orchestrator/*
 !.orchestrator/teams/
 !.orchestrator/teams/**
+!.orchestrator/verify.yaml
+!.orchestrator/verify.yml
 .baton/*
 !.baton/teams/
 !.baton/teams/**
+!.baton/verify.yaml
+!.baton/verify.yml
 *.log
 *.tsbuildinfo
 .DS_Store

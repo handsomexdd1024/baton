@@ -150,6 +150,8 @@ import {
   ORCH_RPCS,
   OrchMergeActionInputSchema,
   OrchMergeActionOutputSchema,
+  OrchTeamsAssistApplyInputSchema,
+  OrchTeamsAssistApplyOutputSchema,
   OrchTeamsAssistInputSchema,
   OrchTeamsAssistOutputSchema,
   OrchTeamsAssistStatusInputSchema,
@@ -159,6 +161,7 @@ import {
   orchRunDetailRpc,
   orchRunEventsSubscription,
   orchRunsListRpc,
+  orchTeamsAssistApplyRpc,
   orchTeamsAssistRpc,
   orchTeamsAssistStatusRpc,
   orchTeamsReadRpc,
@@ -2538,6 +2541,159 @@ describe("closed run visibility and rebuild entry regressions (Slices A, B & C)"
     expect(onSuccessBlock).not.toContain("stopAssistPolling()");
     expect(onErrorBlock).toContain(guardLine);
     expect(onErrorBlock).not.toContain("stopAssistPolling()");
+  });
+
+  it("v1.2 Stage 3B: validates orch.teams.assist.apply contract, TeamsScreen recipes/diff/race-free apply order, and bilingual i18n keys", () => {
+    expect(ORCH_RPCS["orch.teams.assist.apply"]).toBe(orchTeamsAssistApplyRpc);
+    expect(orchTeamsAssistApplyRpc.name).toBe("orch.teams.assist.apply");
+
+    // All 4 recipe IDs and patch mode accepted by input schema.
+    for (const recipeId of [
+      "cost_saver",
+      "max_quality",
+      "fast_iteration",
+      "enable_hetero_review",
+    ] as const) {
+      expect(
+        OrchTeamsAssistInputSchema.safeParse({
+          recipeId,
+          mode: "patch",
+          async: true,
+        }).success,
+      ).toBe(true);
+    }
+    expect(
+      OrchTeamsAssistApplyInputSchema.safeParse({
+        jobId: "assist-job-1",
+        teamsRevision: "rev-t1",
+        routesRevision: "rev-r1",
+      }).success,
+    ).toBe(true);
+    expect(
+      OrchTeamsAssistApplyInputSchema.safeParse({
+        jobId: "",
+      }).success,
+    ).toBe(false);
+    expect(
+      OrchTeamsAssistApplyOutputSchema.safeParse({
+        ok: true,
+        saved: true,
+        teams: DEFAULT_LOGICAL_TEAMS,
+        profile: makeRouteProfile(),
+        teamsRevision: "rev-t2",
+        routesRevision: "rev-r2",
+      }).success,
+    ).toBe(true);
+
+    // TeamsScreen UI & race-free state machine safeguards.
+    const teamsSrc = readFileSync(
+      path.join(process.cwd(), "packages/paseo-plugin/client/screens/TeamsScreen.tsx"),
+      "utf8",
+    );
+    expect(teamsSrc).toContain("orchTeamsAssistApplyRpc");
+    for (const recipeId of [
+      "cost_saver",
+      "max_quality",
+      "fast_iteration",
+      "enable_hetero_review",
+    ]) {
+      expect(teamsSrc).toContain(`id: "${recipeId}"`);
+    }
+    for (const testId of [
+      "teams-assist-toggle-btn",
+      "teams-assist-card",
+      "teams-assist-close-btn",
+      "teams-assist-send",
+      "teams-assist-recipe-${recipe.id}",
+      "teams-assist-validation-banner",
+      "teams-assist-diff-list",
+      "teams-assist-apply-btn",
+      "teams-assist-discard-btn",
+      "teams-assist-open-session-btn",
+    ]) {
+      expect(teamsSrc).toContain(testId);
+    }
+    // Open session button only renders when assistAgentId is truthy.
+    expect(teamsSrc).toContain("Boolean(assistAgentId) && navigation?.openAgent");
+
+    // Patch mode branch must return early without overwriting drafts or lastSaved refs.
+    const applyResultStart = teamsSrc.indexOf("const applyAssistResult =");
+    const applyResultEnd = teamsSrc.indexOf("const pollAssistJob =", applyResultStart);
+    expect(applyResultStart).toBeGreaterThan(-1);
+    expect(applyResultEnd).toBeGreaterThan(applyResultStart);
+    const applyResultSrc = teamsSrc.slice(applyResultStart, applyResultEnd);
+    const patchBranchStart = applyResultSrc.indexOf('if (result.mode === "patch") {');
+    const legacyCommentStart = applyResultSrc.indexOf("// Legacy full mode:");
+    expect(patchBranchStart).toBeGreaterThan(-1);
+    expect(legacyCommentStart).toBeGreaterThan(patchBranchStart);
+    const patchBranch = applyResultSrc.slice(patchBranchStart, legacyCommentStart);
+    expect(patchBranch).toContain("setAssistPendingPatch(");
+    expect(patchBranch).toContain("return;");
+    expect(patchBranch).not.toContain("setTeamsDraft(");
+    expect(patchBranch).not.toContain("setRoutesDraft(");
+    expect(patchBranch).not.toContain("lastSavedTeamsJsonRef.current =");
+    expect(patchBranch).not.toContain("lastSavedRoutesJsonRef.current =");
+
+    // applyAssistMutation.onSuccess follows strict RFC §3.5 race-free order.
+    const mutationStart = teamsSrc.indexOf("const applyAssistMutation = useMutation({");
+    const mutationEnd = teamsSrc.indexOf("onError:", mutationStart);
+    expect(mutationStart).toBeGreaterThan(-1);
+    expect(mutationEnd).toBeGreaterThan(mutationStart);
+    const onSuccessSrc = teamsSrc.slice(mutationStart, mutationEnd);
+    const steps = [
+      "cancelPendingSaves();",
+      "const invalidateToken = ++saveSeqRef.current;",
+      "latestTeamsSaveSeqRef.current = invalidateToken;",
+      "latestRoutesSaveSeqRef.current = invalidateToken;",
+      "lastSavedTeamsJsonRef.current = JSON.stringify(applied.teams);",
+      "lastSavedRoutesJsonRef.current = JSON.stringify(applied.profile);",
+      "teamsRevisionRef.current = applied.teamsRevision;",
+      "routesRevisionRef.current = applied.routesRevision;",
+      "resetStableIds(applied.teams);",
+      "setTeamsDraft(applied.teams);",
+      "setRoutesDraft(applied.profile);",
+      "queryClient.invalidateQueries({ queryKey: teamsKey() });",
+      "queryClient.invalidateQueries({ queryKey: routesKey() });",
+      "queryClient.invalidateQueries({ queryKey: catalogKey() });",
+    ];
+    let prevPos = -1;
+    for (const step of steps) {
+      const pos = onSuccessSrc.indexOf(step);
+      expect(pos, `missing step: ${step}`).toBeGreaterThan(prevPos);
+      prevPos = pos;
+    }
+
+    // Bilingual i18n parity & no leaked English enum literals in zh.
+    const assistKeys = [
+      "assist.recipesLabel",
+      "assist.recipeCostSaver",
+      "assist.recipeMaxQuality",
+      "assist.recipeFastIteration",
+      "assist.recipeEnableHeteroReview",
+      "assist.validationPassed",
+      "assist.validationWarnings",
+      "assist.validationBlocked",
+      "assist.diffTitle",
+      "assist.diffKindAdded",
+      "assist.diffKindUpdated",
+      "assist.diffKindRemoved",
+      "assist.diffScopeTier",
+      "assist.diffScopeTeam",
+      "assist.diffScopeRole",
+      "assist.diffScopeStallTriage",
+      "assist.applyBtn",
+      "assist.discardBtn",
+      "assist.appliedBanner",
+      "assist.discardedBanner",
+    ] as const;
+    for (const key of assistKeys) {
+      const enVal = tKey("en", key);
+      const zhVal = tKey("zh", key);
+      expect(enVal.length).toBeGreaterThan(0);
+      expect(zhVal.length).toBeGreaterThan(0);
+      expect(zhVal).not.toMatch(/(?<![a-zA-Z0-9_-])(doing|todo|merged|singleton)(?![a-zA-Z0-9_-])/i);
+      expect(zhVal).not.toContain("Fallback Provider");
+    }
   });
 
   it("M2D-04: ErrorBanner uses localized retry/dismiss defaults and respects explicit overrides", () => {

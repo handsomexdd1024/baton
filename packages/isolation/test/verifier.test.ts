@@ -10,6 +10,7 @@ import {
   MergeQueue,
   WorktreeManager,
   computeArtifactBundleDigest,
+  isHardBlockedSecretPath,
   runShellCommand,
 } from "@baton/isolation";
 import type { ArtifactEntry, AgentRef } from "@baton/protocol";
@@ -726,5 +727,115 @@ describe("isolation/KernelVerifier", () => {
       expect(mqOverride.results[0]?.stdoutTail.startsWith("OV_HEAD_")).toBe(true);
       expect(mqOverride.results[0]?.stdoutTail.endsWith("_OV_TAIL")).toBe(true);
     }
+  });
+
+  it("F-07 allowlists trackable .baton/.orchestrator config paths while still blocking secrets and runtime state", async () => {
+    // Allowlisted config paths pass wildcard scope checks without exact literal pinning.
+    for (const p of [
+      ".baton/verify.yaml",
+      ".baton/verify.yml",
+      ".baton/teams/default.json",
+      ".orchestrator/verify.yaml",
+      ".orchestrator/verify.yml",
+      ".orchestrator/teams/custom.json",
+    ]) {
+      expect(isHardBlockedSecretPath(p), `should allow ${p}`).toBe(false);
+    }
+    expect(
+      verifier.checkScopeCompliance(
+        [
+          ".baton/verify.yaml",
+          ".baton/verify.yml",
+          ".baton/teams/default.json",
+          ".orchestrator/verify.yaml",
+          ".orchestrator/teams/custom.json",
+        ],
+        ["**"],
+        [],
+      ),
+    ).toEqual({ ok: true, violations: [] });
+
+    // Runtime state and actual secrets inside .baton/.orchestrator remain hard-blocked.
+    for (const p of [
+      ".baton/wt/task-1/file.ts",
+      ".baton/runs/run-1/state.json",
+      ".orchestrator/wt/task-1/file.ts",
+      ".orchestrator/runs/run-1/state.json",
+      ".baton/teams/.env",
+      ".baton/teams/secret.key",
+      ".orchestrator/teams/id_rsa",
+      ".env",
+      "apps/web/.env.local",
+      "certs/server.pem",
+    ]) {
+      expect(isHardBlockedSecretPath(p), `should block ${p}`).toBe(true);
+    }
+
+    // Untouched baseline-dirty .baton/verify.yaml in shared-soft mode is captured
+    // automatically into ws.baselineDirty (no manual injection), filtered cleanly,
+    // and editing it is caught as an out-of-scope violation.
+    const { repo, manager } = await setupRepo();
+    const verifyYamlContent = "version: 1\nslots:\n  build: pnpm build\n";
+    await fs.mkdir(path.join(repo, ".baton", "teams"), { recursive: true });
+    await fs.mkdir(path.join(repo, ".baton", "runs", "r1"), { recursive: true });
+    await fs.writeFile(
+      path.join(repo, ".baton", "verify.yaml"),
+      verifyYamlContent,
+      "utf8",
+    );
+    await fs.writeFile(path.join(repo, ".baton", "teams", "secret.key"), "KEY\n", "utf8");
+    await fs.writeFile(path.join(repo, ".baton", "runs", "r1", "state.json"), "{}\n", "utf8");
+    const { baseCommit } = await manager.ensureIntegrationBranch("run-f07", "main");
+    const ws = await manager.provisionWorkspace(
+      "run-f07",
+      makeTask({ id: "t-f07", isolation: "shared-soft", inScope: ["src/**"] }),
+    );
+    expect(ws.baselineDirty?.[".baton/verify.yaml"]).toBe(sha256Hex(verifyYamlContent));
+    expect(ws.baselineDirty?.[".baton/teams/secret.key"]).toBeUndefined();
+    expect(ws.baselineDirty?.[".baton/runs/r1/state.json"]).toBeUndefined();
+    // Remove secret/runtime fixtures so we isolate .baton/verify.yaml verification outcome.
+    await fs.rm(path.join(repo, ".baton", "teams", "secret.key"));
+    await fs.rm(path.join(repo, ".baton", "runs", "r1", "state.json"));
+    await fs.writeFile(path.join(repo, "src", "app.ts"), "export const ok = true;\n", "utf8");
+    const res = await verifier.verifyGitDiffTask({
+      task: makeTask({
+        id: "t-f07",
+        isolation: "shared-soft",
+        inScope: ["src/**"],
+        verifyCommands: ['node -e "process.exit(0)"'],
+      }),
+      lease: makeLease({
+        baseCommit,
+        worktreePath: repo,
+      }),
+      worktreePath: repo,
+      baselineDirty: ws.baselineDirty,
+    });
+    expect(res.allPassed).toBe(true);
+    expect(res.actualChangedPaths).toEqual(["src/app.ts"]);
+    expect(res.baselineFilteredPaths).toContain(".baton/verify.yaml");
+    expect(res.outOfScopeViolations).toEqual([]);
+
+    await fs.writeFile(
+      path.join(repo, ".baton", "verify.yaml"),
+      "version: 1\nslots:\n  build: echo mutated\n",
+      "utf8",
+    );
+    const mutated = await verifier.verifyGitDiffTask({
+      task: makeTask({
+        id: "t-f07",
+        isolation: "shared-soft",
+        inScope: ["src/**"],
+        verifyCommands: ['node -e "process.exit(0)"'],
+      }),
+      lease: makeLease({
+        baseCommit,
+        worktreePath: repo,
+      }),
+      worktreePath: repo,
+      baselineDirty: ws.baselineDirty,
+    });
+    expect(mutated.allPassed).toBe(false);
+    expect(mutated.outOfScopeViolations).toEqual([".baton/verify.yaml"]);
   });
 });

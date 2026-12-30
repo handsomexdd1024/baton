@@ -50,6 +50,121 @@ export interface ProvisionWorkspaceOptions {
 const ORCH_DIR = ".orchestrator";
 const BATON_DIR = ".baton";
 
+export const HARD_BLOCKED_SECRET_GLOBS: readonly string[] = [
+  ".env",
+  ".env.*",
+  "**/*.pem",
+  "**/*.key",
+  "**/*.p12",
+  "**/*id_rsa*",
+  ".orchestrator/**",
+  ".baton/**",
+  ".git/**",
+];
+
+/**
+ * Non-secret, trackable repository config paths inside `.baton/` and
+ * `.orchestrator/` that are exempted from the blanket directory block so
+ * pre-existing dirt or explicit config edits are not misclassified as secrets.
+ * Actual secrets (`.env`, `*.key`, `*.pem`, `*.p12`, `*id_rsa*`) and runtime
+ * state (`.baton/wt/**`, `.baton/runs/**`, `.orchestrator/wt/**`, etc.) remain
+ * hard-blocked.
+ */
+export const TRACKABLE_CONFIG_ALLOWLIST_GLOBS: readonly string[] = [
+  ".baton/verify.yaml",
+  ".baton/verify.yml",
+  ".baton/teams/**",
+  ".orchestrator/verify.yaml",
+  ".orchestrator/verify.yml",
+  ".orchestrator/teams/**",
+];
+
+export function normalizePath(raw: string): string {
+  return raw
+    .trim()
+    .replaceAll("\\", "/")
+    .replace(/^\.\//, "")
+    .replace(/\/+$/, "");
+}
+
+export function hasWildcard(pattern: string): boolean {
+  return /[*?[\]]/.test(pattern);
+}
+
+function escapeRegExpChar(ch: string): string {
+  return /[.+^${}()|[\]\\]/.test(ch) ? `\\${ch}` : ch;
+}
+
+function globToRegExp(rawPattern: string): RegExp {
+  const pattern = normalizePath(rawPattern);
+  if (!hasWildcard(pattern)) {
+    const escaped = pattern.split("").map(escapeRegExpChar).join("");
+    return new RegExp(`^${escaped}(?:/.*)?$`);
+  }
+
+  let regex = "^";
+  for (let i = 0; i < pattern.length; i += 1) {
+    const ch = pattern[i]!;
+    if (ch === "*") {
+      if (pattern[i + 1] === "*") {
+        if (pattern[i + 2] === "/") {
+          regex += "(?:.*/)?";
+          i += 2;
+        } else {
+          regex += ".*";
+          i += 1;
+        }
+      } else {
+        regex += "[^/]*";
+      }
+    } else if (ch === "?") {
+      regex += "[^/]";
+    } else {
+      regex += escapeRegExpChar(ch);
+    }
+  }
+  regex += "$";
+  return new RegExp(regex);
+}
+
+export function matchesGlob(filePath: string, rawPattern: string): boolean {
+  const p = normalizePath(filePath);
+  const pat = normalizePath(rawPattern);
+  if (p.length === 0 || pat.length === 0) return false;
+  return globToRegExp(pat).test(p);
+}
+
+export function matchesSecretGlob(filePath: string, rawPattern: string): boolean {
+  if (matchesGlob(filePath, rawPattern)) return true;
+  const pat = normalizePath(rawPattern);
+  // Bare secret patterns like ".env" or ".env.*" also block nested occurrences.
+  if (!pat.includes("/")) {
+    const base = path.posix.basename(normalizePath(filePath));
+    if (matchesGlob(base, pat)) return true;
+  }
+  return false;
+}
+
+export function isTrackableConfigAllowlistPath(rawPath: string): boolean {
+  const p = normalizePath(rawPath);
+  if (p.length === 0) return false;
+  return TRACKABLE_CONFIG_ALLOWLIST_GLOBS.some((glob) =>
+    matchesSecretGlob(p, glob),
+  );
+}
+
+export function isHardBlockedSecretPath(rawPath: string): boolean {
+  const p = normalizePath(rawPath);
+  if (p.length === 0) return false;
+  const isAllowlistedConfig = isTrackableConfigAllowlistPath(p);
+  return HARD_BLOCKED_SECRET_GLOBS.some((glob) => {
+    if (isAllowlistedConfig && (glob === ".baton/**" || glob === ".orchestrator/**")) {
+      return false;
+    }
+    return matchesSecretGlob(p, glob);
+  });
+}
+
 /** Default minimum age (ms) for removing residual `*.lock` files during takeover. */
 export const DEFAULT_STALE_LOCK_AGE_MS = 10_000;
 
@@ -116,12 +231,22 @@ function normalizeRepoRelative(raw: string): string {
 }
 
 function isOrchestratorInternal(rel: string): boolean {
-  return (
-    rel === ORCH_DIR ||
-    rel.startsWith(`${ORCH_DIR}/`) ||
-    rel === BATON_DIR ||
-    rel.startsWith(`${BATON_DIR}/`)
-  );
+  const norm = normalizePath(rel);
+  if (
+    norm === ORCH_DIR ||
+    norm.startsWith(`${ORCH_DIR}/`) ||
+    norm === BATON_DIR ||
+    norm.startsWith(`${BATON_DIR}/`)
+  ) {
+    // Allowlisted non-secret trackable configs (e.g. .baton/verify.yaml, .baton/teams/**)
+    // must be fingerprinted into baselineDirty so shared-soft verification ignores untouched
+    // pre-existing dirt and detects unintended edits.
+    if (isTrackableConfigAllowlistPath(norm) && !isHardBlockedSecretPath(norm)) {
+      return false;
+    }
+    return true;
+  }
+  return false;
 }
 
 function emptyRepositoryError(context: string): Error {
@@ -326,6 +451,14 @@ export class WorktreeManager {
       ) {
         additions.push(`!${ORCH_DIR}/teams/`);
       }
+      if (!hasFullOrchDirIgnore) {
+        for (const verifyFile of ["verify.yaml", "verify.yml"]) {
+          const rule = `!${ORCH_DIR}/${verifyFile}`;
+          if (!lines.includes(rule)) {
+            additions.push(rule);
+          }
+        }
+      }
       const hasFullBatonDirIgnore =
         lines.includes(BATON_DIR) || lines.includes(`${BATON_DIR}/`);
       const hasBatonWildcardIgnore =
@@ -339,6 +472,14 @@ export class WorktreeManager {
         !lines.includes(`!${BATON_DIR}/teams`)
       ) {
         additions.push(`!${BATON_DIR}/teams/`);
+      }
+      if (!hasFullBatonDirIgnore) {
+        for (const verifyFile of ["verify.yaml", "verify.yml"]) {
+          const rule = `!${BATON_DIR}/${verifyFile}`;
+          if (!lines.includes(rule)) {
+            additions.push(rule);
+          }
+        }
       }
       if (additions.length === 0) return;
       const prefix = current.length > 0 && !current.endsWith("\n") ? "\n" : "";

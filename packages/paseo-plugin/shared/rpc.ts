@@ -1,7 +1,10 @@
 import { defineRpc, defineSubscription } from "@getpaseo/plugin";
 import { z } from "zod";
 import {
+  AssistRecipeIdSchema,
   CommLogEntrySchema,
+  ConfigPatchOpSchema,
+  DryRunValidationSchema,
   EpochMsSchema,
   HostRouteProfileSchema,
   HumanGateSchema,
@@ -10,11 +13,13 @@ import {
   RunModeSchema,
   RunStateSchema,
   RunStatusSchema,
+  SemanticDiffEntrySchema,
   SharedNoteKeySchema,
   SharedNoteMetaSchema,
   TargetOsSchema,
   TaskAmendInputSchema,
   TeamTopologySchema,
+  VerifySlotNameSchema,
   WorkspaceTeamConfigSchema,
 } from "./contracts.js";
 
@@ -110,6 +115,10 @@ export const MergeDeliveryResultSchema = z.object({
   targetBranch: z.string().min(1),
   commit: z.string().min(1).optional(),
   error: z.string().optional(),
+  warnings: z.array(z.string()).optional(),
+  failedSlot: VerifySlotNameSchema.optional(),
+  skippedFullVerify: z.boolean().optional(),
+  skipReason: z.string().optional(),
 });
 
 export const HostSettingsSourceSchema = z.enum(["settings", "defaults"]);
@@ -329,6 +338,8 @@ export const OrchMergeActionInputSchema = z.discriminatedUnion("action", [
     runId: RunIdSchema,
     targetBranch: z.string().min(1).optional(),
     requireClean: z.boolean().optional(),
+    skipFullVerify: z.boolean().optional(),
+    skipReason: z.string().optional(),
   }),
 ]);
 
@@ -420,23 +431,43 @@ export const OrchTeamsAssistStatusSchema = z.enum([
 ]);
 export type OrchTeamsAssistStatus = z.infer<typeof OrchTeamsAssistStatusSchema>;
 
-export const OrchTeamsAssistInputSchema = z.object({
-  message: z.string().min(1),
-  agentId: z.string().min(1).optional(),
-  workspaceId: z.string().min(1).optional(),
-  teamName: z.string().min(1).optional(),
-  /** When true (or omitted without waitMs), return immediately with jobId and status="running". */
-  async: z.boolean().optional(),
-  /** Optional bounded fast-wait in ms (capped server-side at <= 15_000) before returning job status. */
-  waitMs: z.number().int().nonnegative().max(15_000).optional(),
-});
+export const OrchTeamsAssistModeSchema = z.enum(["patch", "full"]);
+export type OrchTeamsAssistMode = z.infer<typeof OrchTeamsAssistModeSchema>;
+
+export const OrchTeamsAssistInputSchema = z
+  .object({
+    message: z.string().min(1).optional(),
+    agentId: z.string().min(1).optional(),
+    workspaceId: z.string().min(1).optional(),
+    teamName: z.string().min(1).optional(),
+    mode: OrchTeamsAssistModeSchema.optional(),
+    recipeId: AssistRecipeIdSchema.optional(),
+    teamsRevision: z.string().min(1).nullable().optional(),
+    routesRevision: z.string().min(1).nullable().optional(),
+    /** When true (or omitted without waitMs), return immediately with jobId and status="running". */
+    async: z.boolean().optional(),
+    /** Optional bounded fast-wait in ms (capped server-side at <= 15_000) before returning job status. */
+    waitMs: z.number().int().nonnegative().max(15_000).optional(),
+  })
+  .refine((v) => Boolean(v.message?.trim() || v.recipeId), {
+    message: "Provide either a non-empty message or a recipeId",
+  });
 
 export const OrchTeamsAssistOutputSchema = z.object({
   ok: z.boolean(),
   jobId: z.string().min(1),
   status: OrchTeamsAssistStatusSchema,
-  agentId: z.string().min(1),
-  workspaceId: z.string().min(1),
+  agentId: z.string().min(1).optional(),
+  workspaceId: z.string().min(1).optional(),
+  mode: OrchTeamsAssistModeSchema.optional(),
+  patchOps: z.array(ConfigPatchOpSchema).optional(),
+  diffSummary: z.array(SemanticDiffEntrySchema).optional(),
+  validation: DryRunValidationSchema.optional(),
+  requiresApply: z.boolean().optional(),
+  candidateTeams: z.array(TeamTopologySchema).optional(),
+  candidateProfile: HostRouteProfileSchema.optional(),
+  teamsRevision: z.string().min(1).nullable().optional(),
+  routesRevision: z.string().min(1).nullable().optional(),
   reply: z.string().optional(),
   teams: z.array(TeamTopologySchema).optional(),
   profile: HostRouteProfileSchema.optional(),
@@ -464,6 +495,30 @@ export const orchTeamsAssistStatusRpc = defineRpc({
   name: "orch.teams.assist.status",
   input: OrchTeamsAssistStatusInputSchema,
   output: OrchTeamsAssistStatusOutputSchema,
+});
+
+export const OrchTeamsAssistApplyInputSchema = z.object({
+  jobId: z.string().min(1),
+  teamsRevision: z.string().min(1).nullable().optional(),
+  routesRevision: z.string().min(1).nullable().optional(),
+});
+
+export const OrchTeamsAssistApplyOutputSchema = z.object({
+  ok: z.boolean(),
+  saved: z.boolean(),
+  teams: z.array(TeamTopologySchema),
+  profile: HostRouteProfileSchema,
+  teamsRevision: z.string().min(1),
+  routesRevision: z.string().min(1),
+});
+export type OrchTeamsAssistApplyOutput = z.infer<
+  typeof OrchTeamsAssistApplyOutputSchema
+>;
+
+export const orchTeamsAssistApplyRpc = defineRpc({
+  name: "orch.teams.assist.apply",
+  input: OrchTeamsAssistApplyInputSchema,
+  output: OrchTeamsAssistApplyOutputSchema,
 });
 
 // orch.routes.read / orch.routes.save (host setting: host-routes)
@@ -648,6 +703,7 @@ export const ORCH_RPCS = {
   "orch.teams.save": orchTeamsSaveRpc,
   "orch.teams.assist": orchTeamsAssistRpc,
   "orch.teams.assist.status": orchTeamsAssistStatusRpc,
+  "orch.teams.assist.apply": orchTeamsAssistApplyRpc,
   "orch.routes.read": orchRoutesReadRpc,
   "orch.routes.save": orchRoutesSaveRpc,
   "orch.note.read": orchNoteReadRpc,

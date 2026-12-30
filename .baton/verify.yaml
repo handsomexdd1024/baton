@@ -1,0 +1,34 @@
+version: 1
+protectedBranches:
+  - main
+  - master
+  - "release/*"
+  - "hotfix/*"
+slots:
+  typecheck:
+    - pnpm typecheck
+  lint:
+    - pnpm lint:paseo-dom
+    - pnpm lint:ui-i18n
+  unit:
+    fast:
+      - pnpm test:quiet
+    full:
+      - pnpm test:quiet
+    byPath:
+      "packages/protocol/**":
+        - pnpm test:quiet packages/protocol/test/
+      "packages/core/**":
+        - pnpm test:quiet packages/core/test/
+      "packages/isolation/**":
+        - pnpm test:quiet packages/isolation/test/
+      "packages/server/**":
+        - pnpm test:quiet packages/server/test/
+      "packages/paseo-plugin/**":
+        - pnpm test:quiet packages/paseo-plugin/test/
+  e2e:
+    byPath:
+      "packages/paseo-plugin/**":
+        - pnpm test:e2e-mobile
+      "e2e/mobile-web/**":
+        - pnpm test:e2e-mobile

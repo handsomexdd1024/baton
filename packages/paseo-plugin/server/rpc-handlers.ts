@@ -4,19 +4,32 @@ import type {
   PluginSettings,
 } from "@getpaseo/plugin/server";
 import {
+  buildRecipePatchOps,
   type OrchestratorLogStore,
   type OrchestratorLogger,
+  type RecipeProviderCatalogEntry,
 } from "@baton/core";
 import {
   FOLLOW_SESSION_TIER,
+  type ConfigPatchOp,
+  type ConfigProposePatchInput,
+  type DryRunValidation,
   type HostRouteProfile,
   type OrchEvent,
   type RunState,
+  type SemanticDiffEntry,
   type TeamTopology,
   type ToolCallResult,
   type WorkspaceTeamConfig,
 } from "@baton/protocol";
-import type { OrchestratorEngine } from "@baton/server";
+import {
+  ConfigAssistAbortError,
+  executeDeliverWithGate,
+  runConfigAssistDryRun,
+  type HostInfo,
+  type OrchestratorEngine,
+  type ProviderCatalogEntry,
+} from "@baton/server";
 import {
   adaptDefaultRouteProfileToHosts,
   DEFAULT_HOST_ROUTE_PROFILE,
@@ -48,6 +61,7 @@ import {
   orchRunEventsSubscription,
   orchRunsListRpc,
   orchTaskActionRpc,
+  orchTeamsAssistApplyRpc,
   orchTeamsAssistRpc,
   orchTeamsAssistStatusRpc,
   orchTeamsReadRpc,
@@ -57,6 +71,8 @@ import {
   orchWorkspaceTeamSaveRpc,
   type CatalogProfile,
   type CatalogMcpStatus,
+  type OrchTeamsAssistApplyOutput,
+  type OrchTeamsAssistMode,
   type OrchTeamsAssistOutput,
   type OrchTeamsAssistStatus,
   type OrchTeamsAssistTurnStatus,
@@ -135,6 +151,18 @@ export interface OrchestratorRpcHandle {
   saveTeams(teams: TeamTopology[]): Promise<TeamTopology[]>;
   /** Save host routes + sync remote host capabilities to Paseo native metadata. */
   saveRoutes(profile: HostRouteProfile, paseo?: PaseoApi): Promise<HostRouteProfile>;
+  /** Returns true when the given Team Designer agent is inside an active `mode="patch"` turn. */
+  isPatchTurnActive(agentId: string): boolean;
+  /** Record proposed patch ops into the agent's active patch-mode draft slot (never writes disk). */
+  proposePatch(
+    agentId: string,
+    input: ConfigProposePatchInput,
+  ): { ok: boolean; error?: string };
+  /**
+   * Release an expired patch-turn guard when `agent.turn.after` settles (`force=false`)
+   * or unconditionally when the agent is closed/archived (`force=true`).
+   */
+  settlePatchTurn(agentId: string, force?: boolean): void;
   /** Release settings subscriptions created by the handlers. */
   dispose(): void;
 }
@@ -617,8 +645,20 @@ const ASSIST_TURN_TIMEOUT_MS = 90_000;
 interface AssistJobRecord {
   jobId: string;
   status: OrchTeamsAssistStatus;
-  agentId: string;
-  workspaceId: string;
+  agentId?: string;
+  workspaceId?: string;
+  mode?: OrchTeamsAssistMode;
+  patchOps?: ConfigPatchOp[];
+  diffSummary?: SemanticDiffEntry[];
+  validation?: DryRunValidation;
+  requiresApply?: boolean;
+  candidateTeams?: TeamTopology[];
+  candidateProfile?: HostRouteProfile;
+  /** Immutable snapshot revisions read when generating the candidate patch. Never overwritten on apply. */
+  baseTeamsRevision?: string | null;
+  baseRoutesRevision?: string | null;
+  teamsRevision?: string | null;
+  routesRevision?: string | null;
   reply?: string;
   teams?: TeamTopology[];
   profile?: HostRouteProfile;
@@ -636,8 +676,17 @@ function toAssistOutput(job: AssistJobRecord): OrchTeamsAssistOutput {
     ok: true,
     jobId: job.jobId,
     status: job.status,
-    agentId: job.agentId,
-    workspaceId: job.workspaceId,
+    ...(job.agentId !== undefined ? { agentId: job.agentId } : {}),
+    ...(job.workspaceId !== undefined ? { workspaceId: job.workspaceId } : {}),
+    ...(job.mode !== undefined ? { mode: job.mode } : {}),
+    ...(job.patchOps !== undefined ? { patchOps: job.patchOps } : {}),
+    ...(job.diffSummary !== undefined ? { diffSummary: job.diffSummary } : {}),
+    ...(job.validation !== undefined ? { validation: job.validation } : {}),
+    ...(job.requiresApply !== undefined ? { requiresApply: job.requiresApply } : {}),
+    ...(job.candidateTeams !== undefined ? { candidateTeams: job.candidateTeams } : {}),
+    ...(job.candidateProfile !== undefined ? { candidateProfile: job.candidateProfile } : {}),
+    ...(job.teamsRevision !== undefined ? { teamsRevision: job.teamsRevision } : {}),
+    ...(job.routesRevision !== undefined ? { routesRevision: job.routesRevision } : {}),
     ...(job.reply !== undefined ? { reply: job.reply } : {}),
     ...(job.teams !== undefined ? { teams: job.teams } : {}),
     ...(job.profile !== undefined ? { profile: job.profile } : {}),
@@ -650,15 +699,216 @@ function toAssistOutput(job: AssistJobRecord): OrchTeamsAssistOutput {
   };
 }
 
+interface PatchDraftSlot {
+  ops: ConfigPatchOp[] | null;
+  rationale?: string;
+  expired: boolean;
+}
+
+function normalizeClientRevision(
+  value: string | null | undefined,
+): string | undefined {
+  return typeof value === "string" && value.length > 0 ? value : undefined;
+}
+
+function isBusyAgentStatus(status: string | undefined): boolean {
+  return (
+    status === "running" ||
+    status === "initializing" ||
+    status === "busy" ||
+    status === "queued"
+  );
+}
+
+function isAgentSnapshotBusy(
+  snap: { status?: string; activeTurn?: unknown } | null | undefined,
+): boolean {
+  if (!snap) return false;
+  return (
+    isBusyAgentStatus(snap.status) ||
+    (snap.activeTurn !== undefined && snap.activeTurn !== null)
+  );
+}
+
+async function readFreshAgentSnapshot(
+  handle: {
+    current: () => { status?: string; archivedAt?: unknown; activeTurn?: unknown } | null;
+    refresh?: () => Promise<{
+      agent?: { status?: string; archivedAt?: unknown; activeTurn?: unknown } | null;
+    } | null>;
+  },
+  agentId: string,
+  preferRefresh: boolean,
+): Promise<{ status?: string; archivedAt?: unknown; activeTurn?: unknown } | null> {
+  if (preferRefresh && typeof handle.refresh === "function") {
+    try {
+      const refreshed = (await handle.refresh())?.agent ?? null;
+      if (refreshed) return refreshed;
+    } catch (error) {
+      throw rpcError(
+        "ERR_NOT_FOUND",
+        `Designer agent "${agentId}" could not be refreshed: ${errorText(error)}`,
+      );
+    }
+    return handle.current();
+  }
+  let snap = handle.current();
+  if (!snap && typeof handle.refresh === "function") {
+    try {
+      snap = (await handle.refresh())?.agent ?? null;
+    } catch (error) {
+      throw rpcError(
+        "ERR_NOT_FOUND",
+        `Designer agent "${agentId}" could not be refreshed: ${errorText(error)}`,
+      );
+    }
+  }
+  return snap;
+}
+
+async function tryCancelAgentTurn(handle: unknown): Promise<void> {
+  if (!handle || typeof handle !== "object") return;
+  const candidate = handle as {
+    cancel?: () => unknown;
+    interrupt?: () => unknown;
+  };
+  if (typeof candidate.cancel === "function") {
+    await Promise.resolve(candidate.cancel()).catch(() => undefined);
+  } else if (typeof candidate.interrupt === "function") {
+    await Promise.resolve(candidate.interrupt()).catch(() => undefined);
+  }
+}
+
+function resolveRecipeTargetHosts(
+  hosts: readonly HostInfo[],
+  profile?: HostRouteProfile,
+  teams?: readonly TeamTopology[],
+  teamName?: string,
+  recipeId?: string,
+): Set<string> | null {
+  const onlineHosts =
+    hosts.length > 0
+      ? new Set(hosts.filter((h) => h.online).map((h) => h.hostId))
+      : null;
+
+  const isOnline = (hostId: string): boolean =>
+    !onlineHosts || onlineHosts.has(hostId);
+
+  if (profile) {
+    // Prefer the host of the key tier(s) affected by the recipe so multi-host
+    // setups never propose a remote-only provider for a "local" tier.
+    if (recipeId === "enable_hetero_review") {
+      const reviewHost = profile.tiers["hetero-reviewer"]?.host;
+      if (reviewHost && isOnline(reviewHost)) {
+        return new Set([reviewHost]);
+      }
+      const builderHost = profile.tiers["core-builder"]?.host;
+      if (builderHost && isOnline(builderHost)) {
+        return new Set([builderHost]);
+      }
+    }
+
+    const candidateHosts = new Set<string>();
+    const targetTeams =
+      teamName && teams
+        ? teams.filter((t) => t.name === teamName)
+        : (teams ?? []);
+    const tierKeys = new Set<string>([
+      "fast-coder",
+      "planner-fast",
+      "core-builder",
+      "architect-brain",
+      "hetero-reviewer",
+    ]);
+    if (profile.stallTriage?.tier) {
+      tierKeys.add(profile.stallTriage.tier);
+    }
+    for (const team of targetTeams) {
+      for (const tierKey of Object.keys(team.tiers)) {
+        tierKeys.add(tierKey);
+      }
+    }
+    for (const tierKey of tierKeys) {
+      const hostId = profile.tiers[tierKey]?.host;
+      if (hostId && isOnline(hostId)) {
+        candidateHosts.add(hostId);
+      }
+    }
+    if (candidateHosts.size === 1) {
+      return candidateHosts;
+    }
+    if (candidateHosts.size > 1) {
+      const primaryHost = profile.tiers["core-builder"]?.host;
+      if (primaryHost && candidateHosts.has(primaryHost)) {
+        return new Set([primaryHost]);
+      }
+      if (candidateHosts.has("local")) {
+        return new Set(["local"]);
+      }
+      return candidateHosts;
+    }
+  }
+
+  if (onlineHosts) {
+    if (onlineHosts.has("local")) {
+      return new Set(["local"]);
+    }
+    return onlineHosts;
+  }
+  return null;
+}
+
+function toRecipeProviders(
+  providers: readonly ProviderCatalogEntry[],
+  hosts: readonly HostInfo[],
+  profile?: HostRouteProfile,
+  teams?: readonly TeamTopology[],
+  teamName?: string,
+  recipeId?: string,
+): RecipeProviderCatalogEntry[] {
+  const targetHosts = resolveRecipeTargetHosts(
+    hosts,
+    profile,
+    teams,
+    teamName,
+    recipeId,
+  );
+  const byProvider = new Map<string, RecipeProviderCatalogEntry>();
+  for (const entry of providers) {
+    if (targetHosts && !targetHosts.has(entry.hostId)) continue;
+    const candidate: RecipeProviderCatalogEntry = {
+      id: entry.provider,
+      ready: entry.ready,
+      supportsReasoningEffort: entry.capabilities.supportsReasoningEffort,
+      models: entry.models.map((m) => ({ id: m.id })),
+    };
+    const existing = byProvider.get(entry.provider);
+    if (!existing) {
+      byProvider.set(entry.provider, candidate);
+    } else if (!existing.ready && candidate.ready) {
+      byProvider.set(entry.provider, candidate);
+    } else if (
+      existing.ready === candidate.ready &&
+      (existing.models?.length ?? 0) === 0 &&
+      (candidate.models?.length ?? 0) > 0
+    ) {
+      byProvider.set(entry.provider, candidate);
+    }
+  }
+  return [...byProvider.values()];
+}
+
 export function registerOrchestratorRpcHandlers(
   server: PluginServerContext,
   deps: OrchestratorRpcDeps,
 ): OrchestratorRpcHandle {
   const { engine } = deps;
   let overlay: SettingsOverlay = {};
+  let configWriteChain: Promise<void> = Promise.resolve();
   const subscriptionCleanups: Array<() => void> = [];
   const assistLocks = new Map<string, Promise<void>>();
   const assistJobs = new Map<string, AssistJobRecord>();
+  const activePatchTurns = new Map<string, PatchDraftSlot>();
   const assistJobTtlMs = deps.assistJobTtlMs ?? DEFAULT_ASSIST_JOB_TTL_MS;
   const assistJobMaxEntries = Math.max(
     1,
@@ -666,6 +916,57 @@ export function registerOrchestratorRpcHandlers(
   );
   const nowMs = (): number => deps.now?.() ?? engine.now();
   let disposed = false;
+
+  const withConfigWriteLock = async <T>(fn: () => Promise<T>): Promise<T> => {
+    const previous = configWriteChain;
+    let release!: () => void;
+    configWriteChain = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    await previous;
+    try {
+      return await fn();
+    } finally {
+      release();
+    }
+  };
+
+  const isPatchTurnActive = (agentId: string): boolean =>
+    activePatchTurns.has(agentId);
+
+  const proposePatch = (
+    agentId: string,
+    input: ConfigProposePatchInput,
+  ): { ok: boolean; error?: string } => {
+    const slot = activePatchTurns.get(agentId);
+    if (!slot) {
+      return {
+        ok: false,
+        error:
+          "ERR_CONTRACT_VIOLATION: No active patch-mode turn for this agent; orch_config_propose_patch is only allowed during an active patch-mode assist turn.",
+      };
+    }
+    if (slot.expired) {
+      return {
+        ok: false,
+        error:
+          "ERR_CONTRACT_VIOLATION: Patch-mode turn has timed out and expired; late orch_config_propose_patch is rejected. Retry in a new turn.",
+      };
+    }
+    slot.ops = structuredClone(input.ops);
+    if (input.rationale !== undefined) {
+      slot.rationale = input.rationale;
+    }
+    return { ok: true };
+  };
+
+  const settlePatchTurn = (agentId: string, force = false): void => {
+    const slot = activePatchTurns.get(agentId);
+    if (!slot) return;
+    if (force || slot.expired) {
+      activePatchTurns.delete(agentId);
+    }
+  };
 
   const pruneAssistJobs = (now = nowMs()): void => {
     for (const [jobId, job] of assistJobs) {
@@ -1446,79 +1747,43 @@ export function registerOrchestratorRpcHandlers(
       await callCaptainTool(engine, input.runId, "orch_merge", input);
       return { action: input.action, run: await requireRun(engine, input.runId) };
     }
-    // Read the snapshot, perform the git delivery, and append `merge.delivered`
-    // under the same per-run lock so a concurrent writer cannot lose eventSeq.
-    return await engine.deps.store.withRunLock(input.runId, async () => {
-      const run = await requireRun(engine, input.runId);
-      const targetBranch = input.targetBranch ?? run.baseBranch;
-      if (run.status !== "active") {
-        return {
-          action: "deliver" as const,
-          delivery: {
-            ok: false,
-            targetBranch,
-            error: `Cannot deliver merge while run "${run.runId}" is "${run.status}" (expected "active")`,
-          },
-        };
-      }
-      const pending = run.mergeQueue.filter((entry) =>
-        entry.status === "queued" ||
-        entry.status === "merging" ||
-        entry.status === "conflict" ||
-        entry.status === "smoke_failed" ||
-        entry.status === "failed",
-      );
-      if (pending.length > 0) {
-        return {
-          action: "deliver" as const,
-          delivery: {
-            ok: false,
-            targetBranch,
-            error: `Cannot deliver while merge queue has unresolved entries: ${pending.map((entry) => `${entry.id}:${entry.status}`).join(", ")}`,
-          },
-        };
-      }
-      const outcome = await engine.mergeQueueFor(run.repoRoot).deliverToBranch({
-        integrationBranch: run.integrationBranch,
-        targetBranch,
-        strategy: run.mergeStrategy,
-        ...(input.requireClean !== undefined
-          ? { requireClean: input.requireClean }
-          : {}),
-      });
-      if (!outcome.ok) {
-        return {
-          action: "deliver" as const,
-          delivery: {
-            ok: false,
-            targetBranch,
-            ...(outcome.error ? { error: outcome.error } : {}),
-          },
-        };
-      }
-      const now = engine.now();
-      const seq = run.eventSeq + 1;
-      const event: OrchEvent = {
-        seq,
-        runId: run.runId,
-        at: now,
-        type: "merge.delivered",
-        targetBranch,
-        commit: outcome.commit ?? "",
-      };
-      await engine.persistAndEmit(
-        { ...run, eventSeq: seq, updatedAt: now },
-        [event],
-      );
+    const initialRun = await requireRun(engine, input.runId);
+    const targetBranch = input.targetBranch?.trim() || initialRun.baseBranch;
+    const outcome = await executeDeliverWithGate({
+      engine,
+      runId: input.runId,
+      ...(input.targetBranch !== undefined ? { targetBranch: input.targetBranch } : {}),
+      ...(input.requireClean !== undefined ? { requireClean: input.requireClean } : {}),
+      ...(input.skipFullVerify !== undefined ? { skipFullVerify: input.skipFullVerify } : {}),
+      ...(input.skipReason !== undefined ? { skipReason: input.skipReason } : {}),
+    });
+    if (!outcome.ok) {
       return {
         action: "deliver" as const,
         delivery: {
-          ok: true,
+          ok: false,
           targetBranch,
-          ...(outcome.commit ? { commit: outcome.commit } : {}),
+          error: outcome.message,
+          ...(outcome.failedSlot !== undefined ? { failedSlot: outcome.failedSlot } : {}),
+          ...(outcome.warnings && outcome.warnings.length > 0
+            ? { warnings: outcome.warnings }
+            : {}),
         },
       };
-    });
+    }
+    return {
+      action: "deliver" as const,
+      delivery: {
+        ok: true,
+        targetBranch: outcome.targetBranch,
+        ...(outcome.commit ? { commit: outcome.commit } : {}),
+        ...(outcome.warnings.length > 0 ? { warnings: outcome.warnings } : {}),
+        ...(outcome.skippedFullVerify !== undefined
+          ? { skippedFullVerify: outcome.skippedFullVerify }
+          : {}),
+        ...(outcome.skipReason !== undefined ? { skipReason: outcome.skipReason } : {}),
+      },
+    };
   });
 
   server.handle(orchApprovalResolveRpc, async (input, context) => {
@@ -1655,9 +1920,55 @@ export function registerOrchestratorRpcHandlers(
 
   server.handle(orchTeamsSaveRpc, async (input, context) => {
     capturing(context);
-    const saved = await persistTeams(input.teams, input.revision);
+    const saved = await withConfigWriteLock(() =>
+      persistTeams(input.teams, input.revision),
+    );
     return { teams: saved.teams, saved: true, revision: saved.revision };
   });
+
+  const loadAuthoritativeCatalog = async (
+    paseo: PaseoApi | undefined,
+  ): Promise<{ hosts: HostInfo[]; providers: ProviderCatalogEntry[] }> => {
+    const [hosts, driverProviders, snapshot] = await Promise.all([
+      engine.deps.driver.listHosts().catch(() => [] as HostInfo[]),
+      engine.deps.driver.listProviders().catch(() => [] as ProviderCatalogEntry[]),
+      readProviderSnapshot(paseo),
+    ]);
+    // Preserve driver.listProviders() entries verbatim so authoritative
+    // capabilities.supportsReadOnlySandbox is never overwritten by LaunchCandidate.
+    const merged: ProviderCatalogEntry[] = driverProviders.map((entry) => ({
+      ...entry,
+      models: entry.models.map((m) => ({ ...m })),
+      capabilities: { ...entry.capabilities },
+    }));
+    for (const candidate of snapshot.candidates) {
+      if (
+        merged.some(
+          (entry) =>
+            entry.hostId === "local" && entry.provider === candidate.provider,
+        )
+      ) {
+        continue;
+      }
+      merged.push({
+        hostId: "local",
+        provider: candidate.provider,
+        ready: candidate.ready,
+        models: candidate.models.map((m) => ({
+          id: m.id,
+          label: m.label ?? m.id,
+        })),
+        capabilities: {
+          supportsReasoningEffort:
+            candidate.capabilities?.supportsReasoningEffort ?? true,
+          supportsToolPolicies: true,
+          supportsMcpServers: true,
+          supportsAppendSystemPrompt: true,
+        },
+      });
+    }
+    return { hosts, providers: merged };
+  };
 
   const withAgentAssistLock = async <T>(
     agentId: string,
@@ -1683,6 +1994,117 @@ export function registerOrchestratorRpcHandlers(
   server.handle(orchTeamsAssistRpc, async (input, context) => {
     capturing(context);
     const paseo = context.paseo;
+    const effectiveMode: OrchTeamsAssistMode = input.recipeId
+      ? "patch"
+      : (input.mode ?? "full");
+
+    // Pure-function recipe path: NEVER create or reuse a Designer agent; return diff synchronously.
+    if (input.recipeId) {
+      const createdAt = nowMs();
+      const jobId = `assist-${randomUUID()}`;
+      const [beforeTeamsRead, beforeRoutesRead, catalog] = await Promise.all([
+        readTeams(),
+        readRoutes(),
+        loadAuthoritativeCatalog(paseo),
+      ]);
+      const recipeRes = buildRecipePatchOps(input.recipeId, {
+        teams: beforeTeamsRead.teams,
+        profile: beforeRoutesRead.profile,
+        providers: toRecipeProviders(
+          catalog.providers,
+          catalog.hosts,
+          beforeRoutesRead.profile,
+          beforeTeamsRead.teams,
+          input.teamName,
+          input.recipeId,
+        ),
+        ...(input.teamName ? { teamName: input.teamName } : {}),
+      });
+
+      let validation: DryRunValidation;
+      let patchOps: ConfigPatchOp[] = recipeRes.ops;
+      let diffSummary: SemanticDiffEntry[] = [];
+      let candidateTeams: TeamTopology[] | undefined;
+      let candidateProfile: HostRouteProfile | undefined;
+
+      if (recipeRes.errors.length > 0 || recipeRes.ops.length === 0) {
+        validation = {
+          ok: false,
+          errors:
+            recipeRes.errors.length > 0
+              ? recipeRes.errors
+              : [`Recipe "${input.recipeId}" produced no applicable patch operations.`],
+          warnings: recipeRes.warnings,
+          attempts: 1,
+        };
+      } else {
+        const dryRun = await runConfigAssistDryRun({
+          baseTeams: beforeTeamsRead.teams,
+          baseProfile: beforeRoutesRead.profile,
+          providers: catalog.providers,
+          hosts: catalog.hosts,
+          allowRetry: false,
+          generatePatchOps: async () => recipeRes.ops,
+        });
+        patchOps = dryRun.patchOps;
+        diffSummary = dryRun.diffSummary;
+        candidateTeams = dryRun.candidateTeams;
+        candidateProfile = dryRun.candidateProfile;
+        validation = {
+          ...dryRun.validation,
+          warnings: [
+            ...new Set([
+              ...recipeRes.warnings,
+              ...dryRun.validation.warnings,
+            ]),
+          ],
+        };
+      }
+
+      const completedAt = nowMs();
+      const reply = validation.ok
+        ? `Prepared preview for recipe "${input.recipeId}" (${diffSummary.length} change(s)). Review and apply to save.`
+        : `Recipe "${input.recipeId}" validation failed: ${validation.errors.join("; ")}`;
+
+      const job: AssistJobRecord = {
+        jobId,
+        status: "completed",
+        turnStatus: "completed",
+        mode: "patch",
+        patchOps,
+        diffSummary,
+        validation,
+        requiresApply: validation.ok,
+        ...(candidateTeams !== undefined ? { candidateTeams } : {}),
+        ...(candidateProfile !== undefined ? { candidateProfile } : {}),
+        baseTeamsRevision: beforeTeamsRead.revision,
+        baseRoutesRevision: beforeRoutesRead.revision,
+        teamsRevision:
+          normalizeClientRevision(input.teamsRevision) ??
+          beforeTeamsRead.revision,
+        routesRevision:
+          normalizeClientRevision(input.routesRevision) ??
+          beforeRoutesRead.revision,
+        reply,
+        updated: false,
+        createdAt,
+        updatedAt: completedAt,
+        completedAt,
+        done: Promise.resolve(),
+      };
+      assistJobs.set(jobId, job);
+      pruneAssistJobs(completedAt);
+      return toAssistOutput(job);
+    }
+
+    const rawMessage = input.message?.trim() ?? "";
+    if (!rawMessage) {
+      throw rpcError(
+        "ERR_INVALID_INPUT",
+        "message is required when recipeId is omitted",
+      );
+    }
+
     if (!paseo?.workspaces || typeof paseo.workspaces.list !== "function") {
       throw rpcError("ERR_UNAVAILABLE", "Paseo workspace API is unavailable on this host");
     }
@@ -1707,29 +2129,31 @@ export function registerOrchestratorRpcHandlers(
       );
     }
 
-    const userText = input.teamName
-      ? `[当前选中团队: ${input.teamName}]\n${input.message}`
-      : input.message;
+    const baseUserText = input.teamName
+      ? `[当前选中团队: ${input.teamName}]\n${rawMessage}`
+      : rawMessage;
 
     let agentId = requestedAgentId;
     if (agentId) {
       const handle = paseo.agents.ref(agentId);
-      let snap = handle.current();
-      if (!snap) {
-        try {
-          snap = (await handle.refresh())?.agent ?? null;
-        } catch (error) {
-          throw rpcError(
-            "ERR_NOT_FOUND",
-            `Designer agent "${agentId}" could not be refreshed: ${errorText(error)}`,
-          );
-        }
-      }
+      const snap = await readFreshAgentSnapshot(
+        handle as Parameters<typeof readFreshAgentSnapshot>[0],
+        agentId,
+        effectiveMode === "patch",
+      );
       if (!snap || snap.status === "closed" || snap.archivedAt) {
         throw rpcError(
           "ERR_INVALID_STATE",
           `Designer agent "${agentId}" is not available for reuse; refusing to create a second Designer`,
         );
+      }
+      if (effectiveMode === "patch") {
+        if (isAgentSnapshotBusy(snap) || activePatchTurns.has(agentId)) {
+          throw rpcError(
+            "ERR_INVALID_STATE",
+            `Designer agent "${agentId}" is busy (status="${snap.status}", activeTurn=${snap.activeTurn != null}) or has an unsettled patch-mode turn; refusing to queue a patch turn behind an active turn.`,
+          );
+        }
       }
     } else {
       const routesRead = await readRoutes();
@@ -1766,6 +2190,7 @@ export function registerOrchestratorRpcHandlers(
       status: "running",
       agentId,
       workspaceId: workspace.id,
+      mode: effectiveMode,
       createdAt,
       updatedAt: createdAt,
       done,
@@ -1782,23 +2207,176 @@ export function registerOrchestratorRpcHandlers(
           const bgPaseo = getBackgroundPaseo();
           const handle = bgPaseo.agents.ref(agentId);
           if (requestedAgentId) {
-            let snap = handle.current();
-            if (!snap) {
-              try {
-                snap = (await handle.refresh())?.agent ?? null;
-              } catch (error) {
-                throw rpcError(
-                  "ERR_NOT_FOUND",
-                  `Designer agent "${agentId}" could not be refreshed: ${errorText(error)}`,
-                );
-              }
-            }
+            const snap = await readFreshAgentSnapshot(
+              handle as Parameters<typeof readFreshAgentSnapshot>[0],
+              agentId,
+              effectiveMode === "patch",
+            );
             if (!snap || snap.status === "closed" || snap.archivedAt) {
               throw rpcError(
                 "ERR_INVALID_STATE",
                 `Designer agent "${agentId}" is not available for reuse; refusing to create a second Designer`,
               );
             }
+            if (effectiveMode === "patch") {
+              if (
+                isAgentSnapshotBusy(snap) ||
+                activePatchTurns.has(agentId)
+              ) {
+                throw rpcError(
+                  "ERR_INVALID_STATE",
+                  `Designer agent "${agentId}" is busy (status="${snap.status}", activeTurn=${snap.activeTurn != null}) or has an unsettled patch-mode turn; refusing to queue a patch turn behind an active turn.`,
+                );
+              }
+            }
+          }
+
+          if (effectiveMode === "patch") {
+            const catalog = await loadAuthoritativeCatalog(bgPaseo);
+            const turnMeta: {
+              lastTurnStatus: OrchTeamsAssistTurnStatus;
+              lastReply: string;
+              abortedTurnStatus: OrchTeamsAssistTurnStatus | null;
+            } = {
+              lastTurnStatus: "completed",
+              lastReply: "",
+              abortedTurnStatus: null,
+            };
+
+            const dryRun = await runConfigAssistDryRun({
+              baseTeams: beforeTeamsRead.teams,
+              baseProfile: beforeRoutesRead.profile,
+              providers: catalog.providers,
+              hosts: catalog.hosts,
+              allowRetry: true,
+              generatePatchOps: async ({ attempt, previousErrors }) => {
+                if (turnMeta.abortedTurnStatus !== null) {
+                  throw new ConfigAssistAbortError(
+                    `Patch turn aborted (${turnMeta.abortedTurnStatus})`,
+                    turnMeta.abortedTurnStatus,
+                  );
+                }
+                const slot: PatchDraftSlot = { ops: null, expired: false };
+                activePatchTurns.set(agentId, slot);
+                try {
+                  const turnPaseo = getBackgroundPaseo();
+                  const turnHandle = turnPaseo.agents.ref(agentId);
+                  const cursor = await captureTimelineCursor(turnPaseo, agentId);
+                  const prompt =
+                    attempt === 0
+                      ? [
+                          "[PATCH MODE] Do NOT call `orch_config_save` (it is blocked in patch mode).",
+                          "Call `orch_config_propose_patch` with `{ ops, rationale }` to propose typed changes into the in-memory preview draft.",
+                          "",
+                          baseUserText,
+                        ].join("\n")
+                      : [
+                          "[PATCH MODE RETRY] Your previous patch failed dry-run validation:",
+                          ...(previousErrors ?? []).map((err) => `- ${err}`),
+                          "Fix these errors and call `orch_config_propose_patch` again. Do NOT call `orch_config_save`.",
+                        ].join("\n");
+                  const waitPromise = deps.waitForTurn
+                    ? deps.waitForTurn(agentId, ASSIST_TURN_TIMEOUT_MS)
+                    : Promise.resolve("timeout" as const);
+                  void waitPromise.catch(() => undefined);
+                  try {
+                    await turnHandle.send(prompt, { activeTurnBehavior: "queue" });
+                  } catch (error) {
+                    turnMeta.lastTurnStatus = "failed";
+                    turnMeta.abortedTurnStatus = "failed";
+                    throw new ConfigAssistAbortError(
+                      `Failed to queue message to Designer agent "${agentId}": ${errorText(error)}`,
+                      "failed",
+                    );
+                  }
+                  const turnStatus = await waitPromise;
+                  turnMeta.lastTurnStatus = turnStatus;
+                  if (turnStatus === "timeout") {
+                    // Keep the patch-save guard armed (marked expired so late propose_patch is rejected
+                    // while orch_config_save stays hard-blocked) until agent.turn.after / close / archive settles.
+                    slot.expired = true;
+                    await tryCancelAgentTurn(turnHandle);
+                  }
+                  turnMeta.lastReply = await readReplyAfterCursor(
+                    getBackgroundPaseo(),
+                    agentId,
+                    cursor,
+                    turnStatus,
+                  );
+                  if (turnStatus !== "completed") {
+                    turnMeta.abortedTurnStatus = turnStatus;
+                    throw new ConfigAssistAbortError(
+                      `Designer turn ended with status "${turnStatus}"`,
+                      turnStatus,
+                    );
+                  }
+                  if (slot.ops === null) {
+                    throw new Error(
+                      "Designer did not call orch_config_propose_patch during patch-mode turn",
+                    );
+                  }
+                  return slot.ops;
+                } finally {
+                  if (!slot.expired && activePatchTurns.get(agentId) === slot) {
+                    activePatchTurns.delete(agentId);
+                  }
+                }
+              },
+            });
+
+            if (disposed) return;
+            const completedAt = nowMs();
+            const finalStatus: OrchTeamsAssistTurnStatus =
+              turnMeta.abortedTurnStatus ?? turnMeta.lastTurnStatus;
+            const patchValid = finalStatus === "completed" && dryRun.validation.ok;
+            let replyText = turnMeta.lastReply;
+            if (!replyText) {
+              if (finalStatus === "timeout") {
+                replyText =
+                  "Designer turn timed out; open the session to check progress before retrying.";
+              } else if (finalStatus === "failed") {
+                replyText =
+                  "Designer turn failed; open the session to inspect errors.";
+              } else if (finalStatus === "canceled") {
+                replyText = "Designer turn was canceled.";
+              } else if (patchValid) {
+                replyText = `Prepared preview (${dryRun.diffSummary.length} change(s)). Review and apply to save.`;
+              } else {
+                replyText = `Patch validation failed: ${dryRun.validation.errors.join("; ")}`;
+              }
+            }
+
+            job.status = finalStatus;
+            job.turnStatus = finalStatus;
+            job.mode = "patch";
+            job.patchOps = dryRun.patchOps;
+            job.diffSummary = dryRun.diffSummary;
+            job.validation = dryRun.validation;
+            job.requiresApply = patchValid;
+            if (dryRun.candidateTeams !== undefined) {
+              job.candidateTeams = dryRun.candidateTeams;
+            }
+            if (dryRun.candidateProfile !== undefined) {
+              job.candidateProfile = dryRun.candidateProfile;
+            }
+            job.baseTeamsRevision = beforeTeamsRead.revision;
+            job.baseRoutesRevision = beforeRoutesRead.revision;
+            job.teamsRevision =
+              normalizeClientRevision(input.teamsRevision) ??
+              beforeTeamsRead.revision;
+            job.routesRevision =
+              normalizeClientRevision(input.routesRevision) ??
+              beforeRoutesRead.revision;
+            job.reply = replyText;
+            job.updated = false;
+            job.updatedAt = completedAt;
+            job.completedAt = completedAt;
+            if (assistJobs.has(jobId)) {
+              assistJobs.delete(jobId);
+              assistJobs.set(jobId, job);
+            }
+            pruneAssistJobs(completedAt);
+            return;
           }
 
           const cursor = await captureTimelineCursor(bgPaseo, agentId);
@@ -1808,7 +2386,7 @@ export function registerOrchestratorRpcHandlers(
           // Prevent unhandled rejections if send() fails before we await waitPromise.
           void waitPromise.catch(() => undefined);
           try {
-            await handle.send(userText, { activeTurnBehavior: "queue" });
+            await handle.send(baseUserText, { activeTurnBehavior: "queue" });
           } catch (error) {
             throw rpcError(
               "ERR_INTERNAL",
@@ -1836,15 +2414,17 @@ export function registerOrchestratorRpcHandlers(
           let replyText = reply;
           if (!replyText) {
             if (turnStatus === "timeout") {
-              replyText = "Designer 回合超时，请打开会话查看进展后重试。";
+              replyText =
+                "Designer turn timed out; open the session to check progress before retrying.";
             } else if (turnStatus === "failed") {
-              replyText = "Designer 回合失败，请打开会话查看错误。";
+              replyText =
+                "Designer turn failed; open the session to inspect errors.";
             } else if (turnStatus === "canceled") {
-              replyText = "Designer 回合已取消。";
+              replyText = "Designer turn was canceled.";
             } else {
               replyText = updated
-                ? "已更新并保存团队与路由配置。"
-                : "Agent 正在后台处理，可点击「打开会话」查看实时进展并稍后刷新。";
+                ? "Updated and saved team and route configuration."
+                : "Agent is processing in background; open the session for live progress.";
             }
           }
 
@@ -1852,6 +2432,7 @@ export function registerOrchestratorRpcHandlers(
           const completedAt = nowMs();
           job.status = turnStatus;
           job.turnStatus = turnStatus;
+          job.mode = "full";
           job.reply = replyText;
           job.teams = afterTeamsRead.teams;
           job.profile = afterRoutesRead.profile;
@@ -1872,7 +2453,7 @@ export function registerOrchestratorRpcHandlers(
         job.status = "failed";
         job.turnStatus = "failed";
         job.error = message;
-        job.reply = `Designer 回合失败：${message}`;
+        job.reply = `Designer turn failed: ${message}`;
         job.updated = false;
         job.updatedAt = completedAt;
         job.completedAt = completedAt;
@@ -1920,6 +2501,194 @@ export function registerOrchestratorRpcHandlers(
     return toAssistOutput(job);
   });
 
+  server.handle(
+    orchTeamsAssistApplyRpc,
+    async (input, context): Promise<OrchTeamsAssistApplyOutput> => {
+      capturing(context);
+      pruneAssistJobs();
+      const job = assistJobs.get(input.jobId);
+      if (!job) {
+        throw rpcError(
+          "ERR_NOT_FOUND",
+          `Designer assist job "${input.jobId}" not found or expired`,
+        );
+      }
+      if (job.status === "running") {
+        throw rpcError(
+          "ERR_INVALID_STATE",
+          `Designer assist job "${input.jobId}" is still running`,
+        );
+      }
+      if (
+        job.mode !== "patch" ||
+        job.validation?.ok !== true ||
+        !job.candidateTeams ||
+        !job.candidateProfile
+      ) {
+        throw rpcError(
+          "ERR_CONTRACT_VIOLATION",
+          `Designer assist job "${input.jobId}" cannot be applied (validation did not pass or no candidate config exists)`,
+        );
+      }
+
+      const candidateTeams = job.candidateTeams;
+      const candidateProfile = job.candidateProfile;
+
+      return await withConfigWriteLock(async () => {
+        // Re-check requiresApply and immutable base revisions atomically under the serial write lock.
+        if (job.requiresApply !== true) {
+          throw rpcError(
+            "ERR_INVALID_STATE",
+            `Designer assist job "${input.jobId}" has already been applied or does not require apply`,
+          );
+        }
+
+        const [currentTeams, currentRoutes] = await Promise.all([
+          readTeams(),
+          readRoutes(),
+        ]);
+
+        const baseTeamsRev = job.baseTeamsRevision ?? job.teamsRevision;
+        const baseRoutesRev = job.baseRoutesRevision ?? job.routesRevision;
+        if (
+          baseTeamsRev !== undefined &&
+          baseTeamsRev !== currentTeams.revision
+        ) {
+          throw rpcError(
+            "ERR_CONFLICT",
+            `Teams base revision conflict: expected "${baseTeamsRev}", current is "${currentTeams.revision}". Reload and regenerate preview.`,
+          );
+        }
+        if (
+          baseRoutesRev !== undefined &&
+          baseRoutesRev !== currentRoutes.revision
+        ) {
+          throw rpcError(
+            "ERR_CONFLICT",
+            `Routes base revision conflict: expected "${baseRoutesRev}", current is "${currentRoutes.revision}". Reload and regenerate preview.`,
+          );
+        }
+
+        const explicitTeamsRev = normalizeClientRevision(input.teamsRevision);
+        if (
+          explicitTeamsRev !== undefined &&
+          explicitTeamsRev !== currentTeams.revision
+        ) {
+          throw rpcError(
+            "ERR_CONFLICT",
+            `Teams revision conflict: expected "${explicitTeamsRev}", current is "${currentTeams.revision}". Reload and retry.`,
+          );
+        }
+        const explicitRoutesRev = normalizeClientRevision(input.routesRevision);
+        if (
+          explicitRoutesRev !== undefined &&
+          explicitRoutesRev !== currentRoutes.revision
+        ) {
+          throw rpcError(
+            "ERR_CONFLICT",
+            `Routes revision conflict: expected "${explicitRoutesRev}", current is "${currentRoutes.revision}". Reload and retry.`,
+          );
+        }
+
+        const prevOverlay = overlay;
+        const teamsNext: LogicalTeamsSettings = { teams: candidateTeams };
+        const routesNext: HostRoutesSettings = candidateProfile;
+        await deps.onTeamsChanged?.(teamsNext);
+        try {
+          await deps.onRoutesChanged?.(routesNext);
+        } catch (error) {
+          // Best-effort rollback so both configs stay consistent on write error.
+          await Promise.resolve(
+            deps.onTeamsChanged?.({ teams: currentTeams.teams }),
+          ).catch(() => undefined);
+          overlay = prevOverlay;
+          throw error;
+        }
+
+        const teamsRevision = configRevision(teamsNext.teams);
+        const routesRevision = configRevision(routesNext);
+        overlay = {
+          ...overlay,
+          teams: {
+            teams: teamsNext.teams,
+            revision: teamsRevision,
+            source: "settings",
+          },
+          routes: {
+            profile: routesNext,
+            revision: routesRevision,
+            source: "settings",
+          },
+        };
+        // Mark job consumed; do NOT overwrite immutable baseTeamsRevision / baseRoutesRevision.
+        job.requiresApply = false;
+        job.teams = teamsNext.teams;
+        job.profile = routesNext;
+        job.updated = true;
+        job.updatedAt = nowMs();
+
+        // Best-effort sync host capabilities metadata to Paseo after both writes succeed.
+        const hostsApi = (context.paseo ?? tryLivePaseo())?.hosts;
+        if (
+          hostsApi &&
+          typeof hostsApi.list === "function" &&
+          typeof hostsApi.update === "function" &&
+          routesNext.hosts &&
+          Object.keys(routesNext.hosts).length > 0
+        ) {
+          try {
+            const directory = await hostsApi.list();
+            for (const host of directory.hosts) {
+              const candidates = [
+                host.label?.trim(),
+                host.serverId,
+                host.registrationId,
+              ].filter((v): v is string => typeof v === "string" && v.length > 0);
+              const matchedKey = candidates.find((key) =>
+                Object.prototype.hasOwnProperty.call(routesNext.hosts, key),
+              );
+              if (!matchedKey) continue;
+              const policy = routesNext.hosts[matchedKey];
+              if (!policy) continue;
+              const mergedMetadata: Record<string, string> = { ...host.metadata };
+              const caps = policy.capabilities
+                .map((c) => c.trim())
+                .filter((c) => c.length > 0);
+              if (caps.length > 0) {
+                mergedMetadata["capabilities"] = caps.join(",");
+              } else {
+                delete mergedMetadata["capabilities"];
+              }
+              const changed =
+                (mergedMetadata["capabilities"] ?? "") !==
+                (host.metadata["capabilities"] ?? "");
+              if (changed) {
+                await hostsApi.update(host.registrationId, {
+                  metadata: mergedMetadata,
+                });
+              }
+            }
+          } catch (error) {
+            logWarn(
+              "host_metadata_sync_failed",
+              "Paseo host metadata sync failed",
+              error,
+            );
+          }
+        }
+
+        return {
+          ok: true,
+          saved: true,
+          teams: teamsNext.teams,
+          profile: routesNext,
+          teamsRevision,
+          routesRevision,
+        };
+      });
+    },
+  );
+
   server.handle(orchRoutesReadRpc, (_input, context) => {
     capturing(context);
     return readRoutes();
@@ -1927,7 +2696,9 @@ export function registerOrchestratorRpcHandlers(
 
   server.handle(orchRoutesSaveRpc, async (input, context) => {
     capturing(context);
-    const saved = await persistRoutes(input.profile, context.paseo, input.revision);
+    const saved = await withConfigWriteLock(() =>
+      persistRoutes(input.profile, context.paseo, input.revision),
+    );
     return { profile: saved.profile, saved: true, revision: saved.revision };
   });
 
@@ -1999,12 +2770,17 @@ export function registerOrchestratorRpcHandlers(
   return {
     readTeams,
     readRoutes,
-    saveTeams: async (teams) => (await persistTeams(teams)).teams,
+    saveTeams: async (teams) =>
+      (await withConfigWriteLock(() => persistTeams(teams))).teams,
     saveRoutes: async (profile, paseo) =>
-      (await persistRoutes(profile, paseo)).profile,
+      (await withConfigWriteLock(() => persistRoutes(profile, paseo))).profile,
+    isPatchTurnActive,
+    proposePatch,
+    settlePatchTurn,
     dispose: () => {
       disposed = true;
       assistJobs.clear();
+      activePatchTurns.clear();
       for (const cleanup of subscriptionCleanups.splice(0)) {
         try {
           cleanup();

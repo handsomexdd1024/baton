@@ -503,6 +503,21 @@ export default function contribute(server: PluginServerContext) {
       }
       return { teamsSaved, routesSaved };
     },
+    isPatchTurnActive: (agentId) => rpcHandle?.isPatchTurnActive(agentId) ?? false,
+    proposePatch: (agentId, input) =>
+      rpcHandle
+        ? rpcHandle.proposePatch(agentId, input)
+        : {
+            ok: false,
+            error:
+              "ERR_CONTRACT_VIOLATION: RPC handlers are not initialized yet.",
+          },
+    onAgentTurnAfter: (agentId) => {
+      rpcHandle?.settlePatchTurn(agentId, false);
+    },
+    onAgentClosed: (agentId) => {
+      rpcHandle?.settlePatchTurn(agentId, true);
+    },
     resolveWorkspaceTeam: async (workspaceId, paseo) =>
       (
         await workspaceTeams.read(

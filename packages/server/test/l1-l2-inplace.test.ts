@@ -1234,4 +1234,104 @@ describe("Wave 1B: L1/L2 in-place dispatch scope locks, VerifyMutex, hot dirty f
     expect(matchesSecretGlob("src/config/env.ts", ".env")).toBe(false);
     expect(matchesSecretGlob("apps/api/id_rsa", "id_rsa")).toBe(true);
   });
+
+  it("F-R1-01: propagates verified sibling edits to .baton/verify.yaml into active shared-soft baselineDirty", async () => {
+    const { engine, repoRoot, runId } = await setup("team");
+    const wtMgr = engine.worktreesFor(repoRoot);
+    const runState = (await engine.getRun(runId))!;
+    const added = addTasksToRun(
+      runState,
+      [
+        {
+          id: "T-CFG",
+          grade: "light",
+          kind: "implementation",
+          title: "Update verify.yaml",
+          objective: "write .baton/verify.yaml",
+          role: "engineer-1",
+          after: [],
+          inScope: [".baton/verify.yaml"],
+          outOfScope: [],
+          acceptance: ["ok"],
+          verifyCommands: ["true"],
+          isolation: "shared-soft",
+        },
+        {
+          id: "T-SIB",
+          grade: "light",
+          kind: "implementation",
+          title: "Sibling task",
+          objective: "write src/app.ts",
+          role: "engineer-2",
+          after: [],
+          inScope: ["src/**"],
+          outOfScope: [],
+          acceptance: ["ok"],
+          verifyCommands: ["true"],
+          isolation: "shared-soft",
+        },
+      ],
+      engine.now(),
+    );
+    expect(added.ok).toBe(true);
+    if (!added.ok) return;
+
+    const cfgWs = await wtMgr.provisionWorkspace(runId, added.value.state.tasks["T-CFG"]!);
+    const cfgLease = issueLease(
+      added.value.state,
+      {
+        taskId: "T-CFG",
+        role: "engineer-1",
+        agentRef: { hostId: "local", workspaceId: "ws-w1b", agentId: "cfg-1" },
+        baseCommit: cfgWs.baseCommit,
+        worktreePath: cfgWs.worktreePath,
+        branchName: cfgWs.branchName,
+      },
+      engine.now(),
+    );
+    expect(cfgLease.ok).toBe(true);
+    if (!cfgLease.ok) return;
+    const sibWs = await wtMgr.provisionWorkspace(runId, cfgLease.value.state.tasks["T-SIB"]!);
+    const sibLease = issueLease(
+      cfgLease.value.state,
+      {
+        taskId: "T-SIB",
+        role: "engineer-2",
+        agentRef: { hostId: "local", workspaceId: "ws-w1b", agentId: "sib-1" },
+        baseCommit: sibWs.baseCommit,
+        worktreePath: sibWs.worktreePath,
+        branchName: sibWs.branchName,
+      },
+      engine.now(),
+    );
+    expect(sibLease.ok).toBe(true);
+    if (!sibLease.ok) return;
+
+    await engine.persistAndEmit(sibLease.value.state, [
+      ...added.value.events,
+      ...cfgLease.value.events,
+      ...sibLease.value.events,
+    ]);
+    engine.setLeaseBaselineDirty(cfgLease.value.lease.attemptId, cfgWs.baselineDirty ?? {});
+    engine.setLeaseBaselineDirty(sibLease.value.lease.attemptId, sibWs.baselineDirty ?? {});
+
+    await fs.mkdir(path.join(repoRoot, ".baton"), { recursive: true });
+    await fs.writeFile(
+      path.join(repoRoot, ".baton", "verify.yaml"),
+      "version: 1\nslots:\n  build: pnpm build\n",
+      "utf8",
+    );
+
+    const completed = await verifyAndCompleteTask(engine, {
+      runId,
+      taskId: "T-CFG",
+      attemptId: cfgLease.value.lease.attemptId,
+      summary: "updated verify.yaml",
+    });
+    expect(completed, JSON.stringify(completed)).toMatchObject({ ok: true });
+
+    const sibBaseline = engine.getLeaseBaselineDirty(sibLease.value.lease.attemptId);
+    expect(sibBaseline?.[".baton/verify.yaml"]).toBeDefined();
+    expect(typeof sibBaseline?.[".baton/verify.yaml"]).toBe("string");
+  });
 });

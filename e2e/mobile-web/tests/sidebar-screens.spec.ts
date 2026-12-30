@@ -1,5 +1,6 @@
 import {
   attachScreenshot,
+  expectAccessibleButton,
   expectContainerNoHorizontalOverflow,
   expectElementFitsViewport,
   expectNoHorizontalOverflow,
@@ -48,6 +49,84 @@ test.describe("Teams and Runs screens on compact mobile layout", () => {
     });
     await attachScreenshot(page, testInfo, "teams-screen");
 
+    // Stage 3B: AI drawer quick recipe -> semantic diff preview -> validation banner -> discard / apply loop.
+    const aiToggle = page.getByTestId("teams-assist-toggle-btn");
+    await expectAccessibleButton(aiToggle, "Teams AI drawer toggle");
+    await aiToggle.click();
+    const assistCard = page.getByTestId("teams-assist-card");
+    await expect(assistCard).toBeVisible();
+    for (const recipeId of [
+      "cost_saver",
+      "max_quality",
+      "fast_iteration",
+      "enable_hetero_review",
+    ] as const) {
+      await expectAccessibleButton(
+        page.getByTestId(`teams-assist-recipe-${recipeId}`),
+        `Assist recipe ${recipeId}`,
+      );
+    }
+    await page.getByTestId("teams-assist-recipe-cost_saver").click();
+    await expect(page.getByTestId("teams-assist-validation-banner")).toBeVisible({
+      timeout: 15_000,
+    });
+    await expect(page.getByTestId("teams-assist-diff-list")).toBeVisible();
+    await expect(page.getByTestId("teams-assist-open-session-btn")).toHaveCount(0);
+    await expectAccessibleButton(
+      page.getByTestId("teams-assist-apply-btn"),
+      "Assist apply button",
+    );
+    await expectAccessibleButton(
+      page.getByTestId("teams-assist-discard-btn"),
+      "Assist discard button",
+    );
+    await expectContainerNoHorizontalOverflow(
+      page,
+      assistCard,
+      `Teams AI drawer diff (${scheme})`,
+    );
+    await expectThemeReadable(page, assistCard, scheme, {
+      label: `Teams AI drawer diff (${scheme})`,
+    });
+    // F-03/F-05: Assert zero CJK leakage inside EN-US AI drawer preview.
+    const enAssistText = await assistCard.innerText();
+    expect(
+      enAssistText,
+      `EN-US Teams AI drawer (${scheme}) must not contain CJK text`,
+    ).not.toMatch(/[\u4e00-\u9fff]/);
+    const beforeDiffText = await page.getByTestId("teams-assist-diff-list").innerText();
+    const beforeChangeCountMatch = beforeDiffText.match(/Proposed Changes \((\d+)\)/);
+    const beforeChangeCount = beforeChangeCountMatch
+      ? Number.parseInt(beforeChangeCountMatch[1]!, 10)
+      : 0;
+    expect(beforeChangeCount).toBeGreaterThan(0);
+    await attachScreenshot(page, testInfo, `teams-assist-diff-${scheme}`);
+
+    // Discard clears pending preview without mutating config.
+    await page.getByTestId("teams-assist-discard-btn").click();
+    await expect(page.getByTestId("teams-assist-diff-list")).toHaveCount(0);
+
+    // Re-preview cost_saver and strongly assert Apply completes without auto-save conflict/race.
+    await page.getByTestId("teams-assist-recipe-cost_saver").click();
+    await expect(page.getByTestId("teams-assist-validation-banner")).toBeVisible({
+      timeout: 15_000,
+    });
+    const applyBtn = page.getByTestId("teams-assist-apply-btn");
+    await expect(applyBtn).toBeEnabled({ timeout: 10_000 });
+    await applyBtn.click();
+    await expect(page.getByTestId("teams-assist-diff-list")).toHaveCount(0, {
+      timeout: 15_000,
+    });
+    await expect(assistCard).toContainText(/applied/i, { timeout: 10_000 });
+    // Wait past the 500ms auto-save debounce and confirm zero auto-save failure or conflict.
+    await page.waitForTimeout(700);
+    const afterApplyText = await page.getByTestId("teams-screen").innerText();
+    expect(afterApplyText).not.toMatch(/auto-save failed|err_conflict|save conflict/i);
+
+    // Verify change persists across tab switch and page reload.
+    await page.getByTestId("teams-assist-close-btn").click();
+    await expect(assistCard).toHaveCount(0);
+
     await page.getByTestId("teams-tab-routes").click();
     await expect(page.getByTestId("teams-tab-routes")).toBeVisible();
     await expect(page.getByTestId("teams-sub-tabs")).toBeHidden();
@@ -57,6 +136,31 @@ test.describe("Teams and Runs screens on compact mobile layout", () => {
       "Teams routes tab",
     );
     await attachScreenshot(page, testInfo, "teams-routes-tab");
+
+    await page.reload({ waitUntil: "domcontentloaded" });
+    await expect(page.getByTestId("teams-screen")).toBeVisible({ timeout: 20_000 });
+    await page.getByTestId("teams-assist-toggle-btn").click();
+    await expect(page.getByTestId("teams-assist-card")).toBeVisible();
+    await page.getByTestId("teams-assist-recipe-cost_saver").click();
+    await expect(page.getByTestId("teams-assist-validation-banner")).toBeVisible({
+      timeout: 15_000,
+    });
+    // Wait for diff list after reload and assert applied changes persisted (strictly fewer changes
+    // than before Apply; remaining ops are unconditional no-op `low -> low` / stallTriage echoes).
+    const afterDiffList = page.getByTestId("teams-assist-diff-list");
+    const afterDiffCount =
+      (await afterDiffList.count()) > 0
+        ? Number.parseInt(
+            (await afterDiffList.innerText()).match(/Proposed Changes \((\d+)\)/)?.[1] ?? "0",
+            10,
+          )
+        : 0;
+    expect(
+      afterDiffCount,
+      `Expected persisted cost_saver reload diff (${afterDiffCount}) < initial (${beforeChangeCount})`,
+    ).toBeLessThan(beforeChangeCount);
+    await page.getByTestId("teams-assist-close-btn").click();
+    await expect(page.getByTestId("teams-assist-card")).toHaveCount(0);
 
     await page.getByTestId("header-back-button").click();
     await expect(page).toHaveURL(new RegExp(`/new\\?serverId=${daemon.serverId}`));

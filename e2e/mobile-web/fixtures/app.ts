@@ -13,17 +13,29 @@ export const DESKTOP_VIEWPORT = { width: 1280, height: 800 } as const;
 
 export type ApprovalDecision = "allow" | "decline";
 
-async function dismissOnboardingIfPresent(page: Page): Promise<void> {
+async function dismissOnboardingIfPresent(
+  page: Page,
+  timeoutMs = 5_000,
+): Promise<void> {
   const onboarding = page.getByTestId("onboarding-modal");
   const skipSetup = page.getByRole("button", { name: /skip setup/i });
+  const approval = page.getByTestId("plugin-execution-approval");
   await onboarding
-    .waitFor({ state: "visible", timeout: 5_000 })
+    .waitFor({ state: "visible", timeout: timeoutMs })
     .catch(() => undefined);
   // In compact sheets the onboarding testID sits on the sheet header, while the
   // footer action lives in a sibling subtree; target the button globally.
+  // If plugin-execution-approval mounted on top of onboarding, yield to the caller
+  // so it answers the higher z-order approval dialog first.
   if (await onboarding.isVisible()) {
+    if (await approval.isVisible()) return;
     await expect(skipSetup).toBeVisible({ timeout: 10_000 });
-    await skipSetup.click();
+    try {
+      await skipSetup.click({ timeout: 5_000 });
+    } catch (error) {
+      if (await approval.isVisible()) return;
+      throw error;
+    }
     await expect(onboarding).toBeHidden({ timeout: 10_000 });
   }
 }
@@ -39,27 +51,69 @@ export async function openApp(
   options: { decision?: ApprovalDecision } = {},
 ): Promise<void> {
   const decision = options.decision ?? "allow";
-  await page.goto(daemon.origin, { waitUntil: "domcontentloaded" });
-  await dismissOnboardingIfPresent(page);
-
+  const onboarding = page.getByTestId("onboarding-modal");
+  const skipSetup = page.getByRole("button", { name: /skip setup/i });
   const approval = page.getByTestId("plugin-execution-approval");
-  await expect(approval).toBeVisible({ timeout: 30_000 });
-  await expect(page.getByTestId("plugin-execution-approval-plugin")).toContainText(
-    /baton/i,
+  const approvalBtn = page.getByTestId(
+    decision === "allow"
+      ? "plugin-execution-approval-allow"
+      : "plugin-execution-approval-decline",
   );
-  await expect(page.getByTestId("plugin-execution-approval-host")).toContainText(
-    daemon.serverId,
+
+  await page.goto(daemon.origin, { waitUntil: "domcontentloaded" });
+
+  // Handle bidirectional z-order race between onboarding-modal and plugin-execution-approval:
+  // whichever modal currently accepts pointer events is dismissed/answered first.
+  const deadline = Date.now() + 30_000;
+  let approvalAnswered = false;
+  while (!approvalAnswered && Date.now() < deadline) {
+    const onboardingVisible = await onboarding.isVisible().catch(() => false);
+    const approvalVisible = await approval.isVisible().catch(() => false);
+
+    if (onboardingVisible) {
+      const skipVisible = await skipSetup.isVisible().catch(() => false);
+      if (skipVisible) {
+        const clicked = await skipSetup
+          .click({ timeout: 500 })
+          .then(() => true)
+          .catch(() => false);
+        if (clicked) {
+          await onboarding.waitFor({ state: "hidden", timeout: 5_000 }).catch(() => undefined);
+          continue;
+        }
+      }
+    }
+
+    if (approvalVisible) {
+      await expect(page.getByTestId("plugin-execution-approval-plugin")).toContainText(
+        /baton/i,
+      );
+      await expect(page.getByTestId("plugin-execution-approval-host")).toContainText(
+        daemon.serverId,
+      );
+      const clicked = await approvalBtn
+        .click({ timeout: 500 })
+        .then(() => true)
+        .catch(() => false);
+      if (clicked) {
+        await expect(approval).toBeHidden({ timeout: 10_000 });
+        approvalAnswered = true;
+        break;
+      }
+    }
+
+    await page.waitForTimeout(150);
+  }
+
+  expect(approvalAnswered, "plugin-execution-approval should be visible and clickable").toBe(
+    true,
   );
+  await dismissOnboardingIfPresent(page, 2_000);
 
   if (decision === "allow") {
-    await page.getByTestId("plugin-execution-approval-allow").click();
-    await expect(approval).toBeHidden({ timeout: 10_000 });
     await expect(
       page.getByTestId("plugin-sidebar-baton-sidebar-orchestrator"),
     ).toHaveCount(1, { timeout: 10_000 });
-  } else {
-    await page.getByTestId("plugin-execution-approval-decline").click();
-    await expect(approval).toBeHidden({ timeout: 10_000 });
   }
 }
 

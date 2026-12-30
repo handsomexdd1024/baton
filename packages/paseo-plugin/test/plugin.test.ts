@@ -384,12 +384,12 @@ describe("Paseo plugin bridge, hooks, RPCs, manifest & boundary audits", () => {
     // 2 settings documents
     expect([...mock.settings.keys()].sort()).toEqual(["host-routes", "logical-teams"]);
 
-    // Actual registry in shared/rpc.ts has 21 RPCs (incl. workspace-team.read/save, orch.note.read, orch.captain.create, orch.teams.assist.status, orch.logs.list & orch.logs.clear) + 1 subscription
+    // Actual registry in shared/rpc.ts has 22 RPCs (incl. workspace-team.read/save, orch.note.read, orch.captain.create, orch.teams.assist.status, orch.teams.assist.apply, orch.logs.list & orch.logs.clear) + 1 subscription
     const expectedHandlers = [
       ...Object.keys(ORCH_RPCS),
       ...Object.keys(ORCH_SUBSCRIPTIONS),
     ].sort();
-    expect(Object.keys(ORCH_RPCS)).toHaveLength(21);
+    expect(Object.keys(ORCH_RPCS)).toHaveLength(22);
     expect(Object.keys(ORCH_SUBSCRIPTIONS)).toHaveLength(1);
     expect([...mock.handlers.keys()].sort()).toEqual(expectedHandlers);
     for (const name of [...Object.keys(ORCH_RPCS), ...Object.keys(ORCH_SUBSCRIPTIONS)]) {
@@ -3140,7 +3140,8 @@ describe("Paseo plugin bridge, hooks, RPCs, manifest & boundary audits", () => {
       turnStatus: "timeout",
       updated: false,
     });
-    expect(job2Done.reply).toContain("超时");
+    expect(job2Done.reply).toContain("timed out");
+    expect(job2Done.reply).not.toMatch(/[\u4e00-\u9fff]/);
 
     // 4. Failed state when waitForTurn returns "failed" + bounded fast-wait (waitMs)
     const job3Fast = invokeAssist({
@@ -3218,7 +3219,8 @@ describe("Paseo plugin bridge, hooks, RPCs, manifest & boundary audits", () => {
       turnStatus: "canceled",
       updated: false,
     });
-    expect(job5Done.reply).toContain("已取消");
+    expect(job5Done.reply).toContain("canceled");
+    expect(job5Done.reply).not.toMatch(/[\u4e00-\u9fff]/);
 
     // 8. Eviction order regression (REV-M1-4-02): a long-running job started earlier that completes
     //    AFTER a younger terminal job must be retained over the older-completed job when capacity is exceeded.

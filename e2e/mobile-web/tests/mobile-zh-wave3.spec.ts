@@ -132,6 +132,52 @@ test.describe("Wave 3 zh-CN mobile 390x844 localization, touch targets, and cont
     await expectNoEnglishEnumLeaks(page, teamsScreen, "zh TeamsScreen overview");
     await attachScreenshot(page, testInfo, "zh-teams-overview");
 
+    // Stage 3B: AI drawer quick recipe preview in zh-CN (zero English enum leaks, >=44px controls, contrast).
+    await page.getByTestId("teams-assist-toggle-btn").click();
+    const zhAssistCard = page.getByTestId("teams-assist-card");
+    await expect(zhAssistCard).toBeVisible();
+    for (const recipeId of [
+      "cost_saver",
+      "max_quality",
+      "fast_iteration",
+      "enable_hetero_review",
+    ] as const) {
+      await expectAccessibleButton(
+        page.getByTestId(`teams-assist-recipe-${recipeId}`),
+        `zh assist recipe ${recipeId}`,
+      );
+    }
+    await page.getByTestId("teams-assist-recipe-cost_saver").click();
+    await expect(page.getByTestId("teams-assist-validation-banner")).toBeVisible({
+      timeout: 15_000,
+    });
+    await expect(page.getByTestId("teams-assist-diff-list")).toBeVisible();
+    await expect(page.getByTestId("teams-assist-open-session-btn")).toHaveCount(0);
+    await expectAccessibleButton(
+      page.getByTestId("teams-assist-apply-btn"),
+      "zh assist apply button",
+    );
+    await expectAccessibleButton(
+      page.getByTestId("teams-assist-discard-btn"),
+      "zh assist discard button",
+    );
+    await expectContainerNoHorizontalOverflow(page, zhAssistCard, "zh Teams AI drawer diff");
+    await expectThemeReadable(page, zhAssistCard, "light", {
+      label: "zh Teams AI drawer diff",
+    });
+    await expectNoEnglishEnumLeaks(page, zhAssistCard, "zh Teams AI drawer diff");
+    // F-03/F-05: Assert zero English diff prose or raw recipe IDs inside zh-CN diff list.
+    const zhDiffText = await zhAssistCard.innerText();
+    expect(
+      zhDiffText,
+      "zh-CN Teams AI drawer must not leak English diff prose",
+    ).not.toMatch(/\b(Updated tier|Added|Removed|cost_saver|max_quality|fast_iteration|enable_hetero_review)\b/);
+    await attachScreenshot(page, testInfo, "zh-teams-assist-diff");
+    await page.getByTestId("teams-assist-discard-btn").click();
+    await expect(page.getByTestId("teams-assist-diff-list")).toHaveCount(0);
+    await page.getByTestId("teams-assist-close-btn").click();
+    await expect(zhAssistCard).toHaveCount(0);
+
     // Check Anchors sub-tab (includes singleton toggle), Dynamic sub-tab (DraftNumericInput), and Routes tab (Fallback Provider).
     await page.getByTestId("teams-health-anchors-btn").click();
     await expect(page.getByTestId("teams-anchors-split-narrow")).toBeVisible();

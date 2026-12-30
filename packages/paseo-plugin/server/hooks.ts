@@ -8,10 +8,12 @@ import {
 } from "@baton/core";
 import {
   agentRefEquals,
+  ConfigProposePatchInputSchema,
   HostRouteProfileSchema,
   TeamTopologySchema,
   type AgentRef,
   type CapabilityTier,
+  type ConfigProposePatchInput,
   type FallbackTrigger,
   type HostRouteProfile,
   type OrchEvent,
@@ -132,6 +134,10 @@ export interface OrchestratorHooksDeps {
   ) => Promise<SpawnAgentSpec["mcpEndpoint"] | undefined>;
   /** Optional hook callback fired after an agent reference is removed on close/archive. */
   onAgentRemoved?: (agentRef: AgentRef) => void;
+  /** Optional hook callback fired after an agent turn finishes (`agent.turn.after`). */
+  onAgentTurnAfter?: (agentId: string) => void;
+  /** Optional hook callback fired after an agent is closed or archived (even if untracked). */
+  onAgentClosed?: (agentId: string) => void;
   /** Optional clock override for deterministic tests. */
   now?: () => number;
   /** Optional structured logger for lifecycle hook telemetry. */
@@ -150,6 +156,13 @@ export interface OrchestratorHooksDeps {
     input: { teams?: TeamTopology[]; profile?: HostRouteProfile },
     paseo?: PaseoApi,
   ) => Promise<{ teamsSaved: boolean; routesSaved: boolean }>;
+  /** Returns true when the given Team Designer agent is inside an active `mode="patch"` turn. */
+  isPatchTurnActive?: (agentId: string) => boolean;
+  /** Store proposed patch ops into the agent's turn-scoped in-memory draft slot (never writes disk). */
+  proposePatch?: (
+    agentId: string,
+    input: ConfigProposePatchInput,
+  ) => { ok: boolean; error?: string };
 }
 
 export interface OrchestratorHooksHandle {
@@ -250,6 +263,7 @@ const TEAM_DESIGNER_SYSTEM_PROMPT = [
   "Your job is to help the user customize logical teams (teams) and host model routes (profile) via natural conversation.",
   "Always call `orch_config_read` first to inspect the current teams, host routes, online hosts (including Paseo native metadata), and ready providers/models.",
   "When the user asks to create, edit, or delete teams, roles, capability tiers, host policies (`coordinator` / `worker-only` with `allowedTiers`), or model routes, apply the full validated update with `orch_config_save`.",
+  "When instructed to operate in patch mode (preview before apply), do NOT call `orch_config_save`; call `orch_config_propose_patch` with strongly typed `ops` instead.",
   "Rules:",
   "- Preserve unrelated teams, tiers, and routes unless explicitly asked to remove them.",
   "- Use exact host IDs, provider IDs, and model IDs from `orch_config_read`'s catalog whenever possible.",
@@ -511,6 +525,17 @@ export function registerOrchestratorHooks(
         profile: HostRouteProfileSchema.optional(),
       }),
       execute: async (input, toolContext) => {
+        const agentId = toolContext.agent?.id;
+        if (agentId && deps.isPatchTurnActive?.(agentId)) {
+          return toAgentToolResult(
+            "ERR_CONTRACT_VIOLATION: Direct orch_config_save is forbidden in patch mode; call orch_config_propose_patch instead.",
+            {
+              ok: false,
+              code: "ERR_CONTRACT_VIOLATION",
+            },
+            true,
+          );
+        }
         if (!deps.saveConfig) {
           return toAgentToolResult("Config saver is unavailable.", undefined, true);
         }
@@ -523,6 +548,39 @@ export function registerOrchestratorHooks(
         }
         const res = await deps.saveConfig(input, toolContext.paseo);
         const payload = { ok: true, ...res };
+        return toAgentToolResult(JSON.stringify(payload), payload);
+      },
+    }),
+    defineAgentTool({
+      name: "orch_config_propose_patch",
+      title: "Propose Config Patch / 提议配置补丁",
+      description:
+        "Propose strongly typed ConfigPatchOp[] changes into the current patch-mode in-memory draft slot without writing to disk.",
+      input: ConfigProposePatchInputSchema,
+      execute: async (input, toolContext) => {
+        const agentId = toolContext.agent?.id;
+        if (!agentId || !deps.proposePatch) {
+          return toAgentToolResult(
+            "ERR_CONTRACT_VIOLATION: orch_config_propose_patch is unavailable outside an active patch-mode turn.",
+            {
+              ok: false,
+              code: "ERR_CONTRACT_VIOLATION",
+            },
+            true,
+          );
+        }
+        const res = deps.proposePatch(agentId, input);
+        if (!res.ok) {
+          return toAgentToolResult(
+            res.error ?? "ERR_CONTRACT_VIOLATION: Patch proposal rejected.",
+            {
+              ok: false,
+              code: "ERR_CONTRACT_VIOLATION",
+            },
+            true,
+          );
+        }
+        const payload = { ok: true, opCount: input.ops.length };
         return toAgentToolResult(JSON.stringify(payload), payload);
       },
     }),
@@ -658,7 +716,7 @@ export function registerOrchestratorHooks(
     if (!labels.runId || !labels.role || !labels.attemptId || !state || !topology) {
       return undefined;
     }
-    const routes = await deps.engine.deps.loadRoutes().catch(() => null);
+    const routes = await deps.engine.resolveEffectiveRoutes(state).catch(() => null);
     if (!routes) return undefined;
 
     const roleSpec = resolveMemberRoleSpec(topology, state, labels.role);
@@ -893,6 +951,7 @@ export function registerOrchestratorHooks(
       capturing(context);
       if (isSidecarAgent(agent)) return;
       notifyTurnWaiters(agent.id, outcome.kind);
+      deps.onAgentTurnAfter?.(agent.id);
       const runId = agentRunIndex.get(agent.id) ?? null;
       const agentRef =
         activeAgents.get(agent.id) ??
@@ -1165,6 +1224,7 @@ export function registerOrchestratorHooks(
     server.addHook("agent.close.after", async ({ agent }, context) => {
       capturing(context);
       if (isSidecarAgent(agent)) return;
+      deps.onAgentClosed?.(agent.id);
       const agentRef = removeTrackedAgent(agent);
       if (await isMemberAlreadyRetired(agent, agentRef)) {
         if (deps.logger) {
@@ -1196,6 +1256,7 @@ export function registerOrchestratorHooks(
     server.addHook("agent.archive.after", async ({ agent }, context) => {
       capturing(context);
       if (isSidecarAgent(agent)) return;
+      deps.onAgentClosed?.(agent.id);
       const agentRef = removeTrackedAgent(agent);
       if (await isMemberAlreadyRetired(agent, agentRef)) {
         if (deps.logger) {

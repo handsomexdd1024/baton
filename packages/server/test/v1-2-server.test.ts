@@ -26,6 +26,7 @@ import type {
   VerifyConfig,
 } from "@baton/protocol";
 import {
+  ConfigAssistAbortError,
   HttpIpcServer,
   MockHostDriver,
   OrchestratorEngine,
@@ -1908,6 +1909,21 @@ describe("Baton v1.2 Stage 2B — @baton/server", () => {
       );
       expect(amended.isError).toBe(true);
       expect(parseToolPayload(amended).code).toBe("ERR_CONTRACT_VIOLATION");
+    });
+
+    it("F-06 runConfigAssistDryRun stops immediately without retrying on ConfigAssistAbortError", async () => {
+      const generatePatchOps = vi.fn(async () => {
+        throw new ConfigAssistAbortError('Designer turn ended with status "timeout"', "timeout");
+      });
+      const res = await runConfigAssistDryRun({
+        teams: [makeTopology()],
+        profile: makeRouteProfile(),
+        generatePatchOps,
+      });
+      expect(generatePatchOps).toHaveBeenCalledTimes(1);
+      expect(res.validation.ok).toBe(false);
+      expect(res.validation.attempts).toBe(1);
+      expect(res.validation.errors.join(" ")).toContain('Designer turn ended with status "timeout"');
     });
   });
 });

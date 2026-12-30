@@ -1180,4 +1180,29 @@ describe("isolation/WorktreeManager", () => {
       expect(mergedContent.stdout).toBe("export const v = 20;\n");
     }
   });
+
+  it("allows .baton/verify.{yaml,yml} and .orchestrator/verify.{yaml,yml} in info/exclude while ignoring runtime files", async () => {
+    const { repo, manager } = await setup();
+    await manager.ensureIntegrationBranch("run-verify-exclude", "main");
+
+    const excludePath = path.join(repo, ".git", "info", "exclude");
+    const lines = (await fs.readFile(excludePath, "utf8"))
+      .split(/\r?\n/)
+      .map((line) => line.trim());
+    expect(lines.filter((line) => line === "!.orchestrator/verify.yaml")).toHaveLength(1);
+    expect(lines.filter((line) => line === "!.orchestrator/verify.yml")).toHaveLength(1);
+    expect(lines.filter((line) => line === "!.baton/verify.yaml")).toHaveLength(1);
+    expect(lines.filter((line) => line === "!.baton/verify.yml")).toHaveLength(1);
+
+    await fs.mkdir(path.join(repo, ".baton", "runs", "r1"), { recursive: true });
+    await fs.writeFile(path.join(repo, ".baton", "runs", "r1", "state.json"), "{}", "utf8");
+    await fs.writeFile(path.join(repo, ".baton", "verify.yaml"), "version: 1\nslots: {}\n", "utf8");
+    await fs.mkdir(path.join(repo, ".orchestrator"), { recursive: true });
+    await fs.writeFile(path.join(repo, ".orchestrator", "verify.yml"), "version: 1\nslots: {}\n", "utf8");
+
+    const status = await git.getStatusPorcelain(repo);
+    expect(status.some((entry) => entry.includes(".baton/runs"))).toBe(false);
+    expect(status.some((entry) => entry.includes(".baton/verify.yaml"))).toBe(true);
+    expect(status.some((entry) => entry.includes(".orchestrator/verify.yml"))).toBe(true);
+  });
 });

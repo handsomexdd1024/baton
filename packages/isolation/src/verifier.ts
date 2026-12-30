@@ -18,19 +18,13 @@ import {
   type VerificationEvidence,
 } from "@baton/protocol";
 import type { GitExec } from "./git.js";
-import { captureDirtyFingerprints } from "./worktree.js";
-
-export const HARD_BLOCKED_SECRET_GLOBS: readonly string[] = [
-  ".env",
-  ".env.*",
-  "**/*.pem",
-  "**/*.key",
-  "**/*.p12",
-  "**/*id_rsa*",
-  ".orchestrator/**",
-  ".baton/**",
-  ".git/**",
-];
+import {
+  captureDirtyFingerprints,
+  hasWildcard,
+  isHardBlockedSecretPath,
+  matchesGlob,
+  normalizePath,
+} from "./worktree.js";
 
 const DEFAULT_COMMAND_TIMEOUT_MS = 120_000;
 const TAIL_CHAR_LIMIT = 4_096;
@@ -103,14 +97,6 @@ export type ArtifactBundleVerificationResult = VerificationEvidence & {
   details: ArtifactBundleViolationDetail[];
 };
 
-function normalizePath(raw: string): string {
-  return raw
-    .trim()
-    .replaceAll("\\", "/")
-    .replace(/^\.\//, "")
-    .replace(/\/+$/, "");
-}
-
 const BROAD_EXCLUSION_PATTERNS: ReadonlySet<string> = new Set([
   ".",
   "*",
@@ -147,64 +133,6 @@ function normalizeOtherScopes(scopes: readonly string[] | undefined): string[] {
     out.push(norm);
   }
   return out;
-}
-
-function hasWildcard(pattern: string): boolean {
-  return /[*?[\]]/.test(pattern);
-}
-
-function escapeRegExpChar(ch: string): string {
-  return /[.+^${}()|[\]\\]/.test(ch) ? `\\${ch}` : ch;
-}
-
-function globToRegExp(rawPattern: string): RegExp {
-  const pattern = normalizePath(rawPattern);
-  if (!hasWildcard(pattern)) {
-    const escaped = pattern.split("").map(escapeRegExpChar).join("");
-    return new RegExp(`^${escaped}(?:/.*)?$`);
-  }
-
-  let regex = "^";
-  for (let i = 0; i < pattern.length; i += 1) {
-    const ch = pattern[i]!;
-    if (ch === "*") {
-      if (pattern[i + 1] === "*") {
-        if (pattern[i + 2] === "/") {
-          regex += "(?:.*/)?";
-          i += 2;
-        } else {
-          regex += ".*";
-          i += 1;
-        }
-      } else {
-        regex += "[^/]*";
-      }
-    } else if (ch === "?") {
-      regex += "[^/]";
-    } else {
-      regex += escapeRegExpChar(ch);
-    }
-  }
-  regex += "$";
-  return new RegExp(regex);
-}
-
-function matchesGlob(filePath: string, rawPattern: string): boolean {
-  const p = normalizePath(filePath);
-  const pat = normalizePath(rawPattern);
-  if (p.length === 0 || pat.length === 0) return false;
-  return globToRegExp(pat).test(p);
-}
-
-export function matchesSecretGlob(filePath: string, rawPattern: string): boolean {
-  if (matchesGlob(filePath, rawPattern)) return true;
-  const pat = normalizePath(rawPattern);
-  // Bare secret patterns like ".env" or ".env.*" also block nested occurrences.
-  if (!pat.includes("/")) {
-    const base = path.posix.basename(normalizePath(filePath));
-    if (matchesGlob(base, pat)) return true;
-  }
-  return false;
 }
 
 function appendTail(current: string, chunk: string, limit: number): string {
@@ -687,10 +615,7 @@ export async function collectGitDiffSnapshot(params: {
   const otherLeaseFilteredPaths: string[] = [];
   for (const p of candidates) {
     // 1) Hard-blocked secret paths are never exempted by baselineDirty or otherActiveScopes.
-    const hitsSecret = HARD_BLOCKED_SECRET_GLOBS.some((glob) =>
-      matchesSecretGlob(p, glob),
-    );
-    if (hitsSecret) {
+    if (isHardBlockedSecretPath(p)) {
       actualChangedPaths.push(p);
       continue;
     }
@@ -994,10 +919,7 @@ export class KernelVerifier {
       );
 
       // Secret globs strictly override wildcard inScope unless exact literal file is pinned.
-      const hitsSecret = HARD_BLOCKED_SECRET_GLOBS.some((glob) =>
-        matchesSecretGlob(p, glob),
-      );
-      if (hitsSecret && !explicitlyPinned) {
+      if (isHardBlockedSecretPath(p) && !explicitlyPinned) {
         violations.add(p);
         continue;
       }
