@@ -53,19 +53,72 @@ function unwrapFieldSchema(schema: z.ZodType): {
   };
 }
 
-function jsonSchemaKey(schema: z.ZodType): string | null {
+function toInputJsonSchema(schema: z.ZodType): Record<string, unknown> | null {
   try {
-    return JSON.stringify(z.toJSONSchema(schema));
+    const raw = z.toJSONSchema(schema, { io: "input" }) as Record<string, unknown>;
+    const cleaned: Record<string, unknown> = {};
+    for (const [key, value] of Object.entries(raw)) {
+      if (key === "$schema" || key === "id") continue;
+      cleaned[key] = value;
+    }
+    return cleaned;
   } catch {
     return null;
   }
 }
 
+function simplifyUniqueJsonSchemas(
+  rawSchemas: readonly Record<string, unknown>[],
+): Record<string, unknown>[] {
+  const unique: Record<string, unknown>[] = [];
+  const seenKeys = new Set<string>();
+  for (const schema of rawSchemas) {
+    const key = JSON.stringify(schema);
+    if (!seenKeys.has(key)) {
+      seenKeys.add(key);
+      unique.push(schema);
+    }
+  }
+  if (unique.length <= 1) return unique;
+
+  const hasBareString = unique.some(
+    (s) => Object.keys(s).length === 1 && s.type === "string",
+  );
+  const arrayItemsWithoutMin = new Set<string>();
+  for (const s of unique) {
+    if (s.type === "array" && s.minItems === undefined && s.items !== undefined) {
+      arrayItemsWithoutMin.add(JSON.stringify(s.items));
+    }
+  }
+
+  return unique.filter((s) => {
+    if (
+      hasBareString &&
+      s.type === "string" &&
+      s.enum === undefined &&
+      s.const === undefined &&
+      s.pattern === undefined &&
+      s.format === undefined &&
+      Object.keys(s).length > 1
+    ) {
+      return false;
+    }
+    if (
+      s.type === "array" &&
+      s.minItems !== undefined &&
+      s.items !== undefined &&
+      arrayItemsWithoutMin.has(JSON.stringify(s.items))
+    ) {
+      return false;
+    }
+    return true;
+  });
+}
+
 function buildNonBlockingProperty(
   variants: readonly { inner: z.ZodType; description?: string }[],
 ): z.ZodType {
-  const unique: z.ZodType[] = [];
-  const seenKeys = new Set<string>();
+  const jsonVariants: Record<string, unknown>[] = [];
   const descriptions: string[] = [];
   let hasUnserializable = false;
 
@@ -73,32 +126,40 @@ function buildNonBlockingProperty(
     if (variant.description && !descriptions.includes(variant.description)) {
       descriptions.push(variant.description);
     }
-    const key = jsonSchemaKey(variant.inner);
-    if (key === null) {
+    const json = toInputJsonSchema(variant.inner);
+    if (json === null) {
       hasUnserializable = true;
       continue;
     }
-    if (!seenKeys.has(key)) {
-      seenKeys.add(key);
-      unique.push(variant.inner);
+    const schemaDesc = json.description;
+    if (typeof schemaDesc === "string" && schemaDesc.trim().length > 0 && !descriptions.includes(schemaDesc)) {
+      descriptions.push(schemaDesc);
     }
+    const withoutDesc: Record<string, unknown> = { ...json };
+    delete withoutDesc.description;
+    jsonVariants.push(withoutDesc);
   }
 
-  // Putting z.unknown() first guarantees safeParse returns the caller's raw
-  // value verbatim (no validation rejection, no default injection, no key
-  // stripping) so ToolRouter performs strict validation and returns field-level
-  // error hints, while z.toJSONSchema keeps property types and descriptions.
-  let field: z.ZodType;
-  if (hasUnserializable || unique.length === 0) {
-    field = z.unknown().optional();
-  } else {
-    field = z.union([z.unknown(), ...unique]).optional();
+  const simplified = simplifyUniqueJsonSchemas(jsonVariants);
+  const mergedDesc = descriptions.length > 0 ? descriptions.join(" / ") : undefined;
+
+  // Use Zod v4 native `z.unknown().meta(jsonSchema).optional()` so `safeParse`
+  // returns the caller's raw value verbatim (no validation rejection, no
+  // default injection, no unknown-key stripping), while `z.toJSONSchema()` emits
+  // clean input JSON schemas with ZERO empty `{}` branches inside `anyOf`.
+  if (hasUnserializable || simplified.length === 0) {
+    const field = z.unknown().optional();
+    return mergedDesc ? field.describe(mergedDesc) : field;
   }
 
-  if (descriptions.length > 0) {
-    field = field.describe(descriptions.join(" / "));
+  const meta: Record<string, unknown> =
+    simplified.length === 1
+      ? { ...simplified[0]! }
+      : { anyOf: simplified };
+  if (mergedDesc) {
+    meta.description = mergedDesc;
   }
-  return field;
+  return z.unknown().meta(meta).optional();
 }
 
 /**
@@ -138,11 +199,14 @@ export function toFlatAgentToolInputSchema(schema: z.ZodType): z.ZodType {
       }
     }
 
+    const actionMeta: Record<string, unknown> = {
+      type: "string",
+      ...(actionValues.length > 0
+        ? { description: `Action: ${actionValues.join(" | ")}` }
+        : {}),
+    };
     const flatShape: Record<string, z.ZodType> = {
-      [discriminator]:
-        actionValues.length > 0
-          ? z.string().optional().describe(`Action: ${actionValues.join(" | ")}`)
-          : z.string().optional(),
+      [discriminator]: z.unknown().meta(actionMeta).optional(),
     };
     for (const [key, variants] of fieldVariants) {
       flatShape[key] = buildNonBlockingProperty(variants);

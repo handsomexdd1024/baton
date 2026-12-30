@@ -504,7 +504,7 @@ describe("MCP security, bind guards, artifacts & role isolation", () => {
       expect(deniedStructured?.nextSteps).toEqual(deniedPayload.nextSteps);
     }
 
-    // Schema validation error over MCP carries details.issues + hint/nextSteps in both envelopes.
+    // Schema validation error over MCP carries details.issues + expectedSignature + validActions + hint/nextSteps in both envelopes.
     const capInvalidArgs = await capClient.callTool({
       name: "orch_tasks",
       arguments: { action: "invalid_action", runId: run.runId },
@@ -518,8 +518,44 @@ describe("MCP security, bind guards, artifacts & role isolation", () => {
     expect(capInvalidPayload.code).toBe("ERR_CONTRACT_VIOLATION");
     expect(typeof capInvalidPayload.hint).toBe("string");
     expect(Array.isArray(capInvalidPayload.nextSteps)).toBe(true);
+    expect(Array.isArray((capInvalidPayload.details as Record<string, unknown>).validActions)).toBe(true);
+    expect(typeof (capInvalidPayload.details as Record<string, unknown>).expectedSignature).toBe("string");
     expect(capInvalidStructured?.hint).toBe(capInvalidPayload.hint);
     expect(capInvalidStructured?.nextSteps).toEqual(capInvalidPayload.nextSteps);
+
+    // MCP captain supports legacy `team` -> `teamName` alias on orch_run(create).
+    const capAliasCreate = await capClient.callTool({
+      name: "orch_run",
+      arguments: {
+        action: "create",
+        team: "default-dev",
+        mode: "team",
+        gate: "auto",
+      },
+    });
+    expect(capAliasCreate.isError).toBeFalsy();
+    const capAliasPayload = JSON.parse(
+      (capAliasCreate.content as Array<{ type: string; text?: string }>)[0]!.text!,
+    ) as Record<string, unknown>;
+    expect(capAliasPayload.ok).toBe(true);
+    expect(capAliasPayload.teamName).toBe("default-dev");
+
+    // Direct-mcp member receives expectedSignature + validActions from ToolRouter (after scope guard).
+    const memInvalidArgs = await memClient.callTool({
+      name: "member_task",
+      arguments: { action: "done", runId: run.runId, taskId: "t1" },
+    });
+    expect(memInvalidArgs.isError).toBe(true);
+    const memInvalidPayload = JSON.parse(
+      (memInvalidArgs.content as Array<{ type: string; text?: string }>)[0]!.text!,
+    ) as Record<string, unknown>;
+    expect(memInvalidPayload.code).toBe("ERR_CONTRACT_VIOLATION");
+    const memInvalidDetails = memInvalidPayload.details as Record<string, unknown>;
+    expect(Array.isArray(memInvalidDetails.validActions)).toBe(true);
+    expect(memInvalidDetails.validActions as string[]).toContain("done");
+    expect(String(memInvalidDetails.expectedSignature)).toContain("attemptId, summary");
+    expect(String(memInvalidPayload.hint)).toContain("attemptId");
+    expect(String(memInvalidPayload.hint)).toContain("summary");
 
     // Router-level contextual error over MCP preserves details.context + hint/nextSteps.
     const capMissingTask = await capClient.callTool({

@@ -389,10 +389,7 @@ function createRoleScopedServer(router: ToolRouter, identity: McpIdentity): Serv
     const rawArgs = request.params.arguments ?? {};
 
     if (identity.kind === "captain") {
-      const schema = Object.prototype.hasOwnProperty.call(captainSchemas, toolName)
-        ? captainSchemas[toolName]
-        : undefined;
-      if (!schema) {
+      if (!Object.prototype.hasOwnProperty.call(captainSchemas, toolName)) {
         const roleTools = CAPTAIN_TOOL_NAMES.join(", ");
         return formatErrorResult(
           "ERR_PERMISSION_DENIED",
@@ -408,40 +405,18 @@ function createRoleScopedServer(router: ToolRouter, identity: McpIdentity): Serv
           },
         );
       }
-      const parsed = schema.safeParse(rawArgs);
-      if (!parsed.success) {
-        return formatErrorResult(
-          "ERR_CONTRACT_VIOLATION",
-          `Invalid input for "${toolName}": ${parsed.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; ")}`,
-          {
-            tool: toolName,
-            issues: parsed.error.issues.map((issue) => ({
-              path: issue.path.map(String).join("."),
-              message: issue.message,
-            })),
-          },
-          {
-            hint: `Invalid input for "${toolName}"; fix every listed issue and retry once without resending the same payload.`,
-            nextSteps: [
-              "Read details.issues and correct each failing field, type, or limit.",
-              "Check the tool's supported actions/fields and retry once with corrected input.",
-              "Report a blocker if the schema contract is unclear.",
-            ],
-          },
-        );
-      }
+      // Forward rawArgs directly so routeCaptainTool applies team->teamName
+      // alias normalization, raw verifyCommands/toolPolicy probes, and
+      // buildCaptainSchemaViolation with exact action signatures.
       const res = await router.callCaptainTool(
         toolName,
-        parsed.data,
+        rawArgs,
         identity.callerRef,
       );
       return formatToolResult(res);
     }
 
-    const schema = Object.prototype.hasOwnProperty.call(memberSchemas, toolName)
-      ? memberSchemas[toolName]
-      : undefined;
-    if (!schema) {
+    if (!Object.prototype.hasOwnProperty.call(memberSchemas, toolName)) {
       const roleTools = MEMBER_TOOL_NAMES.join(", ");
       return formatErrorResult(
         "ERR_PERMISSION_DENIED",
@@ -457,29 +432,7 @@ function createRoleScopedServer(router: ToolRouter, identity: McpIdentity): Serv
         },
       );
     }
-    const parsed = schema.safeParse(rawArgs);
-    if (!parsed.success) {
-      return formatErrorResult(
-        "ERR_CONTRACT_VIOLATION",
-        `Invalid input for "${toolName}": ${parsed.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; ")}`,
-        {
-          tool: toolName,
-          issues: parsed.error.issues.map((issue) => ({
-            path: issue.path.map(String).join("."),
-            message: issue.message,
-          })),
-        },
-        {
-          hint: `Invalid input for "${toolName}"; fix every listed issue and retry once without resending the same payload.`,
-          nextSteps: [
-            "Read details.issues and correct each failing field, type, or limit.",
-            "Check the tool's supported actions/fields and retry once with corrected input.",
-            "Report a blocker if the schema contract is unclear.",
-          ],
-        },
-      );
-    }
-    const scopeError = enforceMemberScope(identity, parsed.data, toolName);
+    const scopeError = enforceMemberScope(identity, rawArgs, toolName);
     if (scopeError !== null) {
       if (scopeError.code === "ERR_LEASE_REVOKED") {
         return formatErrorResult(
@@ -523,7 +476,7 @@ function createRoleScopedServer(router: ToolRouter, identity: McpIdentity): Serv
     }
     if (
       identity.leaseStatus === "waiting_dependency" &&
-      isParkedBlockedToolCall(toolName, parsed.data)
+      isParkedBlockedToolCall(toolName, rawArgs)
     ) {
       return formatErrorResult(
         "ERR_INVALID_STATE",
@@ -543,9 +496,11 @@ function createRoleScopedServer(router: ToolRouter, identity: McpIdentity): Serv
         },
       );
     }
+    // Forward rawArgs directly after token-scope & parked-lease guards so
+    // direct-mcp members receive buildMemberSchemaViolation expectedSignature/validActions.
     const res = await router.callMemberTool(
       toolName,
-      parsed.data,
+      rawArgs,
       identity.callerRef,
     );
     return formatToolResult(res);

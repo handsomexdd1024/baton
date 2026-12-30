@@ -280,12 +280,12 @@ describe("core/prompts prefix cache & truncation", () => {
     ];
     const topology = makeTopology();
     const modes = ["none", "delegation", "team", "contract"] as const;
-    // Pinned v1.2.1 golden FNV-1a 64-bit fingerprints (includes static tool quick reference)
+    // Pinned v1.2.1 golden FNV-1a 64-bit fingerprints (includes static tool quick reference with id?)
     // to prevent accidental prefix cache drift.
-    const goldenZhFp = "a401d6dc54093c25";
-    const goldenEnFp = "0e0ad139a5597007";
-    expect(computePromptFingerprint(buildStaticCaptainSystemPrompt([], "zh"))).toBe("8910e1535046b59e");
-    expect(computePromptFingerprint(buildStaticCaptainSystemPrompt([], "en"))).toBe("c54005b2163f00cc");
+    const goldenZhFp = "a4392f0fb087f443";
+    const goldenEnFp = "a87bf5bd89eef481";
+    expect(computePromptFingerprint(buildStaticCaptainSystemPrompt([], "zh"))).toBe("ae9def1e6ec9c38c");
+    expect(computePromptFingerprint(buildStaticCaptainSystemPrompt([], "en"))).toBe("db46a76a394ce2a2");
 
     for (const mode of modes) {
       // Static prefix never varies with mode or run state
@@ -536,6 +536,7 @@ describe("core/prompts prefix cache & truncation", () => {
         "orch_role",
         "orch_status",
         "teamName",
+        "id?,kind,title",
         "task.kind",
         "isolation",
         "difficulty",

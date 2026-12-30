@@ -2209,14 +2209,24 @@ function buildCaptainSchemaViolation(
     attemptedAction && matchedSignature && !hasDefault
       ? `${name}(${attemptedAction})`
       : name;
-  const hint = matchedSignature
-    ? `Invalid input for ${callLabel}: ${issueSummary}. Expected ${expectedSignature}`
-    : `Invalid input for ${name}: valid actions are ${validActions.join(" | ")}. ${issueSummary}`;
+  const hintPrefix = matchedSignature
+    ? `Invalid input for ${callLabel}. Expected ${expectedSignature}. Issues: `
+    : `Invalid input for ${name}: valid actions are ${validActions.join(" | ")}. Issues: `;
+  const hintBudget = Math.max(0, 480 - hintPrefix.length);
+  const boundedIssueSummary =
+    issueSummary.length <= hintBudget
+      ? issueSummary
+      : hintBudget > 3
+        ? `${issueSummary.slice(0, hintBudget - 3)}...`
+        : "";
+  const hint = boundedIssueSummary
+    ? `${hintPrefix}${boundedIssueSummary}`
+    : hintPrefix.replace(/\. Issues: $/, ".");
   const nextSteps = [
     `Fix field(s): ${issuePaths.join(", ") || "input"} (${issueSummary})`,
     matchedSignature
-      ? `Expected signature: ${expectedSignature}`
-      : `Choose a valid action: ${validActions.join(" | ")}`,
+      ? expectedSignature
+      : `Valid actions: ${validActions.join(" | ")}`,
     "Retry once with corrected arguments; do not resend the same payload unchanged.",
   ];
   return failResult({

@@ -1577,11 +1577,11 @@ describe("actionable tool error hints", () => {
     expect(explicitPayload.ok).toBe(true);
     expect(explicitPayload.teamName).toBe("explicit-team");
 
-    // 3. Captain orch_tasks(add) missing nested task fields emits field paths + exact signature.
+    // 3. Captain orch_tasks(add) missing nested task fields emits field paths + intact signature (no truncation).
     const runId = String(aliasedPayload.runId);
     const badTasks = await router.callCaptainTool(
       "orch_tasks",
-      { action: "add", runId, tasks: [{ kind: "implementation" }] },
+      { action: "add", runId, tasks: [{ kind: "implementation" }, { kind: "review" }] },
       CAPTAIN_REF,
     );
     expect(badTasks.isError).toBe(true);
@@ -1589,9 +1589,14 @@ describe("actionable tool error hints", () => {
     expect(badTasksPayload.code).toBe("ERR_CONTRACT_VIOLATION");
     expectRemediationShape(badTasksPayload);
     const badTasksDetails = badTasksPayload.details as Record<string, unknown>;
+    const badTasksSig = String(badTasksDetails.expectedSignature);
     expect(badTasksDetails.tool).toBe("orch_tasks");
     expect(badTasksDetails.action).toBe("add");
-    expect(String(badTasksDetails.expectedSignature)).toContain('{ action:"add", runId, tasks:[{ kind, title, objective, role');
+    expect(badTasksSig).toContain('{ action:"add", runId, tasks:[{ kind, title, objective, role');
+    expect(badTasksSig.length).toBeLessThanOrEqual(ERROR_NEXT_STEP_MAX_CHARS);
+    expect(String(badTasksPayload.hint)).toContain(badTasksSig);
+    expect((badTasksPayload.nextSteps as string[])[1]).toBe(badTasksSig);
+    expect((badTasksPayload.nextSteps as string[])[1]).not.toContain("…");
     expect(Array.isArray(badTasksDetails.validActions)).toBe(true);
     expect(badTasksDetails.validActions as string[]).toContain("add");
     expect(String(badTasksPayload.hint)).toContain("tasks.0.title");
@@ -1599,7 +1604,7 @@ describe("actionable tool error hints", () => {
     expect(String(badTasksPayload.hint)).toContain("tasks.0.role");
     expect(String(badTasksPayload.hint)).toContain("orch_tasks(add)");
 
-    // 4. Captain orch_run(create) missing teamName (and blank team) gives create signature.
+    // 4. Captain orch_run(create) missing teamName (and blank team) gives intact create signature in hint & nextSteps[1].
     const badCreate = await router.callCaptainTool(
       "orch_run",
       { action: "create", team: "   ", mode: "team" },
@@ -1609,8 +1614,13 @@ describe("actionable tool error hints", () => {
     const badCreatePayload = parse(badCreate);
     expect(badCreatePayload.code).toBe("ERR_CONTRACT_VIOLATION");
     expectRemediationShape(badCreatePayload);
-    expect(String((badCreatePayload.details as Record<string, unknown>).expectedSignature)).toContain("teamName");
-    expect(String(badCreatePayload.hint)).toContain("teamName");
+    const badCreateSig = String((badCreatePayload.details as Record<string, unknown>).expectedSignature);
+    expect(badCreateSig).toContain("teamName");
+    expect(badCreateSig).toContain("integrationSmokeCommands?");
+    expect(badCreateSig.length).toBeLessThanOrEqual(ERROR_NEXT_STEP_MAX_CHARS);
+    expect(String(badCreatePayload.hint)).toContain(badCreateSig);
+    expect((badCreatePayload.nextSteps as string[])[1]).toBe(badCreateSig);
+    expect((badCreatePayload.nextSteps as string[])[1]).not.toContain("…");
 
     // 5. Captain invalid action lists validActions.
     const badAction = await router.callCaptainTool(
@@ -1625,8 +1635,22 @@ describe("actionable tool error hints", () => {
     expect((badActionPayload.details as Record<string, unknown>).validActions).toEqual(["write", "read", "list"]);
     expect(String(badActionPayload.hint)).toContain("write | read | list");
 
-    // 6. Member router returns field paths + expectedSignature + validActions.
+    // 6. Member router returns field paths + intact expectedSignature + validActions (including multi-field propose_subtask).
     const memRef: AgentRef = { hostId: "local", workspaceId: "ws-error-hints", agentId: "ag-mem-1" };
+    const badPropose = await router.callMemberTool(
+      "member_task",
+      { action: "propose_subtask", runId },
+      memRef,
+    );
+    expect(badPropose.isError).toBe(true);
+    const badProposePayload = parse(badPropose);
+    expect(badProposePayload.code).toBe("ERR_CONTRACT_VIOLATION");
+    expectRemediationShape(badProposePayload);
+    const badProposeSig = String((badProposePayload.details as Record<string, unknown>).expectedSignature);
+    expect(String(badProposePayload.hint)).toContain(badProposeSig);
+    expect((badProposePayload.nextSteps as string[])[1]).toBe(badProposeSig);
+    expect((badProposePayload.nextSteps as string[])[1]).not.toContain("…");
+
     const badDone = await router.callMemberTool(
       "member_task",
       { action: "done", runId, taskId: "t-1" },

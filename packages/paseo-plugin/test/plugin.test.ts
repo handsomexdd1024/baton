@@ -4739,6 +4739,25 @@ describe("Paseo plugin bridge, hooks, RPCs, manifest & boundary audits", () => {
           ...MEMBER_TOOL_SCHEMAS,
         };
 
+        const hasEmptyAnyOfBranch = (node: unknown): boolean => {
+          if (Array.isArray(node)) return node.some(hasEmptyAnyOfBranch);
+          if (typeof node !== "object" || node === null) return false;
+          const record = node as Record<string, unknown>;
+          if (Array.isArray(record.anyOf)) {
+            for (const branch of record.anyOf) {
+              if (
+                typeof branch === "object" &&
+                branch !== null &&
+                !Array.isArray(branch) &&
+                Object.keys(branch as Record<string, unknown>).length === 0
+              ) {
+                return true;
+              }
+            }
+          }
+          return Object.values(record).some(hasEmptyAnyOfBranch);
+        };
+
         for (const tool of allTools) {
           const jsonSchema = z.toJSONSchema(tool.input) as Record<string, unknown>;
           expect(jsonSchema.type).toBe("object");
@@ -4746,6 +4765,8 @@ describe("Paseo plugin bridge, hooks, RPCs, manifest & boundary audits", () => {
           expect(typeof jsonSchema.properties).toBe("object");
           expect(jsonSchema.properties).not.toBeNull();
           expect(jsonSchema.additionalProperties).toBeDefined();
+          // (a) No tool JSON Schema may contain an empty `{}` branch inside `anyOf`.
+          expect(hasEmptyAnyOfBranch(jsonSchema), `empty anyOf branch in ${tool.name}`).toBe(false);
           // Ensure every top-level property from the strict schema is preserved in flat schema.
           const strict = allSchemas[tool.name]!;
           const props = jsonSchema.properties as Record<string, Record<string, unknown>>;
@@ -4765,6 +4786,33 @@ describe("Paseo plugin bridge, hooks, RPCs, manifest & boundary audits", () => {
           }
         }
 
+        // (b) Plain-object tools emit direct property types without `anyOf` wrappers.
+        for (const plainName of ["orch_status", "member_report", "member_verdict"]) {
+          const tool = allTools.find((t) => t.name === plainName)!;
+          const jsonSchema = z.toJSONSchema(tool.input) as {
+            properties: Record<string, Record<string, unknown>>;
+          };
+          for (const [propName, propSchema] of Object.entries(jsonSchema.properties)) {
+            expect(propSchema.anyOf, `${plainName}.${propName} should not wrap in anyOf`).toBeUndefined();
+          }
+        }
+
+        // (c) `orch_tasks.tasks.items.required` uses input-mode semantics (4 required, not 12).
+        const orchTasksTool = captainTools.find((t) => t.name === "orch_tasks")!;
+        const orchTasksJson = z.toJSONSchema(orchTasksTool.input) as {
+          properties: {
+            tasks: {
+              items: { required: string[] };
+            };
+          };
+        };
+        expect(orchTasksJson.properties.tasks.items.required).toEqual([
+          "kind",
+          "title",
+          "objective",
+          "role",
+        ]);
+
         // Preserve field descriptions from nested discriminatedUnion branches.
         const orchRunTool = captainTools.find((t) => t.name === "orch_run")!;
         const orchRunJson = z.toJSONSchema(orchRunTool.input) as {
@@ -4781,6 +4829,7 @@ describe("Paseo plugin bridge, hooks, RPCs, manifest & boundary audits", () => {
         const flatMixedJson = z.toJSONSchema(flatMixed) as Record<string, unknown>;
         expect(flatMixedJson.type).toBe("object");
         expect(flatMixedJson.oneOf).toBeUndefined();
+        expect(hasEmptyAnyOfBranch(flatMixedJson)).toBe(false);
         expect(flatMixed.safeParse({ action: "a", value: true, extra: 1 }).success).toBe(true);
 
         // Plain object becomes non-blocking partial passthrough.
@@ -4799,7 +4848,6 @@ describe("Paseo plugin bridge, hooks, RPCs, manifest & boundary audits", () => {
         });
 
         // Raw value passes through untouched (no verifyCommands default injection, no toolPolicy stripping).
-        const orchTasksTool = captainTools.find((t) => t.name === "orch_tasks")!;
         const rawTaskInput = {
           action: "add",
           runId: "r-1",
@@ -4809,6 +4857,23 @@ describe("Paseo plugin bridge, hooks, RPCs, manifest & boundary audits", () => {
           success: true,
           data: rawTaskInput,
         });
+
+        // (d) Non-string `action` values (123 / null) pass safeParse and reach ToolRouter.
+        const ctx = {
+          agent: { id: "ag-cap", workspaceId: "ws-flat", metadata: { hostId: "local" } },
+        } as never;
+        for (const nonStringAction of [123, null]) {
+          const rawNonString = { action: nonStringAction, runId: "r-1" };
+          expect(orchTasksTool.input.safeParse(rawNonString)).toEqual({
+            success: true,
+            data: rawNonString,
+          });
+          const res = await orchTasksTool.execute(orchTasksTool.input.parse(rawNonString), ctx);
+          expect(res.isError).toBe(true);
+          const payload = res.structuredContent as Record<string, unknown>;
+          expect(payload.code).toBe("ERR_CONTRACT_VIOLATION");
+          expect(Array.isArray((payload.details as Record<string, unknown>).validActions)).toBe(true);
+        }
 
         const rawOverlayInput = {
           action: "create",
@@ -4822,9 +4887,6 @@ describe("Paseo plugin bridge, hooks, RPCs, manifest & boundary audits", () => {
         });
 
         // End-to-end through Paseo tool wrapper -> ToolRouter returns field-level issues + signature.
-        const ctx = {
-          agent: { id: "ag-cap", workspaceId: "ws-flat", metadata: { hostId: "local" } },
-        } as never;
         const parsedBadTask = orchTasksTool.input.parse(rawTaskInput);
         const badTaskRes = await orchTasksTool.execute(parsedBadTask, ctx);
         expect(badTaskRes.isError).toBe(true);
