@@ -153,9 +153,12 @@ export function CsvField({
   }, [joined, focused, text]);
 
   const containerStyle: ViewStyle = inRow && !layout.compact ? { flex: 1, minWidth: 0, gap: 4 } : { gap: 4 };
+  const labelColor = resolveReadableTextOnSurface(theme.colors.foregroundMuted, theme.colors.surface2, {
+    fallback: theme.colors.foreground,
+  });
   return (
     <View style={containerStyle}>
-      <Text style={{ color: theme.colors.foregroundMuted, fontSize: fs(theme, "sm"), fontWeight: "500" }}>
+      <Text style={{ color: labelColor, fontSize: fs(theme, "sm"), fontWeight: "500" }}>
         {label}
       </Text>
       <TextInput
@@ -231,9 +234,12 @@ export function Field({
   inRow?: boolean;
 }) {
   const containerStyle: ViewStyle = inRow && !layout.compact ? { flex: 1, minWidth: 0, gap: 4 } : { gap: 4 };
+  const labelColor = resolveReadableTextOnSurface(theme.colors.foregroundMuted, theme.colors.surface2, {
+    fallback: theme.colors.foreground,
+  });
   return (
     <View style={containerStyle}>
-      <Text style={{ color: theme.colors.foregroundMuted, fontSize: fs(theme, "sm"), fontWeight: "500" }}>
+      <Text style={{ color: labelColor, fontSize: fs(theme, "sm"), fontWeight: "500" }}>
         {label}
       </Text>
       <TextInput
@@ -299,12 +305,15 @@ export function SegmentedChoice<T extends string>({
     typeof opt === "string" ? { value: opt, label: opt } : opt,
   );
   const selectedFg = resolveSolidButtonForeground(theme.colors.accent, theme.colors.accentForeground);
+  const labelColor = resolveReadableTextOnSurface(theme.colors.foregroundMuted, theme.colors.surface2, {
+    fallback: theme.colors.foreground,
+  });
   const containerStyle: ViewStyle = inRow && !layout.compact ? { flex: 1, minWidth: 0, gap: 6 } : { gap: 6 };
 
   if (layout.compact) {
     return (
       <View style={containerStyle}>
-        <Text style={{ color: theme.colors.foregroundMuted, fontSize: fs(theme, "sm"), fontWeight: "500" }}>
+        <Text style={{ color: labelColor, fontSize: fs(theme, "sm"), fontWeight: "500" }}>
           {label}
         </Text>
         <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
@@ -325,7 +334,7 @@ export function SegmentedChoice<T extends string>({
 
   return (
     <View style={containerStyle}>
-      <Text style={{ color: theme.colors.foregroundMuted, fontSize: fs(theme, "sm"), fontWeight: "500" }}>
+      <Text style={{ color: labelColor, fontSize: fs(theme, "sm"), fontWeight: "500" }}>
         {label}
       </Text>
       <View
@@ -400,9 +409,12 @@ export function TileChoice<T extends string>({
   onChange: (value: T) => void;
 }) {
   const selectedFg = resolveSolidButtonForeground(theme.colors.accent, theme.colors.accentForeground);
+  const labelColor = resolveReadableTextOnSurface(theme.colors.foregroundMuted, theme.colors.surface2, {
+    fallback: theme.colors.foreground,
+  });
   return (
     <View style={{ gap: 6 }}>
-      <Text style={{ color: theme.colors.foregroundMuted, fontSize: fs(theme, "sm"), fontWeight: "500" }}>
+      <Text style={{ color: labelColor, fontSize: fs(theme, "sm"), fontWeight: "500" }}>
         {label}
       </Text>
       <View
@@ -495,9 +507,12 @@ export function MultiChoice<T extends string>({
   const normalized: ChoiceOption<T>[] = options.map((opt) =>
     typeof opt === "string" ? { value: opt, label: opt } : opt,
   );
+  const labelColor = resolveReadableTextOnSurface(theme.colors.foregroundMuted, theme.colors.surface2, {
+    fallback: theme.colors.foreground,
+  });
   return (
     <View style={{ gap: 6 }}>
-      <Text style={{ color: theme.colors.foregroundMuted, fontSize: fs(theme, "sm"), fontWeight: "500" }}>
+      <Text style={{ color: labelColor, fontSize: fs(theme, "sm"), fontWeight: "500" }}>
         {label}
       </Text>
       <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
@@ -1154,7 +1169,9 @@ export function TeamsScreen({ theme, layout, navigation }: PluginScreenProps) {
 
   const chipRow: ViewStyle = { flexDirection: "row", flexWrap: "wrap", gap: 8, alignItems: "center" };
   const textSmall = {
-    color: theme.colors.foregroundMuted,
+    color: resolveReadableTextOnSurface(theme.colors.foregroundMuted, theme.colors.surface2, {
+      fallback: theme.colors.foreground,
+    }),
     fontSize: fs(theme, "sm"),
     lineHeight: Math.round(fs(theme, "sm") * 1.4),
   };
@@ -3787,7 +3804,7 @@ export function TeamsScreen({ theme, layout, navigation }: PluginScreenProps) {
                     {/* Quick Host Picker */}
                     {catalog?.hosts.length ? (
                       <View style={{ gap: 6 }}>
-                        <Text style={{ color: theme.colors.foregroundMuted, fontSize: fs(theme, "sm"), fontWeight: "500" }}>
+                        <Text style={{ color: resolveReadableTextOnSurface(theme.colors.foregroundMuted, theme.colors.surface2, { fallback: theme.colors.foreground }), fontSize: fs(theme, "sm"), fontWeight: "500" }}>
                           {t("teams.pickTargetHost")}
                         </Text>
                         <View style={chipRow}>
@@ -3816,7 +3833,7 @@ export function TeamsScreen({ theme, layout, navigation }: PluginScreenProps) {
                     {/* Quick Provider Picker for Selected Host */}
                     {hostProviders.length > 0 ? (
                       <View style={{ gap: 6 }}>
-                        <Text style={{ color: theme.colors.foregroundMuted, fontSize: fs(theme, "sm"), fontWeight: "500" }}>
+                        <Text style={{ color: resolveReadableTextOnSurface(theme.colors.foregroundMuted, theme.colors.surface2, { fallback: theme.colors.foreground }), fontSize: fs(theme, "sm"), fontWeight: "500" }}>
                           {t("teams.hostProvidersLabel")}
                         </Text>
                         <View style={chipRow}>
@@ -3849,7 +3866,7 @@ export function TeamsScreen({ theme, layout, navigation }: PluginScreenProps) {
                     {/* Quick Model Picker for Selected Provider */}
                     {activeProvider && activeProvider.models.length > 0 ? (
                       <View style={{ gap: 6 }}>
-                        <Text style={{ color: theme.colors.foregroundMuted, fontSize: fs(theme, "sm"), fontWeight: "500" }}>
+                        <Text style={{ color: resolveReadableTextOnSurface(theme.colors.foregroundMuted, theme.colors.surface2, { fallback: theme.colors.foreground }), fontSize: fs(theme, "sm"), fontWeight: "500" }}>
                           {t("teams.availableModelsLabel")}
                         </Text>
                         {activeProvider.models.length > 16 ? (

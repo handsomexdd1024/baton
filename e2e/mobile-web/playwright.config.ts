@@ -48,11 +48,32 @@ export default defineConfig({
   projects: [
     {
       name: "mobile-web-chromium-light",
+      testIgnore: /(desktop-wave3|mobile-zh-wave3)\.spec\.ts/,
       use: { browserName: "chromium", colorScheme: "light" },
     },
     {
       name: "mobile-web-chromium-dark",
+      testIgnore: /(desktop-wave3|mobile-zh-wave3)\.spec\.ts/,
       use: { browserName: "chromium", colorScheme: "dark" },
+    },
+    {
+      name: "desktop-chromium-light",
+      testMatch: /desktop-wave3\.spec\.ts/,
+      use: {
+        browserName: "chromium",
+        viewport: { width: 1280, height: 800 },
+        colorScheme: "light",
+      },
+    },
+    {
+      name: "mobile-web-chromium-zh",
+      testMatch: /mobile-zh-wave3\.spec\.ts/,
+      use: {
+        browserName: "chromium",
+        viewport: { width: 390, height: 844 },
+        locale: "zh-CN",
+        colorScheme: "light",
+      },
     },
   ],
 });

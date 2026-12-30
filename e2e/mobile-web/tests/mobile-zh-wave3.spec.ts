@@ -1,0 +1,176 @@
+import {
+  attachScreenshot,
+  expectAccessibleButton,
+  expectContainerNoHorizontalOverflow,
+  expectNoEnglishEnumLeaks,
+  expectThemeReadable,
+  openApp,
+  openOrchestratorPanelFromLauncher,
+  openSidebar,
+  openWorkspace,
+  waitForSidebarClosed,
+  workspaceDeck,
+} from "../fixtures/app";
+import { expect, test } from "../fixtures/test";
+
+test.describe("Wave 3 zh-CN mobile 390x844 localization, touch targets, and contrast", () => {
+  test("OrchestratorPanel Tasks, Members, Deliver, and Activity have zero English enum leaks, >=44px controls, and WCAG AA contrast", async ({
+    page,
+    daemon,
+    seededMatrix,
+  }, testInfo) => {
+    await openApp(page, daemon);
+    await openWorkspace(page, seededMatrix.activeWorkspace);
+    await openOrchestratorPanelFromLauncher(page, seededMatrix.activeWorkspace);
+    const deck = workspaceDeck(page, seededMatrix.activeWorkspace);
+    const panel = deck.getByTestId("orch-panel-root");
+
+    await expect(deck.getByTestId("orch-compact-team-header")).toBeVisible({
+      timeout: 15_000,
+    });
+
+    // TasksView (zh-CN)
+    const tasksView = deck.getByTestId("orch-tasks-view");
+    await expect(tasksView).toBeVisible();
+    await expectAccessibleButton(
+      deck.getByTestId("orch-header-open-captain-btn"),
+      "zh header open captain",
+    );
+    await expectAccessibleButton(
+      deck.getByTestId("orch-header-close-btn"),
+      "zh header close run",
+    );
+    await expectContainerNoHorizontalOverflow(page, panel, "zh TasksView panel");
+    await expectThemeReadable(page, panel, "light", { label: "zh TasksView" });
+    await expectNoEnglishEnumLeaks(page, panel, "zh TasksView");
+    await attachScreenshot(page, testInfo, "zh-tasks-view");
+
+    // MembersView (zh-CN)
+    await deck.getByTestId("orch-tab-members").click();
+    const membersView = deck.getByTestId("orch-members-view");
+    await expect(membersView).toBeVisible();
+    const retiredToggle = deck.getByTestId("orch-members-retired-toggle");
+    await expectAccessibleButton(retiredToggle, "zh retired members toggle");
+    await retiredToggle.click();
+    await expect(deck.getByTestId("orch-member-card-old-helper")).toBeVisible();
+    await expectContainerNoHorizontalOverflow(page, panel, "zh MembersView panel");
+    await expectThemeReadable(page, membersView, "light", { label: "zh MembersView" });
+    await expectNoEnglishEnumLeaks(page, membersView, "zh MembersView");
+    await attachScreenshot(page, testInfo, "zh-members-view");
+
+    // DeliverView (zh-CN)
+    await deck.getByTestId("orch-tab-deliver").click();
+    const deliverView = deck.getByTestId("orch-deliver-view");
+    await expect(deliverView).toBeVisible();
+    await expectAccessibleButton(
+      deck.getByTestId("orch-deliver-submit-btn"),
+      "zh deliver submit button",
+    );
+    await expectContainerNoHorizontalOverflow(page, panel, "zh DeliverView panel");
+    await expectThemeReadable(page, deliverView, "light", { label: "zh DeliverView" });
+    await expectNoEnglishEnumLeaks(page, deliverView, "zh DeliverView");
+    await attachScreenshot(page, testInfo, "zh-deliver-view");
+
+    // ActivityView (zh-CN)
+    await deck.getByTestId("orch-tab-activity").click();
+    const activityView = deck.getByTestId("orch-activity-view");
+    await expect(activityView).toBeVisible();
+    await expectContainerNoHorizontalOverflow(page, panel, "zh ActivityView panel");
+    await expectThemeReadable(page, activityView, "light", { label: "zh ActivityView" });
+    await expectNoEnglishEnumLeaks(page, activityView, "zh ActivityView");
+    await attachScreenshot(page, testInfo, "zh-activity-view");
+  });
+
+  test("RunsScreen and TeamsScreen (zh-CN) have zero English enum leaks, >=44px controls, and zero overflow", async ({
+    page,
+    daemon,
+    seededMatrix,
+  }, testInfo) => {
+    await openApp(page, daemon);
+    await openSidebar(page);
+    await page
+      .getByTestId("plugin-sidebar-baton-sidebar-orchestrator")
+      .click();
+    await waitForSidebarClosed(page);
+
+    // RunsScreen (zh-CN)
+    const runsScreen = page.getByTestId("runs-screen");
+    await expect(runsScreen).toBeVisible({ timeout: 15_000 });
+    await expect(
+      page.getByTestId(`run-card-${seededMatrix.activeRunId}`),
+    ).toBeVisible({ timeout: 10_000 });
+    await expectAccessibleButton(
+      page.getByTestId("runs-new-captain-toggle"),
+      "zh runs new captain toggle",
+    );
+    await expectAccessibleButton(
+      page.getByTestId("runs-global-gc-btn"),
+      "zh runs global gc button",
+    );
+    await expectContainerNoHorizontalOverflow(page, runsScreen, "zh RunsScreen");
+    await expectThemeReadable(page, runsScreen, "light", { label: "zh RunsScreen" });
+    await expectNoEnglishEnumLeaks(page, runsScreen, "zh RunsScreen");
+    await attachScreenshot(page, testInfo, "zh-runs-screen");
+
+    // TeamsScreen (zh-CN) — Overview, Tiers, Anchors, Dynamic, and Host Routes
+    // Navigate back from RunsScreen so mobile menu button is accessible.
+    await page.getByTestId("header-back-button").click();
+    await expect(page.getByTestId("new-workspace-header")).toBeVisible();
+    await openSidebar(page);
+    await page.getByTestId("plugin-sidebar-baton-sidebar-teams").click();
+    await waitForSidebarClosed(page);
+    const teamsScreen = page.getByTestId("teams-screen");
+    await expect(teamsScreen).toBeVisible({ timeout: 15_000 });
+    await expectAccessibleButton(
+      page.getByTestId("teams-assist-toggle-btn"),
+      "zh teams AI drawer toggle",
+    );
+    await expectContainerNoHorizontalOverflow(page, teamsScreen, "zh TeamsScreen overview");
+    await expectThemeReadable(page, teamsScreen, "light", {
+      label: "zh TeamsScreen overview",
+    });
+    await expectNoEnglishEnumLeaks(page, teamsScreen, "zh TeamsScreen overview");
+    await attachScreenshot(page, testInfo, "zh-teams-overview");
+
+    // Check Anchors sub-tab (includes singleton toggle), Dynamic sub-tab (DraftNumericInput), and Routes tab (Fallback Provider).
+    await page.getByTestId("teams-health-anchors-btn").click();
+    await expect(page.getByTestId("teams-anchors-split-narrow")).toBeVisible();
+    // Expand first anchor card if collapsed so singletonToggle label is visible.
+    const anchorToggle = page
+      .getByTestId("teams-anchors-split-narrow")
+      .getByRole("button")
+      .first();
+    await anchorToggle.click();
+    await expectContainerNoHorizontalOverflow(page, teamsScreen, "zh TeamsScreen anchors");
+    await expectThemeReadable(page, teamsScreen, "light", {
+      label: "zh TeamsScreen anchors",
+    });
+    await expectNoEnglishEnumLeaks(page, teamsScreen, "zh TeamsScreen anchors");
+    await attachScreenshot(page, testInfo, "zh-teams-anchors");
+
+    // Return to Overview sub-tab, jump to Dynamic sub-tab, and expand first dynamic role card (renders DraftNumericInput on surface2).
+    await page.getByTestId("teams-sub-tabs").getByRole("tab").first().click();
+    await page.getByTestId("teams-health-dynamic-btn").click();
+    const dynamicNarrow = page.getByTestId("teams-dynamic-split-narrow");
+    await expect(dynamicNarrow).toBeVisible();
+    await dynamicNarrow.getByRole("button").first().click();
+    await expectContainerNoHorizontalOverflow(page, teamsScreen, "zh TeamsScreen dynamic");
+    await expectThemeReadable(page, teamsScreen, "light", {
+      label: "zh TeamsScreen dynamic",
+    });
+    await expectNoEnglishEnumLeaks(page, teamsScreen, "zh TeamsScreen dynamic");
+    await attachScreenshot(page, testInfo, "zh-teams-dynamic");
+
+    // Switch to Host Routes tab and expand first route card (renders Fallback Provider & maxConcurrency DraftNumericInput on surface2).
+    await page.getByTestId("teams-tab-routes").click();
+    const routesNarrow = page.getByTestId("teams-routes-split-narrow");
+    await expect(routesNarrow).toBeVisible();
+    await routesNarrow.getByRole("button").first().click();
+    await expectContainerNoHorizontalOverflow(page, teamsScreen, "zh TeamsScreen routes");
+    await expectThemeReadable(page, teamsScreen, "light", {
+      label: "zh TeamsScreen routes",
+    });
+    await expectNoEnglishEnumLeaks(page, teamsScreen, "zh TeamsScreen routes");
+    await attachScreenshot(page, testInfo, "zh-teams-routes");
+  });
+});

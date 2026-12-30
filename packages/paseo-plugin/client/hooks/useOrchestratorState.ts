@@ -770,13 +770,16 @@ export function computeDeliverReadyCount(
  * Dynamically decide whether the Deliver tab should be shown.
  *
  * `engine.ts` stores a placeholder `orch/<runId>/main` string on L1/L2 runs
- * because `RunStateSchema.integrationBranch` requires a non-empty string, so
- * we only treat `integrationBranch` as enabling Deliver on non-contract runs
- * when it differs from that placeholder, when `allowMergeQueue === true`, or
- * when merge queue items already exist.
+ * because `RunStateSchema.integrationBranch` requires a non-empty string, and
+ * legacy/in-place runs may set `integrationBranch === baseBranch`. So we only
+ * treat `integrationBranch` as enabling Deliver on non-contract runs when it
+ * differs from both the placeholder and `baseBranch`, when
+ * `allowMergeQueue === true`, or when merge queue items already exist.
  */
 export function computeShowDeliverTab(
-  activeRun: Pick<RunSnapshotSummary, "runId" | "mode" | "integrationBranch"> | null,
+  activeRun: (Pick<RunSnapshotSummary, "runId" | "mode" | "integrationBranch"> & {
+    readonly baseBranch?: string;
+  }) | null,
   mergeItemsCount: number,
   allowMergeQueue?: boolean,
 ): boolean {
@@ -784,7 +787,14 @@ export function computeShowDeliverTab(
   if (activeRun.mode === "contract" || allowMergeQueue === true) return true;
   if (mergeItemsCount > 0) return true;
   const branch = activeRun.integrationBranch?.trim();
-  if (branch && branch !== `orch/${activeRun.runId}/main`) return true;
+  const baseBranch = activeRun.baseBranch?.trim();
+  if (
+    branch &&
+    branch !== `orch/${activeRun.runId}/main` &&
+    (!baseBranch || branch !== baseBranch)
+  ) {
+    return true;
+  }
   return false;
 }
 

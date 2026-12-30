@@ -96,12 +96,14 @@ import {
 } from "../client/components/MasterDetailSplit.js";
 import {
   ActionButton,
+  StatusBadge,
   TabBar,
   TierChip,
   WCAG_AA_TEXT_RATIO,
   contrastRatio,
   formatMemberModel,
 } from "../client/ui-kit.js";
+import { NextActionBanner } from "../client/command-center/NextActionBanner.js";
 import {
   buildMemberGroups,
   isParkedWaitingMember,
@@ -493,7 +495,135 @@ describe("Wave 3A hook projection helpers", () => {
         0,
       ),
     ).toBe(true);
+    expect(
+      computeShowDeliverTab(
+        { runId: "r-l1", mode: "delegation", integrationBranch: "main", baseBranch: "main" },
+        0,
+      ),
+    ).toBe(false);
+    expect(
+      computeShowDeliverTab(
+        { runId: "r-l2", mode: "team", integrationBranch: "main", baseBranch: "main" },
+        0,
+      ),
+    ).toBe(false);
+    expect(
+      computeShowDeliverTab(
+        { runId: "r-l2", mode: "team", integrationBranch: " main ", baseBranch: "main" },
+        0,
+      ),
+    ).toBe(false);
+    expect(
+      computeShowDeliverTab(
+        { runId: "r-l2", mode: "team", integrationBranch: "orch/r-l2/int", baseBranch: "main" },
+        0,
+      ),
+    ).toBe(true);
+    expect(
+      computeShowDeliverTab(
+        { runId: "r-l3", mode: "contract", integrationBranch: "main", baseBranch: "main" },
+        0,
+      ),
+    ).toBe(true);
     expect(computeShowDeliverTab(null, 0)).toBe(false);
+  });
+
+  it("Wave 3D: zh singletonToggle has no English enum leak and muted text on surface2 meets WCAG AA 4.5", () => {
+    expect(tKey("zh", "teams.singletonToggle")).toBe("单例角色");
+
+    const lightLowMuted = {
+      colors: {
+        surface0: "#ffffff",
+        surface1: "#f9fafb",
+        surface2: "#e8eaed",
+        foreground: "#111312",
+        foregroundMuted: "#6c737f",
+        border: "#d1d5db",
+        accent: "#2563eb",
+        accentForeground: "#ffffff",
+        statusSuccess: "#15803d",
+        statusWarning: "#b45309",
+        statusDanger: "#b91c1c",
+      },
+      fontSize: { sm: 12, base: 14, lg: 16 },
+    } as never;
+
+    // Sanity check that raw muted text on surface2 would fail 4.5:1 without clamping.
+    expect(contrastRatio("#6c737f", "#e8eaed")).toBeLessThan(WCAG_AA_TEXT_RATIO);
+
+    resetHooks();
+    const badgeTree = renderStateful(() =>
+      StatusBadge({
+        theme: lightLowMuted,
+        layout: { compact: true } as never,
+        label: "idle",
+        tone: "neutral",
+      }),
+    );
+    const badgeText = collectElements(badgeTree, (el) => el.type === "Text")[0]!;
+    expect(
+      contrastRatio(String(resolveStyle(badgeText).color), "#e8eaed"),
+    ).toBeGreaterThanOrEqual(WCAG_AA_TEXT_RATIO);
+
+    resetHooks();
+    const tabTree = renderStateful(() =>
+      TabBar({
+        theme: lightLowMuted,
+        layout: { compact: true } as never,
+        activeId: "a",
+        onChange: () => undefined,
+        tabs: [
+          { id: "a", label: "Active", badge: 2 },
+          { id: "b", label: "Inactive", badge: 5 },
+        ],
+        testID: "tabs",
+      }),
+    );
+    const inactiveTab = findByTestId(tabTree, "tabs-b")[0]!;
+    const inactiveTexts = collectElements(inactiveTab, (el) => el.type === "Text");
+    expect(inactiveTexts).toHaveLength(2);
+    expect(
+      contrastRatio(String(resolveStyle(inactiveTexts[0]!).color), "#ffffff"),
+    ).toBeGreaterThanOrEqual(WCAG_AA_TEXT_RATIO);
+    expect(
+      contrastRatio(String(resolveStyle(inactiveTexts[1]!).color), "#e8eaed"),
+    ).toBeGreaterThanOrEqual(WCAG_AA_TEXT_RATIO);
+
+    resetHooks();
+    const bannerTree = renderStateful(() =>
+      NextActionBanner({
+        theme: lightLowMuted,
+        layout: { compact: true } as never,
+        locale: "zh",
+        descriptor: {
+          kind: "run_paused",
+          tone: "warning",
+          titleKey: "banner.pausedTitle",
+          subtitleKey: "banner.pausedSubtitle",
+          primaryCta: null,
+        },
+      }),
+    );
+    const bannerTexts = collectElements(bannerTree, (el) => el.type === "Text");
+    expect(bannerTexts.length).toBeGreaterThanOrEqual(2);
+    expect(
+      contrastRatio(String(resolveStyle(bannerTexts[1]!).color), "#e8eaed"),
+    ).toBeGreaterThanOrEqual(WCAG_AA_TEXT_RATIO);
+
+    resetHooks();
+    const numericTree = renderStateful(() =>
+      DraftNumericInput({
+        theme: lightLowMuted,
+        layout: { compact: true } as never,
+        label: "Max instances",
+        value: 2,
+        onChange: () => undefined,
+      }),
+    );
+    const numericLabel = collectElements(numericTree, (el) => el.type === "Text")[0]!;
+    expect(
+      contrastRatio(String(resolveStyle(numericLabel).color), "#e8eaed"),
+    ).toBeGreaterThanOrEqual(WCAG_AA_TEXT_RATIO);
   });
 
   it("buildMemberGroups resolves fallback topology, joins hosts/route.fallback, and sorts active vs retired", () => {

@@ -99,6 +99,11 @@ export function LaunchWizardCard({
     theme.colors.accent,
     theme.colors.surface2,
   );
+  const mutedOnSurface2 = resolveReadableTextOnSurface(
+    theme.colors.foregroundMuted,
+    theme.colors.surface2,
+    { fallback: theme.colors.foreground },
+  );
   const dangerTextColor = resolveReadableTextOnSurface(
     theme.colors.statusDanger,
     theme.colors.surface2,
@@ -490,14 +495,14 @@ export function LaunchWizardCard({
             numberOfLines={1}
             style={{
               flex: 1,
-              color: selectedTeam ? theme.colors.foreground : theme.colors.foregroundMuted,
+              color: selectedTeam ? theme.colors.foreground : mutedOnSurface2,
               fontSize: theme.fontSize?.base ?? 14,
               fontWeight: "500",
             }}
           >
             {selectedTeam ? selectedTeam.name : t("wizard.noTeams")}
           </Text>
-          <Text style={{ color: theme.colors.foregroundMuted, fontSize: theme.fontSize?.sm ?? 12 }}>
+          <Text style={{ color: mutedOnSurface2, fontSize: theme.fontSize?.sm ?? 12 }}>
             {teamPickerOpen ? t("common.collapse") : t("common.expand")}
           </Text>
         </Pressable>
@@ -551,7 +556,7 @@ export function LaunchWizardCard({
                     <Text
                       numberOfLines={2}
                       style={{
-                        color: theme.colors.foregroundMuted,
+                        color: mutedOnSurface2,
                         fontSize: theme.fontSize?.sm ?? 12,
                       }}
                     >
@@ -627,7 +632,7 @@ export function LaunchWizardCard({
                 </Text>
                 <Text
                   style={{
-                    color: theme.colors.foregroundMuted,
+                    color: mutedOnSurface2,
                     fontSize: theme.fontSize?.sm ?? 12,
                     lineHeight: (theme.fontSize?.sm ?? 12) * 1.35,
                   }}

@@ -845,6 +845,22 @@ export function buildSeededActiveRun(options: {
         spawnedAt: now - 200_000,
         lastSeenAt: now - 60_000,
       },
+      "old-helper": {
+        role: "old-helper",
+        tier: "fast-coder",
+        provider: "antigravity",
+        model: "gemini-helium",
+        reasoningEffort: "low",
+        agentRef: makeAgentRef(options.workspaceId, "agt-old-1"),
+        transportMode: "direct-mcp",
+        state: "retired",
+        activeTaskId: null,
+        activeAttemptId: null,
+        degradedCapabilities: [],
+        pendingDeliveries: [],
+        spawnedAt: now - 280_000,
+        lastSeenAt: now - 210_000,
+      },
     },
     mergeQueue: [
       {
@@ -1133,7 +1149,9 @@ export function buildSeededL1Run(options: {
       bootId: "boot-seeded-e2e",
       repoRoot: options.repoRoot,
       baseBranch,
-      integrationBranch: baseBranch,
+      // Align with OrchestratorEngine (packages/server/src/engine.ts:1386-1388),
+      // which sets the schema-required placeholder `orch/${runId}/main` for L1/L2 in-place runs.
+      integrationBranch: `orch/${runId}/main`,
       teamName,
       teamTopology: buildSeededTopology({
         name: teamName,

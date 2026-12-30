@@ -338,7 +338,9 @@ export function StatusBadge({ theme, layout, label, tone = "neutral", style, tes
   const color = toneColor(theme, tone);
   const readableColor =
     tone === "neutral"
-      ? theme.colors.foregroundMuted
+      ? resolveReadableTextOnSurface(theme.colors.foregroundMuted, theme.colors.surface2, {
+          fallback: theme.colors.foreground,
+        })
       : resolveReadableTextOnSurface(color, theme.colors.surface2);
   return (
     <View testID={testID} style={[{ alignSelf: "flex-start", maxWidth: "100%", backgroundColor: theme.colors.surface2, borderColor: tone === "neutral" ? theme.colors.border : readableColor, borderWidth: 1, borderRadius: 999, paddingHorizontal: compact ? 7 : 9, paddingVertical: compact ? 2 : 3 }, style]}>
@@ -503,6 +505,12 @@ export function TabBar<Id extends string>({ theme, layout, tabs, activeId, onCha
   const compact = layout.compact;
   const activeTabText = resolveReadableTextOnSurface(theme.colors.accent, theme.colors.surface0);
   const activeBadgeText = resolveReadableTextOnSurface(theme.colors.accent, theme.colors.surface2);
+  const inactiveTabText = resolveReadableTextOnSurface(theme.colors.foregroundMuted, theme.colors.surface0, {
+    fallback: theme.colors.foreground,
+  });
+  const inactiveBadgeText = resolveReadableTextOnSurface(theme.colors.foregroundMuted, theme.colors.surface2, {
+    fallback: theme.colors.foreground,
+  });
   return (
     <View testID={testID} role="tablist" accessibilityRole="tablist" style={[{ borderBottomColor: theme.colors.border, borderBottomWidth: 1, backgroundColor: theme.colors.surface0 }, style]}>
       <HostScrollView horizontal showsHorizontalScrollIndicator={false} keyboardShouldPersistTaps="handled" contentContainerStyle={{ flexDirection: "row", alignItems: "center", gap: compact ? 4 : 8, paddingHorizontal: compact ? 4 : 8 }}>
@@ -510,10 +518,10 @@ export function TabBar<Id extends string>({ theme, layout, tabs, activeId, onCha
           const active = item.id === activeId;
           return (
             <Pressable key={item.id} testID={testID ? `${testID}-${item.id}` : undefined} accessibilityRole="tab" accessibilityState={{ selected: active, disabled: Boolean(item.disabled) }} aria-selected={active} disabled={Boolean(item.disabled)} onPress={() => onChange(item.id)} style={{ minHeight: compact ? 44 : 38, justifyContent: "center", paddingHorizontal: compact ? 8 : 12, paddingVertical: compact ? 8 : 10, borderBottomWidth: 2, borderBottomColor: active ? activeTabText : "transparent", flexDirection: "row", alignItems: "center", gap: compact ? 4 : 6, opacity: item.disabled ? 0.5 : 1 }}>
-              <Text style={{ color: active ? activeTabText : theme.colors.foregroundMuted, fontSize: font(theme, "base", 14), fontWeight: active ? "700" : "500" }}>{item.label}</Text>
+              <Text style={{ color: active ? activeTabText : inactiveTabText, fontSize: font(theme, "base", 14), fontWeight: active ? "700" : "500" }}>{item.label}</Text>
               {item.badge !== undefined && item.badge !== "" ? (
                 <View style={{ backgroundColor: theme.colors.surface2, borderColor: theme.colors.border, borderWidth: 1, borderRadius: 999, paddingHorizontal: 5, paddingVertical: 1 }}>
-                  <Text style={{ color: active ? activeBadgeText : theme.colors.foregroundMuted, fontSize: font(theme, "sm", 12) }}>{String(item.badge)}</Text>
+                  <Text style={{ color: active ? activeBadgeText : inactiveBadgeText, fontSize: font(theme, "sm", 12) }}>{String(item.badge)}</Text>
                 </View>
               ) : null}
             </Pressable>

@@ -341,7 +341,11 @@ export function DeliverView({
               <Text
                 selectable
                 style={{
-                  color: theme.colors.foregroundMuted,
+                  color: resolveReadableTextOnSurface(
+                    theme.colors.foregroundMuted,
+                    theme.colors.surface2,
+                    { fallback: theme.colors.foreground },
+                  ),
                   fontSize: fontSm,
                   lineHeight: fontSm * 1.4,
                 }}

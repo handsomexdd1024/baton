@@ -1,8 +1,8 @@
-import type { Locator } from "@playwright/test";
 import {
   DESKTOP_VIEWPORT,
   MOBILE_VIEWPORT,
   attachScreenshot,
+  expectAccessibleButton,
   expectContainerNoHorizontalOverflow,
   expectElementFitsViewport,
   expectNoHorizontalOverflow,
@@ -22,21 +22,6 @@ function resolveExpectedScheme(
   colorScheme: "light" | "dark" | "no-preference" | null | undefined,
 ): "light" | "dark" {
   return colorScheme === "dark" ? "dark" : "light";
-}
-
-async function expectAccessibleButton(
-  locator: Locator,
-  label: string,
-  minHeight = 44,
-): Promise<void> {
-  await expect(locator, `${label} should be visible`).toBeVisible();
-  await expect(locator, `${label} role`).toHaveAttribute("role", "button");
-  await expect(locator, `${label} aria-label`).toHaveAttribute("aria-label", /.+/);
-  const box = await locator.boundingBox();
-  expect(
-    box?.height ?? 0,
-    `${label} touch target height >= ${minHeight}px`,
-  ).toBeGreaterThanOrEqual(minHeight);
 }
 
 test.describe("M2 unified OrchestratorPanel at 390x844 (light/dark dual theme)", () => {
@@ -196,7 +181,7 @@ test.describe("M2 unified OrchestratorPanel at 390x844 (light/dark dual theme)",
     );
     await recentToggle.click();
     await expect(
-      wizardCard.getByText(/agy-team\s*·\s*contract\s*·\s*2\/2/),
+      wizardCard.getByText(/agy-team\s*·\s*Contract\s*·\s*2\/2/),
     ).toBeVisible();
 
     await expectContainerNoHorizontalOverflow(
@@ -439,7 +424,7 @@ test.describe("M2 unified OrchestratorPanel at 390x844 (light/dark dual theme)",
     await attachScreenshot(page, testInfo, "seeded-tasks-expanded");
   });
 
-  test("DeliverView renders conflict and merged queue items, and L1 disables Deliver tab", async ({
+  test("DeliverView renders conflict and merged queue items, and L1 hides Deliver tab", async ({
     page,
     daemon,
     seededMatrix,
@@ -508,16 +493,23 @@ test.describe("M2 unified OrchestratorPanel at 390x844 (light/dark dual theme)",
     });
     await attachScreenshot(page, testInfo, "seeded-deliver-view");
 
-    // Verify L1 delegation disables the Deliver tab and renders without overflow.
+    // Verify L3 active run exposes 4 tabs including Deliver.
+    await expect(activeDeck.getByTestId("orch-tab-tasks")).toBeVisible();
+    await expect(activeDeck.getByTestId("orch-tab-members")).toBeVisible();
+    await expect(activeDeck.getByTestId("orch-tab-deliver")).toBeVisible();
+    await expect(activeDeck.getByTestId("orch-tab-activity")).toBeVisible();
+
+    // Verify L1 delegation dynamically hides the Deliver tab (3 tabs) and renders without overflow.
     await openWorkspace(page, seededMatrix.l1Workspace);
     await openOrchestratorPanelFromLauncher(page, seededMatrix.l1Workspace);
     const l1Deck = workspaceDeck(page, seededMatrix.l1Workspace);
     const l1Panel = l1Deck.getByTestId("orch-panel-root");
     const l1Header = l1Deck.getByTestId("orch-compact-team-header");
     await expect(l1Header).toBeVisible({ timeout: 15_000 });
-    const l1DeliverTab = l1Deck.getByTestId("orch-tab-deliver");
-    await expect(l1DeliverTab).toBeVisible();
-    await expect(l1DeliverTab).toBeDisabled();
+    await expect(l1Deck.getByTestId("orch-tab-tasks")).toBeVisible();
+    await expect(l1Deck.getByTestId("orch-tab-members")).toBeVisible();
+    await expect(l1Deck.getByTestId("orch-tab-activity")).toBeVisible();
+    await expect(l1Deck.getByTestId("orch-tab-deliver")).toHaveCount(0);
     await expectContainerNoHorizontalOverflow(
       page,
       l1Header,
@@ -541,7 +533,87 @@ test.describe("M2 unified OrchestratorPanel at 390x844 (light/dark dual theme)",
     await expectThemeReadable(page, l1Panel, scheme, {
       label: "L1 workspace OrchestratorPanel",
     });
-    await attachScreenshot(page, testInfo, "seeded-l1-deliver-disabled");
+    await attachScreenshot(page, testInfo, "seeded-l1-deliver-hidden");
+  });
+
+  test("MembersView groups active/retired members, jumps bidirectionally with TasksView, and ConfirmModal guards Close", async ({
+    page,
+    daemon,
+    seededMatrix,
+  }, testInfo) => {
+    const scheme = resolveExpectedScheme(testInfo.project.use.colorScheme);
+    await openApp(page, daemon);
+    await openWorkspace(page, seededMatrix.activeWorkspace);
+    await openOrchestratorPanelFromLauncher(page, seededMatrix.activeWorkspace);
+    const activeDeck = workspaceDeck(page, seededMatrix.activeWorkspace);
+    const panelRoot = activeDeck.getByTestId("orch-panel-root");
+
+    await expect(activeDeck.getByTestId("orch-compact-team-header")).toBeVisible({
+      timeout: 15_000,
+    });
+
+    // Verify KernelVerifier evidence expands cleanly on failed task.
+    const outerVerifyToggle = activeDeck.getByTestId("orch-task-verify-toggle-task-failed");
+    await expectAccessibleButton(outerVerifyToggle, "Failed task verification toggle");
+    await outerVerifyToggle.click();
+    const verifyCmd = activeDeck.getByTestId("orch-task-verify-cmd-task-failed-0");
+    await expect(verifyCmd).toBeVisible();
+    // Failed command output defaults to expanded; verify collapse & re-expand toggle works.
+    const stderrLine = activeDeck.getByTestId("orch-task-verify-stderr-task-failed-0");
+    await expect(stderrLine).toContainText("Expected status active, received pending");
+    const verifyToggle = activeDeck.getByTestId("orch-task-verify-cmd-toggle-task-failed-0");
+    await verifyToggle.click();
+    await expect(stderrLine).toHaveCount(0);
+    await verifyToggle.click();
+    await expect(stderrLine).toContainText("Expected status active, received pending");
+
+    // Switch to Members tab and assert layered groups + contrast + zero overflow.
+    await activeDeck.getByTestId("orch-tab-members").click();
+    const membersView = activeDeck.getByTestId("orch-members-view");
+    await expect(membersView).toBeVisible();
+    await expect(activeDeck.getByTestId("orch-members-captain-card")).toBeVisible();
+    await expect(activeDeck.getByTestId("orch-members-group-active")).toBeVisible();
+    await expect(activeDeck.getByTestId("orch-member-card-engineer-1")).toBeVisible();
+    await expect(activeDeck.getByTestId("orch-member-card-engineer-2")).toBeVisible();
+
+    // Retired member is collapsed by default and expands on toggle click.
+    await expect(activeDeck.getByTestId("orch-member-card-old-helper")).toHaveCount(0);
+    const retiredToggle = activeDeck.getByTestId("orch-members-retired-toggle");
+    await expectAccessibleButton(retiredToggle, "Retired members toggle");
+    await retiredToggle.click();
+    await expect(activeDeck.getByTestId("orch-member-card-old-helper")).toBeVisible();
+
+    await expectContainerNoHorizontalOverflow(page, membersView, "MembersView at 390x844");
+    await expectContainerNoHorizontalOverflow(page, panelRoot, "OrchestratorPanel MembersView at 390x844");
+    await expectThemeReadable(page, membersView, scheme, { label: "MembersView" });
+    await attachScreenshot(page, testInfo, "seeded-members-view");
+
+    // Reverse jump from member active task to TasksView focused task banner.
+    await activeDeck.getByTestId("orch-member-jump-task-engineer-1").click();
+    await expect(activeDeck.getByTestId("orch-tasks-view")).toBeVisible();
+    await expect(activeDeck.getByTestId("orch-tasks-focused-task-banner")).toBeVisible();
+
+    // Jump from member "view tasks" back to TasksView focused role banner.
+    await activeDeck.getByTestId("orch-tab-members").click();
+    await activeDeck.getByTestId("orch-member-view-tasks-engineer-2").click();
+    await expect(activeDeck.getByTestId("orch-tasks-view")).toBeVisible();
+    await expect(activeDeck.getByTestId("orch-tasks-focused-role-banner")).toBeVisible();
+
+    // ConfirmModal guards CompactTeamHeader Close button (cancel = no-op).
+    const closeBtn = activeDeck.getByTestId("orch-header-close-btn");
+    await expectAccessibleButton(closeBtn, "Header close run button");
+    await closeBtn.click();
+    const closeModal = page.getByTestId("orch-header-close-confirm-modal");
+    await expect(closeModal).toBeVisible();
+    const cancelBtn = page.getByTestId("orch-header-close-cancel-btn");
+    const confirmBtn = page.getByTestId("orch-header-close-confirm-btn");
+    await expectAccessibleButton(cancelBtn, "ConfirmModal cancel");
+    await expectAccessibleButton(confirmBtn, "ConfirmModal confirm");
+    await expectThemeReadable(page, closeModal, scheme, { label: "Close Run ConfirmModal" });
+    await cancelBtn.click();
+    await expect(closeModal).toHaveCount(0);
+    await expect(activeDeck.getByTestId("orch-compact-team-header")).toBeVisible();
+    await attachScreenshot(page, testInfo, "confirm-modal-close-cancelled");
   });
 
   test("ActivityView filters notes/errors, expands shared note body, jumps from task, and brief run shows banner", async ({

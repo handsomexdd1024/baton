@@ -130,6 +130,11 @@ export function ActivityView({
   const accentOnSurface0 = resolveReadableTextOnSurface(theme.colors.accent, theme.colors.surface0);
   const accentOnSurface1 = resolveReadableTextOnSurface(theme.colors.accent, theme.colors.surface1);
   const accentOnSurface2 = resolveReadableTextOnSurface(theme.colors.accent, theme.colors.surface2);
+  const mutedOnSurface2 = resolveReadableTextOnSurface(
+    theme.colors.foregroundMuted,
+    theme.colors.surface2,
+    { fallback: theme.colors.foreground },
+  );
   const dangerOnSurface1 = resolveReadableTextOnSurface(theme.colors.statusDanger, theme.colors.surface1);
   const dangerOnSurface2 = resolveReadableTextOnSurface(theme.colors.statusDanger, theme.colors.surface2);
 
@@ -472,7 +477,7 @@ export function ActivityView({
                       >
                         <Text
                           style={{
-                            color: isNote ? accentOnSurface2 : theme.colors.foregroundMuted,
+                            color: isNote ? accentOnSurface2 : mutedOnSurface2,
                             fontSize: fontSm,
                             fontWeight: "600",
                           }}

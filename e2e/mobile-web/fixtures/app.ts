@@ -466,20 +466,25 @@ export async function expectThemeReadable(
   page: Page,
   target: Locator | string,
   expectedScheme: "light" | "dark",
-  options: { minContrast?: number; label?: string } = {},
+  options: {
+    minContrast?: number;
+    minLargeContrast?: number;
+    label?: string;
+  } = {},
 ): Promise<{
   bgLuminance: number;
   fgLuminance: number;
   contrastRatio: number;
   sampledCount: number;
 }> {
-  const minContrast = options.minContrast ?? 3.0;
+  const minNormalContrast = options.minContrast ?? 4.5;
+  const minLargeContrast = options.minLargeContrast ?? 3.0;
   const locator = resolveTarget(page, target);
   const desc = options.label ?? describeTarget(target);
   await expect(locator, `${desc} should be visible for theme check`).toBeVisible();
 
   const result = await locator.evaluate(
-    (root, threshold) => {
+    (root, thresholds) => {
       type RGBA = [number, number, number, number];
       type RGB = [number, number, number];
 
@@ -635,6 +640,19 @@ export async function expectThemeReadable(
           worstFgLuminance = luminance(fg);
         }
 
+        const fontSizePx = Number.parseFloat(cs.fontSize) || 14;
+        const fontWeightNum =
+          cs.fontWeight === "bold"
+            ? 700
+            : cs.fontWeight === "normal"
+              ? 400
+              : Number.parseInt(cs.fontWeight, 10) || 400;
+        const isLargeText =
+          fontSizePx >= 24 || (fontWeightNum >= 700 && fontSizePx >= 18.66);
+        const threshold = isLargeText
+          ? thresholds.minLargeContrast
+          : thresholds.minNormalContrast;
+
         if (cr < threshold) {
           const snippet = trimmed.slice(0, 48);
           const testId = nearestTestId(el);
@@ -660,7 +678,7 @@ export async function expectThemeReadable(
         failures,
       };
     },
-    minContrast,
+    { minNormalContrast, minLargeContrast },
   );
 
   if (expectedScheme === "dark") {
@@ -696,6 +714,86 @@ export async function expectThemeReadable(
     contrastRatio: result.worstContrastRatio,
     sampledCount: result.sampledCount,
   };
+}
+
+export async function expectAccessibleButton(
+  locator: Locator,
+  label: string,
+  minHeight = 44,
+): Promise<void> {
+  await expect(locator, `${label} should be visible`).toBeVisible();
+  await expect(locator, `${label} role`).toHaveAttribute("role", "button");
+  await expect(locator, `${label} aria-label`).toHaveAttribute("aria-label", /.+/);
+  const box = await locator.boundingBox();
+  expect(
+    box?.height ?? 0,
+    `${label} touch target height >= ${minHeight}px`,
+  ).toBeGreaterThanOrEqual(minHeight);
+}
+
+/**
+ * Checks visible text nodes inside `target` for leaked raw English enums
+ * when rendered under `zh-CN` locale.
+ */
+export async function expectNoEnglishEnumLeaks(
+  page: Page,
+  target: Locator | string,
+  label: string,
+  forbiddenPatterns: ReadonlyArray<{ name: string; source: string; flags?: string }> = [
+    { name: "raw enum 'doing'", source: "(?<![a-zA-Z0-9_-])doing(?![a-zA-Z0-9_-])", flags: "i" },
+    { name: "raw enum 'todo'", source: "(?<![a-zA-Z0-9_-])todo(?![a-zA-Z0-9_-])", flags: "i" },
+    { name: "raw enum 'merged'", source: "(?<![a-zA-Z0-9_-])merged(?![a-zA-Z0-9_-])", flags: "i" },
+    { name: "raw enum 'singleton'", source: "(?<![a-zA-Z0-9_-])singleton(?![a-zA-Z0-9_-])", flags: "i" },
+    { name: "unlocalized 'Fallback Provider'", source: "Fallback Provider", flags: "i" },
+  ],
+): Promise<void> {
+  const locator = resolveTarget(page, target);
+  await expect(locator, `${label} should be visible for zh-CN leak check`).toBeVisible();
+  const leaks = await locator.evaluate((root, patterns) => {
+    const regexes = patterns.map((p) => ({
+      name: p.name,
+      re: new RegExp(p.source, p.flags ?? "i"),
+    }));
+    function nearestTestId(el: Element): string {
+      let cursor: Element | null = el;
+      while (cursor) {
+        const id = cursor.getAttribute("data-testid");
+        if (id) return id;
+        cursor = cursor.parentElement;
+      }
+      return el.tagName.toLowerCase();
+    }
+    const found: string[] = [];
+    const seen = new Set<string>();
+    const all = [root, ...Array.from(root.querySelectorAll("*"))];
+    for (const el of all) {
+      if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) continue;
+      let directText = "";
+      for (const child of Array.from(el.childNodes)) {
+        if (child.nodeType === Node.TEXT_NODE) {
+          directText += child.nodeValue ?? "";
+        }
+      }
+      const text = directText.trim().replace(/\s+/g, " ");
+      if (!text) continue;
+      const cs = getComputedStyle(el);
+      if (cs.display === "none" || cs.visibility === "hidden") continue;
+      const rect = el.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) continue;
+      for (const { name, re } of regexes) {
+        if (re.test(text)) {
+          const hit = `[${nearestTestId(el)}] ${name}: "${text.slice(0, 64)}"`;
+          if (!seen.has(hit)) {
+            seen.add(hit);
+            found.push(hit);
+          }
+        }
+      }
+    }
+    return found;
+  }, forbiddenPatterns);
+
+  expect.soft(leaks, `${label}: zh-CN raw English enum leak(s):\n  - ${leaks.join("\n  - ")}`).toEqual([]);
 }
 
 function slugify(value: string): string {

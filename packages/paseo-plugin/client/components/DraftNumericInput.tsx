@@ -1,6 +1,11 @@
 import { useEffect, useRef, useState } from "react";
 import { Text, View, type ViewStyle } from "react-native";
-import { TextInput, type UiLayout, type UiTheme } from "../ui-kit.js";
+import {
+  TextInput,
+  resolveReadableTextOnSurface,
+  type UiLayout,
+  type UiTheme,
+} from "../ui-kit.js";
 
 /**
  * Numeric input that keeps the raw text while the user is typing. Clearing and
@@ -64,10 +69,15 @@ export function DraftNumericInput({
   }, [value]);
 
   const containerStyle: ViewStyle = inRow && !layout.compact ? { flex: 1, minWidth: 0, gap: 4 } : { gap: 4 };
+  const labelColor = resolveReadableTextOnSurface(
+    theme.colors.foregroundMuted,
+    theme.colors.surface2,
+    { fallback: theme.colors.foreground },
+  );
 
   return (
     <View style={containerStyle}>
-      <Text style={{ color: theme.colors.foregroundMuted, fontSize: theme.fontSize?.sm, fontWeight: "500" }}>
+      <Text style={{ color: labelColor, fontSize: theme.fontSize?.sm, fontWeight: "500" }}>
         {label}
       </Text>
       <TextInput

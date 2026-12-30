@@ -1568,7 +1568,7 @@ const zh = {
     fieldToolPolicy: "工具权限 (toolPolicy)",
     fieldAnchorTier: "能力档位 (tier · 显示对应模型)",
     fieldIsolation: "隔离模式 (isolation)",
-    singletonToggle: "singleton 单例角色",
+    singletonToggle: "单例角色",
     fieldInstructions: "角色指令 (instructions)",
     removeAnchorBtn: "移除固定角色",
     addAnchorBtn: "+ 添加固定角色",

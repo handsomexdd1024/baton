@@ -313,7 +313,11 @@ export function OrchestratorPanel({
                     <Text
                       selectable
                       style={{
-                        color: theme.colors.foregroundMuted,
+                        color: resolveReadableTextOnSurface(
+                          theme.colors.foregroundMuted,
+                          theme.colors.surface2,
+                          { fallback: theme.colors.foreground },
+                        ),
                         fontSize: theme.fontSize?.sm ?? 12,
                       }}
                     >
