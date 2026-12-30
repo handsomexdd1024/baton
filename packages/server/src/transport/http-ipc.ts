@@ -16,6 +16,7 @@ import {
   pruneStalePauseOutboxNotices,
   type OrchestratorEngine,
 } from "../engine.js";
+import { executeDeliverWithGate } from "../merge-deliver.js";
 import { assertSafeBindHost } from "./mcp-auth.js";
 
 export interface ResolvedIpcSocketPaths {
@@ -582,69 +583,62 @@ export class HttpIpcServer {
     }
     if (action === "status") return sendJson(res, 200, { ok: true, run, mergeQueue: run.mergeQueue });
     if (action === "deliver") {
-      // AUD-24 shared merge guard: delivery is a mutating merge action and
-      // must not run while the run is paused/closed or has unresolved entries.
-      if (run.status !== "active") {
-        return sendError(res, 409, "ERR_INVALID_STATE", `cannot deliver run in status ${run.status}`, {
-          runId,
-          status: run.status,
-        }, {
-          hint: `Run "${runId}" is "${run.status}"; deliver is blocked until it is active.`,
-          nextSteps: [
-            "Resume the run (POST /runs/<runId>/resume) and wait for it to become active.",
-            "Retry deliver only after the run is active.",
-            "If closed, create a new run instead of reopening.",
-          ],
-        });
-      }
-      const pending = run.mergeQueue.filter((entry) =>
-        entry.status === "queued" || entry.status === "merging" || entry.status === "conflict" || entry.status === "smoke_failed" || entry.status === "failed",
-      );
-      if (pending.length > 0) {
-        return sendError(
-          res,
-          409,
-          "ERR_INVALID_STATE",
-          `cannot deliver with unresolved merge queue entries: ${pending.map((entry) => `${entry.id}:${entry.status}`).join(", ")}`,
-          { runId, entries: pending.map((entry) => `${entry.id}:${entry.status}`) },
-          {
-            hint: "Merge queue has unresolved entries; deliver cannot proceed until they are resolved.",
-            nextSteps: [
-              "Inspect merge status with POST /runs/<runId>/merge { action: \"status\" }.",
-              "Resolve conflict/smoke_failed/failed entries and re-process the queue.",
-              "Retry deliver only after the pending queue is empty.",
-            ],
-          },
-        );
-      }
-      const targetBranch = stringField(body.value, "targetBranch") ?? run.baseBranch;
+      const targetBranch = stringField(body.value, "targetBranch");
       const requireClean = body.value.requireClean !== false;
-      const delivered = await this.engine.mergeQueueFor(run.repoRoot).deliverToBranch({
-        integrationBranch: run.integrationBranch, targetBranch, requireClean,
+      const skipFullVerify = body.value.skipFullVerify === true;
+      const skipReason = stringField(body.value, "skipReason");
+      const delivered = await executeDeliverWithGate({
+        engine: this.engine,
+        runId,
+        ...(targetBranch !== undefined ? { targetBranch } : {}),
+        requireClean,
+        ...(skipFullVerify ? { skipFullVerify } : {}),
+        ...(skipReason !== undefined ? { skipReason } : {}),
       });
       if (!delivered.ok) {
-        return sendError(res, 409, "ERR_INVALID_STATE", delivered.error ?? "delivery failed", { runId }, {
-          hint: "Delivery failed; fix the reported worktree/branch condition before retrying.",
+        const status =
+          delivered.code === "ERR_NOT_FOUND"
+            ? 404
+            : delivered.code === "ERR_TIER_LIMIT"
+              ? 403
+              : delivered.code === "ERR_CONTRACT_VIOLATION"
+                ? 400
+                : 409;
+        const details: Record<string, unknown> = {
+          ...(delivered.details ?? { runId }),
+          ...(delivered.failedSlot ? { failedSlot: delivered.failedSlot } : {}),
+          ...(delivered.summary ? { summary: delivered.summary } : {}),
+          ...(delivered.warnings && delivered.warnings.length > 0
+            ? { warnings: delivered.warnings }
+            : {}),
+        };
+        const hint =
+          delivered.code === "ERR_VERIFY_FAILED"
+            ? `Delivery verification failed in slot "${delivered.failedSlot ?? "unknown"}"; fix the failure and retry deliver.`
+            : "Delivery failed; fix the reported condition before retrying.";
+        return sendError(res, status, delivered.code, delivered.message, details, {
+          hint,
           nextSteps: [
-            "Read the delivery error and inspect target branch/worktree cleanliness.",
-            "Resolve the conflict or dirty-state issue, then retry deliver.",
+            "Read the delivery error details (failedSlot/summary/conflictFiles).",
+            "Resolve the issue and retry deliver.",
             "Do not resend deliver unchanged.",
           ],
         });
       }
-      let updated = run;
-      if (delivered.commit) {
-        const commit = delivered.commit;
-        await this.engine.deps.store.withRunLock(runId, async () => {
-          const state = await this.engine.deps.store.loadSnapshot(runId);
-          if (!state) return;
-          const now = this.engine.now();
-          const event: OrchEvent = { seq: state.eventSeq + 1, runId, at: now, type: "merge.delivered", targetBranch, commit };
-          updated = { ...state, eventSeq: event.seq, updatedAt: now };
-          await this.engine.persistAndEmit(updated, [event]);
-        });
-      }
-      sendJson(res, 200, { ok: true, targetBranch, commit: delivered.commit, run: updated });
+      sendJson(res, 200, {
+        ok: true,
+        targetBranch: delivered.targetBranch,
+        commit: delivered.commit,
+        warnings: delivered.warnings,
+        skippedFullVerify: delivered.skippedFullVerify,
+        ...(delivered.skipReason !== undefined
+          ? { skipReason: delivered.skipReason }
+          : {}),
+        ...(delivered.verificationSummary !== undefined
+          ? { verificationSummary: delivered.verificationSummary }
+          : {}),
+        run: delivered.state,
+      });
       return;
     }
     if (action !== "process") {

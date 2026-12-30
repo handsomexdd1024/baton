@@ -841,11 +841,86 @@ function remediationForRole(
       }
       return markExtra(result);
     }
+    if (detailsString(details, "reason") === "ERR_INTEGRATION_COMMIT_DRIFT") {
+      result = {
+        message: error.message,
+        hint: "Integration branch advanced concurrently during delivery verification; retry orch_merge(deliver) once.",
+        nextSteps: [
+          "Inspect the current integration branch via orch_merge(action=\"status\", runId).",
+          "Retry orch_merge(action=\"deliver\", runId) to re-verify against the new commit.",
+          "Ensure no parallel merge queue advancement is in flight.",
+        ],
+      };
+      return markExtra(result);
+    }
+    if (detailsString(details, "reason") === "ERR_TARGET_BRANCH_DRIFT") {
+      result = {
+        message: error.message,
+        hint: "Protected target branch moved concurrently during delivery verification; retry orch_merge(deliver) to re-verify against the new target HEAD.",
+        nextSteps: [
+          "Inspect the updated target branch HEAD before retrying.",
+          "Retry orch_merge(action=\"deliver\", runId) to run trial merge and verification against the latest target commit.",
+          "Avoid concurrent pushes to the protected target branch during delivery.",
+        ],
+      };
+      return markExtra(result);
+    }
     return markExtra(result);
   }
 
   if (error.code === "ERR_CONTRACT_VIOLATION") {
-    if (/planText must|non-whitespace/i.test(message)) {
+    const overlayReason = detailsString(details, "reason");
+    if (overlayReason === "ERR_UNKNOWN_TIER") {
+      const missingTier = detailsString(details, "tier") ?? "unknown";
+      result = {
+        message: error.message,
+        hint: `RunOverlay references unknown tier "${missingTier}"; use a tier declared in the base host route profile.`,
+        nextSteps: [
+          "Inspect valid tier IDs in the configured host route profile.",
+          `Remove or fix runOverlay.tiers["${missingTier}"] and retry orch_run(action="create").`,
+          "Never expect RunOverlay to create new global tiers or mutate disk config.",
+        ],
+      };
+    } else if (overlayReason === "ERR_TOOL_POLICY_OVERRIDE_FORBIDDEN") {
+      result = {
+        message: error.message,
+        hint: "RunOverlay cannot override toolPolicy to prevent per-run privilege escalation.",
+        nextSteps: [
+          "Remove toolPolicy from runOverlay.tiers entries.",
+          "Use the workspace/global route configuration when a deliberate policy change is required.",
+          "Retry orch_run(action=\"create\") with allowed fields only (host, primary, fallback, maxConcurrency).",
+        ],
+      };
+    } else if (overlayReason === "ERR_HOST_TIER_DISALLOWED") {
+      result = {
+        message: error.message,
+        hint: "Target host policy (worker-only / allowedTiers) disallows this tier binding in RunOverlay.",
+        nextSteps: [
+          "Choose a host that permits this tier or pick an allowed tier for that host.",
+          "Check host policies (role / allowedTiers) in the route profile.",
+          "Retry orch_run(action=\"create\") with a compliant host binding.",
+        ],
+      };
+    } else if (/forbids empty verifyCommands|requires non-empty verifyCommands/i.test(message)) {
+      result = {
+        message: error.message,
+        hint: "L3 (contract) forbids explicit empty verifyCommands when verify config or auto-probed commands exist; omit verifyCommands to auto-fill or supply real commands.",
+        nextSteps: [
+          "Omit verifyCommands to let Baton auto-fill from .baton/verify.yaml or auto-probe.",
+          "Or provide explicit non-empty verification commands (typecheck/lint/unit).",
+          "Use docs-only scope or read-only/remote-env isolation only when the task genuinely skips code verification.",
+        ],
+      };
+    } else if (/skipReason must be non-empty/i.test(message)) {
+      result = {
+        message: error.message,
+        hint: "Skipping full verification on a protected branch requires a non-empty skipReason for audit logging.",
+        nextSteps: [
+          "Remove skipFullVerify to run full verification in a temporary detached worktree.",
+          "Or provide an explicit non-empty skipReason explaining why verification was bypassed.",
+        ],
+      };
+    } else if (/planText must|non-whitespace/i.test(message)) {
       result = {
         message: "planText must contain non-whitespace text.",
         hint: "A blank plan is rejected; write a concrete plan in planText before resubmitting.",
@@ -920,6 +995,17 @@ function remediationForRole(
         ],
       };
       extra.artifactPath = artifactPath;
+    } else if (detailsString(details, "failedSlot")) {
+      const failedSlot = detailsString(details, "failedSlot")!;
+      result = {
+        message: error.message,
+        hint: `Protected-branch delivery verification failed in slot "${failedSlot}"; target branch was not modified.`,
+        nextSteps: [
+          `Fix the failing command reported in details.command / details.stderrTail for slot "${failedSlot}".`,
+          "Merge the fix into the integration branch via MergeQueue.",
+          "Retry orch_merge(action=\"deliver\", runId) once the fix is integrated.",
+        ],
+      };
     } else {
       const messageTask =
         taskId ?? parseQuoted(message, [/for task "([^"]+)"/]);

@@ -12,8 +12,10 @@ import {
 } from "@baton/protocol";
 import { parse as parseYaml } from "yaml";
 
-const BATON_TEAMS_DIR = path.join(".baton", "teams");
-const LEGACY_TEAMS_DIR = path.join(".orchestrator", "teams");
+export const BATON_DIR = ".baton";
+export const LEGACY_DIR = ".orchestrator";
+const BATON_TEAMS_DIR = path.join(BATON_DIR, "teams");
+const LEGACY_TEAMS_DIR = path.join(LEGACY_DIR, "teams");
 const BATON_CONFIG_SUBDIR = path.join(".config", "baton");
 const LEGACY_CONFIG_SUBDIR = path.join(".config", "orchestrator");
 const TEAM_FILE_PATTERN = /\.(yaml|yml|json)$/i;

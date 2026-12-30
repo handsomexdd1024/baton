@@ -45,6 +45,7 @@ import {
   redactLogString,
   releaseLease,
   requestApproval,
+  resolveEffectiveMaxConcurrentWriters,
   resolveEffectiveReviewQuorum,
   resolveTierRoute,
 } from "@baton/core";
@@ -158,7 +159,7 @@ async function resolveMemberMaxConcurrency(
         ),
       };
     }
-    const routes = await engine.deps.loadRoutes();
+    const routes = await engine.resolveEffectiveRoutes(state);
     const resolved = resolveTierRoute(topology, routes, tierId);
     if (!resolved.ok) {
       return { ok: false, result: failKernel(resolved) };
@@ -628,19 +629,20 @@ function checkClaimTierPolicy(state: RunState, task: TaskContract): ToolCallResu
         { mode: state.mode, tier: policy.tier, taskId: task.id, isolation: task.isolation, recommendedMode: "contract" },
       );
     }
+    const effectiveL1Max = resolveEffectiveMaxConcurrentWriters(state);
     if (
-      policy.maxConcurrentWriters !== null &&
+      effectiveL1Max !== null &&
       isWorkspaceWriterKind(task.kind) &&
       hasOtherActiveWriterLease(state, task.id)
     ) {
       return fail(
         "ERR_TIER_LIMIT",
-        `L1 (delegation) allows at most ${policy.maxConcurrentWriters} concurrent writer(s); cannot claim "${task.id}" while another writer lease is active. Escalate to L2 (team)`,
+        `L1 (delegation) allows at most ${effectiveL1Max} concurrent writer(s); cannot claim "${task.id}" while another writer lease is active. Escalate to L2 (team)`,
         {
           mode: state.mode,
           tier: policy.tier,
           taskId: task.id,
-          limit: policy.maxConcurrentWriters,
+          limit: effectiveL1Max,
           recommendedMode: "team",
         },
       );
@@ -758,7 +760,7 @@ async function handleClaim(
       }
       if (
         reviewed &&
-        resolveEffectiveReviewQuorum(state.mode, reviewed) === 2
+        resolveEffectiveReviewQuorum(state.mode, reviewed, state.runOverlay) === 2
       ) {
         const conflictingSibling = Object.values(state.tasks).find(
           (candidate) => {
@@ -897,10 +899,11 @@ async function handleClaim(
       return;
     }
     const claimPolicy = MODE_POLICY_TABLE[state.mode];
+    const claimMaxWriters = resolveEffectiveMaxConcurrentWriters(state);
     const scopeGate = evaluateSharedSoftDispatchGate(
       state,
       task,
-      claimPolicy.maxConcurrentWriters,
+      claimMaxWriters,
     );
     if (!scopeGate.allowed) {
       gateResult = fail(
@@ -915,7 +918,7 @@ async function handleClaim(
           tier: claimPolicy.tier,
           reason: scopeGate.reason,
           activeWriterCount: scopeGate.activeWriterCount,
-          maxConcurrentWriters: claimPolicy.maxConcurrentWriters,
+          maxConcurrentWriters: claimMaxWriters,
           candidateFullRepo: scopeGate.candidateFullRepo,
           conflictingTaskIds: scopeGate.conflictingTaskIds,
         },
@@ -1089,10 +1092,11 @@ async function handleClaim(
         return;
       }
       const secondPolicy = MODE_POLICY_TABLE[state.mode];
+      const secondMaxWriters = resolveEffectiveMaxConcurrentWriters(state);
       const secondScopeGate = evaluateSharedSoftDispatchGate(
         state,
         task,
-        secondPolicy.maxConcurrentWriters,
+        secondMaxWriters,
       );
       if (!secondScopeGate.allowed) {
         result = fail(
@@ -1107,7 +1111,7 @@ async function handleClaim(
             tier: secondPolicy.tier,
             reason: secondScopeGate.reason,
             activeWriterCount: secondScopeGate.activeWriterCount,
-            maxConcurrentWriters: secondPolicy.maxConcurrentWriters,
+            maxConcurrentWriters: secondMaxWriters,
             candidateFullRepo: secondScopeGate.candidateFullRepo,
             conflictingTaskIds: secondScopeGate.conflictingTaskIds,
           },

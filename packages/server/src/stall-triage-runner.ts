@@ -1309,7 +1309,8 @@ export class StallTriageRunner {
     now: number;
   }): Promise<string | null> {
     if (this.disposed) return null;
-    const profile = await this.engine.deps.loadRoutes().catch(() => null);
+    const runState = await this.engine.deps.store.loadSnapshot(params.runId).catch(() => null);
+    const profile = await this.engine.resolveEffectiveRoutes(runState).catch(() => null);
     if (!profile) return null;
     const config = this.resolveConfig(profile);
     if (!config.enabled) {

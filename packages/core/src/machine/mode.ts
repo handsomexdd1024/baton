@@ -7,11 +7,13 @@ import {
   type OrchEvent,
   type PromoteTaskInput,
   type RunMode,
+  type RunOverlay,
   type RunState,
   type TaskContract,
   type TaskGrade,
   type TaskIsolation,
   type TaskKind,
+  type VerificationPolicy,
 } from "@baton/protocol";
 
 export type TierLabel = "L0" | "L1" | "L2" | "L3";
@@ -35,6 +37,7 @@ export interface ModePolicy {
   readonly allowMergeQueue: boolean;
   readonly requireIndependentReviewForMerge: boolean;
   readonly requireTwoPhasePlanning: boolean;
+  readonly verificationPolicy: VerificationPolicy;
 }
 
 export interface TierPolicySummary {
@@ -78,6 +81,13 @@ export const MODE_POLICY_TABLE: Readonly<Record<RunMode, ModePolicy>> = {
     allowMergeQueue: false,
     requireIndependentReviewForMerge: false,
     requireTwoPhasePlanning: false,
+    verificationPolicy: {
+      allowEmptyForCodeTasks: true,
+      defaultSlots: [],
+      unitScope: "none",
+      requireMinimumSlots: false,
+      deliverProtectedBranchGate: "none",
+    },
   },
   delegation: {
     tier: "L1",
@@ -98,6 +108,13 @@ export const MODE_POLICY_TABLE: Readonly<Record<RunMode, ModePolicy>> = {
     allowMergeQueue: false,
     requireIndependentReviewForMerge: false,
     requireTwoPhasePlanning: false,
+    verificationPolicy: {
+      allowEmptyForCodeTasks: true,
+      defaultSlots: ["typecheck", "lint"],
+      unitScope: "none",
+      requireMinimumSlots: false,
+      deliverProtectedBranchGate: "none",
+    },
   },
   team: {
     tier: "L2",
@@ -118,6 +135,13 @@ export const MODE_POLICY_TABLE: Readonly<Record<RunMode, ModePolicy>> = {
     allowMergeQueue: false,
     requireIndependentReviewForMerge: false,
     requireTwoPhasePlanning: false,
+    verificationPolicy: {
+      allowEmptyForCodeTasks: true,
+      defaultSlots: ["typecheck", "lint", "unit"],
+      unitScope: "byPathOrFast",
+      requireMinimumSlots: false,
+      deliverProtectedBranchGate: "none",
+    },
   },
   contract: {
     tier: "L3",
@@ -138,6 +162,13 @@ export const MODE_POLICY_TABLE: Readonly<Record<RunMode, ModePolicy>> = {
     allowMergeQueue: true,
     requireIndependentReviewForMerge: true,
     requireTwoPhasePlanning: true,
+    verificationPolicy: {
+      allowEmptyForCodeTasks: false,
+      defaultSlots: ["typecheck", "lint", "unit"],
+      unitScope: "byPathOrFast",
+      requireMinimumSlots: true,
+      deliverProtectedBranchGate: "block_or_confirm",
+    },
   },
 };
 
@@ -241,18 +272,37 @@ export function isMergeableTaskKind(kind: TaskKind): boolean {
 export function resolveEffectiveReviewQuorum(
   mode: RunMode,
   task: Pick<TaskContract, "reviewQuorum" | "difficulty" | "kind">,
+  runOverlay?: Pick<RunOverlay, "reviewQuorum">,
 ): 1 | 2 {
-  if (task.reviewQuorum === 1 || task.reviewQuorum === 2) {
-    return task.reviewQuorum;
+  const baseQuorum: 1 | 2 =
+    task.reviewQuorum === 1 || task.reviewQuorum === 2
+      ? task.reviewQuorum
+      : mode === "contract" &&
+          isPhase2WriteKind(task.kind) &&
+          (task.difficulty === "L" || task.difficulty === "X")
+        ? 2
+        : 1;
+  // RunOverlay may only tighten reviewQuorum, never downgrade the base floor.
+  return Math.max(baseQuorum, runOverlay?.reviewQuorum ?? 1) as 1 | 2;
+}
+
+/**
+ * Effective max concurrent writers after applying `state.runOverlay.maxConcurrentWriters`:
+ * - When the mode policy has no cap (`null`, e.g. L3), use `runOverlay.maxConcurrentWriters` if set.
+ * - Otherwise cap by `Math.min(policyMax, runOverlay.maxConcurrentWriters ?? Infinity)`.
+ */
+export function resolveEffectiveMaxConcurrentWriters(
+  state: Pick<RunState, "mode" | "runOverlay">,
+): number | null {
+  const policyMax = MODE_POLICY_TABLE[state.mode].maxConcurrentWriters;
+  const overlayMax = state.runOverlay?.maxConcurrentWriters;
+  if (policyMax === null) {
+    return overlayMax !== undefined ? overlayMax : null;
   }
-  if (
-    mode === "contract" &&
-    isPhase2WriteKind(task.kind) &&
-    (task.difficulty === "L" || task.difficulty === "X")
-  ) {
-    return 2;
+  if (overlayMax === undefined) {
+    return policyMax;
   }
-  return 1;
+  return Math.min(policyMax, overlayMax);
 }
 
 export function hasIndependentReviewPass(
@@ -262,7 +312,11 @@ export function hasIndependentReviewPass(
   if (task.status === "escalated") {
     return false;
   }
-  const required = resolveEffectiveReviewQuorum(state.mode, task);
+  const required = resolveEffectiveReviewQuorum(
+    state.mode,
+    task,
+    state.runOverlay,
+  );
   const doneReviews = Object.values(state.tasks).filter((candidate) => {
     if (candidate.kind !== "review") return false;
     if (candidate.reviewedTaskId !== task.id) return false;

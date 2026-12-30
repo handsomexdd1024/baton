@@ -8,6 +8,8 @@ export * from "./tool-router.js";
 export * from "./tool-router-captain.js";
 export * from "./tool-router-member.js";
 export * from "./error-remediation.js";
+export * from "./merge-deliver.js";
+export * from "./config-assist-validator.js";
 export * from "./drivers/mock-driver.js";
 export * from "./drivers/acp-driver.js";
 export * from "./transport/mcp-auth.js";

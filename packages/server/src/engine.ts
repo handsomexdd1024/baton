@@ -4,6 +4,7 @@ import {
   MODE_POLICY_TABLE,
   REVIEW_QUORUM_TRAILING_WINDOW_MS,
   applyReviewVerdict,
+  applyRunRouteOverlay,
   clearCaptainDedupPrefix,
   createConcurrencyTracker,
   deriveRunDisplayName,
@@ -51,6 +52,7 @@ import {
   type PromptLanguage,
   type RouteEndpoint,
   type RunMode,
+  type RunOverlay,
   type RunState,
   type TaskContract,
   type TeamTopology,
@@ -317,6 +319,7 @@ export interface CreateRunInput {
   language?: PromptLanguage;
   captainRef: AgentRef;
   budget?: RunState["budget"];
+  runOverlay?: RunOverlay;
   integrationSmokeCommands?: string[];
 }
 
@@ -1366,6 +1369,23 @@ export class OrchestratorEngine {
     return teams[state.teamName] ?? null;
   }
 
+  /**
+   * Resolve effective host routes for a run by overlaying `state.runOverlay`
+   * on top of global/workspace routes (`RunOverlay > Workspace > Global`).
+   * Never mutates or writes back to disk config files.
+   */
+  async resolveEffectiveRoutes(
+    state?: Pick<RunState, "runOverlay"> | null,
+  ): Promise<HostRouteProfile> {
+    const baseRoutes = await this.deps.loadRoutes();
+    if (!state?.runOverlay) return baseRoutes;
+    const applied = applyRunRouteOverlay(baseRoutes, state.runOverlay);
+    if (!applied.ok) {
+      throw new Error(`${applied.error.code}: ${applied.error.message}`);
+    }
+    return applied.value;
+  }
+
   async createRun(input: CreateRunInput): Promise<RunState> {
     const ts = this.now();
     const runId = input.runId ?? `run-${ts}-${randomBytes(3).toString("hex")}`;
@@ -1430,6 +1450,7 @@ export class OrchestratorEngine {
       captainRef: input.captainRef,
       brief: null,
       budget: input.budget ?? {},
+      ...(input.runOverlay !== undefined ? { runOverlay: input.runOverlay } : {}),
       integrationSmokeCommands: input.integrationSmokeCommands ?? [],
       tasks: {},
       leases: {},
@@ -1664,8 +1685,7 @@ export class OrchestratorEngine {
     const runIds = await this.deps.store.listRunIds();
     const now = this.now();
     this.stallTriage.reapStaleInFlight(now);
-    const routeProfile = await this.deps.loadRoutes().catch(() => null);
-    const triageConfig = this.stallTriage.resolveConfig(routeProfile);
+    const baseRouteProfile = await this.deps.loadRoutes().catch(() => null);
     const sweepIntervalMs = this.deps.sweepIntervalMs ?? DEFAULT_SWEEP_INTERVAL_MS;
 
     for (const runId of runIds) {
@@ -1685,6 +1705,16 @@ export class OrchestratorEngine {
         }
         continue;
       }
+
+      const routeProfile = baseRouteProfile
+        ? snapshot.runOverlay
+          ? (() => {
+              const applied = applyRunRouteOverlay(baseRouteProfile, snapshot.runOverlay);
+              return applied.ok ? applied.value : baseRouteProfile;
+            })()
+          : baseRouteProfile
+        : null;
+      const triageConfig = this.stallTriage.resolveConfig(routeProfile);
 
       const hasTelemetryDriver =
         typeof this.deps.driver.readRecentActivities === "function" ||
@@ -2811,7 +2841,7 @@ export class OrchestratorEngine {
           const attemptId = memberEntry.activeAttemptId;
 
           const topology = await this.resolveRunTopology(state).catch(() => null);
-          const routes = await this.deps.loadRoutes().catch(() => null);
+          const routes = await this.resolveEffectiveRoutes(state).catch(() => null);
           const resolved =
             topology && routes
               ? resolveTierRoute(topology, routes, memberEntry.tier)

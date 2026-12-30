@@ -1,4 +1,5 @@
 import {
+  DEFAULT_DOCS_ONLY_GLOBS,
   agentRefEquals,
   err,
   ok,
@@ -7,10 +8,15 @@ import {
   type OrchEvent,
   type ReviewFinding,
   type ReviewVerdict,
+  type RunMode,
   type RunState,
   type TaskAmendInput,
   type TaskContract,
   type TaskIsolation,
+  type TaskKind,
+  type VerificationPolicy,
+  type VerifyConfig,
+  type VerifySlotName,
 } from "@baton/protocol";
 import { pruneStaleMemberDeliveries } from "./comm.js";
 import {
@@ -21,6 +27,7 @@ import {
   isWorkspaceWriterKind,
   resolveDefaultIsolation,
   resolveEffectiveReviewQuorum,
+  type ModePolicy,
 } from "./mode.js";
 
 function isTerminalStatus(status: TaskContract["status"]): boolean {
@@ -46,6 +53,488 @@ function scopeFixedPrefix(pattern: string): string {
 
 function isWildcard(pattern: string): boolean {
   return /[*?[\]]/.test(pattern);
+}
+
+const KNOWN_EXTENSIONLESS_FILES: ReadonlySet<string> = new Set([
+  "makefile",
+  "dockerfile",
+  "containerfile",
+  "license",
+  "readme",
+  "changelog",
+  "codeowners",
+  "notice",
+  "authors",
+  "procfile",
+  "gemfile",
+  "rakefile",
+  "vagrantfile",
+  "brewfile",
+  "justfile",
+]);
+
+function isKnownExtensionlessFile(basename: string): boolean {
+  const lower = basename.toLowerCase();
+  if (KNOWN_EXTENSIONLESS_FILES.has(lower)) return true;
+  if (
+    lower.startsWith("readme") ||
+    lower.startsWith("license") ||
+    lower.startsWith("changelog")
+  ) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Normalize a scope entry in POSIX form and expand bare directory literals
+ * (no wildcard, basename has no dot/extension, and not a known extensionless
+ * file such as `Makefile`/`Dockerfile`/`LICENSE`) to `${norm}/**`.
+ */
+export function expandScopePattern(raw: string): string {
+  const norm = normalizeScope(raw);
+  if (norm.length === 0 || isWildcard(norm)) return norm;
+  if (norm === ".") return "**";
+  const slash = norm.lastIndexOf("/");
+  const base = slash === -1 ? norm : norm.slice(slash + 1);
+  if (base.length === 0) return norm;
+  if (base.includes(".")) return norm;
+  if (isKnownExtensionlessFile(base)) return norm;
+  return `${norm}/**`;
+}
+
+function escapeRegExpChar(ch: string): string {
+  return /[.+^${}()|[\]\\]/.test(ch) ? `\\${ch}` : ch;
+}
+
+function globToRegExp(rawPattern: string): RegExp {
+  const pattern = normalizeScope(rawPattern);
+  let regex = "^";
+  for (let i = 0; i < pattern.length; i += 1) {
+    const ch = pattern[i]!;
+    if (ch === "*") {
+      if (pattern[i + 1] === "*") {
+        if (pattern[i + 2] === "/") {
+          regex += "(?:.*/)?";
+          i += 2;
+        } else {
+          regex += ".*";
+          i += 1;
+        }
+      } else {
+        regex += "[^/]*";
+      }
+    } else if (ch === "?") {
+      regex += "[^/]";
+    } else {
+      regex += escapeRegExpChar(ch);
+    }
+  }
+  regex += "$";
+  return new RegExp(regex);
+}
+
+function matchesGlobStrict(filePath: string, rawPattern: string): boolean {
+  const p = normalizeScope(filePath);
+  const pat = normalizeScope(rawPattern);
+  if (p.length === 0 || pat.length === 0) return false;
+  return globToRegExp(pat).test(p);
+}
+
+function extractTrailingSuffix(pattern: string): string | null {
+  const norm = normalizeScope(pattern);
+  const slash = norm.lastIndexOf("/");
+  const base = slash === -1 ? norm : norm.slice(slash + 1);
+  if (base.length === 0 || base === "*" || base === "**") return null;
+  const starDot = base.lastIndexOf("*.");
+  if (starDot !== -1) {
+    const suffix = base.slice(starDot + 1);
+    if (!isWildcard(suffix) && suffix.length > 1) return suffix.toLowerCase();
+  }
+  if (!isWildcard(base)) {
+    const dot = base.indexOf(".");
+    if (dot > 0) return base.slice(dot).toLowerCase();
+  }
+  return null;
+}
+
+/**
+ * Exact byPath glob matcher for verification slot selection (intentionally
+ * separate from `scopesOverlap`, which is a conservative write-lock upper bound).
+ *
+ * - Concrete file `inScopeEntry` matches only when `matchesGlobStrict(entry, byPathKey)` is true.
+ * - Directory / wildcard `inScopeEntry` matches only when fixed prefixes overlap,
+ *   depth is reachable when one side lacks `**`, and trailing suffix constraints
+ *   do not conflict (e.g. `packages/core/src/*.md` does NOT match `packages/core/**\/*.test.ts`).
+ */
+export function matchByPathGlob(
+  inScopeEntry: string,
+  byPathKey: string,
+): boolean {
+  const entryRaw = normalizeScope(inScopeEntry);
+  const keyRaw = normalizeScope(byPathKey);
+  if (entryRaw.length === 0 || keyRaw.length === 0) return false;
+
+  const entry = expandScopePattern(entryRaw);
+  const key = expandScopePattern(keyRaw);
+  const wildEntry = isWildcard(entry);
+  const wildKey = isWildcard(key);
+
+  if (!wildEntry && !wildKey) {
+    return entry === key;
+  }
+  if (!wildEntry) {
+    return matchesGlobStrict(entry, key);
+  }
+  if (!wildKey) {
+    return matchesGlobStrict(key, entry);
+  }
+
+  const preEntry = scopeFixedPrefix(entry);
+  const preKey = scopeFixedPrefix(key);
+  if (!segmentPrefix(preEntry, preKey) && !segmentPrefix(preKey, preEntry)) {
+    return false;
+  }
+
+  if (preEntry.length > preKey.length && !key.includes("**")) {
+    return false;
+  }
+  if (preKey.length > preEntry.length && !entry.includes("**")) {
+    return false;
+  }
+
+  const suffixEntry = extractTrailingSuffix(entry);
+  const suffixKey = extractTrailingSuffix(key);
+  if (suffixEntry !== null && suffixKey !== null) {
+    if (
+      !suffixEntry.endsWith(suffixKey) &&
+      !suffixKey.endsWith(suffixEntry)
+    ) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+/**
+ * Returns true when `inScope` is non-empty and EVERY entry (after bare-dir
+ * expansion, e.g. `"docs"` -> `"docs/**"`) matches
+ * `DEFAULT_DOCS_ONLY_GLOBS ∪ verifyConfig.docsOnlyGlobs`.
+ */
+export function isDocsOnlyScope(
+  inScope: readonly string[],
+  verifyConfig?: VerifyConfig | null,
+): boolean {
+  const hasTraversal = (value: string): boolean =>
+    /(?:^|\/)\.\.(?:\/|$)/.test(value.replace(/\\/g, "/"));
+  if (inScope.some((raw) => hasTraversal(raw.trim()))) {
+    return false;
+  }
+  const entries = inScope
+    .map((raw) => normalizeScope(raw))
+    .filter((entry) => entry.length > 0);
+  if (entries.length === 0) return false;
+  if (entries.some((entry) => hasTraversal(entry))) {
+    return false;
+  }
+
+  const globs = [
+    ...DEFAULT_DOCS_ONLY_GLOBS,
+    ...(verifyConfig?.docsOnlyGlobs ?? []),
+  ];
+
+  return entries.every((entry) => {
+    const expanded = expandScopePattern(entry);
+    return globs.some((glob) => matchesGlobStrict(expanded, glob));
+  });
+}
+
+function verifyConfigHasAnyCommand(
+  config: VerifyConfig | null | undefined,
+): boolean {
+  if (!config) return false;
+  const { slots } = config;
+  if (slots.typecheck.length > 0 || slots.lint.length > 0) return true;
+  if ((slots.unit.fast?.length ?? 0) > 0) return true;
+  if ((slots.unit.full?.length ?? 0) > 0) return true;
+  if (Object.values(slots.unit.byPath).some((list) => list.length > 0)) {
+    return true;
+  }
+  if ((slots.e2e.full?.length ?? 0) > 0) return true;
+  if (Object.values(slots.e2e.byPath).some((list) => list.length > 0)) {
+    return true;
+  }
+  return false;
+}
+
+function pushUniqueCommands(target: string[], seen: Set<string>, cmds: readonly string[]): void {
+  for (const raw of cmds) {
+    const trimmed = raw.trim();
+    if (trimmed.length === 0 || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    target.push(trimmed);
+  }
+}
+
+function resolveSlotCommands(
+  config: VerifyConfig,
+  slots: readonly VerifySlotName[],
+  unitScope: VerificationPolicy["unitScope"],
+  inScope: readonly string[],
+): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+
+  for (const slot of slots) {
+    if (slot === "typecheck") {
+      pushUniqueCommands(out, seen, config.slots.typecheck);
+      continue;
+    }
+    if (slot === "lint") {
+      pushUniqueCommands(out, seen, config.slots.lint);
+      continue;
+    }
+    if (slot === "unit") {
+      if (unitScope === "none") continue;
+      if (unitScope === "full") {
+        pushUniqueCommands(
+          out,
+          seen,
+          config.slots.unit.full ?? config.slots.unit.fast ?? [],
+        );
+        continue;
+      }
+      let matched = false;
+      for (const [pattern, cmds] of Object.entries(config.slots.unit.byPath)) {
+        if (inScope.some((entry) => matchByPathGlob(entry, pattern))) {
+          pushUniqueCommands(out, seen, cmds);
+          matched = true;
+        }
+      }
+      if (!matched && unitScope === "byPathOrFast") {
+        pushUniqueCommands(
+          out,
+          seen,
+          config.slots.unit.fast ?? config.slots.unit.full ?? [],
+        );
+      }
+      continue;
+    }
+    if (slot === "e2e") {
+      let matched = false;
+      for (const [pattern, cmds] of Object.entries(config.slots.e2e.byPath)) {
+        if (inScope.some((entry) => matchByPathGlob(entry, pattern))) {
+          pushUniqueCommands(out, seen, cmds);
+          matched = true;
+        }
+      }
+      if (!matched) {
+        pushUniqueCommands(out, seen, config.slots.e2e.full ?? []);
+      }
+    }
+  }
+
+  return out;
+}
+
+function resolveDefaultSlotsForKind(
+  kind: TaskKind,
+  modePolicy: ModePolicy,
+): readonly VerifySlotName[] {
+  if (kind === "skeleton") {
+    return ["typecheck", "lint"];
+  }
+  if (kind === "verification") {
+    return ["typecheck", "unit"];
+  }
+  if (isReadOnlyTaskKind(kind)) {
+    return [];
+  }
+  return modePolicy.verificationPolicy.defaultSlots;
+}
+
+export type VerifyResolutionOutcome =
+  | "explicit"
+  | "auto-filled"
+  | "exempt"
+  | "warned"
+  | "rejected";
+
+export interface ResolveTaskVerifyCommandsInput {
+  mode: RunMode;
+  task: Pick<
+    TaskContract,
+    "kind" | "inScope" | "isolation" | "verifyCommands" | "title"
+  >;
+  /** Whether the caller explicitly provided `verifyCommands` before schema `.default([])`. */
+  verifyCommandsProvided?: boolean;
+  /** Loaded or auto-probed VerifyConfig (null when missing or invalid). */
+  verifyConfig?: VerifyConfig | null;
+  /** Explicit availability flag when only a boolean is known (e.g. amend context). */
+  hasAvailableVerifyCommands?: boolean;
+}
+
+export interface ResolveTaskVerifyCommandsResult {
+  ok: boolean;
+  outcome: VerifyResolutionOutcome;
+  verifyCommands: string[];
+  warnings: string[];
+  errorCode?: "ERR_CONTRACT_VIOLATION";
+  errorMessage?: string;
+  exemptReason?: string;
+}
+
+const STRICT_L3_VERIFY_KINDS: ReadonlySet<TaskKind> = new Set([
+  "implementation",
+  "repair",
+  "integration",
+  "custom",
+]);
+
+/**
+ * Resolve effective `verifyCommands` for any of the 9 `TaskKind`s according to
+ * `MODE_POLICY_TABLE[mode].verificationPolicy` and RFC §2.4 Config/Probe-Gated
+ * Enforcement (empty temp repos without config/probe warn instead of breaking).
+ */
+export function resolveTaskVerifyCommands(
+  input: ResolveTaskVerifyCommandsInput,
+): ResolveTaskVerifyCommandsResult {
+  const { mode, task, verifyConfig, hasAvailableVerifyCommands } = input;
+  const cleaned = task.verifyCommands
+    .map((cmd) => cmd.trim())
+    .filter((cmd) => cmd.length > 0);
+  const explicitlyProvided =
+    input.verifyCommandsProvided !== undefined
+      ? input.verifyCommandsProvided
+      : cleaned.length > 0;
+
+  if (cleaned.length > 0) {
+    return {
+      ok: true,
+      outcome: "explicit",
+      verifyCommands: cleaned,
+      warnings: [],
+    };
+  }
+
+  // Exemptions: read-only kinds, read-only / remote-env isolation, or docs-only scope.
+  if (isReadOnlyTaskKind(task.kind)) {
+    return {
+      ok: true,
+      outcome: "exempt",
+      verifyCommands: [],
+      warnings: [],
+      exemptReason: "read-only-kind",
+    };
+  }
+  if (task.isolation === "read-only" || task.isolation === "remote-env") {
+    return {
+      ok: true,
+      outcome: "exempt",
+      verifyCommands: [],
+      warnings: [],
+      exemptReason: task.isolation,
+    };
+  }
+  if (isDocsOnlyScope(task.inScope, verifyConfig)) {
+    return {
+      ok: true,
+      outcome: "exempt",
+      verifyCommands: [],
+      warnings: [],
+      exemptReason: "docs-only",
+    };
+  }
+
+  const modePolicy = MODE_POLICY_TABLE[mode];
+  const verifyPolicy = modePolicy.verificationPolicy;
+  const enforced =
+    hasAvailableVerifyCommands === true ||
+    verifyConfig?.enforceNonEmptyInL3 === true ||
+    verifyConfigHasAnyCommand(verifyConfig);
+
+  const hasNonEmptyInScope = task.inScope.some((entry) => entry.trim().length > 0);
+
+  // Case A: caller explicitly passed `verifyCommands: []`.
+  if (explicitlyProvided) {
+    if (!verifyPolicy.allowEmptyForCodeTasks) {
+      if (STRICT_L3_VERIFY_KINDS.has(task.kind)) {
+        const customEmptyScope = task.kind === "custom" && !hasNonEmptyInScope;
+        if (enforced && !customEmptyScope) {
+          return {
+            ok: false,
+            outcome: "rejected",
+            verifyCommands: [],
+            warnings: [],
+            errorCode: "ERR_CONTRACT_VIOLATION",
+            errorMessage: `L3 (contract) forbids empty verifyCommands for ${task.kind} task "${task.title}" when verify config or auto-probed commands exist`,
+          };
+        }
+        return {
+          ok: true,
+          outcome: "warned",
+          verifyCommands: [],
+          warnings: [
+            `Task "${task.title}" (${task.kind}) has empty verifyCommands under ${modePolicy.tier} (${mode})`,
+          ],
+        };
+      }
+      // `skeleton` and `verification` warn without blocking.
+      return {
+        ok: true,
+        outcome: "warned",
+        verifyCommands: [],
+        warnings: [
+          `Task "${task.title}" (${task.kind}) has empty verifyCommands under ${modePolicy.tier} (${mode}); consider adding verification commands`,
+        ],
+      };
+    }
+    return {
+      ok: true,
+      outcome: "explicit",
+      verifyCommands: [],
+      warnings: [],
+    };
+  }
+
+  // Case B: caller omitted `verifyCommands` -> auto-fill from verifyConfig when available.
+  const targetSlots = resolveDefaultSlotsForKind(task.kind, modePolicy);
+  const autoFilled = verifyConfig
+    ? resolveSlotCommands(
+        verifyConfig,
+        targetSlots,
+        verifyPolicy.unitScope,
+        task.inScope,
+      )
+    : [];
+
+  if (autoFilled.length > 0) {
+    return {
+      ok: true,
+      outcome: "auto-filled",
+      verifyCommands: autoFilled,
+      warnings: [],
+    };
+  }
+
+  if (!verifyPolicy.allowEmptyForCodeTasks) {
+    return {
+      ok: true,
+      outcome: "warned",
+      verifyCommands: [],
+      warnings: [
+        `Task "${task.title}" (${task.kind}) has no verifyCommands and no verify config or auto-probed commands are available`,
+      ],
+    };
+  }
+
+  return {
+    ok: true,
+    outcome: "explicit",
+    verifyCommands: [],
+    warnings: [],
+  };
 }
 
 function segmentPrefix(prefix: string, full: string): boolean {
@@ -813,10 +1302,18 @@ export function addTasksToRun(
   return ok({ state: nextState, addedIds, warnings, events });
 }
 
+export interface AmendTaskContext {
+  /** Whether the repository has verify config / auto-probed commands available. */
+  hasAvailableVerifyCommands?: boolean;
+  /** Optional loaded/probed VerifyConfig (for docsOnlyGlobs & enforceNonEmptyInL3). */
+  verifyConfig?: VerifyConfig | null;
+}
+
 export function amendTaskInRun(
   state: RunState,
   patch: TaskAmendInput,
   now: number,
+  context?: AmendTaskContext,
 ): KernelResult<{
   state: RunState;
   task: TaskContract;
@@ -917,6 +1414,34 @@ export function amendTaskInRun(
       `Contract write task "${updatedTask.id}" requires a non-empty inScope`,
       { taskId: updatedTask.id, mode: state.mode, tier: policy.tier },
     );
+  }
+
+  if (
+    state.mode === "contract" &&
+    (patch.verifyCommands !== undefined ||
+      (patch.inScope !== undefined &&
+        !updatedTask.verifyCommands.some((c) => c.trim().length > 0)))
+  ) {
+    const verifyCheck = resolveTaskVerifyCommands({
+      mode: state.mode,
+      task: updatedTask,
+      verifyCommandsProvided: true,
+      verifyConfig: context?.verifyConfig,
+      hasAvailableVerifyCommands: context?.hasAvailableVerifyCommands,
+    });
+    if (!verifyCheck.ok) {
+      return err(
+        verifyCheck.errorCode ?? "ERR_CONTRACT_VIOLATION",
+        verifyCheck.errorMessage ??
+          `Task "${updatedTask.id}" requires non-empty verifyCommands`,
+        {
+          taskId: updatedTask.id,
+          kind: updatedTask.kind,
+          mode: state.mode,
+          tier: policy.tier,
+        },
+      );
+    }
   }
 
   if (
@@ -1199,7 +1724,11 @@ export function findExpiredTrailingReviewQuorums(
     if (reviewedTask.status === "escalated" || reviewedTask.status === "cancelled") {
       continue;
     }
-    const effectiveQuorum = resolveEffectiveReviewQuorum(state.mode, reviewedTask);
+    const effectiveQuorum = resolveEffectiveReviewQuorum(
+      state.mode,
+      reviewedTask,
+      state.runOverlay,
+    );
     if (effectiveQuorum < 2) continue;
 
     const roundReviews = allTasks
@@ -1370,7 +1899,11 @@ export function applyReviewVerdict(
     );
   }
 
-  const effectiveQuorum = resolveEffectiveReviewQuorum(state.mode, reviewedTask);
+  const effectiveQuorum = resolveEffectiveReviewQuorum(
+    state.mode,
+    reviewedTask,
+    state.runOverlay,
+  );
 
   if (
     effectiveQuorum === 2 &&

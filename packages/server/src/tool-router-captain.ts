@@ -2,6 +2,7 @@ import {
   MODE_POLICY_TABLE,
   addTasksToRun,
   amendTaskInRun,
+  applyRunRouteOverlay,
   buildMemberSystemPrompt,
   buildRunTailInjection,
   computePiggybackBufferLimit,
@@ -9,8 +10,10 @@ import {
   confirmBriefAndKickoff,
   enqueueMemberPendingDelivery,
   finalizeNonTerminalLeases,
+  hasAnyVerifyCommands,
   hasIndependentReviewPass,
   isMergeableTaskKind,
+  loadVerifyConfig,
   negotiateCapabilities,
   parkActiveLease,
   promoteTaskToContract,
@@ -18,7 +21,9 @@ import {
   recordSharedNoteMeta,
   requestApproval,
   resolveApproval,
+  resolveDefaultIsolation,
   resolveEffectiveReviewQuorum,
+  resolveTaskVerifyCommands,
   resolveTierRoute,
   resumePausedRun,
   revokeActiveLease,
@@ -67,6 +72,7 @@ import {
   pruneStalePauseOutboxNotices,
   type OrchestratorEngine,
 } from "./engine.js";
+import { executeDeliverWithGate } from "./merge-deliver.js";
 import {
   buildMcpEndpointForLease,
   isSameHostAsCaptain,
@@ -267,6 +273,21 @@ async function handleRun(engine: OrchestratorEngine, input: OrchRunInput, caller
         wsConfig && (!input.teamName || input.teamName === wsConfig.topology.name)
           ? wsConfig.topology
           : undefined;
+      if (input.runOverlay !== undefined) {
+        let baseRoutes: HostRouteProfile;
+        try {
+          baseRoutes = await engine.deps.loadRoutes();
+        } catch (error) {
+          return failResult({
+            code: "ERR_INVALID_STATE",
+            message: `Failed to load base routes to validate runOverlay: ${errorMessage(error)}`,
+          });
+        }
+        const overlaid = applyRunRouteOverlay(baseRoutes, input.runOverlay);
+        if (!overlaid.ok) {
+          return failResult(overlaid.error);
+        }
+      }
       const current = await engine.createRun({
         repoRoot: input.repoRoot ?? process.cwd(),
         baseBranch: input.baseBranch,
@@ -279,6 +300,7 @@ async function handleRun(engine: OrchestratorEngine, input: OrchRunInput, caller
         language: input.language,
         captainRef: callerRef,
         ...(input.budget !== undefined ? { budget: input.budget } : {}),
+        ...(input.runOverlay !== undefined ? { runOverlay: input.runOverlay } : {}),
         integrationSmokeCommands: input.integrationSmokeCommands,
       });
       let runTailProtocol: string | undefined;
@@ -299,6 +321,7 @@ async function handleRun(engine: OrchestratorEngine, input: OrchRunInput, caller
         customDisplayName: current.customDisplayName ?? false,
         integrationBranch: current.integrationBranch, budget: current.budget,
         tierPolicy: summarizeTierPolicy(current.mode),
+        ...(current.runOverlay !== undefined ? { runOverlay: current.runOverlay } : {}),
         ...(runTailProtocol !== undefined ? { runTailProtocol } : {}),
       });
     }
@@ -601,7 +624,7 @@ async function resolveRoleRoute(
     if (targetTier !== undefined && !topology.tiers[targetTier]) {
       return { error: { code: "ERR_NOT_FOUND", message: `Tier "${targetTier}" is not declared in topology "${topology.name}"`, details: { tier: targetTier } } };
     }
-    const routes = await engine.deps.loadRoutes();
+    const routes = await engine.resolveEffectiveRoutes(state);
     const resolved = resolveTierRoute(topology, routes, targetTier ?? cfg.tierId);
     if (!resolved.ok) return { error: resolved.error };
     return { topology, tierId: resolved.value.tierSpec.id, instructions: cfg.instructions, route: resolved.value.route, routes, tierSpec: resolved.value.tierSpec };
@@ -873,7 +896,12 @@ async function handleRole(engine: OrchestratorEngine, input: OrchRoleInput, call
   return result;
 }
 
-async function handleTasks(engine: OrchestratorEngine, input: OrchTasksInput, callerRef: AgentRef): Promise<ToolCallResult> {
+async function handleTasks(
+  engine: OrchestratorEngine,
+  input: OrchTasksInput,
+  callerRef: AgentRef,
+  opts?: { verifyCommandsProvided?: boolean[] },
+): Promise<ToolCallResult> {
   if (input.action === "list") {
     const loaded = await getAuthorized(engine, input.runId, callerRef);
     if (loaded.failure || !loaded.state) return loaded.failure ?? failResult({ code: "ERR_NOT_FOUND", message: "Run not found" });
@@ -932,36 +960,97 @@ async function handleTasks(engine: OrchestratorEngine, input: OrchTasksInput, ca
       input.tasks as NewTaskInput[],
     );
     const addCtx = templateDefaultIsolation ? { templateDefaultIsolation } : undefined;
+    const loadedVerify = await loadVerifyConfig(pre.repoRoot);
+    const hasAvailableVerify = hasAnyVerifyCommands(loadedVerify.config);
+    const invalidVerifyWarning =
+      loadedVerify.source === "invalid"
+        ? `Verify config is invalid and was ignored during task verification resolution: ${loadedVerify.errors.join("; ")}`
+        : null;
+    const resolveVerifyForTasks = (
+      mode: RunState["mode"],
+      rawTasks: NewTaskInput[],
+    ):
+      | { ok: true; tasks: NewTaskInput[]; warnings: string[] }
+      | { ok: false; error: ToolError } => {
+      const resolvedTasks: NewTaskInput[] = [];
+      const verifyWarnings: string[] = [];
+      if (invalidVerifyWarning) verifyWarnings.push(invalidVerifyWarning);
+      for (let i = 0; i < rawTasks.length; i += 1) {
+        const t = rawTasks[i]!;
+        const templateIso =
+          (t.id ? templateDefaultIsolation?.[t.id] : undefined) ??
+          templateDefaultIsolation?.[t.role];
+        const effectiveIso =
+          t.isolation ??
+          resolveDefaultIsolation(mode, t.kind, undefined, false, undefined, templateIso);
+        const vRes = resolveTaskVerifyCommands({
+          mode,
+          task: {
+            kind: t.kind,
+            inScope: t.inScope,
+            isolation: effectiveIso,
+            verifyCommands: t.verifyCommands,
+            title: t.title,
+          },
+          verifyCommandsProvided: opts?.verifyCommandsProvided?.[i],
+          verifyConfig: loadedVerify.config,
+          hasAvailableVerifyCommands: hasAvailableVerify,
+        });
+        if (!vRes.ok) {
+          return {
+            ok: false,
+            error: {
+              code: vRes.errorCode ?? "ERR_CONTRACT_VIOLATION",
+              message: vRes.errorMessage ?? `Task "${t.title}" requires non-empty verifyCommands`,
+              details: {
+                mode,
+                kind: t.kind,
+                taskTitle: t.title,
+                ...(t.id ? { taskId: t.id } : {}),
+              },
+            },
+          };
+        }
+        verifyWarnings.push(...vRes.warnings);
+        resolvedTasks.push({ ...t, verifyCommands: vRes.verifyCommands });
+      }
+      return { ok: true, tasks: resolvedTasks, warnings: verifyWarnings };
+    };
     let ensuredBranch = false;
     if (MODE_POLICY_TABLE[pre.mode].allowWorktree) {
-      const preRes = addTasksToRun(pre, input.tasks as NewTaskInput[], engine.now(), addCtx);
-      if (preRes.ok) {
-        const preNeedsBranch = preRes.value.addedIds.some(
-          (id) => preRes.value.state.tasks[id]?.isolation === "worktree",
-        );
-        if (preNeedsBranch) {
-          try {
-            await engine
-              .worktreesFor(pre.repoRoot)
-              .ensureIntegrationBranch(pre.runId, pre.baseBranch);
-            ensuredBranch = true;
-          } catch (error) {
-            return failResult({
-              code: "ERR_INVALID_STATE",
-              message: `Failed to initialize integration branch "${pre.integrationBranch}" for worktree task(s): ${errorMessage(error)}`,
-              details: {
-                runId: pre.runId,
-                baseBranch: pre.baseBranch,
-                integrationBranch: pre.integrationBranch,
-              },
-            });
+      const preVerify = resolveVerifyForTasks(pre.mode, input.tasks as NewTaskInput[]);
+      if (preVerify.ok) {
+        const preRes = addTasksToRun(pre, preVerify.tasks, engine.now(), addCtx);
+        if (preRes.ok) {
+          const preNeedsBranch = preRes.value.addedIds.some(
+            (id) => preRes.value.state.tasks[id]?.isolation === "worktree",
+          );
+          if (preNeedsBranch) {
+            try {
+              await engine
+                .worktreesFor(pre.repoRoot)
+                .ensureIntegrationBranch(pre.runId, pre.baseBranch);
+              ensuredBranch = true;
+            } catch (error) {
+              return failResult({
+                code: "ERR_INVALID_STATE",
+                message: `Failed to initialize integration branch "${pre.integrationBranch}" for worktree task(s): ${errorMessage(error)}`,
+                details: {
+                  runId: pre.runId,
+                  baseBranch: pre.baseBranch,
+                  integrationBranch: pre.integrationBranch,
+                },
+              });
+            }
           }
         }
       }
     }
     let branchTarget: { repoRoot: string; runId: string; baseBranch: string; integrationBranch: string; addedIds: string[] } | null = null;
     const addRes = await mutate(engine, input.runId, callerRef, (state, now) => {
-      const res = addTasksToRun(state, input.tasks as NewTaskInput[], now, addCtx);
+      const verified = resolveVerifyForTasks(state.mode, input.tasks as NewTaskInput[]);
+      if (!verified.ok) return { error: verified.error };
+      const res = addTasksToRun(state, verified.tasks, now, addCtx);
       if (!res.ok) return { error: res.error };
       const needsIntegrationBranch =
         MODE_POLICY_TABLE[res.value.state.mode].allowWorktree &&
@@ -979,7 +1068,11 @@ async function handleTasks(engine: OrchestratorEngine, input: OrchTasksInput, ca
         state: res.value.state,
         events: res.value.events,
         advance: false,
-        data: { runId: state.runId, addedIds: res.value.addedIds, warnings: res.value.warnings },
+        data: {
+          runId: state.runId,
+          addedIds: res.value.addedIds,
+          warnings: [...verified.warnings, ...res.value.warnings],
+        },
       };
     });
     if (!addRes.isError) {
@@ -1007,6 +1100,16 @@ async function handleTasks(engine: OrchestratorEngine, input: OrchTasksInput, ca
     return addRes;
   }
   if (input.action === "amend") {
+    const preLoaded = await getAuthorized(engine, input.runId, callerRef);
+    const loadedVerify = preLoaded.state
+      ? await loadVerifyConfig(preLoaded.state.repoRoot)
+      : null;
+    const amendCtx = loadedVerify
+      ? {
+          verifyConfig: loadedVerify.config,
+          hasAvailableVerifyCommands: hasAnyVerifyCommands(loadedVerify.config),
+        }
+      : undefined;
     let revokedAgentRef: AgentRef | null = null;
     let revokedAttemptId: string | undefined;
     let amendedTaskId: string | undefined;
@@ -1018,7 +1121,7 @@ async function handleTasks(engine: OrchestratorEngine, input: OrchTasksInput, ca
         amendedTaskId = undefined;
         shouldAdvance = false;
         const { action: _ignored, ...patch } = input;
-        const amended = amendTaskInRun(state, patch, now);
+        const amended = amendTaskInRun(state, patch, now, amendCtx);
         if (!amended.ok) return { error: amended.error };
         let next = amended.value.state;
         const events = [...amended.value.events];
@@ -1784,44 +1887,44 @@ async function handleMerge(engine: OrchestratorEngine, input: OrchMergeInput, ca
   if (input.action === "deliver") {
     const loaded = await getAuthorized(engine, input.runId, callerRef);
     if (loaded.failure || !loaded.state) return loaded.failure ?? failResult({ code: "ERR_NOT_FOUND", message: "Run not found" });
-    const policy = MODE_POLICY_TABLE[loaded.state.mode];
-    if (!policy.allowMergeQueue) {
-      return failResult({
-        code: "ERR_TIER_LIMIT",
-        message: `${policy.tier} (${loaded.state.mode}) does not enable MergeQueue; escalate to L3 (contract)`,
-        details: { mode: loaded.state.mode, tier: policy.tier, feature: "mergeQueue", recommendedMode: "contract" },
-      });
-    }
-    if (loaded.state.status !== "active") {
-      return failResult({ code: "ERR_INVALID_STATE", message: `Cannot deliver merge while run "${loaded.state.runId}" is "${loaded.state.status}" (expected "active")`, details: { status: loaded.state.status } });
-    }
-    const blockingStatuses = new Set(["queued", "merging", "conflict", "smoke_failed", "failed"]);
-    const pendingEntries = loaded.state.mergeQueue
-      .filter((e) => blockingStatuses.has(e.status))
-      .map((e) => ({ id: e.id, taskId: e.taskId, status: e.status }));
-    if (pendingEntries.length > 0) {
-      return failResult({
-        code: "ERR_INVALID_STATE",
-        message: `Cannot deliver while ${pendingEntries.length} merge queue entr${pendingEntries.length === 1 ? "y is" : "ies are"} unresolved`,
-        details: { pendingEntries },
-      });
-    }
-    const targetBranch = input.targetBranch ?? loaded.state.baseBranch;
-    const outcome = await engine.mergeQueueFor(loaded.state.repoRoot).deliverToBranch({
-      integrationBranch: loaded.state.integrationBranch, targetBranch, requireClean: input.requireClean,
-      strategy: loaded.state.mergeStrategy,
+    const delivered = await executeDeliverWithGate({
+      engine,
+      runId: input.runId,
+      ...(input.targetBranch !== undefined ? { targetBranch: input.targetBranch } : {}),
+      ...(input.requireClean !== undefined ? { requireClean: input.requireClean } : {}),
+      ...(input.skipFullVerify !== undefined ? { skipFullVerify: input.skipFullVerify } : {}),
+      ...(input.skipReason !== undefined ? { skipReason: input.skipReason } : {}),
+      suppressSelfEcho,
+      authorize: (state) =>
+        agentRefEquals(state.captainRef, callerRef)
+          ? { ok: true }
+          : {
+              ok: false,
+              code: "ERR_PERMISSION_DENIED",
+              message: `Only Captain owning run "${state.runId}" may control it`,
+              details: { runId: state.runId },
+            },
     });
-    if (!outcome.ok) return failResult({ code: "ERR_INVALID_STATE", message: outcome.error ?? `Failed to deliver to "${targetBranch}"` });
-    return await mutate(engine, input.runId, callerRef, (state, now) => {
-      const evt = appendEvent(state, now, { type: "merge.delivered", targetBranch, commit: outcome.commit ?? "" });
-      return {
-        state: evt.state,
-        events: [evt.event],
-        ...(suppressSelfEcho
-          ? { suppressEventNoticeTypes: new Set<OrchEvent["type"]>(["merge.delivered"]) }
-          : {}),
-        data: { runId: state.runId, targetBranch, commit: outcome.commit ?? null },
-      };
+    if (!delivered.ok) {
+      return failResult({
+        code: delivered.code,
+        message: delivered.message,
+        details: {
+          ...(delivered.details ?? {}),
+          ...(delivered.failedSlot ? { failedSlot: delivered.failedSlot } : {}),
+          ...(delivered.summary ? { summary: delivered.summary } : {}),
+          ...(delivered.warnings && delivered.warnings.length > 0 ? { warnings: delivered.warnings } : {}),
+        },
+      });
+    }
+    return successResult({
+      runId: delivered.runId,
+      targetBranch: delivered.targetBranch,
+      commit: delivered.commit,
+      warnings: delivered.warnings,
+      skippedFullVerify: delivered.skippedFullVerify,
+      ...(delivered.skipReason !== undefined ? { skipReason: delivered.skipReason } : {}),
+      ...(delivered.verificationSummary !== undefined ? { verificationSummary: delivered.verificationSummary } : {}),
     });
   }
   if (input.action === "enqueue") {
@@ -1841,7 +1944,7 @@ async function handleMerge(engine: OrchestratorEngine, input: OrchMergeInput, ca
       }
       const task = state.tasks[input.taskId];
       if (!task) return { error: { code: "ERR_NOT_FOUND", message: `Task "${input.taskId}" not found` } };
-      const effectiveQuorum = resolveEffectiveReviewQuorum(state.mode, task);
+      const effectiveQuorum = resolveEffectiveReviewQuorum(state.mode, task, state.runOverlay);
       if (
         (policy.requireIndependentReviewForMerge || effectiveQuorum > 1) &&
         isMergeableTaskKind(task.kind) &&
@@ -2016,6 +2119,47 @@ export async function routeCaptainTool(
   }
   const schema = SCHEMAS[name];
   if (!schema) return failResult({ code: "ERR_PERMISSION_DENIED", message: `Tool "${name}" is not available to captain role` });
+  // Probe raw `verifyCommands` presence BEFORE Zod applies `.default([])` (RFC §2.4).
+  const isPlainRecord = (value: unknown): value is Record<string, unknown> =>
+    typeof value === "object" && value !== null && !Array.isArray(value);
+  // Reject forbidden `runOverlay.tiers[tier].toolPolicy` BEFORE Zod strips unknown keys (RFC §3.1).
+  if (
+    name === "orch_run" &&
+    isPlainRecord(rawInput) &&
+    rawInput.action === "create" &&
+    isPlainRecord(rawInput.runOverlay) &&
+    isPlainRecord(rawInput.runOverlay.tiers)
+  ) {
+    for (const [tierId, spec] of Object.entries(rawInput.runOverlay.tiers)) {
+      if (isPlainRecord(spec) && Object.prototype.hasOwnProperty.call(spec, "toolPolicy")) {
+        const res = failResult({
+          code: "ERR_CONTRACT_VIOLATION",
+          message: `RunOverlay tier "${tierId}" cannot override toolPolicy`,
+          details: { reason: "ERR_TOOL_POLICY_OVERRIDE_FORBIDDEN", tier: tierId },
+        });
+        return applyRemediation(
+          res,
+          remediateCaptainError(null, name, "create", {
+            code: "ERR_CONTRACT_VIOLATION",
+            message: `RunOverlay tier "${tierId}" cannot override toolPolicy`,
+            details: { reason: "ERR_TOOL_POLICY_OVERRIDE_FORBIDDEN", tier: tierId },
+          }),
+        );
+      }
+    }
+  }
+  const rawVerifyProvided =
+    name === "orch_tasks" &&
+    isPlainRecord(rawInput) &&
+    rawInput.action === "add" &&
+    Array.isArray(rawInput.tasks)
+      ? rawInput.tasks.map(
+          (t) =>
+            isPlainRecord(t) &&
+            Object.prototype.hasOwnProperty.call(t, "verifyCommands") &&
+            t.verifyCommands !== undefined,
+        )
+      : undefined;
   const parsed = schema.safeParse(rawInput);
   if (!parsed.success) {
     const issues = schemaIssues(parsed.error);
@@ -2027,7 +2171,7 @@ export async function routeCaptainTool(
         case "orch_status": return await handleStatus(engine, parsed.data as OrchStatusInput, callerRef);
         case "orch_run": return await handleRun(engine, parsed.data as OrchRunInput, callerRef, suppressSelfEcho);
         case "orch_role": return await handleRole(engine, parsed.data as OrchRoleInput, callerRef);
-        case "orch_tasks": return await handleTasks(engine, parsed.data as OrchTasksInput, callerRef);
+        case "orch_tasks": return await handleTasks(engine, parsed.data as OrchTasksInput, callerRef, { verifyCommandsProvided: rawVerifyProvided });
         case "orch_message": return await handleMessage(engine, parsed.data as OrchMessageInput, callerRef);
         case "orch_note": return await handleNote(engine, parsed.data as OrchNoteInput, callerRef);
         case "orch_merge": return await handleMerge(engine, parsed.data as OrchMergeInput, callerRef, suppressSelfEcho);

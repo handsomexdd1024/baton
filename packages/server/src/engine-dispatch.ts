@@ -20,6 +20,7 @@ import {
   isWorkspaceWriterKind,
   issueLease,
   negotiateCapabilities,
+  resolveEffectiveMaxConcurrentWriters,
   resolveEffectiveReviewQuorum,
   resolveTierRoute,
   revokeActiveLease,
@@ -213,7 +214,10 @@ export function evaluateSharedSoftDispatchGate(
   if (!isL1Writer && !isSharedSoftWriter) return { allowed: true };
 
   // L1 (delegation) keeps the strict single-writer cap across all writer kinds.
-  if (maxConcurrentWriters === 1) {
+  // Never branch on effective `maxConcurrentWriters === 1`, because L2/L3 runs
+  // with `runOverlay.maxConcurrentWriters: 1` must still enforce their own
+  // shared-soft mutex / L3 all-writer cap semantics.
+  if (MODE_POLICY_TABLE[state.mode].maxConcurrentWriters === 1) {
     if (!isL1Writer) return { allowed: true };
     const otherWriters = Object.values(state.leases).filter((lease) => {
       if (!isNonTerminalLeaseStatus(lease.status)) return false;
@@ -231,6 +235,30 @@ export function evaluateSharedSoftDispatchGate(
       };
     }
     return { allowed: true };
+  }
+
+  // L3 (policy cap === null) with runOverlay.maxConcurrentWriters also caps concurrent worktree writers.
+  if (
+    maxConcurrentWriters !== null &&
+    state.runOverlay?.maxConcurrentWriters !== undefined &&
+    MODE_POLICY_TABLE[state.mode].maxConcurrentWriters === null &&
+    isWorkspaceWriterKind(task.kind)
+  ) {
+    const otherAllWriters = Object.values(state.leases).filter((lease) => {
+      if (!isNonTerminalLeaseStatus(lease.status)) return false;
+      if (lease.taskId === task.id) return false;
+      const leaseTask = state.tasks[lease.taskId];
+      return leaseTask !== undefined && isWorkspaceWriterKind(leaseTask.kind);
+    });
+    if (otherAllWriters.length >= maxConcurrentWriters) {
+      return {
+        allowed: false,
+        reason: "max_concurrent_writers",
+        activeWriterCount: otherAllWriters.length,
+        conflictingTaskIds: [...new Set(otherAllWriters.map((l) => l.taskId))],
+        candidateFullRepo: isFullRepoScope(task.inScope),
+      };
+    }
   }
 
   if (!isSharedSoftWriter) return { allowed: true };
@@ -1265,7 +1293,7 @@ export async function dispatchReadyTasks(
 
   try {
     topology = await engine.resolveRunTopology(seedSnapshot);
-    routes = await engine.deps.loadRoutes();
+    routes = await engine.resolveEffectiveRoutes(seedSnapshot);
   } catch (err) {
     if (engine.deps.logger) {
       engine.logger.error("dispatch", "load_config_failed", `dispatchReadyTasks(${runId}): loadTeams/loadRoutes failed`, {
@@ -1349,13 +1377,14 @@ export async function dispatchReadyTasks(
       continue;
     }
 
+    const effectiveMaxWriters = resolveEffectiveMaxConcurrentWriters(snapshot);
     const scopeGate = evaluateSharedSoftDispatchGate(
       snapshot,
       task,
-      modePolicy.maxConcurrentWriters,
+      effectiveMaxWriters,
     );
     if (!scopeGate.allowed) {
-      logDeferredScopeLock(task, modePolicy.maxConcurrentWriters, scopeGate);
+      logDeferredScopeLock(task, effectiveMaxWriters, scopeGate);
       continue;
     }
 
@@ -1409,7 +1438,7 @@ export async function dispatchReadyTasks(
       }
       if (
         reviewed &&
-        resolveEffectiveReviewQuorum(snapshot.mode, reviewed) === 2
+        resolveEffectiveReviewQuorum(snapshot.mode, reviewed, snapshot.runOverlay) === 2
       ) {
         const conflictingSibling = Object.values(snapshot.tasks).find(
           (candidate) => {
@@ -1542,15 +1571,16 @@ export async function dispatchReadyTasks(
         continue;
       }
       const preProvisionPolicy = MODE_POLICY_TABLE[preProvisionSnap.mode];
+      const preProvisionMaxWriters = resolveEffectiveMaxConcurrentWriters(preProvisionSnap);
       const preProvisionGate = evaluateSharedSoftDispatchGate(
         preProvisionSnap,
         preProvisionTask,
-        preProvisionPolicy.maxConcurrentWriters,
+        preProvisionMaxWriters,
       );
       if (!preProvisionGate.allowed) {
         logDeferredScopeLock(
           preProvisionTask,
-          preProvisionPolicy.maxConcurrentWriters,
+          preProvisionMaxWriters,
           preProvisionGate,
         );
         releaseSlot();
@@ -1751,14 +1781,14 @@ export async function dispatchReadyTasks(
           if (!isTaskCompatibleWithMode(current, curTask)) return;
           if (curTask.isolation !== effectiveTask.isolation) return;
           if (hasLineageConflict(current, runId, curTask)) return;
-          const curPolicy = MODE_POLICY_TABLE[current.mode];
+          const curMaxWriters = resolveEffectiveMaxConcurrentWriters(current);
           const curGate = evaluateSharedSoftDispatchGate(
             current,
             curTask,
-            curPolicy.maxConcurrentWriters,
+            curMaxWriters,
           );
           if (!curGate.allowed) {
-            logDeferredScopeLock(curTask, curPolicy.maxConcurrentWriters, curGate);
+            logDeferredScopeLock(curTask, curMaxWriters, curGate);
             return;
           }
 
@@ -2156,14 +2186,14 @@ export async function dispatchReadyTasks(
         if (!isTaskCompatibleWithMode(current, curTask)) return;
         if (curTask.isolation !== effectiveTask.isolation) return;
         if (hasLineageConflict(current, runId, curTask)) return;
-        const curPolicy = MODE_POLICY_TABLE[current.mode];
+        const curMaxWriters = resolveEffectiveMaxConcurrentWriters(current);
         const curGate = evaluateSharedSoftDispatchGate(
           current,
           curTask,
-          curPolicy.maxConcurrentWriters,
+          curMaxWriters,
         );
         if (!curGate.allowed) {
-          logDeferredScopeLock(curTask, curPolicy.maxConcurrentWriters, curGate);
+          logDeferredScopeLock(curTask, curMaxWriters, curGate);
           return;
         }
         const ts = engine.now();
@@ -2881,7 +2911,7 @@ export async function verifyAndCompleteTask(
     const doneTaskCandidate = nextState.tasks[taskId] ?? task!;
     const requiresIndependentReview =
       modePolicy.requireIndependentReviewForMerge ||
-      resolveEffectiveReviewQuorum(current.mode, doneTaskCandidate) > 1;
+      resolveEffectiveReviewQuorum(current.mode, doneTaskCandidate, current.runOverlay) > 1;
     const reviewSatisfied =
       !requiresIndependentReview ||
       hasIndependentReviewPass(nextState, doneTaskCandidate);

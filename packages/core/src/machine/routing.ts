@@ -1,5 +1,8 @@
 import {
   CapabilityTierSchema,
+  HostRouteProfileSchema,
+  RunOverlaySchema,
+  StallTriageConfigSchema,
   TierRouteSpecSchema,
   ToolPolicySpecSchema,
   err,
@@ -9,10 +12,53 @@ import {
   type HostRouteProfile,
   type KernelResult,
   type RouteEndpoint,
+  type RunOverlay,
   type TeamTopology,
   type TierRouteSpec,
   type ToolPolicySpec,
 } from "@baton/protocol";
+
+const BLOCKED_MERGE_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function cloneDeepSafe<T>(value: T): T {
+  if (Array.isArray(value)) {
+    return value.map((item) => cloneDeepSafe(item)) as T;
+  }
+  if (isPlainObject(value)) {
+    const out: Record<string, unknown> = {};
+    for (const key of Object.keys(value)) {
+      if (BLOCKED_MERGE_KEYS.has(key)) continue;
+      out[key] = cloneDeepSafe(value[key]);
+    }
+    return out as T;
+  }
+  return value;
+}
+
+function mergeDefinedFields(
+  base: Record<string, unknown>,
+  patch: Record<string, unknown>,
+): Record<string, unknown> {
+  const out = cloneDeepSafe(base);
+  for (const key of Object.keys(patch)) {
+    if (BLOCKED_MERGE_KEYS.has(key)) continue;
+    const next = patch[key];
+    if (next === undefined) continue;
+    if (isPlainObject(next) && isPlainObject(out[key])) {
+      out[key] = mergeDefinedFields(
+        out[key] as Record<string, unknown>,
+        next,
+      );
+    } else {
+      out[key] = cloneDeepSafe(next);
+    }
+  }
+  return out;
+}
 
 /**
  * Per-tier concurrency semaphore. Tracks how many attempts are currently
@@ -528,4 +574,161 @@ export function resolveSidecarRoute(
     `no safe sidecar route resolved for preferredTier="${preferredTier}"`,
     { preferredTier, candidates: ordered, skipped },
   );
+}
+
+/**
+ * Pure three-layer overlay merger for `RunOverlay > Workspace > Global`.
+ * Intentionally separate from `mergeRouteOverlay` (which silently drops an
+ * entire overlay when one tier is incomplete):
+ * - Rejects unknown `tierId`s explicitly with `ERR_CONTRACT_VIOLATION`.
+ * - Rejects any attempt to override `toolPolicy` (privilege escalation guardrail).
+ * - Enforces target host `worker-only` / `allowedTiers` policy guardrails.
+ * - Deep-merges `primary` (arrays like `fallback` replace wholesale).
+ * - Never mutates `baseProfile` or `runOverlay`, and drops prototype-polluting keys.
+ */
+export function applyRunRouteOverlay(
+  baseProfile: HostRouteProfile,
+  runOverlay?: RunOverlay,
+): KernelResult<HostRouteProfile> {
+  const baseParsed = HostRouteProfileSchema.safeParse(cloneDeepSafe(baseProfile));
+  if (!baseParsed.success) {
+    return err(
+      "ERR_CONTRACT_VIOLATION",
+      "Invalid base host route profile",
+      { issues: schemaIssues(baseParsed.error) },
+    );
+  }
+  const nextProfile: HostRouteProfile = cloneDeepSafe(baseParsed.data);
+
+  if (runOverlay === undefined) {
+    return ok(nextProfile);
+  }
+
+  // Reject explicit privilege-escalation attempts via toolPolicy before Zod strips unknown keys.
+  const rawOverlayObj = runOverlay as unknown;
+  if (isPlainObject(rawOverlayObj) && isPlainObject(rawOverlayObj.tiers)) {
+    for (const [tierId, rawTierOverlay] of Object.entries(rawOverlayObj.tiers)) {
+      if (BLOCKED_MERGE_KEYS.has(tierId)) continue;
+      if (
+        isPlainObject(rawTierOverlay) &&
+        Object.prototype.hasOwnProperty.call(rawTierOverlay, "toolPolicy") &&
+        rawTierOverlay.toolPolicy !== undefined
+      ) {
+        return err(
+          "ERR_CONTRACT_VIOLATION",
+          `RunOverlay is forbidden from overriding toolPolicy on tier "${tierId}"`,
+          { reason: "ERR_TOOL_POLICY_OVERRIDE_FORBIDDEN", tier: tierId },
+        );
+      }
+    }
+  }
+
+  const overlayParsed = RunOverlaySchema.safeParse(cloneDeepSafe(runOverlay));
+  if (!overlayParsed.success) {
+    return err(
+      "ERR_CONTRACT_VIOLATION",
+      "Invalid RunOverlay specification",
+      { issues: schemaIssues(overlayParsed.error) },
+    );
+  }
+  const overlay = overlayParsed.data;
+
+  if (overlay.tiers !== undefined) {
+    for (const [tierId, tierOverlay] of Object.entries(overlay.tiers)) {
+      if (BLOCKED_MERGE_KEYS.has(tierId)) continue;
+      if (!Object.prototype.hasOwnProperty.call(nextProfile.tiers, tierId)) {
+        return err(
+          "ERR_CONTRACT_VIOLATION",
+          `RunOverlay references unknown tier "${tierId}" not present in base route profile`,
+          { reason: "ERR_UNKNOWN_TIER", tier: tierId },
+        );
+      }
+
+      const baseTier = nextProfile.tiers[tierId]!;
+      const mergedPrimary =
+        tierOverlay.primary !== undefined
+          ? (mergeDefinedFields(
+              baseTier.primary as unknown as Record<string, unknown>,
+              tierOverlay.primary as unknown as Record<string, unknown>,
+            ) as unknown as RouteEndpoint)
+          : cloneDeepSafe(baseTier.primary);
+
+      const candidateTier: TierRouteSpec = {
+        ...cloneDeepSafe(baseTier),
+        ...(tierOverlay.host !== undefined ? { host: tierOverlay.host } : {}),
+        primary: mergedPrimary,
+        fallback:
+          tierOverlay.fallback !== undefined
+            ? cloneDeepSafe(tierOverlay.fallback)
+            : cloneDeepSafe(baseTier.fallback),
+        ...(tierOverlay.maxConcurrency !== undefined
+          ? { maxConcurrency: tierOverlay.maxConcurrency }
+          : {}),
+      };
+
+      const tierParsed = TierRouteSpecSchema.safeParse(candidateTier);
+      if (!tierParsed.success) {
+        return err(
+          "ERR_CONTRACT_VIOLATION",
+          `Invalid merged route binding for tier "${tierId}"`,
+          { tier: tierId, issues: schemaIssues(tierParsed.error) },
+        );
+      }
+      const mergedTier = tierParsed.data;
+
+      const hostPolicy = nextProfile.hosts?.[mergedTier.host];
+      if (hostPolicy !== undefined) {
+        const allowed = hostPolicy.allowedTiers;
+        if (
+          (hostPolicy.role === "worker-only" &&
+            (!allowed || allowed.length === 0)) ||
+          (allowed !== undefined && !allowed.includes(tierId))
+        ) {
+          return err(
+            "ERR_CONTRACT_VIOLATION",
+            `Host "${mergedTier.host}" (${hostPolicy.role}) does not allow tier "${tierId}"${
+              allowed && allowed.length > 0
+                ? ` (allowedTiers: ${allowed.join(", ")})`
+                : " (no allowedTiers configured)"
+            }`,
+            {
+              reason: "ERR_HOST_TIER_DISALLOWED",
+              host: mergedTier.host,
+              role: hostPolicy.role,
+              tier: tierId,
+              allowedTiers: allowed ?? [],
+            },
+          );
+        }
+      }
+
+      nextProfile.tiers[tierId] = mergedTier;
+    }
+  }
+
+  if (overlay.stallTriage !== undefined) {
+    const mergedStall = mergeDefinedFields(
+      (nextProfile.stallTriage ?? {}) as Record<string, unknown>,
+      overlay.stallTriage as Record<string, unknown>,
+    );
+    const stallParsed = StallTriageConfigSchema.safeParse(mergedStall);
+    if (!stallParsed.success) {
+      return err(
+        "ERR_CONTRACT_VIOLATION",
+        "Invalid merged stallTriage configuration in RunOverlay",
+        { issues: schemaIssues(stallParsed.error) },
+      );
+    }
+    nextProfile.stallTriage = stallParsed.data;
+  }
+
+  const finalParsed = HostRouteProfileSchema.safeParse(nextProfile);
+  if (!finalParsed.success) {
+    return err(
+      "ERR_CONTRACT_VIOLATION",
+      "Invalid host route profile after applying RunOverlay",
+      { issues: schemaIssues(finalParsed.error) },
+    );
+  }
+  return ok(finalParsed.data);
 }
