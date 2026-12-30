@@ -713,7 +713,6 @@ describe("lint-ui-i18n script", () => {
       ["export const s = `${", "  // 中文注释", "  1", "}`;"].join("\n"),
       "utf8",
     );
-    await execFile("node", [script, templateCommentFile]);
 
     // 2) Nested template literal containing `/*` -> must catch real CJK on next line (no false negative)
     const nestedTemplateFile = path.join(dir, "NestedTemplate.ts");
@@ -727,10 +726,6 @@ describe("lint-ui-i18n script", () => {
       ].join("\n"),
       "utf8",
     );
-    await expect(execFile("node", [script, nestedTemplateFile])).rejects.toMatchObject({
-      code: 1,
-      stderr: expect.stringMatching(/NestedTemplate\.ts:3/),
-    });
 
     // 3) Regex literal containing `//` -> must catch real CJK on rest of line (no false negative)
     const regexFile = path.join(dir, "Regex.ts");
@@ -739,10 +734,6 @@ describe("lint-ui-i18n script", () => {
       'export const re = /\\/\\//; export const bad = "硬编码中文";\n',
       "utf8",
     );
-    await expect(execFile("node", [script, regexFile])).rejects.toMatchObject({
-      code: 1,
-      stderr: expect.stringMatching(/Regex\.ts:1/),
-    });
 
     // 4) JSX text with apostrophe -> must not flip quote state for following Chinese comment (no false positive)
     const jsxApostropheFile = path.join(dir, "JsxApostrophe.tsx");
@@ -756,49 +747,70 @@ describe("lint-ui-i18n script", () => {
       ].join("\n"),
       "utf8",
     );
-    await execFile("node", [script, jsxApostropheFile]);
 
     // 5) Literal JSX text containing `//` or `/*` must NOT be stripped as comments (no false negative)
     const jsxLineSlashFile = path.join(dir, "JsxLineSlash.tsx");
     await fs.writeFile(jsxLineSlashFile, "export const A = () => <Text>// 硬编码中文</Text>;\n", "utf8");
-    await expect(execFile("node", [script, jsxLineSlashFile])).rejects.toMatchObject({
-      code: 1,
-      stderr: expect.stringMatching(/JsxLineSlash\.tsx:1/),
-    });
 
     const jsxBlockSlashFile = path.join(dir, "JsxBlockSlash.tsx");
     await fs.writeFile(jsxBlockSlashFile, "export const B = () => <Text>/* 硬编码中文 */</Text>;\n", "utf8");
-    await expect(execFile("node", [script, jsxBlockSlashFile])).rejects.toMatchObject({
-      code: 1,
-      stderr: expect.stringMatching(/JsxBlockSlash\.tsx:1/),
-    });
 
     const jsxSiblingSlashFile = path.join(dir, "JsxSiblingSlash.tsx");
     await fs.writeFile(jsxSiblingSlashFile, "export const C = ({ x }: { x: string }) => <Text>{x} // 硬编码中文</Text>;\n", "utf8");
-    await expect(execFile("node", [script, jsxSiblingSlashFile])).rejects.toMatchObject({
-      code: 1,
-      stderr: expect.stringMatching(/JsxSiblingSlash\.tsx:1/),
-    });
 
     const jsxFragmentSlashFile = path.join(dir, "JsxFragmentSlash.tsx");
     await fs.writeFile(jsxFragmentSlashFile, "export const D = () => <>// 硬编码中文</>;\n", "utf8");
-    await expect(execFile("node", [script, jsxFragmentSlashFile])).rejects.toMatchObject({
-      code: 1,
-      stderr: expect.stringMatching(/JsxFragmentSlash\.tsx:1/),
-    });
 
     // 6) Real JSX comment `{/* ... */}` inside JsxExpression is still stripped (no false positive)
     const jsxRealCommentFile = path.join(dir, "JsxRealComment.tsx");
     await fs.writeFile(jsxRealCommentFile, "export const E = () => <View>{/* 中文注释 */}</View>;\n", "utf8");
-    await execFile("node", [script, jsxRealCommentFile]);
 
     // 7) Missing explicit target path exits non-zero
     const missing = path.join(dir, "does-not-exist.tsx");
-    await expect(execFile("node", [script, missing])).rejects.toMatchObject({
-      code: 1,
-      stderr: expect.stringMatching(/does not exist/),
-    });
-  });
+
+    // The checks are independent; run them concurrently so CI load cannot push
+    // a single serial chain of 10 node subprocesses past the test timeout.
+    await Promise.all([
+      // 1) Comment inside template interpolation -> must pass (no false positive)
+      execFile("node", [script, templateCommentFile]),
+      // 2) Nested template literal containing `/*` -> must catch real CJK on next line (no false negative)
+      expect(execFile("node", [script, nestedTemplateFile])).rejects.toMatchObject({
+        code: 1,
+        stderr: expect.stringMatching(/NestedTemplate\.ts:3/),
+      }),
+      // 3) Regex literal containing `//` -> must catch real CJK on rest of line (no false negative)
+      expect(execFile("node", [script, regexFile])).rejects.toMatchObject({
+        code: 1,
+        stderr: expect.stringMatching(/Regex\.ts:1/),
+      }),
+      // 4) JSX text with apostrophe -> must not flip quote state for following Chinese comment (no false positive)
+      execFile("node", [script, jsxApostropheFile]),
+      // 5) Literal JSX text containing `//` or `/*` must NOT be stripped as comments (no false negative)
+      expect(execFile("node", [script, jsxLineSlashFile])).rejects.toMatchObject({
+        code: 1,
+        stderr: expect.stringMatching(/JsxLineSlash\.tsx:1/),
+      }),
+      expect(execFile("node", [script, jsxBlockSlashFile])).rejects.toMatchObject({
+        code: 1,
+        stderr: expect.stringMatching(/JsxBlockSlash\.tsx:1/),
+      }),
+      expect(execFile("node", [script, jsxSiblingSlashFile])).rejects.toMatchObject({
+        code: 1,
+        stderr: expect.stringMatching(/JsxSiblingSlash\.tsx:1/),
+      }),
+      expect(execFile("node", [script, jsxFragmentSlashFile])).rejects.toMatchObject({
+        code: 1,
+        stderr: expect.stringMatching(/JsxFragmentSlash\.tsx:1/),
+      }),
+      // 6) Real JSX comment `{/* ... */}` is still stripped (no false positive)
+      execFile("node", [script, jsxRealCommentFile]),
+      // 7) Missing explicit target path exits non-zero
+      expect(execFile("node", [script, missing])).rejects.toMatchObject({
+        code: 1,
+        stderr: expect.stringMatching(/does not exist/),
+      }),
+    ]);
+  }, 15_000);
 });
 
 describe("M2 command-center skeleton component contracts", () => {
