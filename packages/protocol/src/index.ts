@@ -2,6 +2,8 @@ export * from "./errors.js";
 export * from "./team.js";
 export * from "./task.js";
 export * from "./comm.js";
+export * from "./verify.js";
+export * from "./config-patch.js";
 export * from "./run.js";
 export * from "./tools.js";
 export * from "./events.js";

@@ -2,7 +2,11 @@ import { promises as fs } from "node:fs";
 import path from "node:path";
 import type { CommandRunResult, MergeQueueEntry, MergeStrategy } from "@baton/protocol";
 import type { GitExec } from "./git.js";
-import { runShellCommand } from "./verifier.js";
+import {
+  DEFAULT_VERIFIER_OUTPUT_BUDGET,
+  runShellCommand,
+  type CommandOutputBudget,
+} from "./verifier.js";
 import type { WorktreeManager } from "./worktree.js";
 
 export type MergeEntryOutcome =
@@ -59,6 +63,7 @@ export class MergeQueue {
     smokeCommands: readonly string[];
     strategy?: MergeStrategy;
     cacheEnv?: Record<string, string>;
+    outputBudget?: CommandOutputBudget;
   }): Promise<MergeEntryOutcome> {
     const {
       runId,
@@ -67,6 +72,7 @@ export class MergeQueue {
       smokeCommands,
       strategy = entry.strategy ?? "rebase",
       cacheEnv,
+      outputBudget,
     } = params;
     try {
       assertSafeSegment(runId, "runId");
@@ -254,9 +260,12 @@ export class MergeQueue {
 
         if (smokeCommands.length > 0) {
           const results: CommandRunResult[] = [];
+          const effectiveOutputBudget =
+            outputBudget ?? DEFAULT_VERIFIER_OUTPUT_BUDGET;
           for (const command of smokeCommands) {
             const result = await runShellCommand(tmpWt, command, {
               env: cacheEnv,
+              outputBudget: effectiveOutputBudget,
             });
             results.push(result);
           }

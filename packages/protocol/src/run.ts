@@ -7,10 +7,12 @@ import {
   PromptLanguageSchema,
   ReasoningEffortSchema,
   RunModeSchema,
+  RunOverlaySchema,
   TeamTopologySchema,
   TransportModeSchema,
 } from "./team.js";
 import { TaskContractSchema } from "./task.js";
+import { VerifySlotNameSchema } from "./verify.js";
 import {
   CaptainOutboxItemSchema,
   MemberPendingDeliverySchema,
@@ -100,6 +102,19 @@ export const MergeQueueEntrySchema = z.object({
 });
 export type MergeQueueEntry = z.infer<typeof MergeQueueEntrySchema>;
 
+/** Result returned by merge deliver operations (HTTP/RPC/Captain tool). */
+export const MergeDeliveryResultSchema = z.object({
+  ok: z.boolean(),
+  targetBranch: z.string().min(1),
+  commit: z.string().min(1).optional(),
+  error: z.string().optional(),
+  warnings: z.array(z.string()).optional(),
+  failedSlot: VerifySlotNameSchema.optional(),
+  skippedFullVerify: z.boolean().optional(),
+  skipReason: z.string().optional(),
+});
+export type MergeDeliveryResult = z.infer<typeof MergeDeliveryResultSchema>;
+
 export const ApprovalKindSchema = z.enum(["plan", "risk_action", "user_confirm"]);
 export type ApprovalKind = z.infer<typeof ApprovalKindSchema>;
 
@@ -172,6 +187,7 @@ export const RunStateSchema = z.object({
   captainRef: AgentRefSchema,
   brief: RunBriefSchema.nullable().default(null),
   budget: BudgetLimitsSchema.default({}),
+  runOverlay: RunOverlaySchema.optional(),
   integrationSmokeCommands: z.array(z.string()).default([]),
   tasks: z.record(z.string(), TaskContractSchema).default({}),
   leases: z.record(z.string(), AttemptLeaseSchema).default({}),

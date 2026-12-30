@@ -160,6 +160,9 @@ export const OrchEventSchema = z.discriminatedUnion("type", [
     type: z.literal("merge.delivered"),
     targetBranch: z.string(),
     commit: z.string(),
+    skippedFullVerify: z.boolean().optional(),
+    skipReason: z.string().optional(),
+    verificationSummary: z.string().optional(),
   }),
   OrchEventBaseSchema.extend({
     type: z.literal("comm.logged"),

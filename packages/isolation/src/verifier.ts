@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { promises as fs } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { StringDecoder } from "node:string_decoder";
 import {
   agentRefEquals,
   err,
@@ -34,6 +35,49 @@ export const HARD_BLOCKED_SECRET_GLOBS: readonly string[] = [
 const DEFAULT_COMMAND_TIMEOUT_MS = 120_000;
 const TAIL_CHAR_LIMIT = 4_096;
 const KILL_GRACE_MS = 1_500;
+
+export interface CommandOutputBudget {
+  /** pass 时 stdout/stderr 摘要最大 UTF-16 字符数，默认 240 */
+  passMaxChars?: number;
+  /** fail / timeout 时头部保留 UTF-16 字符数，默认 512 */
+  failHeadChars?: number;
+  /** fail / timeout 时尾部保留 UTF-16 字符数，默认 1_536 */
+  failTailChars?: number;
+}
+
+export const DEFAULT_VERIFIER_OUTPUT_BUDGET: Required<CommandOutputBudget> = {
+  passMaxChars: 240,
+  failHeadChars: 512,
+  failTailChars: 1_536,
+};
+
+interface ResolvedOutputBudget {
+  passMaxChars: number;
+  failHeadChars: number;
+  failTailChars: number;
+}
+
+function normalizeBudgetValue(value: number | undefined, fallback: number): number {
+  if (typeof value !== "number" || !Number.isFinite(value)) return fallback;
+  return Math.max(0, Math.floor(value));
+}
+
+function resolveOutputBudget(budget: CommandOutputBudget): ResolvedOutputBudget {
+  return {
+    passMaxChars: normalizeBudgetValue(
+      budget.passMaxChars,
+      DEFAULT_VERIFIER_OUTPUT_BUDGET.passMaxChars,
+    ),
+    failHeadChars: normalizeBudgetValue(
+      budget.failHeadChars,
+      DEFAULT_VERIFIER_OUTPUT_BUDGET.failHeadChars,
+    ),
+    failTailChars: normalizeBudgetValue(
+      budget.failTailChars,
+      DEFAULT_VERIFIER_OUTPUT_BUDGET.failTailChars,
+    ),
+  };
+}
 
 /** Structured diff snapshot shared by verification and live review hashing. */
 export interface GitDiffSnapshot {
@@ -164,8 +208,172 @@ export function matchesSecretGlob(filePath: string, rawPattern: string): boolean
 }
 
 function appendTail(current: string, chunk: string, limit: number): string {
+  if (limit <= 0) return "";
   const combined = current + chunk;
   return combined.length <= limit ? combined : combined.slice(-limit);
+}
+
+class StreamOutputTracker {
+  private readonly decoder = new StringDecoder("utf8");
+  private readonly headLimit: number;
+  private readonly tailLimit: number;
+  private readonly maxLineChars: number;
+
+  private head = "";
+  private tail = "";
+  private totalChars = 0;
+  private totalBytes = 0;
+  private hasContent = false;
+  private newlineCount = 0;
+  private endsWithNewline = false;
+  private currentLineHasNonWs = false;
+  private currentLineBuf = "";
+  private lastNonEmptyLine = "";
+
+  constructor(private readonly budget: ResolvedOutputBudget | null) {
+    if (budget) {
+      this.headLimit = Math.max(budget.failHeadChars, budget.passMaxChars);
+      this.tailLimit = budget.failTailChars;
+      this.maxLineChars = budget.passMaxChars;
+    } else {
+      this.headLimit = 0;
+      this.tailLimit = TAIL_CHAR_LIMIT;
+      this.maxLineChars = 0;
+    }
+  }
+
+  pushBuffer(chunk: Buffer): void {
+    this.totalBytes += chunk.byteLength;
+    const text = this.decoder.write(chunk);
+    if (text.length > 0) this.consumeText(text);
+  }
+
+  pushText(text: string): void {
+    if (text.length === 0) return;
+    this.totalBytes += Buffer.byteLength(text, "utf8");
+    this.consumeText(text);
+  }
+
+  private consumeText(text: string): void {
+    this.hasContent = true;
+    this.totalChars += text.length;
+
+    if (this.head.length < this.headLimit) {
+      this.head += text.slice(0, this.headLimit - this.head.length);
+    }
+    this.tail = appendTail(this.tail, text, this.tailLimit);
+
+    if (!this.budget) return;
+
+    this.endsWithNewline = text.endsWith("\n");
+    for (let i = 0; i < text.length; i += 1) {
+      const ch = text[i]!;
+      if (ch === "\n") {
+        this.newlineCount += 1;
+        this.commitCurrentLine();
+      } else if (ch === "\r") {
+        this.commitCurrentLine();
+      } else {
+        if (!this.currentLineHasNonWs) {
+          if (/\S/.test(ch)) {
+            this.currentLineHasNonWs = true;
+            if (this.maxLineChars > 0) {
+              this.currentLineBuf = ch;
+            }
+          }
+        } else if (this.currentLineBuf.length < this.maxLineChars) {
+          this.currentLineBuf += ch;
+        }
+      }
+    }
+  }
+
+  private commitCurrentLine(): void {
+    if (this.currentLineHasNonWs) {
+      const trimmed = this.currentLineBuf.trimEnd();
+      if (trimmed.length > 0) {
+        this.lastNonEmptyLine = trimmed;
+      }
+    }
+    this.currentLineHasNonWs = false;
+    this.currentLineBuf = "";
+  }
+
+  finalize(passed: boolean): { text: string; bytes: number; truncated: boolean } {
+    const flushed = this.decoder.end();
+    if (flushed.length > 0) this.consumeText(flushed);
+
+    if (!this.budget) {
+      return {
+        text: this.tail,
+        bytes: this.totalBytes,
+        truncated: this.totalChars > TAIL_CHAR_LIMIT,
+      };
+    }
+
+    this.commitCurrentLine();
+
+    const lineCount = !this.hasContent
+      ? 0
+      : this.endsWithNewline
+        ? this.newlineCount
+        : this.newlineCount + 1;
+
+    const reconstructFull = (): string => {
+      const remaining = this.totalChars - this.head.length;
+      if (remaining <= 0) return this.head;
+      return this.head + this.tail.slice(this.tail.length - remaining);
+    };
+
+    if (passed) {
+      const { passMaxChars } = this.budget;
+      if (this.totalChars <= passMaxChars) {
+        return {
+          text: reconstructFull(),
+          bytes: this.totalBytes,
+          truncated: false,
+        };
+      }
+      const prefix = `[ok: ${lineCount} lines, ${this.totalBytes}B]`;
+      if (
+        this.lastNonEmptyLine.length === 0 ||
+        prefix.length >= passMaxChars - 1
+      ) {
+        return {
+          text: prefix.slice(0, passMaxChars),
+          bytes: this.totalBytes,
+          truncated: true,
+        };
+      }
+      const snippet = this.lastNonEmptyLine.slice(
+        0,
+        passMaxChars - prefix.length - 1,
+      );
+      return {
+        text: `${prefix} ${snippet}`,
+        bytes: this.totalBytes,
+        truncated: true,
+      };
+    }
+
+    const { failHeadChars, failTailChars } = this.budget;
+    if (this.totalChars <= failHeadChars + failTailChars) {
+      return {
+        text: reconstructFull(),
+        bytes: this.totalBytes,
+        truncated: false,
+      };
+    }
+
+    const omittedChars = this.totalChars - failHeadChars - failTailChars;
+    const headPart = this.head.slice(0, failHeadChars);
+    const tailPart = this.tail;
+    return {
+      text: `${headPart}\n...[truncated ${omittedChars} chars / ${this.totalBytes}B total]...\n${tailPart}`,
+      bytes: this.totalBytes,
+      truncated: true,
+    };
+  }
 }
 
 export async function runShellCommand(
@@ -174,10 +382,14 @@ export async function runShellCommand(
   opts: {
     timeoutMs?: number;
     env?: Record<string, string>;
+    outputBudget?: CommandOutputBudget;
   } = {},
 ): Promise<CommandRunResult> {
   const startedAt = Date.now();
   const timeoutMs = opts.timeoutMs ?? DEFAULT_COMMAND_TIMEOUT_MS;
+  const resolvedBudget = opts.outputBudget
+    ? resolveOutputBudget(opts.outputBudget)
+    : null;
   const isWindows = process.platform === "win32";
   const shell = isWindows ? "cmd.exe" : "sh";
   const args = isWindows ? ["/d", "/s", "/c", command] : ["-c", command];
@@ -190,8 +402,8 @@ export async function runShellCommand(
   }
 
   return await new Promise<CommandRunResult>((resolve) => {
-    let stdoutTail = "";
-    let stderrTail = "";
+    const stdoutTracker = new StreamOutputTracker(resolvedBudget);
+    const stderrTracker = new StreamOutputTracker(resolvedBudget);
     let timedOut = false;
     let settled = false;
     let timer: NodeJS.Timeout | undefined;
@@ -207,14 +419,20 @@ export async function runShellCommand(
         detached: !isWindows,
       });
     } catch (error) {
+      stderrTracker.pushText(error instanceof Error ? error.message : String(error));
+      const stdout = stdoutTracker.finalize(false);
+      const stderr = stderrTracker.finalize(false);
       resolve({
         command,
         exitCode: 127,
         passed: false,
         durationMs: Date.now() - startedAt,
-        stdoutTail: "",
-        stderrTail: error instanceof Error ? error.message : String(error),
+        stdoutTail: stdout.text,
+        stderrTail: stderr.text,
         timedOut: false,
+        stdoutBytes: stdout.bytes,
+        stderrBytes: stderr.bytes,
+        truncated: stdout.truncated || stderr.truncated,
       });
       return;
     }
@@ -225,14 +443,20 @@ export async function runShellCommand(
       if (timer) clearTimeout(timer);
       if (killFallback) clearTimeout(killFallback);
       if (hardStop) clearTimeout(hardStop);
+      const passed = exitCode === 0 && !timedOut;
+      const stdout = stdoutTracker.finalize(passed);
+      const stderr = stderrTracker.finalize(passed);
       resolve({
         command,
         exitCode,
-        passed: exitCode === 0 && !timedOut,
+        passed,
         durationMs: Date.now() - startedAt,
-        stdoutTail,
-        stderrTail,
+        stdoutTail: stdout.text,
+        stderrTail: stderr.text,
         timedOut,
+        stdoutBytes: stdout.bytes,
+        stderrBytes: stderr.bytes,
+        truncated: stdout.truncated || stderr.truncated,
       });
     };
 
@@ -279,17 +503,13 @@ export async function runShellCommand(
     };
 
     child.stdout?.on("data", (chunk: Buffer) => {
-      stdoutTail = appendTail(stdoutTail, chunk.toString("utf8"), TAIL_CHAR_LIMIT);
+      stdoutTracker.pushBuffer(chunk);
     });
     child.stderr?.on("data", (chunk: Buffer) => {
-      stderrTail = appendTail(stderrTail, chunk.toString("utf8"), TAIL_CHAR_LIMIT);
+      stderrTracker.pushBuffer(chunk);
     });
     child.on("error", (error) => {
-      stderrTail = appendTail(
-        stderrTail,
-        error instanceof Error ? error.message : String(error),
-        TAIL_CHAR_LIMIT,
-      );
+      stderrTracker.pushText(error instanceof Error ? error.message : String(error));
       finalize(127);
     });
     child.on("close", (code) => {
@@ -575,6 +795,7 @@ export class KernelVerifier {
     worktreePath: string;
     cacheEnv?: Record<string, string>;
     commandTimeoutMs?: number;
+    outputBudget?: CommandOutputBudget;
     /** Baseline fingerprints from worktree provisioning (AUD-19). */
     baselineDirty?: Readonly<Record<string, string>>;
     /** In-scope globs belonging to other active write leases in the same repo. */
@@ -592,6 +813,7 @@ export class KernelVerifier {
       worktreePath,
       cacheEnv,
       commandTimeoutMs,
+      outputBudget,
       otherActiveScopes,
     } = params;
     const baseCommit = lease.baseCommit ?? (await this.git.getHeadCommit(worktreePath));
@@ -617,10 +839,12 @@ export class KernelVerifier {
     );
 
     const commandsRun: CommandRunResult[] = [];
+    const effectiveOutputBudget = outputBudget ?? DEFAULT_VERIFIER_OUTPUT_BUDGET;
     for (const command of task.verifyCommands) {
       const result = await runShellCommand(worktreePath, command, {
         timeoutMs: commandTimeoutMs,
         env: cacheEnv,
+        outputBudget: effectiveOutputBudget,
       });
       commandsRun.push(result);
     }

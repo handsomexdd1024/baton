@@ -183,29 +183,58 @@ export const HostPolicySpecSchema = z.object({
 });
 export type HostPolicySpec = z.infer<typeof HostPolicySpecSchema>;
 
+const STALL_TRIAGE_FIELD_SCHEMAS = {
+  enabled: z.boolean(),
+  phase2AutoGraceEnabled: z.boolean(),
+  allowTimelineSeqFallbackWhenNoUsageDelta: z.boolean(),
+  l2AttachWindowMs: z.number().int().min(0).max(6_000),
+  tier: z.string().min(1),
+  reasoningEffort: z.enum(["low", "medium"]),
+  timeoutMs: z.number().int().min(3_000).max(20_000),
+  maxOutputTokens: z.number().int().min(64).max(512),
+  maxActivities: z.number().int().min(5).max(25),
+  maxInputChars: z.number().int().min(1_500).max(6_000),
+  snapshotPrevChars: z.number().int().min(200).max(1_200),
+  snapshotNowChars: z.number().int().min(400).max(1_800),
+  maxInputTokens: z.number().int().min(1_024).max(6_144),
+  graceWriteTtlMs: z.number().int().min(30_000).max(300_000),
+  graceExploreTtlMs: z.number().int().min(30_000).max(300_000),
+  hardZeroOutputWallMsSM: z.number().int().min(180_000).max(1_200_000),
+  hardZeroOutputWallMsLXExplore: z.number().int().min(300_000).max(1_800_000),
+  minConfidenceForGrace: z.number().min(0.5).max(1),
+  maxConcurrentTriage: z.number().int().min(1).max(4),
+  cooldownMsPerAttempt: z.number().int().min(0),
+} as const;
+
 export const StallTriageConfigSchema = z.object({
-  enabled: z.boolean().default(true),
-  phase2AutoGraceEnabled: z.boolean().default(false),
-  allowTimelineSeqFallbackWhenNoUsageDelta: z.boolean().default(false),
-  l2AttachWindowMs: z.number().int().min(0).max(6_000).default(0),
-  tier: z.string().min(1).default("stall-inspector"),
-  reasoningEffort: z.enum(["low", "medium"]).default("medium"),
-  timeoutMs: z.number().int().min(3_000).max(20_000).default(15_000),
-  maxOutputTokens: z.number().int().min(64).max(512).default(256),
-  maxActivities: z.number().int().min(5).max(25).default(8),
-  maxInputChars: z.number().int().min(1_500).max(6_000).default(3_000),
-  snapshotPrevChars: z.number().int().min(200).max(1_200).default(800),
-  snapshotNowChars: z.number().int().min(400).max(1_800).default(1_200),
-  maxInputTokens: z.number().int().min(1_024).max(6_144).default(2_000),
-  graceWriteTtlMs: z.number().int().min(30_000).max(300_000).default(180_000),
-  graceExploreTtlMs: z.number().int().min(30_000).max(300_000).default(240_000),
-  hardZeroOutputWallMsSM: z.number().int().min(180_000).max(1_200_000).default(480_000),
-  hardZeroOutputWallMsLXExplore: z.number().int().min(300_000).max(1_800_000).default(780_000),
-  minConfidenceForGrace: z.number().min(0.5).max(1).default(0.7),
-  maxConcurrentTriage: z.number().int().min(1).max(4).default(2),
-  cooldownMsPerAttempt: z.number().int().min(0).default(60_000),
+  enabled: STALL_TRIAGE_FIELD_SCHEMAS.enabled.default(true),
+  phase2AutoGraceEnabled: STALL_TRIAGE_FIELD_SCHEMAS.phase2AutoGraceEnabled.default(false),
+  allowTimelineSeqFallbackWhenNoUsageDelta:
+    STALL_TRIAGE_FIELD_SCHEMAS.allowTimelineSeqFallbackWhenNoUsageDelta.default(false),
+  l2AttachWindowMs: STALL_TRIAGE_FIELD_SCHEMAS.l2AttachWindowMs.default(0),
+  tier: STALL_TRIAGE_FIELD_SCHEMAS.tier.default("stall-inspector"),
+  reasoningEffort: STALL_TRIAGE_FIELD_SCHEMAS.reasoningEffort.default("medium"),
+  timeoutMs: STALL_TRIAGE_FIELD_SCHEMAS.timeoutMs.default(15_000),
+  maxOutputTokens: STALL_TRIAGE_FIELD_SCHEMAS.maxOutputTokens.default(256),
+  maxActivities: STALL_TRIAGE_FIELD_SCHEMAS.maxActivities.default(8),
+  maxInputChars: STALL_TRIAGE_FIELD_SCHEMAS.maxInputChars.default(3_000),
+  snapshotPrevChars: STALL_TRIAGE_FIELD_SCHEMAS.snapshotPrevChars.default(800),
+  snapshotNowChars: STALL_TRIAGE_FIELD_SCHEMAS.snapshotNowChars.default(1_200),
+  maxInputTokens: STALL_TRIAGE_FIELD_SCHEMAS.maxInputTokens.default(2_000),
+  graceWriteTtlMs: STALL_TRIAGE_FIELD_SCHEMAS.graceWriteTtlMs.default(180_000),
+  graceExploreTtlMs: STALL_TRIAGE_FIELD_SCHEMAS.graceExploreTtlMs.default(240_000),
+  hardZeroOutputWallMsSM: STALL_TRIAGE_FIELD_SCHEMAS.hardZeroOutputWallMsSM.default(480_000),
+  hardZeroOutputWallMsLXExplore:
+    STALL_TRIAGE_FIELD_SCHEMAS.hardZeroOutputWallMsLXExplore.default(780_000),
+  minConfidenceForGrace: STALL_TRIAGE_FIELD_SCHEMAS.minConfidenceForGrace.default(0.7),
+  maxConcurrentTriage: STALL_TRIAGE_FIELD_SCHEMAS.maxConcurrentTriage.default(2),
+  cooldownMsPerAttempt: STALL_TRIAGE_FIELD_SCHEMAS.cooldownMsPerAttempt.default(60_000),
 });
 export type StallTriageConfig = z.infer<typeof StallTriageConfigSchema>;
+
+/** Partial patch schema without inner defaults so omitted keys are never filled or overwritten. */
+export const StallTriagePatchSchema = z.object(STALL_TRIAGE_FIELD_SCHEMAS).partial();
+export type StallTriagePatch = z.infer<typeof StallTriagePatchSchema>;
 
 export const HostRouteProfileSchema = z.object({
   version: z.literal(1),
@@ -217,3 +246,21 @@ export const HostRouteProfileSchema = z.object({
   stallTriage: StallTriageConfigSchema.optional(),
 });
 export type HostRouteProfile = z.infer<typeof HostRouteProfileSchema>;
+
+/** Per-run tier route override; toolPolicy is intentionally omitted to prevent privilege escalation. */
+export const TierRouteOverlaySchema = z.object({
+  host: z.string().min(1).optional(),
+  primary: RouteEndpointSchema.partial().optional(),
+  fallback: z.array(FallbackRuleSchema).optional(),
+  maxConcurrency: z.number().int().positive().optional(),
+});
+export type TierRouteOverlay = z.infer<typeof TierRouteOverlaySchema>;
+
+/** Ephemeral per-run overlay stored only on RunState.runOverlay (never persisted to global/repo config). */
+export const RunOverlaySchema = z.object({
+  tiers: z.record(z.string().min(1), TierRouteOverlaySchema).optional(),
+  maxConcurrentWriters: z.number().int().positive().optional(),
+  reviewQuorum: z.union([z.literal(1), z.literal(2)]).optional(),
+  stallTriage: StallTriagePatchSchema.optional(),
+});
+export type RunOverlay = z.infer<typeof RunOverlaySchema>;

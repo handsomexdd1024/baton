@@ -4,6 +4,7 @@ import {
   MergeStrategySchema,
   PromptLanguageSchema,
   RunModeSchema,
+  RunOverlaySchema,
   TaskIsolationSchema,
 } from "./team.js";
 import {
@@ -96,6 +97,7 @@ export const OrchRunInputSchema = z.discriminatedUnion("action", [
     repoRoot: z.string().min(1).optional(),
     baseBranch: z.string().min(1).optional(),
     budget: BudgetLimitsSchema.optional(),
+    runOverlay: RunOverlaySchema.optional(),
     integrationSmokeCommands: z.array(z.string()).optional(),
   }),
   z.object({
@@ -320,6 +322,8 @@ export const OrchMergeInputSchema = z.discriminatedUnion("action", [
     runId: z.string().min(1),
     targetBranch: z.string().min(1).optional(),
     requireClean: z.boolean().optional(),
+    skipFullVerify: z.boolean().optional(),
+    skipReason: z.string().optional(),
   }),
 ]);
 export type OrchMergeInput = z.infer<typeof OrchMergeInputSchema>;

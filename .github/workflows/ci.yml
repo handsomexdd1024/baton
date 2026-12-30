@@ -1,0 +1,225 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+      - "feat/**"
+      - "release/**"
+  pull_request:
+    branches:
+      - main
+      - "release/**"
+  workflow_dispatch: {}
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  static-and-unit:
+    runs-on: ubuntu-latest
+    outputs:
+      run_e2e: ${{ steps.filter.outputs.run_e2e }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Filter mobile-web E2E paths
+        id: filter
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+          HEAD_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            echo "run_e2e=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [[ "$EVENT_NAME" == "pull_request" ]]; then
+            BASE="$PR_BASE_SHA"
+            HEAD="$PR_HEAD_SHA"
+          else
+            BASE="$PUSH_BEFORE_SHA"
+            HEAD="$HEAD_SHA"
+          fi
+
+          if [[ -z "$BASE" || "$BASE" == "0000000000000000000000000000000000000000" ]] || ! git cat-file -e "${BASE}^{commit}" 2>/dev/null; then
+            echo "run_e2e=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if git diff --name-only "$BASE" "$HEAD" | grep -Eq '^(packages/(paseo-plugin|protocol|core|server)/|e2e/mobile-web/|\.github/workflows/ci\.yml$)'; then
+            echo "run_e2e=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run_e2e=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build
+        run: pnpm build
+
+      - name: Typecheck
+        run: pnpm typecheck
+
+      - name: Lint Paseo DOM boundaries
+        run: pnpm lint:paseo-dom
+
+      - name: Lint UI i18n
+        run: pnpm lint:ui-i18n
+
+      - name: Run unit tests (quiet)
+        run: pnpm test:quiet
+
+  mobile-web-e2e:
+    needs:
+      - static-and-unit
+    if: needs.static-and-unit.outputs.run_e2e == 'true'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        project:
+          - mobile-web-chromium-light
+          - mobile-web-chromium-dark
+          - desktop-chromium-light
+          - mobile-web-chromium-zh
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Compute Paseo CLI cache key
+        id: paseo-cache-key
+        if: vars.PASEO_CLI_INSTALL_CMD != ''
+        shell: bash
+        env:
+          PASEO_CLI_INSTALL_CMD: ${{ vars.PASEO_CLI_INSTALL_CMD }}
+        run: |
+          set -euo pipefail
+          HASH="$(printf '%s' "$PASEO_CLI_INSTALL_CMD" | sha256sum | awk '{print $1}')"
+          echo "hash=$HASH" >> "$GITHUB_OUTPUT"
+
+      - name: Restore cached Paseo Electron CLI
+        if: vars.PASEO_CLI_INSTALL_CMD != ''
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/baton-paseo-cli
+          key: ${{ runner.os }}-paseo-cli-${{ steps.paseo-cache-key.outputs.hash }}
+
+      - name: Install Paseo Electron CLI if configured
+        if: vars.PASEO_CLI_INSTALL_CMD != ''
+        shell: bash
+        env:
+          PASEO_CLI_INSTALL_CMD: ${{ vars.PASEO_CLI_INSTALL_CMD }}
+        run: |
+          set -euo pipefail
+          if [[ -x "/opt/Paseo/resources/bin/paseo" ]]; then
+            echo "PASEO_BIN=/opt/Paseo/resources/bin/paseo" >> "$GITHUB_ENV"
+            exit 0
+          fi
+          mkdir -p "$HOME/.cache/baton-paseo-cli"
+          bash -euo pipefail -c "$PASEO_CLI_INSTALL_CMD"
+
+      - name: Check Paseo Electron CLI availability
+        id: paseo
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          RESOLVED_BIN=""
+          if [[ -n "${PASEO_BIN:-}" && -x "${PASEO_BIN}" ]]; then
+            RESOLVED_BIN="$PASEO_BIN"
+          elif [[ -x "/opt/Paseo/resources/bin/paseo" ]]; then
+            RESOLVED_BIN="/opt/Paseo/resources/bin/paseo"
+          fi
+
+          if [[ -n "$RESOLVED_BIN" ]]; then
+            echo "PASEO_BIN=$RESOLVED_BIN" >> "$GITHUB_ENV"
+            echo "available=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            echo "::error::Paseo Electron bundle unavailable; cannot run mobile-web-e2e on workflow_dispatch"
+            exit 1
+          fi
+
+          echo "::warning::Paseo Electron bundle unavailable; skipping mobile-web-e2e"
+          echo "available=false" >> "$GITHUB_OUTPUT"
+
+      - name: Install workspace dependencies
+        if: steps.paseo.outputs.available == 'true'
+        run: pnpm install --frozen-lockfile
+
+      - name: Build workspace packages
+        if: steps.paseo.outputs.available == 'true'
+        run: pnpm build
+
+      - name: Cache Playwright browsers
+        id: pw-cache
+        if: steps.paseo.outputs.available == 'true'
+        uses: actions/cache@v4
+        with:
+          path: e2e/mobile-web/.browsers
+          key: ${{ runner.os }}-playwright-${{ hashFiles('e2e/mobile-web/package-lock.json') }}
+
+      - name: Install mobile-web E2E dependencies
+        if: steps.paseo.outputs.available == 'true'
+        working-directory: e2e/mobile-web
+        run: npm ci
+
+      - name: Install Playwright Chromium browser
+        if: steps.paseo.outputs.available == 'true' && steps.pw-cache.outputs.cache-hit != 'true'
+        working-directory: e2e/mobile-web
+        run: PLAYWRIGHT_BROWSERS_PATH="$PWD/.browsers" npx playwright install chromium
+
+      - name: Install Playwright system dependencies
+        if: steps.paseo.outputs.available == 'true'
+        working-directory: e2e/mobile-web
+        run: npx playwright install-deps chromium
+
+      - name: Run mobile-web E2E (${{ matrix.project }})
+        if: steps.paseo.outputs.available == 'true'
+        env:
+          CI: "true"
+        run: pnpm test:e2e-mobile -- --project=${{ matrix.project }}
+
+      - name: Upload Playwright failure artifacts
+        if: failure() && steps.paseo.outputs.available == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: mobile-web-e2e-${{ matrix.project }}
+          path: e2e/mobile-web/.artifacts/
+          retention-days: 7
+          if-no-files-found: ignore

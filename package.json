@@ -12,6 +12,7 @@
     "typecheck": "pnpm -r typecheck",
     "build": "tsc -b tsconfig.json && pnpm --filter @baton/paseo-plugin typecheck",
     "test": "vitest run",
+    "test:quiet": "NO_COLOR=1 CI=true vitest run --reporter=dot --silent=true",
     "test:e2e-mobile": "node e2e/mobile-web/scripts/run-playwright.mjs test",
     "test:paseo-live": "node scripts/test-paseo-live.mjs",
     "test:watch": "vitest",

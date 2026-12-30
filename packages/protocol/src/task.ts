@@ -43,6 +43,9 @@ export const CommandRunResultSchema = z.object({
   stdoutTail: z.string(),
   stderrTail: z.string(),
   timedOut: z.boolean().default(false),
+  stdoutBytes: z.number().int().nonnegative().optional(),
+  stderrBytes: z.number().int().nonnegative().optional(),
+  truncated: z.boolean().optional(),
 });
 export type CommandRunResult = z.infer<typeof CommandRunResultSchema>;
 

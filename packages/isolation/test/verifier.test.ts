@@ -4,8 +4,10 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
+  DEFAULT_VERIFIER_OUTPUT_BUDGET,
   GitExec,
   KernelVerifier,
+  MergeQueue,
   WorktreeManager,
   computeArtifactBundleDigest,
   runShellCommand,
@@ -420,6 +422,9 @@ describe("isolation/KernelVerifier", () => {
     });
     expect(envRes.passed).toBe(true);
     expect(envRes.stdoutTail).toBe("ok-env");
+    expect(envRes.stdoutBytes).toBe(6);
+    expect(envRes.stderrBytes).toBe(0);
+    expect(envRes.truncated).toBe(false);
 
     const longRes = await runShellCommand(
       dir,
@@ -428,10 +433,298 @@ describe("isolation/KernelVerifier", () => {
     expect(longRes.passed).toBe(true);
     expect(longRes.stdoutTail.length).toBe(4_096);
     expect(longRes.stdoutTail.endsWith("TAIL")).toBe(true);
+    expect(longRes.stdoutBytes).toBe(6_004);
+    expect(longRes.truncated).toBe(true);
 
     const timedOut = await runShellCommand(dir, "sleep 5", { timeoutMs: 120 });
     expect(timedOut.passed).toBe(false);
     expect(timedOut.timedOut).toBe(true);
     expect(timedOut.exitCode).toBe(124);
+  });
+
+  it("runShellCommand enforces CommandOutputBudget for pass, fail, timeout, blank lines, prefix overflow, and UTF-8 bytes", async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "orch-budget-test-"));
+    tempDirs.push(dir);
+
+    // Pass under passMaxChars returns verbatim output.
+    const shortPass = await runShellCommand(
+      dir,
+      "node -e \"process.stdout.write('hello\\nworld')\"",
+      { outputBudget: { passMaxChars: 40 } },
+    );
+    expect(shortPass.passed).toBe(true);
+    expect(shortPass.stdoutTail).toBe("hello\nworld");
+    expect(shortPass.stdoutBytes).toBe(11);
+    expect(shortPass.truncated).toBe(false);
+
+    // Pass over passMaxChars emits summary prefix + last non-empty line within budget.
+    const longPass = await runShellCommand(
+      dir,
+      "node -e \"process.stdout.write('line1\\n' + 'a'.repeat(300) + '\\n  FINAL_SUMMARY  \\n\\n')\"",
+      { outputBudget: { passMaxChars: 80 } },
+    );
+    expect(longPass.passed).toBe(true);
+    expect(longPass.truncated).toBe(true);
+    expect(longPass.stdoutTail.length).toBeLessThanOrEqual(80);
+    expect(longPass.stdoutTail).toMatch(/^\[ok: 4 lines, \d+B\] FINAL_SUMMARY$/);
+    expect(longPass.stdoutBytes).toBe(
+      Buffer.byteLength("line1\n" + "a".repeat(300) + "\n  FINAL_SUMMARY  \n\n", "utf8"),
+    );
+
+    // Pass over passMaxChars with only whitespace/blank lines omits trailing snippet cleanly.
+    const blankPass = await runShellCommand(
+      dir,
+      "node -e \"process.stdout.write(('   \\n').repeat(100))\"",
+      { outputBudget: { passMaxChars: 60 } },
+    );
+    expect(blankPass.passed).toBe(true);
+    expect(blankPass.truncated).toBe(true);
+    expect(blankPass.stdoutTail).toBe("[ok: 100 lines, 400B]");
+
+    // Prefix overflow: passMaxChars smaller than or equal to prefix + 1.
+    const tinyBudget = await runShellCommand(
+      dir,
+      "node -e \"process.stdout.write('z'.repeat(300) + '\\nLAST')\"",
+      { outputBudget: { passMaxChars: 12 } },
+    );
+    expect(tinyBudget.passed).toBe(true);
+    expect(tinyBudget.truncated).toBe(true);
+    expect(tinyBudget.stdoutTail.length).toBe(12);
+    expect(tinyBudget.stdoutTail).toBe("[ok: 2 lines");
+
+    const exactPrefixPlusOne = "[ok: 2 lines, 305B]";
+    const exactBoundary = await runShellCommand(
+      dir,
+      "node -e \"process.stdout.write('z'.repeat(300) + '\\nLAST')\"",
+      { outputBudget: { passMaxChars: exactPrefixPlusOne.length + 1 } },
+    );
+    expect(exactBoundary.stdoutTail).toBe(exactPrefixPlusOne);
+    expect(exactBoundary.truncated).toBe(true);
+
+    const oneCharSnippet = await runShellCommand(
+      dir,
+      "node -e \"process.stdout.write('z'.repeat(300) + '\\nLAST')\"",
+      { outputBudget: { passMaxChars: exactPrefixPlusOne.length + 2 } },
+    );
+    expect(oneCharSnippet.stdoutTail).toBe(`${exactPrefixPlusOne} L`);
+    expect(oneCharSnippet.stdoutTail.length).toBe(exactPrefixPlusOne.length + 2);
+
+    // Fail under head+tail returns verbatim output (even when passMaxChars > failHeadChars).
+    const shortFail = await runShellCommand(
+      dir,
+      "node -e \"process.stderr.write('ERR_SHORT'); process.exit(1)\"",
+      { outputBudget: { passMaxChars: 120, failHeadChars: 20, failTailChars: 20 } },
+    );
+    expect(shortFail.passed).toBe(false);
+    expect(shortFail.stderrTail).toBe("ERR_SHORT");
+    expect(shortFail.truncated).toBe(false);
+
+    // Fail over head+tail preserves head, marker with omittedChars/totalBytes, and tail.
+    const headMarker = "HEAD_START_";
+    const tailMarker = "_TAIL_END";
+    const failPayload = `${headMarker}${"m".repeat(500)}${tailMarker}`;
+    const longFail = await runShellCommand(
+      dir,
+      `node -e "process.stderr.write('${failPayload}'); process.exit(3)"`,
+      { outputBudget: { passMaxChars: 120, failHeadChars: 24, failTailChars: 30 } },
+    );
+    expect(longFail.passed).toBe(false);
+    expect(longFail.exitCode).toBe(3);
+    expect(longFail.truncated).toBe(true);
+    expect(longFail.stderrBytes).toBe(Buffer.byteLength(failPayload, "utf8"));
+    const omitted = failPayload.length - 24 - 30;
+    expect(longFail.stderrTail).toBe(
+      `${failPayload.slice(0, 24)}\n...[truncated ${omitted} chars / ${longFail.stderrBytes}B total]...\n${failPayload.slice(-30)}`,
+    );
+
+    // Timeout with verbose stdout applies fail head/tail budget.
+    const timeoutVerbose = await runShellCommand(
+      dir,
+      "node -e \"process.stdout.write('START_' + 't'.repeat(400) + '_END'); setTimeout(() => {}, 5000)\"",
+      {
+        timeoutMs: 250,
+        outputBudget: { passMaxChars: 20, failHeadChars: 16, failTailChars: 16 },
+      },
+    );
+    expect(timeoutVerbose.passed).toBe(false);
+    expect(timeoutVerbose.timedOut).toBe(true);
+    expect(timeoutVerbose.exitCode).toBe(124);
+    expect(timeoutVerbose.truncated).toBe(true);
+    expect(timeoutVerbose.stdoutTail).toContain("START_");
+    expect(timeoutVerbose.stdoutTail).toContain("...[truncated ");
+    expect(timeoutVerbose.stdoutTail).toContain("_END");
+
+    // Multi-byte UTF-8 split across chunks: stdoutBytes reflects UTF-8 bytes without U+FFFD.
+    const utf8Pass = await runShellCommand(
+      dir,
+      `node -e "const b = Buffer.from('你好世界'); process.stdout.write(b.subarray(0, 2)); setTimeout(() => process.stdout.write(b.subarray(2)), 10)"`,
+      { outputBudget: { passMaxChars: 20 } },
+    );
+    expect(utf8Pass.passed).toBe(true);
+    expect(utf8Pass.stdoutTail).toBe("你好世界");
+    expect(utf8Pass.stdoutTail.length).toBe(4);
+    expect(utf8Pass.stdoutBytes).toBe(12);
+    expect(utf8Pass.stdoutTail).not.toContain("\uFFFD");
+
+    // Trailing Unicode whitespace line (U+00A0 / U+3000) does not overwrite lastNonEmptyLine.
+    const unicodeWsPass = await runShellCommand(
+      dir,
+      `node -e "process.stdout.write('a'.repeat(300) + '\\nKEEP_ME\\n\\u00A0\\u3000\\n')"`,
+      { outputBudget: { passMaxChars: 80 } },
+    );
+    expect(unicodeWsPass.passed).toBe(true);
+    expect(unicodeWsPass.truncated).toBe(true);
+    expect(unicodeWsPass.stdoutTail).toMatch(/^\[ok: 3 lines, \d+B\] KEEP_ME$/);
+
+    // Non-finite budget values (NaN / Infinity / -Infinity) fall back to defaults instead of retaining unbounded output.
+    const nanFail = await runShellCommand(
+      dir,
+      "node -e \"process.stdout.write('NF_HEAD_' + 'q'.repeat(4000) + '_NF_TAIL'); process.exit(1)\"",
+      {
+        outputBudget: {
+          passMaxChars: Number.NaN,
+          failHeadChars: Number.NaN,
+          failTailChars: Number.POSITIVE_INFINITY,
+        },
+      },
+    );
+    expect(nanFail.passed).toBe(false);
+    expect(nanFail.truncated).toBe(true);
+    const expectedNanOmitted =
+      4_016 -
+      DEFAULT_VERIFIER_OUTPUT_BUDGET.failHeadChars -
+      DEFAULT_VERIFIER_OUTPUT_BUDGET.failTailChars;
+    expect(nanFail.stdoutTail.startsWith("NF_HEAD_")).toBe(true);
+    expect(nanFail.stdoutTail.endsWith("_NF_TAIL")).toBe(true);
+    expect(nanFail.stdoutTail).toContain(
+      `...[truncated ${expectedNanOmitted} chars / 4016B total]...`,
+    );
+
+    const negInfPass = await runShellCommand(
+      dir,
+      "node -e \"process.stdout.write('b'.repeat(500) + '\\nSAFE')\"",
+      { outputBudget: { passMaxChars: Number.NEGATIVE_INFINITY } },
+    );
+    expect(negInfPass.passed).toBe(true);
+    expect(negInfPass.truncated).toBe(true);
+    expect(negInfPass.stdoutTail.length).toBeLessThanOrEqual(
+      DEFAULT_VERIFIER_OUTPUT_BUDGET.passMaxChars,
+    );
+    expect(negInfPass.stdoutTail).toMatch(/^\[ok: 2 lines, 505B\] SAFE$/);
+  });
+
+  it("verifyGitDiffTask and MergeQueue smokeCommands enable DEFAULT_VERIFIER_OUTPUT_BUDGET by default", async () => {
+    const { repo, manager } = await setupRepo();
+    const { baseCommit, branchName: integrationBranch } =
+      await manager.ensureIntegrationBranch("run-budget", "main");
+    const ws = await manager.provisionWorkspace(
+      "run-budget",
+      makeTask({ id: "t-budget", isolation: "worktree" }),
+    );
+    const wt = ws.worktreePath!;
+    await fs.writeFile(path.join(wt, "src", "app.ts"), "export const v = 9;\n", "utf8");
+
+    const passVer = await verifier.verifyGitDiffTask({
+      task: makeTask({
+        id: "t-budget",
+        inScope: ["src/**"],
+        verifyCommands: [
+          "node -e \"process.stdout.write('ok\\n'.repeat(200) + 'ALL_GREEN')\"",
+          "node -e \"process.stderr.write('H' + 'e'.repeat(3000) + 'T'); process.exit(0)\"",
+        ],
+      }),
+      lease: makeLease({ baseCommit, worktreePath: wt, branchName: ws.branchName }),
+      worktreePath: wt,
+    });
+    expect(passVer.allPassed).toBe(true);
+    expect(passVer.commandsRun[0]?.truncated).toBe(true);
+    expect(passVer.commandsRun[0]?.stdoutTail.length).toBeLessThanOrEqual(
+      DEFAULT_VERIFIER_OUTPUT_BUDGET.passMaxChars,
+    );
+    expect(passVer.commandsRun[0]?.stdoutTail).toMatch(/^\[ok: 201 lines, \d+B\] ALL_GREEN$/);
+    expect(passVer.commandsRun[1]?.stderrTail.length).toBeLessThanOrEqual(
+      DEFAULT_VERIFIER_OUTPUT_BUDGET.passMaxChars,
+    );
+
+    const failVer = await verifier.verifyGitDiffTask({
+      task: makeTask({
+        id: "t-budget",
+        inScope: ["src/**"],
+        verifyCommands: [
+          "node -e \"process.stderr.write('HEAD_' + 'f'.repeat(3000) + '_TAIL'); process.exit(1)\"",
+        ],
+      }),
+      lease: makeLease({ baseCommit, worktreePath: wt, branchName: ws.branchName }),
+      worktreePath: wt,
+    });
+    expect(failVer.allPassed).toBe(false);
+    expect(failVer.commandsRun[0]?.truncated).toBe(true);
+    expect(failVer.commandsRun[0]?.stderrTail.startsWith("HEAD_")).toBe(true);
+    expect(failVer.commandsRun[0]?.stderrTail.endsWith("_TAIL")).toBe(true);
+    expect(failVer.commandsRun[0]?.stderrTail).toContain("...[truncated ");
+
+    // MergeQueue smokeCommands also default to DEFAULT_VERIFIER_OUTPUT_BUDGET.
+    const committed = await manager.commitTaskChanges(wt, "budget change");
+    const mq = new MergeQueue(git, manager, repo);
+    const mqRes = await mq.processEntry({
+      runId: "run-budget",
+      integrationBranch,
+      entry: {
+        id: "mq-1",
+        taskId: "t-budget",
+        attemptId: "att-1",
+        branchName: ws.branchName!,
+        resultTreeHash: committed.treeHash,
+        strategy: "rebase",
+        status: "queued",
+        queuedAt: Date.now(),
+        conflictFiles: [],
+      },
+      smokeCommands: [
+        "node -e \"process.stdout.write('MQ_HEAD_' + 's'.repeat(3000) + '_MQ_TAIL'); process.exit(2)\"",
+      ],
+    });
+    expect(mqRes.outcome).toBe("smoke_failed");
+    if (mqRes.outcome === "smoke_failed") {
+      expect(mqRes.results[0]?.truncated).toBe(true);
+      expect(mqRes.results[0]?.stdoutTail.startsWith("MQ_HEAD_")).toBe(true);
+      expect(mqRes.results[0]?.stdoutTail.endsWith("_MQ_TAIL")).toBe(true);
+      expect(mqRes.results[0]?.stdoutBytes).toBe(3_016);
+      const expectedOmitted =
+        3_016 -
+        DEFAULT_VERIFIER_OUTPUT_BUDGET.failHeadChars -
+        DEFAULT_VERIFIER_OUTPUT_BUDGET.failTailChars;
+      expect(mqRes.results[0]?.stdoutTail).toContain(
+        `...[truncated ${expectedOmitted} chars / 3016B total]...`,
+      );
+    }
+
+    // Explicit outputBudget override on MergeQueue is respected.
+    const mqOverride = await mq.processEntry({
+      runId: "run-budget",
+      integrationBranch,
+      entry: {
+        id: "mq-2",
+        taskId: "t-budget",
+        attemptId: "att-1",
+        branchName: ws.branchName!,
+        resultTreeHash: committed.treeHash,
+        strategy: "rebase",
+        status: "queued",
+        queuedAt: Date.now(),
+        conflictFiles: [],
+      },
+      smokeCommands: [
+        "node -e \"process.stdout.write('OV_HEAD_' + 's'.repeat(200) + '_OV_TAIL'); process.exit(2)\"",
+      ],
+      outputBudget: { failHeadChars: 10, failTailChars: 10 },
+    });
+    expect(mqOverride.outcome).toBe("smoke_failed");
+    if (mqOverride.outcome === "smoke_failed") {
+      expect(mqOverride.results[0]?.truncated).toBe(true);
+      expect(mqOverride.results[0]?.stdoutTail).toContain("...[truncated ");
+      expect(mqOverride.results[0]?.stdoutTail.startsWith("OV_HEAD_")).toBe(true);
+      expect(mqOverride.results[0]?.stdoutTail.endsWith("_OV_TAIL")).toBe(true);
+    }
   });
 });
