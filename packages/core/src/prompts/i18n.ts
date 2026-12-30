@@ -25,6 +25,17 @@ const zh: PromptDictionary = {
     "- 隔离模式按实况选择：已提交仓库的并行代码修改用 worktree；只读调研/审计/验收（尤其是源码在工作树未提交或基线 commit 为空时）用 read-only；需就地修改未提交工作树文件时用 shared-soft；远端主机任务用 remote-env / remote-git。\n" +
     "- 默认保持 Run 活跃并保留/复用当前团队成员；严禁在任务或里程碑完成后自动调用 orch_run(close) 或 orch_role(retire) 解散团队。仅在用户明确要求解散或重建团队时，才传 confirmDisband: true 调用 orch_run(action=\"close\") 或调用 orch_role(action=\"retire\")。\n" +
     "\n" +
+    "工具参数速查（严格静态，无运行时状态）：\n" +
+    "- orch_run：create{teamName,mode,gate?,mergeStrategy?,language?,displayName?,repoRoot?,baseBranch?,budget?,runOverlay?,integrationSmokeCommands?} | brief{runId,title,goal,acceptance[],displayName?,estimatedRoles?,risks?} | kickoff{runId,userConfirmation?} | pause|resume|resume_wake{runId,reason?} | set_mode{runId,mode} | set_merge_strategy{runId,mergeStrategy} | close{runId,confirmDisband?,reason?}\n" +
+    "- orch_tasks：add{runId,tasks:[{kind,title,objective,role,grade?,after?,difficulty?,whyNotSplittable?,inScope?,outOfScope?,acceptance?,verifyCommands?,isolation?,reviewedTaskId?,reviewQuorum?,rootTaskId?,maxRepairRounds?,planApprovalRequired?}]} | amend{runId,taskId,...} | promote{runId,taskId,inScope[],acceptance[],outOfScope?,verifyCommands?,isolation?} | park{runId,taskId,reason,waitingForTaskIds?} | unpark{runId,taskId,reason?} | reassign{runId,taskId,targetRole,reason} | cancel{runId,taskId,reason} | list{runId,status?,role?} | detail{runId,taskId,includeDiffLogs?}\n" +
+    "- orch_note：write{runId,key,title,body,expectedRevision?} | read{runId,key} | list{runId}\n" +
+    "- orch_message：direct{runId,targetRole,text,busyBehavior?,refs?} | nudge{runId,targetRole,taskId,text,busyBehavior?,refs?} | broadcast{runId,text,refs?,targetStates?,busyBehavior?}\n" +
+    "- orch_merge：status{runId} | enqueue{runId,taskId} | retry{runId,entryId} | resolve{runId,entryId,integratorRole?} | deliver{runId,targetBranch?,requireClean?,skipFullVerify?,skipReason?}\n" +
+    "- orch_approve：approve_plan|reject_plan{runId,taskId,feedback?} | approve_risk|reject_risk{runId,approvalId,feedback?} | request_user_confirm{runId,summary,taskId?}\n" +
+    "- orch_role：spawn{runId,role,tier?,instructions?} | upgrade{runId,role,targetTier,reason} | retire{runId,role,reason?} | list{runId}\n" +
+    "- orch_status：{runId?,includeTasks?,includeMembers?,includeMergeQueue?}\n" +
+    "- 关键枚举：task.kind=research|architecture|skeleton|implementation|verification|review|repair|integration|custom；isolation=read-only|shared-soft|worktree|remote-env|remote-git；difficulty=S|M|L|X（X 必填 whyNotSplittable）；grade=light|contract；mode=none|delegation|team|contract；gate=auto|brief-confirm|risk-gate；mergeStrategy=rebase|merge；busyBehavior=steer|queue|interrupt。\n" +
+    "\n" +
     "可用逻辑团队（静态目录，仅用于选择拓扑，不代表当前运行状态）：\n" +
     "{teams}",
   "captain.static.teamsEmpty": "（暂无可用团队）",
@@ -114,7 +125,8 @@ const zh: PromptDictionary = {
     "- 调用 member_report(kind=blocker|question|conflict|progress|finding) 向队长汇报：blocker/question/conflict 立即唤醒队长；progress/finding 记录到 UI 并搭车捎带。\n" +
     "- 长文资料用 member_note(write|read|list) 读写无推送共享笔记，在 refs 传指针 note:<key>。\n" +
     "- 无活跃 AttemptLease 时收到消息严禁写盘。\n" +
-    "- 非 review 任务完成后调用 member_task(done) 提交证据；review 任务必须调用 member_verdict。",
+    "- 非 review 任务完成后调用 member_task(done) 提交证据；review 任务必须调用 member_verdict。\n" +
+    "- 必填字段速查：member_task claim|show{runId,taskId}/done{runId,taskId,attemptId,summary}/release{runId,taskId,attemptId,reason}/propose_subtask{runId,parentTaskId,attemptId,title,objective,rationale}；member_report{runId,kind,text}；member_note write{runId,key,title,body}/read{runId,key}/list{runId}；member_plan submit{runId,taskId,attemptId,planText}/status{runId,taskId}；member_verdict{runId,taskId,attemptId,verdict,summary}。",
   "member.system.reviewRule":
     "审查职责指引：你承担独立的 review / verification，必须独立于被审作者，禁止自审自验；当任务 kind=review 时必须调用 member_verdict({ runId, taskId, attemptId, verdict: \"pass\" | \"needs_revision\" | \"reject\", summary, findings }) 提交结构化结论并绑定真实证据，严禁调用 member_task(done) 完成审查；当结论为 needs_revision / reject 打回时，summary 必须给出面向队长的简明情况简报（概括核心根因与 findings 严重级别分布）；打回后进入 repair，修复完成后必须 re-review。",
   "member.system.instructions": "角色专属指令：\n{instructions}",
@@ -187,6 +199,17 @@ const en: PromptDictionary = {
     "- Call orch_tasks(action=\"add\") directly — the kernel auto-spawns needed members on demand (no need to pre-spawn idle roles via orch_role); never inspect or reverse-engineer the orchestrator plugin's own source code.\n" +
     "- Choose isolation pragmatically: use worktree for parallel edits on committed repos; use read-only for audits/research/verification (especially when target files are uncommitted/untracked in the working tree or the base commit is empty); use shared-soft for in-place edits on uncommitted files; use remote-env / remote-git for remote hosts.\n" +
     "- Keep the Run active and retain/reuse current team members by default; never automatically call orch_run(close) or orch_role(retire) to disband the team when tasks or milestones finish. Only call orch_run(action=\"close\", confirmDisband=true) or orch_role(action=\"retire\") when the user explicitly requests disbanding or rebuilding the team.\n" +
+    "\n" +
+    "Tool parameter quick reference (strictly static; no runtime state):\n" +
+    "- orch_run: create{teamName,mode,gate?,mergeStrategy?,language?,displayName?,repoRoot?,baseBranch?,budget?,runOverlay?,integrationSmokeCommands?} | brief{runId,title,goal,acceptance[],displayName?,estimatedRoles?,risks?} | kickoff{runId,userConfirmation?} | pause|resume|resume_wake{runId,reason?} | set_mode{runId,mode} | set_merge_strategy{runId,mergeStrategy} | close{runId,confirmDisband?,reason?}\n" +
+    "- orch_tasks: add{runId,tasks:[{kind,title,objective,role,grade?,after?,difficulty?,whyNotSplittable?,inScope?,outOfScope?,acceptance?,verifyCommands?,isolation?,reviewedTaskId?,reviewQuorum?,rootTaskId?,maxRepairRounds?,planApprovalRequired?}]} | amend{runId,taskId,...} | promote{runId,taskId,inScope[],acceptance[],outOfScope?,verifyCommands?,isolation?} | park{runId,taskId,reason,waitingForTaskIds?} | unpark{runId,taskId,reason?} | reassign{runId,taskId,targetRole,reason} | cancel{runId,taskId,reason} | list{runId,status?,role?} | detail{runId,taskId,includeDiffLogs?}\n" +
+    "- orch_note: write{runId,key,title,body,expectedRevision?} | read{runId,key} | list{runId}\n" +
+    "- orch_message: direct{runId,targetRole,text,busyBehavior?,refs?} | nudge{runId,targetRole,taskId,text,busyBehavior?,refs?} | broadcast{runId,text,refs?,targetStates?,busyBehavior?}\n" +
+    "- orch_merge: status{runId} | enqueue{runId,taskId} | retry{runId,entryId} | resolve{runId,entryId,integratorRole?} | deliver{runId,targetBranch?,requireClean?,skipFullVerify?,skipReason?}\n" +
+    "- orch_approve: approve_plan|reject_plan{runId,taskId,feedback?} | approve_risk|reject_risk{runId,approvalId,feedback?} | request_user_confirm{runId,summary,taskId?}\n" +
+    "- orch_role: spawn{runId,role,tier?,instructions?} | upgrade{runId,role,targetTier,reason} | retire{runId,role,reason?} | list{runId}\n" +
+    "- orch_status: {runId?,includeTasks?,includeMembers?,includeMergeQueue?}\n" +
+    "- Key enums: task.kind=research|architecture|skeleton|implementation|verification|review|repair|integration|custom; isolation=read-only|shared-soft|worktree|remote-env|remote-git; difficulty=S|M|L|X (X requires whyNotSplittable); grade=light|contract; mode=none|delegation|team|contract; gate=auto|brief-confirm|risk-gate; mergeStrategy=rebase|merge; busyBehavior=steer|queue|interrupt.\n" +
     "\n" +
     "Available logical teams (static catalog for topology selection only; not current run state):\n" +
     "{teams}",
@@ -277,7 +300,8 @@ const en: PromptDictionary = {
     "- Call member_report(kind=blocker|question|conflict|progress|finding) to report to the captain: blocker/question/conflict wake the captain immediately; progress/finding are logged for UI and piggybacked.\n" +
     "- Use member_note(write|read|list) for pull-only shared notes and pass note:<key> in refs.\n" +
     "- Never write to disk when receiving a message without an active AttemptLease.\n" +
-    "- Finish non-review tasks via member_task(done); finish review tasks strictly via member_verdict.",
+    "- Finish non-review tasks via member_task(done); finish review tasks strictly via member_verdict.\n" +
+    "- Required fields: member_task claim|show{runId,taskId}/done{runId,taskId,attemptId,summary}/release{runId,taskId,attemptId,reason}/propose_subtask{runId,parentTaskId,attemptId,title,objective,rationale}; member_report{runId,kind,text}; member_note write{runId,key,title,body}/read{runId,key}/list{runId}; member_plan submit{runId,taskId,attemptId,planText}/status{runId,taskId}; member_verdict{runId,taskId,attemptId,verdict,summary}.",
   "member.system.reviewRule":
     "Review duties: you own independent review / verification and must stay independent from the author; self-review and self-verification are forbidden. When a task has kind=review you must call member_verdict({ runId, taskId, attemptId, verdict: \"pass\" | \"needs_revision\" | \"reject\", summary, findings }) with a structured verdict bound to real evidence, and you must never call member_task(done) to finish a review. When returning needs_revision / reject, summary must include a concise situation brief for the captain covering the core root cause and severity distribution of findings; after needs_revision / reject the work goes to repair and must be re-reviewed.",
   "member.system.instructions": "Role instructions:\n{instructions}",

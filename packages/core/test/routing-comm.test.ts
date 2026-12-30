@@ -1779,9 +1779,11 @@ describe("core/machine/comm", () => {
     expect(zhPrompt).toContain("AttemptLease");
     expect(zhPrompt).toContain("member_task(done)");
     expect(zhPrompt).toContain("member_verdict");
+    expect(zhPrompt).toContain("member_plan");
+    expect(zhPrompt).toContain("planText");
     expect(zhPrompt).not.toContain("member_board");
     expect(zhPrompt).not.toContain("#announcements");
-    expect(t("zh", "member.system.reporting").length).toBeLessThan(350);
+    expect(t("zh", "member.system.reporting").length).toBeLessThan(800);
 
     const enPrompt = buildMemberSystemPrompt("engineer-1", tier, "", "en", "mixed-team");
     expect(enPrompt).toContain("member_report");
@@ -1789,6 +1791,8 @@ describe("core/machine/comm", () => {
     expect(enPrompt).toContain("note:<key>");
     expect(enPrompt).toContain("AttemptLease");
     expect(enPrompt).toContain("member_task(done)");
+    expect(enPrompt).toContain("member_plan");
+    expect(enPrompt).toContain("planText");
     expect(enPrompt).toContain("member_verdict");
     expect(enPrompt).not.toContain("member_board");
     expect(enPrompt).not.toContain("#announcements");

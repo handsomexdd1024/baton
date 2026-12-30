@@ -280,11 +280,12 @@ describe("core/prompts prefix cache & truncation", () => {
     ];
     const topology = makeTopology();
     const modes = ["none", "delegation", "team", "contract"] as const;
-    // Pinned M1-5a golden FNV-1a 64-bit fingerprints to prevent accidental prefix cache drift.
-    const goldenZhFp = "52b7109d5e869586";
-    const goldenEnFp = "781344c53ea90fd0";
-    expect(computePromptFingerprint(buildStaticCaptainSystemPrompt([], "zh"))).toBe("2860db3cdd0c0311");
-    expect(computePromptFingerprint(buildStaticCaptainSystemPrompt([], "en"))).toBe("ab7a140cceb4616f");
+    // Pinned v1.2.1 golden FNV-1a 64-bit fingerprints (includes static tool quick reference)
+    // to prevent accidental prefix cache drift.
+    const goldenZhFp = "a401d6dc54093c25";
+    const goldenEnFp = "0e0ad139a5597007";
+    expect(computePromptFingerprint(buildStaticCaptainSystemPrompt([], "zh"))).toBe("8910e1535046b59e");
+    expect(computePromptFingerprint(buildStaticCaptainSystemPrompt([], "en"))).toBe("c54005b2163f00cc");
 
     for (const mode of modes) {
       // Static prefix never varies with mode or run state
@@ -508,7 +509,42 @@ describe("core/prompts prefix cache & truncation", () => {
     expect(sysPromptZh).toContain("hint");
     expect(sysPromptZh).toContain("nextSteps");
     expect(sysPromptZh).toContain("禁止原样重复同一失败调用");
-    expect(t("zh", "member.system.reporting").length).toBeLessThan(350);
+    expect(t("zh", "member.system.reporting").length).toBeLessThan(800);
+    for (const lang of ["zh", "en"] as const) {
+      const reporting = t(lang, "member.system.reporting");
+      for (const token of [
+        "member_task",
+        "member_report",
+        "member_note",
+        "member_plan",
+        "member_verdict",
+        "attemptId",
+        "planText",
+        "rationale",
+        "verdict",
+      ]) {
+        expect(reporting).toContain(token);
+      }
+      const prefix = buildStaticCaptainSystemPrompt([], lang);
+      for (const token of [
+        "orch_run",
+        "orch_tasks",
+        "orch_note",
+        "orch_message",
+        "orch_merge",
+        "orch_approve",
+        "orch_role",
+        "orch_status",
+        "teamName",
+        "task.kind",
+        "isolation",
+        "difficulty",
+        "whyNotSplittable",
+        "busyBehavior",
+      ]) {
+        expect(prefix).toContain(token);
+      }
+    }
 
     const baseTask: TaskContract = {
       id: "T-MAIN",

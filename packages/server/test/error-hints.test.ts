@@ -1542,4 +1542,136 @@ describe("actionable tool error hints", () => {
     expect(memberCloseToolJoined).not.toContain("confirmDisband");
     expect(memberCloseToolJoined).not.toMatch(/\borch_(?:run|role|tasks|status|merge)\b/);
   });
+
+  it("normalizes legacy team -> teamName alias on orch_run(create) and emits exact signatures on schema violations", async () => {
+    const { router } = await setupEngine(async () => ({
+      "agy-team": makeTopology({ name: "agy-team" }),
+      "explicit-team": makeTopology({ name: "explicit-team" }),
+    }));
+
+    // 1. Legacy `team` alias works when `teamName` is absent or blank.
+    const aliased = await router.callCaptainTool(
+      "orch_run",
+      { action: "create", team: "agy-team", mode: "team", gate: "auto" },
+      CAPTAIN_REF,
+    );
+    expect(aliased.isError).toBeUndefined();
+    const aliasedPayload = parse(aliased);
+    expect(aliasedPayload.ok).toBe(true);
+    expect(aliasedPayload.teamName).toBe("agy-team");
+
+    // 2. Explicit non-empty `teamName` always takes precedence over legacy `team`.
+    const explicit = await router.callCaptainTool(
+      "orch_run",
+      {
+        action: "create",
+        teamName: "explicit-team",
+        team: "agy-team",
+        mode: "team",
+        gate: "auto",
+      },
+      CAPTAIN_REF,
+    );
+    expect(explicit.isError).toBeUndefined();
+    const explicitPayload = parse(explicit);
+    expect(explicitPayload.ok).toBe(true);
+    expect(explicitPayload.teamName).toBe("explicit-team");
+
+    // 3. Captain orch_tasks(add) missing nested task fields emits field paths + exact signature.
+    const runId = String(aliasedPayload.runId);
+    const badTasks = await router.callCaptainTool(
+      "orch_tasks",
+      { action: "add", runId, tasks: [{ kind: "implementation" }] },
+      CAPTAIN_REF,
+    );
+    expect(badTasks.isError).toBe(true);
+    const badTasksPayload = parse(badTasks);
+    expect(badTasksPayload.code).toBe("ERR_CONTRACT_VIOLATION");
+    expectRemediationShape(badTasksPayload);
+    const badTasksDetails = badTasksPayload.details as Record<string, unknown>;
+    expect(badTasksDetails.tool).toBe("orch_tasks");
+    expect(badTasksDetails.action).toBe("add");
+    expect(String(badTasksDetails.expectedSignature)).toContain('{ action:"add", runId, tasks:[{ kind, title, objective, role');
+    expect(Array.isArray(badTasksDetails.validActions)).toBe(true);
+    expect(badTasksDetails.validActions as string[]).toContain("add");
+    expect(String(badTasksPayload.hint)).toContain("tasks.0.title");
+    expect(String(badTasksPayload.hint)).toContain("tasks.0.objective");
+    expect(String(badTasksPayload.hint)).toContain("tasks.0.role");
+    expect(String(badTasksPayload.hint)).toContain("orch_tasks(add)");
+
+    // 4. Captain orch_run(create) missing teamName (and blank team) gives create signature.
+    const badCreate = await router.callCaptainTool(
+      "orch_run",
+      { action: "create", team: "   ", mode: "team" },
+      CAPTAIN_REF,
+    );
+    expect(badCreate.isError).toBe(true);
+    const badCreatePayload = parse(badCreate);
+    expect(badCreatePayload.code).toBe("ERR_CONTRACT_VIOLATION");
+    expectRemediationShape(badCreatePayload);
+    expect(String((badCreatePayload.details as Record<string, unknown>).expectedSignature)).toContain("teamName");
+    expect(String(badCreatePayload.hint)).toContain("teamName");
+
+    // 5. Captain invalid action lists validActions.
+    const badAction = await router.callCaptainTool(
+      "orch_note",
+      { action: "bogus", runId },
+      CAPTAIN_REF,
+    );
+    expect(badAction.isError).toBe(true);
+    const badActionPayload = parse(badAction);
+    expect(badActionPayload.code).toBe("ERR_CONTRACT_VIOLATION");
+    expectRemediationShape(badActionPayload);
+    expect((badActionPayload.details as Record<string, unknown>).validActions).toEqual(["write", "read", "list"]);
+    expect(String(badActionPayload.hint)).toContain("write | read | list");
+
+    // 6. Member router returns field paths + expectedSignature + validActions.
+    const memRef: AgentRef = { hostId: "local", workspaceId: "ws-error-hints", agentId: "ag-mem-1" };
+    const badDone = await router.callMemberTool(
+      "member_task",
+      { action: "done", runId, taskId: "t-1" },
+      memRef,
+    );
+    expect(badDone.isError).toBe(true);
+    const badDonePayload = parse(badDone);
+    expect(badDonePayload.code).toBe("ERR_CONTRACT_VIOLATION");
+    expectRemediationShape(badDonePayload);
+    const badDoneDetails = badDonePayload.details as Record<string, unknown>;
+    expect(badDoneDetails.tool).toBe("member_task");
+    expect(badDoneDetails.action).toBe("done");
+    expect(String(badDoneDetails.expectedSignature)).toContain("attemptId, summary");
+    expect(String(badDonePayload.hint)).toContain("attemptId");
+    expect(String(badDonePayload.hint)).toContain("summary");
+
+    const badVerdict = await router.callMemberTool(
+      "member_verdict",
+      { runId, taskId: "t-1", attemptId: "a-1", verdict: "maybe", summary: "ok" },
+      memRef,
+    );
+    expect(badVerdict.isError).toBe(true);
+    const badVerdictPayload = parse(badVerdict);
+    expect(badVerdictPayload.code).toBe("ERR_CONTRACT_VIOLATION");
+    expectRemediationShape(badVerdictPayload);
+    expect(String((badVerdictPayload.details as Record<string, unknown>).expectedSignature)).toContain('verdict:"pass"|"needs_revision"|"reject"');
+    expect(String(badVerdictPayload.hint)).toContain("verdict");
+
+    // 7. All 6 package.json files and mcp-server.ts are bumped to 1.2.1.
+    const repoRoot = path.resolve(import.meta.dirname, "..", "..", "..");
+    for (const relPkg of [
+      "package.json",
+      "packages/protocol/package.json",
+      "packages/core/package.json",
+      "packages/isolation/package.json",
+      "packages/server/package.json",
+      "packages/paseo-plugin/package.json",
+    ]) {
+      const parsed = JSON.parse(await fs.readFile(path.join(repoRoot, relPkg), "utf8")) as { version: string };
+      expect(parsed.version).toBe("1.2.1");
+    }
+    const mcpSource = await fs.readFile(
+      path.join(repoRoot, "packages/server/src/transport/mcp-server.ts"),
+      "utf8",
+    );
+    expect(mcpSource).toContain('{ name: "baton", version: "1.2.1" }');
+  });
 });

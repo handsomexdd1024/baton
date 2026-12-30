@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { z } from "zod";
 
 vi.mock("react-native", () => ({
   View: "View",
@@ -42,8 +43,10 @@ import { GitExec, KernelVerifier, MergeQueue, WorktreeManager } from "@baton/iso
 import {
   CAPTAIN_TOOL_METADATA as PROTOCOL_CAPTAIN_TOOL_METADATA,
   CAPTAIN_TOOL_NAMES,
+  CAPTAIN_TOOL_SCHEMAS,
   MEMBER_TOOL_METADATA as PROTOCOL_MEMBER_TOOL_METADATA,
   MEMBER_TOOL_NAMES,
+  MEMBER_TOOL_SCHEMAS,
   OrchEventSchema,
   type AgentRef,
   type OrchEvent,
@@ -68,7 +71,7 @@ import {
   openInboxRun,
 } from "../client/inbox/runtime.js";
 import { inboxRenderDataSchema } from "../client/inbox/schema.js";
-import { registerOrchestratorHooks } from "../server/hooks.js";
+import { buildSessionBindingNote, registerOrchestratorHooks } from "../server/hooks.js";
 import { extractQuestionAnswerText, PaseoHostDriver } from "../server/paseo-driver.js";
 import {
   capturing,
@@ -86,6 +89,7 @@ import {
   MEMBER_TOOL_METADATA,
   createCaptainAgentTools,
   createMemberAgentTools,
+  toFlatAgentToolInputSchema,
 } from "../server/tools.js";
 import { createWorkspaceTeamStore } from "../server/workspace-teams.js";
 import {
@@ -4666,6 +4670,197 @@ describe("Paseo plugin bridge, hooks, RPCs, manifest & boundary audits", () => {
         const resolved = resolveTierRoute(DEFAULT_MIXED_TEAM, profile, tier);
         expect(resolved.ok).toBe(true);
       }
+    }
+  });
+
+  it("buildSessionBindingNote uses real teamName field and exact orch_run(create) example (zh & en)", () => {
+    const zhFull = buildSessionBindingNote(
+      {
+        "orchestrator.team": "agy-team",
+        "orchestrator.mode": "team",
+        "orchestrator.gate": "brief-confirm",
+      },
+      "zh",
+    );
+    expect(zhFull).toContain('- 团队模板 (teamName): "agy-team"');
+    expect(zhFull).not.toContain("(team):");
+    expect(zhFull).toContain(
+      'orch_run(action="create", teamName="agy-team", mode="team", gate="brief-confirm")',
+    );
+
+    const enFull = buildSessionBindingNote(
+      {
+        "orchestrator.team": "mixed-team",
+        "orchestrator.mode": "delegation",
+        "orchestrator.gate": "auto",
+      },
+      "en",
+    );
+    expect(enFull).toContain('- teamName: "mixed-team"');
+    expect(enFull).not.toContain("- team:");
+    expect(enFull).toContain(
+      'orch_run(action="create", teamName="mixed-team", mode="delegation", gate="auto")',
+    );
+
+    // Partial binding includes only bound parameters in the example call.
+    const partialZh = buildSessionBindingNote({ "orchestrator.team": "agy-team" }, "zh");
+    expect(partialZh).toContain('orch_run(action="create", teamName="agy-team")');
+    expect(partialZh).not.toContain("mode=");
+    expect(partialZh).not.toContain("gate=");
+
+    expect(buildSessionBindingNote({}, "zh")).toBeNull();
+  });
+
+  it("toFlatAgentToolInputSchema emits object JSON schemas without top-level oneOf and lets invalid inputs reach ToolRouter", async () => {
+    const tmp = await createTempRepo("dpo-flat-schema-");
+    try {
+      const store = new FsStore(path.join(tmp, "runs"));
+      const git = new GitExec();
+      const wt = new WorktreeManager(git, tmp);
+      const driver = new MockHostDriver();
+      const engine = new OrchestratorEngine({
+        store,
+        driver,
+        worktrees: wt,
+        verifier: new KernelVerifier(git),
+        mergeQueue: new MergeQueue(git, wt, tmp),
+        loadTeams: async () => ({ "agy-team": DEFAULT_AGY_TEAM }),
+        loadRoutes: async () => DEFAULT_HOST_ROUTE_PROFILE,
+        sweepIntervalMs: 0,
+      });
+      await engine.start();
+      try {
+        const router = new ToolRouter(engine);
+        const captainTools = createCaptainAgentTools(router);
+        const memberTools = createMemberAgentTools(router);
+        const allTools = [...captainTools, ...memberTools];
+        const allSchemas: Record<string, z.ZodType> = {
+          ...CAPTAIN_TOOL_SCHEMAS,
+          ...MEMBER_TOOL_SCHEMAS,
+        };
+
+        for (const tool of allTools) {
+          const jsonSchema = z.toJSONSchema(tool.input) as Record<string, unknown>;
+          expect(jsonSchema.type).toBe("object");
+          expect(jsonSchema.oneOf).toBeUndefined();
+          expect(typeof jsonSchema.properties).toBe("object");
+          expect(jsonSchema.properties).not.toBeNull();
+          expect(jsonSchema.additionalProperties).toBeDefined();
+          // Ensure every top-level property from the strict schema is preserved in flat schema.
+          const strict = allSchemas[tool.name]!;
+          const props = jsonSchema.properties as Record<string, Record<string, unknown>>;
+          if (strict instanceof z.ZodDiscriminatedUnion) {
+            expect(props.action?.type).toBe("string");
+            expect(String(props.action?.description ?? "")).toContain("Action:");
+            for (const opt of strict.def.options as readonly z.ZodType[]) {
+              if (!(opt instanceof z.ZodObject)) continue;
+              for (const key of Object.keys(opt.shape)) {
+                expect(props[key]).toBeDefined();
+              }
+            }
+          } else if (strict instanceof z.ZodObject) {
+            for (const key of Object.keys(strict.shape)) {
+              expect(props[key]).toBeDefined();
+            }
+          }
+        }
+
+        // Preserve field descriptions from nested discriminatedUnion branches.
+        const orchRunTool = captainTools.find((t) => t.name === "orch_run")!;
+        const orchRunJson = z.toJSONSchema(orchRunTool.input) as {
+          properties: Record<string, { description?: string }>;
+        };
+        expect(orchRunJson.properties.confirmDisband?.description).toMatch(/disband|解散/i);
+
+        // Mixed-type property across branches stays valid under z.toJSONSchema().
+        const mixedUnion = z.discriminatedUnion("action", [
+          z.object({ action: z.literal("a"), value: z.string().min(1).describe("str val") }),
+          z.object({ action: z.literal("b"), value: z.number().int().describe("num val") }),
+        ]);
+        const flatMixed = toFlatAgentToolInputSchema(mixedUnion);
+        const flatMixedJson = z.toJSONSchema(flatMixed) as Record<string, unknown>;
+        expect(flatMixedJson.type).toBe("object");
+        expect(flatMixedJson.oneOf).toBeUndefined();
+        expect(flatMixed.safeParse({ action: "a", value: true, extra: 1 }).success).toBe(true);
+
+        // Plain object becomes non-blocking partial passthrough.
+        const flatObj = toFlatAgentToolInputSchema(
+          z.object({ requiredStr: z.string().min(3).describe("req"), count: z.number() }),
+        );
+        const flatObjJson = z.toJSONSchema(flatObj) as {
+          type: string;
+          properties: Record<string, { description?: string }>;
+        };
+        expect(flatObjJson.type).toBe("object");
+        expect(flatObjJson.properties.requiredStr?.description).toBe("req");
+        expect(flatObj.safeParse({ requiredStr: "", unknownField: "keep" })).toEqual({
+          success: true,
+          data: { requiredStr: "", unknownField: "keep" },
+        });
+
+        // Raw value passes through untouched (no verifyCommands default injection, no toolPolicy stripping).
+        const orchTasksTool = captainTools.find((t) => t.name === "orch_tasks")!;
+        const rawTaskInput = {
+          action: "add",
+          runId: "r-1",
+          tasks: [{ kind: "implementation" }],
+        };
+        expect(orchTasksTool.input.safeParse(rawTaskInput)).toEqual({
+          success: true,
+          data: rawTaskInput,
+        });
+
+        const rawOverlayInput = {
+          action: "create",
+          teamName: "agy-team",
+          mode: "team",
+          runOverlay: { tiers: { "core-builder": { toolPolicy: "full" } } },
+        };
+        expect(orchRunTool.input.safeParse(rawOverlayInput)).toEqual({
+          success: true,
+          data: rawOverlayInput,
+        });
+
+        // End-to-end through Paseo tool wrapper -> ToolRouter returns field-level issues + signature.
+        const ctx = {
+          agent: { id: "ag-cap", workspaceId: "ws-flat", metadata: { hostId: "local" } },
+        } as never;
+        const parsedBadTask = orchTasksTool.input.parse(rawTaskInput);
+        const badTaskRes = await orchTasksTool.execute(parsedBadTask, ctx);
+        expect(badTaskRes.isError).toBe(true);
+        const badTaskPayload = badTaskRes.structuredContent as Record<string, unknown>;
+        expect(badTaskPayload.code).toBe("ERR_CONTRACT_VIOLATION");
+        expect(String(badTaskPayload.hint)).toContain("tasks.0.title");
+        expect(String(badTaskPayload.hint)).toContain("orch_tasks(add)");
+
+        // Legacy `team` alias penetrates flat schema and creates a run successfully.
+        const parsedAlias = orchRunTool.input.parse({
+          action: "create",
+          team: "agy-team",
+          mode: "team",
+          gate: "auto",
+        });
+        const aliasRes = await orchRunTool.execute(parsedAlias, ctx);
+        expect(aliasRes.isError).toBeUndefined();
+        expect((aliasRes.structuredContent as { teamName: string }).teamName).toBe(
+          "agy-team",
+        );
+
+        // Forbidden toolPolicy override is NOT stripped by flat schema.
+        const parsedPolicy = orchRunTool.input.parse(rawOverlayInput);
+        const policyRes = await orchRunTool.execute(parsedPolicy, ctx);
+        expect(policyRes.isError).toBe(true);
+        expect((policyRes.structuredContent as Record<string, unknown>).code).toBe(
+          "ERR_CONTRACT_VIOLATION",
+        );
+        expect(String((policyRes.structuredContent as Record<string, unknown>).message)).toContain(
+          "toolPolicy",
+        );
+      } finally {
+        await engine.stop().catch(() => undefined);
+      }
+    } finally {
+      await fs.rm(tmp, { recursive: true, force: true });
     }
   });
 });

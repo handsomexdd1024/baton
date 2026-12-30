@@ -2882,6 +2882,93 @@ async function handleVerdict(
   );
 }
 
+const MEMBER_ACTION_SIGNATURES: Readonly<
+  Record<string, Readonly<Record<string, string>>>
+> = {
+  member_task: {
+    claim: '{ action:"claim", runId, taskId }',
+    done: '{ action:"done", runId, taskId, attemptId, summary, assertions?, artifactPaths? }',
+    release: '{ action:"release", runId, taskId, attemptId, reason }',
+    show: '{ action:"show", runId, taskId }',
+    propose_subtask: '{ action:"propose_subtask", runId, parentTaskId, attemptId, title, objective, rationale, suggestedRole?, inScope? }',
+  },
+  member_report: {
+    default: '{ runId, kind:"blocker"|"question"|"conflict"|"progress"|"finding", text, refs?, attemptId? }',
+  },
+  member_note: {
+    write: '{ action:"write", runId, key, title, body, expectedRevision? }',
+    read: '{ action:"read", runId, key }',
+    list: '{ action:"list", runId }',
+  },
+  member_plan: {
+    submit: '{ action:"submit", runId, taskId, attemptId, planText }',
+    status: '{ action:"status", runId, taskId }',
+  },
+  member_verdict: {
+    default: '{ runId, taskId, attemptId, verdict:"pass"|"needs_revision"|"reject", summary, findings? }',
+  },
+};
+
+function buildMemberSchemaViolation(
+  name: string,
+  rawInput: unknown,
+  error: { issues: readonly { path: readonly PropertyKey[]; message: string }[] },
+): ToolCallResult {
+  const issues = error.issues.map((issue) => ({
+    path: issue.path.map(String).join("."),
+    message: issue.message,
+  }));
+  const issueText = issues
+    .map((issue) => (issue.path.length > 0 ? `${issue.path}: ${issue.message}` : issue.message))
+    .join("; ");
+  const issuePaths = [...new Set(issues.map((issue) => issue.path || "input"))];
+  const table = MEMBER_ACTION_SIGNATURES[name] ?? {};
+  const hasDefault = Object.prototype.hasOwnProperty.call(table, "default");
+  const validActions = hasDefault ? [] : Object.keys(table);
+  const rawAction =
+    typeof rawInput === "object" && rawInput !== null && !Array.isArray(rawInput)
+      ? (rawInput as Record<string, unknown>).action
+      : undefined;
+  const attemptedAction =
+    typeof rawAction === "string" && rawAction.trim().length > 0
+      ? rawAction.trim()
+      : undefined;
+  const matchedSignature =
+    attemptedAction && Object.prototype.hasOwnProperty.call(table, attemptedAction)
+      ? table[attemptedAction]!
+      : hasDefault
+        ? table.default!
+        : undefined;
+  const expectedSignature =
+    matchedSignature ?? `action: ${validActions.map((a) => `"${a}"`).join(" | ")}`;
+  const callLabel =
+    attemptedAction && matchedSignature && !hasDefault
+      ? `${name}(${attemptedAction})`
+      : name;
+  const hint = matchedSignature
+    ? `Invalid input for ${callLabel}: ${issueText}. Expected ${expectedSignature}`
+    : `Invalid input for ${name}: valid actions are ${validActions.join(" | ")}. ${issueText}`;
+  const nextSteps = [
+    `Fix field(s): ${issuePaths.join(", ") || "input"} (${issueText})`,
+    matchedSignature
+      ? `Expected signature: ${expectedSignature}`
+      : `Choose a valid action: ${validActions.join(" | ")}`,
+    "Retry once with corrected arguments; do not resend the same payload unchanged.",
+  ];
+  return fail(
+    "ERR_CONTRACT_VIOLATION",
+    `Invalid input for "${callLabel}": ${issueText}. Expected: ${expectedSignature}`,
+    {
+      tool: name,
+      ...(attemptedAction ? { action: attemptedAction } : {}),
+      issues,
+      ...(validActions.length > 0 ? { validActions } : {}),
+      expectedSignature,
+    },
+    { hint, nextSteps },
+  );
+}
+
 export async function routeMemberTool(
   engine: OrchestratorEngine,
   name: string,
@@ -2896,12 +2983,7 @@ export async function routeMemberTool(
   }
   const parsed = schema.safeParse(rawInput);
   if (!parsed.success) {
-    return fail("ERR_CONTRACT_VIOLATION", `Invalid input for "${name}"`, {
-      issues: parsed.error.issues.map((issue) => ({
-        path: issue.path.map(String).join("."),
-        message: issue.message,
-      })),
-    });
+    return buildMemberSchemaViolation(name, rawInput, parsed.error);
   }
   let result: ToolCallResult;
   switch (name) {

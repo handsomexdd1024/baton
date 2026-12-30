@@ -18,12 +18,149 @@ import {
   type AgentToolDefinition,
   type AgentToolResult,
 } from "@getpaseo/plugin/server";
+import { z } from "zod";
 
 export {
   CAPTAIN_TOOL_METADATA,
   MEMBER_TOOL_METADATA,
   type OrchestratorToolMetadata,
 };
+
+function unwrapFieldSchema(schema: z.ZodType): {
+  inner: z.ZodType;
+  description?: string;
+} {
+  let current: z.ZodType = schema;
+  const descriptions: string[] = [];
+  const collectDescription = (candidate: z.ZodType): void => {
+    const desc = candidate.description;
+    if (typeof desc === "string" && desc.trim().length > 0 && !descriptions.includes(desc)) {
+      descriptions.push(desc);
+    }
+  };
+  collectDescription(current);
+  while (true) {
+    if (current instanceof z.ZodOptional || current instanceof z.ZodDefault || current instanceof z.ZodPrefault) {
+      current = (current as unknown as { unwrap(): z.ZodType }).unwrap();
+      collectDescription(current);
+      continue;
+    }
+    break;
+  }
+  return {
+    inner: current,
+    ...(descriptions.length > 0 ? { description: descriptions.join(" / ") } : {}),
+  };
+}
+
+function jsonSchemaKey(schema: z.ZodType): string | null {
+  try {
+    return JSON.stringify(z.toJSONSchema(schema));
+  } catch {
+    return null;
+  }
+}
+
+function buildNonBlockingProperty(
+  variants: readonly { inner: z.ZodType; description?: string }[],
+): z.ZodType {
+  const unique: z.ZodType[] = [];
+  const seenKeys = new Set<string>();
+  const descriptions: string[] = [];
+  let hasUnserializable = false;
+
+  for (const variant of variants) {
+    if (variant.description && !descriptions.includes(variant.description)) {
+      descriptions.push(variant.description);
+    }
+    const key = jsonSchemaKey(variant.inner);
+    if (key === null) {
+      hasUnserializable = true;
+      continue;
+    }
+    if (!seenKeys.has(key)) {
+      seenKeys.add(key);
+      unique.push(variant.inner);
+    }
+  }
+
+  // Putting z.unknown() first guarantees safeParse returns the caller's raw
+  // value verbatim (no validation rejection, no default injection, no key
+  // stripping) so ToolRouter performs strict validation and returns field-level
+  // error hints, while z.toJSONSchema keeps property types and descriptions.
+  let field: z.ZodType;
+  if (hasUnserializable || unique.length === 0) {
+    field = z.unknown().optional();
+  } else {
+    field = z.union([z.unknown(), ...unique]).optional();
+  }
+
+  if (descriptions.length > 0) {
+    field = field.describe(descriptions.join(" / "));
+  }
+  return field;
+}
+
+/**
+ * Converts strict ToolRouter Zod schemas (discriminatedUnion or object) into
+ * flat, non-blocking, passthrough Zod object schemas for Paseo's
+ * `defineAgentTool`. Eliminates top-level `oneOf` in `z.toJSONSchema()` while
+ * preserving property listings and descriptions so invalid/missing arguments
+ * always reach ToolRouter for field-level diagnostics and signature hints.
+ */
+export function toFlatAgentToolInputSchema(schema: z.ZodType): z.ZodType {
+  if (schema instanceof z.ZodDiscriminatedUnion) {
+    const discriminator = schema.def.discriminator;
+    const options = schema.def.options as readonly z.ZodType[];
+    const actionValues: string[] = [];
+    const fieldVariants = new Map<
+      string,
+      Array<{ inner: z.ZodType; description?: string }>
+    >();
+
+    for (const option of options) {
+      if (!(option instanceof z.ZodObject)) continue;
+      const shape = option.shape as Record<string, z.ZodType>;
+      for (const [key, propSchema] of Object.entries(shape)) {
+        if (key === discriminator) {
+          const { inner } = unwrapFieldSchema(propSchema);
+          if (inner instanceof z.ZodLiteral && typeof inner.value === "string") {
+            if (!actionValues.includes(inner.value)) {
+              actionValues.push(inner.value);
+            }
+          }
+          continue;
+        }
+        const entry = unwrapFieldSchema(propSchema);
+        const list = fieldVariants.get(key) ?? [];
+        list.push(entry);
+        fieldVariants.set(key, list);
+      }
+    }
+
+    const flatShape: Record<string, z.ZodType> = {
+      [discriminator]:
+        actionValues.length > 0
+          ? z.string().optional().describe(`Action: ${actionValues.join(" | ")}`)
+          : z.string().optional(),
+    };
+    for (const [key, variants] of fieldVariants) {
+      flatShape[key] = buildNonBlockingProperty(variants);
+    }
+    return z.object(flatShape).passthrough();
+  }
+
+  if (schema instanceof z.ZodObject) {
+    const shape = schema.shape as Record<string, z.ZodType>;
+    const flatShape: Record<string, z.ZodType> = {};
+    for (const [key, propSchema] of Object.entries(shape)) {
+      flatShape[key] = buildNonBlockingProperty([unwrapFieldSchema(propSchema)]);
+    }
+    return z.object(flatShape).passthrough();
+  }
+
+  return schema;
+}
 
 export interface OrchestratorToolFactoryOptions {
   /** Fallback hostId when agent metadata does not carry a `hostId` string. Defaults to `"local"`. */
@@ -94,7 +231,7 @@ function buildAgentTool(
     name,
     title: meta.title,
     description: meta.description,
-    input,
+    input: toFlatAgentToolInputSchema(input),
     async execute(rawInput, context) {
       const callerRef = options.resolveCallerRef
         ? options.resolveCallerRef(context)

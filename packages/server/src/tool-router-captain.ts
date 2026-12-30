@@ -82,7 +82,13 @@ import {
   remediateCaptainError,
 } from "./error-remediation.js";
 
-type ToolError = { code: string; message: string; details?: Record<string, unknown> };
+type ToolError = {
+  code: string;
+  message: string;
+  details?: Record<string, unknown>;
+  hint?: unknown;
+  nextSteps?: unknown;
+};
 type MutationOutcome = {
   error?: ToolError;
   state?: RunState;
@@ -100,6 +106,8 @@ function failResult(error: ToolError): ToolCallResult {
     code: error.code,
     message: error.message,
     details: error.details,
+    hint: error.hint,
+    nextSteps: error.nextSteps,
   });
   return { isError: true, text: JSON.stringify(payload), data: payload };
 }
@@ -2106,6 +2114,126 @@ async function handleApprove(engine: OrchestratorEngine, input: OrchApproveInput
   });
 }
 
+const CAPTAIN_ACTION_SIGNATURES: Readonly<
+  Record<string, Readonly<Record<string, string>>>
+> = {
+  orch_status: {
+    default: "{ runId?, includeTasks?, includeMembers?, includeMergeQueue? }",
+  },
+  orch_run: {
+    create: '{ action:"create", teamName, mode:"none"|"delegation"|"team"|"contract", gate?, mergeStrategy?, language?, displayName?, repoRoot?, baseBranch?, budget?, runOverlay?, integrationSmokeCommands? }',
+    brief: '{ action:"brief", runId, title, goal, acceptance:string[], displayName?, estimatedRoles?, risks? }',
+    kickoff: '{ action:"kickoff", runId, userConfirmation? }',
+    pause: '{ action:"pause", runId, reason? }',
+    resume: '{ action:"resume", runId, reason? }',
+    resume_wake: '{ action:"resume_wake", runId, reason? }',
+    close: '{ action:"close", runId, confirmDisband?:boolean, reason? }',
+    set_mode: '{ action:"set_mode", runId, mode:"none"|"delegation"|"team"|"contract" }',
+    set_merge_strategy: '{ action:"set_merge_strategy", runId, mergeStrategy:"rebase"|"merge" }',
+  },
+  orch_role: {
+    spawn: '{ action:"spawn", runId, role, tier?, instructions? }',
+    upgrade: '{ action:"upgrade", runId, role, targetTier, reason }',
+    retire: '{ action:"retire", runId, role, reason? }',
+    list: '{ action:"list", runId }',
+  },
+  orch_tasks: {
+    add: '{ action:"add", runId, tasks:[{ kind, title, objective, role, grade?, after?, difficulty?, whyNotSplittable?, inScope?, acceptance?, verifyCommands?, isolation?, reviewedTaskId?, ... }] }',
+    amend: '{ action:"amend", runId, taskId, inScope?, outOfScope?, acceptance?, verifyCommands?, objective?, after?, role? }',
+    reassign: '{ action:"reassign", runId, taskId, targetRole, reason }',
+    cancel: '{ action:"cancel", runId, taskId, reason }',
+    park: '{ action:"park", runId, taskId, reason, waitingForTaskIds? }',
+    unpark: '{ action:"unpark", runId, taskId, reason? }',
+    promote: '{ action:"promote", runId, taskId, inScope:string[], acceptance:string[], outOfScope?, verifyCommands?, isolation? }',
+    list: '{ action:"list", runId, status?, role? }',
+    detail: '{ action:"detail", runId, taskId, includeDiffLogs? }',
+  },
+  orch_message: {
+    direct: '{ action:"direct", runId, targetRole, text, busyBehavior?:"steer"|"queue"|"interrupt", refs? }',
+    nudge: '{ action:"nudge", runId, targetRole, taskId, text, busyBehavior?:"steer"|"queue"|"interrupt", refs? }',
+    broadcast: '{ action:"broadcast", runId, text, refs?, targetStates?, busyBehavior?:"steer"|"queue"|"interrupt" }',
+  },
+  orch_note: {
+    write: '{ action:"write", runId, key, title, body, expectedRevision? }',
+    read: '{ action:"read", runId, key }',
+    list: '{ action:"list", runId }',
+  },
+  orch_merge: {
+    status: '{ action:"status", runId }',
+    enqueue: '{ action:"enqueue", runId, taskId }',
+    retry: '{ action:"retry", runId, entryId }',
+    resolve: '{ action:"resolve", runId, entryId, integratorRole? }',
+    deliver: '{ action:"deliver", runId, targetBranch?, requireClean?, skipFullVerify?, skipReason? }',
+  },
+  orch_approve: {
+    approve_plan: '{ action:"approve_plan", runId, taskId, feedback? }',
+    reject_plan: '{ action:"reject_plan", runId, taskId, feedback? }',
+    approve_risk: '{ action:"approve_risk", runId, approvalId, feedback? }',
+    reject_risk: '{ action:"reject_risk", runId, approvalId, feedback? }',
+    request_user_confirm: '{ action:"request_user_confirm", runId, summary, taskId? }',
+  },
+};
+
+function buildCaptainSchemaViolation(
+  name: string,
+  rawInput: unknown,
+  error: { issues: readonly { path: readonly PropertyKey[]; message: string }[] },
+): ToolCallResult {
+  const issues = schemaIssues(error);
+  const issuePaths = [
+    ...new Set(
+      error.issues.map((issue) => issue.path.map((part) => String(part)).join(".") || "input"),
+    ),
+  ];
+  const table = CAPTAIN_ACTION_SIGNATURES[name] ?? {};
+  const hasDefault = Object.prototype.hasOwnProperty.call(table, "default");
+  const validActions = hasDefault ? [] : Object.keys(table);
+  const rawAction =
+    typeof rawInput === "object" && rawInput !== null && !Array.isArray(rawInput)
+      ? (rawInput as Record<string, unknown>).action
+      : undefined;
+  const attemptedAction =
+    typeof rawAction === "string" && rawAction.trim().length > 0
+      ? rawAction.trim()
+      : undefined;
+  const matchedSignature =
+    attemptedAction && Object.prototype.hasOwnProperty.call(table, attemptedAction)
+      ? table[attemptedAction]!
+      : hasDefault
+        ? table.default!
+        : undefined;
+  const expectedSignature =
+    matchedSignature ?? `action: ${validActions.map((a) => `"${a}"`).join(" | ")}`;
+  const issueSummary = issues.join("; ");
+  const callLabel =
+    attemptedAction && matchedSignature && !hasDefault
+      ? `${name}(${attemptedAction})`
+      : name;
+  const hint = matchedSignature
+    ? `Invalid input for ${callLabel}: ${issueSummary}. Expected ${expectedSignature}`
+    : `Invalid input for ${name}: valid actions are ${validActions.join(" | ")}. ${issueSummary}`;
+  const nextSteps = [
+    `Fix field(s): ${issuePaths.join(", ") || "input"} (${issueSummary})`,
+    matchedSignature
+      ? `Expected signature: ${expectedSignature}`
+      : `Choose a valid action: ${validActions.join(" | ")}`,
+    "Retry once with corrected arguments; do not resend the same payload unchanged.",
+  ];
+  return failResult({
+    code: "ERR_CONTRACT_VIOLATION",
+    message: `Invalid input for "${callLabel}": ${issueSummary}. Expected: ${expectedSignature}`,
+    details: {
+      tool: name,
+      ...(attemptedAction ? { action: attemptedAction } : {}),
+      issues,
+      ...(validActions.length > 0 ? { validActions } : {}),
+      expectedSignature,
+    },
+    hint,
+    nextSteps,
+  });
+}
+
 export async function routeCaptainTool(
   engine: OrchestratorEngine,
   name: string,
@@ -2122,15 +2250,29 @@ export async function routeCaptainTool(
   // Probe raw `verifyCommands` presence BEFORE Zod applies `.default([])` (RFC §2.4).
   const isPlainRecord = (value: unknown): value is Record<string, unknown> =>
     typeof value === "object" && value !== null && !Array.isArray(value);
+  // Compat alias: normalize legacy `team` -> `teamName` on orch_run(create) when
+  // explicit non-empty `teamName` is absent (explicit `teamName` always wins).
+  let normalizedInput: unknown = rawInput;
+  if (name === "orch_run" && isPlainRecord(rawInput) && rawInput.action === "create") {
+    const hasTeamName =
+      typeof rawInput.teamName === "string" && rawInput.teamName.trim().length > 0;
+    const legacyTeam =
+      typeof rawInput.team === "string" && rawInput.team.trim().length > 0
+        ? rawInput.team.trim()
+        : undefined;
+    if (!hasTeamName && legacyTeam !== undefined) {
+      normalizedInput = { ...rawInput, teamName: legacyTeam };
+    }
+  }
   // Reject forbidden `runOverlay.tiers[tier].toolPolicy` BEFORE Zod strips unknown keys (RFC §3.1).
   if (
     name === "orch_run" &&
-    isPlainRecord(rawInput) &&
-    rawInput.action === "create" &&
-    isPlainRecord(rawInput.runOverlay) &&
-    isPlainRecord(rawInput.runOverlay.tiers)
+    isPlainRecord(normalizedInput) &&
+    normalizedInput.action === "create" &&
+    isPlainRecord(normalizedInput.runOverlay) &&
+    isPlainRecord(normalizedInput.runOverlay.tiers)
   ) {
-    for (const [tierId, spec] of Object.entries(rawInput.runOverlay.tiers)) {
+    for (const [tierId, spec] of Object.entries(normalizedInput.runOverlay.tiers)) {
       if (isPlainRecord(spec) && Object.prototype.hasOwnProperty.call(spec, "toolPolicy")) {
         const res = failResult({
           code: "ERR_CONTRACT_VIOLATION",
@@ -2150,20 +2292,19 @@ export async function routeCaptainTool(
   }
   const rawVerifyProvided =
     name === "orch_tasks" &&
-    isPlainRecord(rawInput) &&
-    rawInput.action === "add" &&
-    Array.isArray(rawInput.tasks)
-      ? rawInput.tasks.map(
+    isPlainRecord(normalizedInput) &&
+    normalizedInput.action === "add" &&
+    Array.isArray(normalizedInput.tasks)
+      ? normalizedInput.tasks.map(
           (t) =>
             isPlainRecord(t) &&
             Object.prototype.hasOwnProperty.call(t, "verifyCommands") &&
             t.verifyCommands !== undefined,
         )
       : undefined;
-  const parsed = schema.safeParse(rawInput);
+  const parsed = schema.safeParse(normalizedInput);
   if (!parsed.success) {
-    const issues = schemaIssues(parsed.error);
-    return failResult({ code: "ERR_CONTRACT_VIOLATION", message: `Invalid input for "${name}": ${issues.join("; ")}`, details: { tool: name, issues } });
+    return buildCaptainSchemaViolation(name, normalizedInput, parsed.error);
   }
   let result = await (async () => {
     try {

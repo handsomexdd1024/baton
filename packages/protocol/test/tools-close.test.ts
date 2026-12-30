@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   CAPTAIN_TOOL_METADATA,
   CAPTAIN_TOOL_SCHEMAS,
+  MEMBER_TOOL_METADATA,
   OrchRoleInputSchema,
   OrchRunInputSchema,
 } from "../src/index.js";
@@ -78,5 +79,22 @@ describe("orch_run(close) confirmDisband & orch_role(retire) schemas", () => {
     expect(CAPTAIN_TOOL_METADATA.orch_role.description).toMatch(/disband|解散/i);
     expect(CAPTAIN_TOOL_METADATA.orch_role.description).toMatch(/retire/i);
     expect(CAPTAIN_TOOL_METADATA.orch_role.description).toMatch(/reuse|复用/i);
+  });
+
+  it("includes compact parameter summaries in all captain and member tool descriptions", () => {
+    expect(CAPTAIN_TOOL_METADATA.orch_status.description).toContain("runId?");
+    expect(CAPTAIN_TOOL_METADATA.orch_run.description).toContain("create{teamName,mode");
+    expect(CAPTAIN_TOOL_METADATA.orch_role.description).toContain("spawn{runId,role");
+    expect(CAPTAIN_TOOL_METADATA.orch_tasks.description).toContain("add{runId,tasks:");
+    expect(CAPTAIN_TOOL_METADATA.orch_message.description).toContain("direct{runId,targetRole,text");
+    expect(CAPTAIN_TOOL_METADATA.orch_note.description).toContain("write{runId,key,title,body");
+    expect(CAPTAIN_TOOL_METADATA.orch_merge.description).toContain("deliver{runId");
+    expect(CAPTAIN_TOOL_METADATA.orch_approve.description).toContain("approve_risk|reject_risk");
+
+    expect(MEMBER_TOOL_METADATA.member_task.description).toContain("done{runId,taskId,attemptId,summary");
+    expect(MEMBER_TOOL_METADATA.member_report.description).toContain("runId, kind, text");
+    expect(MEMBER_TOOL_METADATA.member_note.description).toContain("write{runId,key,title,body");
+    expect(MEMBER_TOOL_METADATA.member_plan.description).toContain("submit{runId,taskId,attemptId,planText}");
+    expect(MEMBER_TOOL_METADATA.member_verdict.description).toContain("verdict:");
   });
 });

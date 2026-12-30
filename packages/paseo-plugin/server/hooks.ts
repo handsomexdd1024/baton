@@ -212,7 +212,7 @@ function classifyAgentKind(
   return null;
 }
 
-function buildSessionBindingNote(
+export function buildSessionBindingNote(
   metadata: Readonly<Record<string, unknown>>,
   lang: PromptLanguage,
   workspaceTeam?: WorkspaceTeamConfig | null,
@@ -236,24 +236,31 @@ function buildSessionBindingNote(
   }
   if (!team && !mode && !gate) return null;
 
+  const exampleArgs = [
+    'action="create"',
+    ...(team ? [`teamName=${JSON.stringify(team)}`] : []),
+    ...(mode ? [`mode=${JSON.stringify(mode)}`] : []),
+    ...(gate ? [`gate=${JSON.stringify(gate)}`] : []),
+  ].join(", ");
+
   if (lang === "zh") {
     const lines = [
       "[会话预设绑定]",
       "用户在发起本会话时已在输入框明确选择以下默认编排配置：",
-      ...(team ? [`- 团队模板 (team): "${team}"`] : []),
+      ...(team ? [`- 团队模板 (teamName): "${team}"`] : []),
       ...(mode ? [`- 协作策略 (mode): "${mode}"`] : []),
       ...(gate ? [`- 验收门禁 (gate): "${gate}"`] : []),
-      "调用 `orch_run(action=\"create\")` 建队时，除非用户在对话中明确改口，否则必须直接使用上述参数。",
+      `调用 \`orch_run(${exampleArgs})\` 建队时，除非用户在对话中明确改口，否则必须直接使用上述参数。`,
     ];
     return lines.join("\n");
   }
   const lines = [
     "[Session Preset Binding]",
     "The user selected these orchestration defaults in the composer for this session:",
-    ...(team ? [`- team: "${team}"`] : []),
+    ...(team ? [`- teamName: "${team}"`] : []),
     ...(mode ? [`- mode: "${mode}"`] : []),
     ...(gate ? [`- gate: "${gate}"`] : []),
-    "When calling `orch_run(action=\"create\")`, use these exact parameters unless the user overrides them in conversation.",
+    `When calling \`orch_run(${exampleArgs})\`, use these exact parameters unless the user overrides them in conversation.`,
   ];
   return lines.join("\n");
 }
