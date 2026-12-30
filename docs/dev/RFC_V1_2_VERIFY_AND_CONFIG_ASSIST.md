@@ -1,9 +1,13 @@
 # RFC: Baton v1.2.0 验证体系与配置辅助架构契约冻结
 
-- **状态**：Draft / Contract Freeze — Rev 2（已修复 `rev-v1-2-0-rfc` F-01 至 F-09）
-- **基线提交**：`de55a5f`（`v1.1.0`），开发分支：`feat/v1.2.0-verify-and-config`
+- **状态**：Implemented（Baton `1.2.0`）— 原契约冻结于 Rev 2（已修复 `rev-v1-2-0-rfc` F-01 至 F-09），三大支柱均已在分支 `feat/v1.2.0-verify-and-config` 落地
+- **落地 commit 锚点**：
+  - **Stage 1**（`cd553c9`）：协议 Schema、`.github/workflows/ci.yml`、`pnpm test:quiet` 与 Verifier 输出预算
+  - **Stage 2**（`9d547fe`）：Core `.baton/verify.yaml` / 静态 `auto-probe`、`RunOverlay`、`ConfigPatch` 与 4 配方、受保护分支交付门禁 `executeDeliverWithGate` 与纯 DI Dry-Run 校验器 `runConfigAssistDryRun`
+  - **Stage 3**（`2c17e59`）：本仓 `.baton/verify.yaml`、插件 Patch/Recipe 辅助 RPC 与 `orch_config_save` 硬拦截、双 revision 原子 `orch.teams.assist.apply`、`TeamsScreen` 语义 Diff 抽屉与 4-project E2E
+- **起草基线提交**：`de55a5f`（`v1.1.0`），开发分支：`feat/v1.2.0-verify-and-config`
 - **关联目标**：`note:v1-2-0-goals`（三大核心支柱）
-- **范围约束**：本文仅冻结接口、Schema、优先级、回退语义与阶段切分；不修改 `packages/**`、`e2e/**`、`.github/**`。
+- **范围约束（起草阶段）**：本文起草时仅冻结接口、Schema、优先级、回退语义与阶段切分；不修改 `packages/**`、`e2e/**`、`.github/**`。发版前已由 Stage 1–3 提交按契约落地并同步至 Baton `1.2.0`。
 
 ---
 

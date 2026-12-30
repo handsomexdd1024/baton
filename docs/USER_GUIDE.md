@@ -1,12 +1,12 @@
-# Baton v1.1.0 详细使用说明与运维调优手册
+# Baton v1.2.0 详细使用说明与运维调优手册
 
-本手册基于 **Baton v1.1.0**（`@baton/*` 5 包 Monorepo）真实代码实现编写，面向日常使用 Baton 推进多智能体研发的开发者、配置异构模型路由与上下文压缩（DCP / `billion-context`）的技术负责人，以及执行跨机验收与排障的运维工程师。
+本手册基于 **Baton v1.2.0**（`@baton/*` 5 包 Monorepo）真实代码实现编写，面向日常使用 Baton 推进多智能体研发的开发者、配置异构模型路由与上下文压缩（DCP / `billion-context`）的技术负责人，以及执行跨机验收与排障的运维工程师。
 
-> **v1.1.0 新增能力摘要**
-> - **Wave 1（原地协作与验证互斥）**：L1/L2 改为原地 `shared-soft` 协作并禁用自动升格 `worktree`，引入 `inScope` 派发锁防止并发写冲突，新增 `VerifyMutex`（`withRepoVerifyMutex`）串行化同仓验证与基线还原；`OrchestratorPanel` 按模式动态显示/隐藏 `DeliverView` Tab。
-> - **Wave 2（停滞诊断侧车）**：新增 Layer-1 停滞遥测漏斗与无状态双切片 `stall-inspector` 侧车诊断（`stall-triage-runner.ts`），配合路由降级链与熔断保护减少误催办。
-> - **Wave 3（界面精修与安全门禁）**：新增 `MembersView` 成员面板；`RunPill` 升级为 4 行速览 Popover；`TeamsScreen` 提供紧凑概览、全局 `[✨ AI 定制]` 抽屉与宽屏 `>=840px` `MasterDetailSplit`；统一引入 `ConfirmModal` 二次确认安全门禁。
-> - **实测验收基线**：Vitest **`50/50` 文件 `602/602` 用例全绿**；Playwright 4 套视口/双语 project（`mobile-web-chromium-light`、`mobile-web-chromium-dark`、`desktop-chromium-light`、`mobile-web-chromium-zh`）**`33 passed / 2 skipped / 0 failed`**；`lint:paseo-dom` 0 违规；`lint:ui-i18n` **25 文件 0 违规**。
+> **v1.2.0 新增能力摘要**
+> - **支柱一（CI/CD、`test:quiet` 与 Verifier 输出预算）**：新增 GitHub Actions 双 Job 工作流（[`.github/workflows/ci.yml`](../.github/workflows/ci.yml)：`static-and-unit` 与按路径过滤的 4 路 `mobile-web-e2e` 矩阵）；新增 `pnpm test:quiet`（`NO_COLOR=1 CI=true vitest run --reporter=dot --silent=true`）；`verifier.ts` 新增 `DEFAULT_VERIFIER_OUTPUT_BUDGET`（`passMaxChars: 240`、`failHeadChars: 512`、`failTailChars: 1_536`），在 `KernelVerifier`、`MergeQueue` 冒烟与 `executeDeliverWithGate` 中默认启用（`runShellCommand` 无参调用仍保持 `TAIL_CHAR_LIMIT = 4_096`）；`CommandRunResultSchema` 扩展可选 `stdoutBytes`、`stderrBytes`、`truncated`。
+> - **支柱二（`.baton/verify.yaml` 4 槽位与受保护分支交付门禁）**：支持跨技术栈 4 槽位 `typecheck` / `lint` / `unit` / `e2e`（回退 `.orchestrator/verify.{yaml,yml}` 与零子进程静态 `probeRepoVerifyConfig` 自动探测 Node/Python/Rust/Go）；`MODE_POLICY_TABLE` 扩展 `verificationPolicy`；`routeCaptainTool` 在 `safeParse` 前精确探测 `verifyCommandsProvided`；共享 `executeDeliverWithGate` 统一接入 3 个交付入口，在锁外临时 detached worktree 试合并与全量验证，并以锁内 `withRunLock` CAS 防提交漂移。
+> - **支柱三（`RunOverlay`、Typed Patch 配置辅助与语义 Diff 抽屉）**：新增仅驻留 `RunState.runOverlay` 的临时 `RunOverlay`（禁覆写 `toolPolicy`、`reviewQuorum` 仅允许收紧）；`orch.teams.assist` 支持强类型 `mode="patch"`（7 类 `ConfigPatchOpSchema`）、内存草稿工具 `orch_config_propose_patch` 与对 `orch_config_save` 的硬拦截、纯 DI Dry-Run 校验器 `runConfigAssistDryRun`、4 个零 LLM 快捷配方（`cost_saver` / `max_quality` / `fast_iteration` / `enable_hetero_review`）、双 revision 原子 `orch.teams.assist.apply`（共 **22 RPC** + 1 订阅）以及 `TeamsScreen` 语义 Diff 预览抽屉。
+> - **实测验收基线**：Vitest **`54/54` 文件 `685/685` 用例全绿**（`pnpm test:quiet`）；`pnpm lint:paseo-dom` 0 违规；`pnpm lint:ui-i18n` **25 文件 0 违规**；Playwright E2E 套件包含 7 个 spec 文件、4 套 project（历史 v1.1.0 实测基线：`33 passed / 2 skipped / 0 failed`）。
 
 ---
 
@@ -43,9 +43,9 @@ paseo plugin add ./packages/paseo-plugin
 ```
 
 ### 1.3 从旧版 `orchestrator` 无感平滑迁移说明
-Baton 在初版 `1.0.0` 发布时对包作用域（`@baton/*`）、插件 ID（`"baton"`）与 CLI（`baton`）完成了品牌升级，在 `v1.1.0` 中继续保持这套**零破坏回退兼容链**：
+Baton 在初版 `1.0.0` 发布时对包作用域（`@baton/*`）、插件 ID（`"baton"`）与 CLI（`baton`）完成了品牌升级，在 `v1.2.0` 中继续保持这套**零破坏回退兼容链**：
 - **配置目录自动发现**：`resolveConfigDir()` 按 `BATON_CONFIG_DIR` → `ORCH_CONFIG_DIR` → `~/.config/baton`（若已存在）→ **`~/.config/orchestrator`（若已存在则直接无缝复用！）** → 全新默认 `~/.config/baton` 的顺序解析。你此前调优好的 `logical-teams.json`、`host-routes.json` 与 `workspace-teams.json` 无需手动搬迁即可自动生效。
-- **工作区与 CLI 兼容**：仓库内置团队模板优先读取 `.baton/teams/` 并自动回退 `.orchestrator/teams/`；CLI 同时提供 `baton` 主命令与 `orch` 兼容别名。
+- **工作区与 CLI 兼容**：仓库内置团队模板优先读取 `.baton/teams/` 并自动回退 `.orchestrator/teams/`；验证配置优先读取 `.baton/verify.{yaml,yml}` 并自动回退 `.orchestrator/verify.{yaml,yml}`（缺失时回退至零子进程静态自动探测）；CLI 同时提供 `baton` 主命令与 `orch` 兼容别名。
 - **协议层恒定兼容**：为保护模型训练先验、历史快照与 DCP 工具保护规则，底层 MCP 工具短名（`orch_*` / `member_*`）、时间线传输标签（`<orchestrator_inbox>`）、插件内部 RPC 名（`orch.*`）与工作区元数据键（`orchestrator.teamConfig`）均完整保留不变。
 
 ---
@@ -102,6 +102,23 @@ Baton 在初版 `1.0.0` 发布时对包作用域（`@baton/*`）、插件 ID（`
 - **预期内依赖等待（`waiting_dependency`）**：当某个在途写者发现前置公共接口缺了个字段、需要等主程补齐时，Captain 可调用 `orch_tasks(action="park")` 将该任务原位暂挂——**既保住了成员珍贵的热上下文与租约纪元，又会自动跳过 3 分钟 `zeroByteStallMs` 停滞催办告警**；前置就绪后 `unpark` 即可无缝续写。
 - **一键职责升档（`upgrade`）**：当轻量并发模型在复杂排障或深水区切片上连续受阻时，你可在指挥舱任务卡片上直接点击 **「升档」**（或由 Captain 调用 `orch_role(action="upgrade")`），系统会按角色模板预设的 `upgradeTiers` 链（例如从 `fast-coder` 升至 `core-builder` 乃至旗舰 `lead-escalated`）归档旧会话、拉起高阶模型，并**原位挂载同一个物理 Worktree 分支与已有代码提交继续攻坚**。
 
+### 3.4 `.baton/verify.yaml` 4 槽位验证、静态自动探测与受保护分支交付门禁（v1.2.0）
+- **配置加载与回退顺序**：`loadVerifyConfig(repoRoot)` 依次查找 `<repoRoot>/.baton/verify.{yaml,yml}` → `<repoRoot>/.orchestrator/verify.{yaml,yml}` → 零子进程静态 `probeRepoVerifyConfig`（`auto-probe`）→ `none`；存在但非法时返回 `source: "invalid"` 及 `errors`。
+- **4 槽位 Schema（`VerifyConfigSchema`）**：支持 `typecheck`、`lint`、`unit`（`fast` / `full` / `byPath`）、`e2e`（`full` / `byPath`），以及 `timeoutMs`（5,000–900,000 ms）、`slotTimeoutsMs`、`protectedBranches`（默认 `["main", "master", "release/*", "hotfix/*"]`）、`docsOnlyGlobs`（与内置 `DEFAULT_DOCS_ONLY_GLOBS` 合并）与 `enforceNonEmptyInL3`。
+- **零执行安全自动探测**：仅读取标记文件与 `package.json` 的键名/依赖名，绝不 `spawn` 子进程、绝不拼接 `scripts.*` 命令文本，所有探测模板经 `validateProbedCommand` 校验，覆盖 Node / Python / Rust / Go。
+- **`MODE_POLICY_TABLE.verificationPolicy` 分级门禁**：
+  - `L0 (none)`：`allowEmptyForCodeTasks: true`、`defaultSlots: []`、`unitScope: "none"`、`requireMinimumSlots: false`、`deliverProtectedBranchGate: "none"`；
+  - `L1 (delegation)`：`allowEmptyForCodeTasks: true`、`defaultSlots: ["typecheck", "lint"]`、`unitScope: "none"`、`requireMinimumSlots: false`、`deliverProtectedBranchGate: "none"`；
+  - `L2 (team)`：`allowEmptyForCodeTasks: true`、`defaultSlots: ["typecheck", "lint", "unit"]`、`unitScope: "byPathOrFast"`、`requireMinimumSlots: false`、`deliverProtectedBranchGate: "none"`；
+  - `L3 (contract)`：`allowEmptyForCodeTasks: false`、`defaultSlots: ["typecheck", "lint", "unit"]`、`unitScope: "byPathOrFast"`、`requireMinimumSlots: true`、`deliverProtectedBranchGate: "block_or_confirm"`。
+- **前移显式字段探测与防误拦**：`routeCaptainTool` 在 `safeParse` 之前提取 `rawVerifyProvided` 透传至 `handleTasks`；在有配置或探测结果（或 `enforceNonEmptyInL3: true`）时，L3 下非豁免代码任务显式传 `verifyCommands: []` 会被 `ERR_CONTRACT_VIOLATION` 拦截；空仓无配置无探测时降级为 `warnings[]`。
+- **受保护分支交付门禁（`executeDeliverWithGate`）**：统一接入 `orch_merge(deliver)`、`orch.merge.action(deliver)` 与 HTTP IPC 三个入口。命中受保护分支且未传 `skipFullVerify` 时，若 `isIntegrationCommitCoveredBySmoke` 未能证明当前集成提交已被完整覆盖，则在**锁外**创建临时 detached worktree（`merge` 策略先 `--no-commit --no-ff` 试合并）逐槽位跑完验证（默认启用 `DEFAULT_VERIFIER_OUTPUT_BUDGET`），最后在 `withRunLock` 内执行 CAS 校验确认 `expectedIntegrationCommit` 未漂移后再合入目标分支并写入 `merge.delivered`（含可选 `skippedFullVerify` / `skipReason` / `verificationSummary`）。
+
+### 3.5 `RunOverlay` 临时运行覆盖（v1.2.0）
+- `orch_run(action="create")` 可选传入 `runOverlay`（`RunOverlaySchema`），仅保存在 `RunState.runOverlay`，**永不写回**全局 `~/.config/baton` 或仓库 `.baton/teams`。
+- 支持按次覆写 `tiers`（禁止覆写 `toolPolicy`，防权限越权）、`maxConcurrentWriters`、`reviewQuorum`（仅允许收紧为 `Math.max(base, overlay)`）与 `stallTriage`。
+- 优先级严格为 `RunOverlay > Workspace/Repo > Global`，由 `applyRunRouteOverlay` 独立合并与校验。
+
 ---
 
 ## 4. 全端 UI 界面深度导览
@@ -128,7 +145,12 @@ Baton 客户端严格基于 React Native 原语构建，桌面端、Web 与手�
 
 ### 4.3 全局「Baton 运行」（`RunsScreen`）与「团队与路由」（`TeamsScreen`）
 - **`RunsScreen`**：跨工作区总览所有活跃、暂停、待审与已关闭的 Run，提供 `2×2` 指标卡、一键暂停/恢复/关闭（危险操作接入 `ConfirmModal` 二次确认）、Worktree GC 以及包含 *全量沟通流 / 状态总览 / 日志* 的展开详情面板。
-- **`TeamsScreen`**：v1.1.0 引入紧凑概览头、全局 **`[✨ AI 定制]`** 抽屉（异步轮询防 30s 超时）以及宽屏 **`>=840px` `MasterDetailSplit`** 主从分栏布局（窄屏自动回退单列手风琴）；集中维护全局 **「逻辑团队」**（4 子标签深编辑）与 **「主机路由」**（Direct-MCP 监听地址、`coordinator` / `worker-only` 节点策略、在线宿主自动适配、无状态双切片 `stall-inspector` 侧车路由，以及按 `RATE_LIMIT` / `QUOTA` / `TIMEOUT` / `SERVER` / `AUTH` 触发的多级 `fallback` 链）。
+- **`TeamsScreen`**：v1.1.0 引入紧凑概览头、全局 **`[✨ AI 定制]`** 抽屉（异步轮询防 30s 超时）以及宽屏 **`>=840px` `MasterDetailSplit`** 主从分栏布局（窄屏自动回退单列手风琴）；**v1.2.0** 进一步将 AI 定制抽屉升级为 **Patch-First 语义 Diff 预览工作流**：
+  - 提供 **4 个零 LLM 快捷配方芯片**（`cost_saver` 省钱模式 / `max_quality` 最高质量 / `fast_iteration` 快速迭代 / `enable_hetero_review` 异构审查），直接同步生成预览而不启动或复用 Designer Agent；
+  - 自由文本 `mode="patch"` 会话通过内存草稿工具 `orch_config_propose_patch` 提案（活跃回合硬拦截 `orch_config_save`），经纯 DI Dry-Run 校验器 `runConfigAssistDryRun`（含 `validateTopologyAgainstRoutes`、在线目录与 `supportsReadOnlySandbox` 检查及 1 次自愈重试）后返回 `validation` 与 `diffSummary`；
+  - 预览态展示校验横幅（`teams-assist-validation-banner`）、语义 Diff 列表（`teams-assist-diff-list`）与显式「应用 / 放弃」按钮（`teams-assist-apply-btn` / `teams-assist-discard-btn`），**绝不静默覆写草稿**；
+  - 点击应用调用双 revision 原子 RPC **`orch.teams.assist.apply`**（任一 `revision` 过期返回 `ERR_CONFLICT` 且零部分落盘），成功后按 `cancelPendingSaves()` → 递增 `saveSeqRef` → 同步更新 `lastSavedTeamsJsonRef`/`lastSavedRoutesJsonRef` 与 revision ref → 更新草稿 → 刷新查询的顺序消除 500ms auto-save 竞态。
+  - 集中维护全局 **「逻辑团队」**（4 子标签深编辑）与 **「主机路由」**（Direct-MCP 监听地址、`coordinator` / `worker-only` 节点策略、在线宿主自动适配、无状态双切片 `stall-inspector` 侧车路由，以及按 `RATE_LIMIT` / `QUOTA` / `TIMEOUT` / `SERVER` / `AUTH` 触发的多级 `fallback` 链）。
 
 ---
 
@@ -139,12 +161,12 @@ Baton 客户端严格基于 React Native 原语构建，桌面端、Web 与手�
 | 工具名 | 支持的 `action` | 核心参数摘要 | 用途与关键护栏说明 |
 | :--- | :--- | :--- | :--- |
 | `orch_status` | *(无)* | `runId?`, `includeTasks?`, `includeMembers?`, `includeMergeQueue?` | 查询名下 Run 列表或指定 Run 全貌（含档位策略、就绪/暂挂/停滞/升级任务列表、Outbox 积压与笔记目录）；**适合放入 DCP `protectedLatestTools`** |
-| `orch_run` | `create` \| `brief` \| `kickoff` \| `pause` \| `resume` \| `close` \| `set_mode` \| `set_merge_strategy` \| `resume_wake` | `teamName`, `mode`, `displayName?`, `gate?`, `confirmDisband?`, `mergeStrategy?` | 管理 Run 全生命周期；`close` 必填 `confirmDisband: true`；`resume_wake` 用于复位连续发送失败导致的唤醒熔断 |
+| `orch_run` | `create` \| `brief` \| `kickoff` \| `pause` \| `resume` \| `close` \| `set_mode` \| `set_merge_strategy` \| `resume_wake` | `teamName`, `mode`, `displayName?`, `gate?`, `confirmDisband?`, `mergeStrategy?`, `runOverlay?` | 管理 Run 全生命周期；`create` 支持临时 `runOverlay`；`close` 必填 `confirmDisband: true`；`resume_wake` 用于复位连续发送失败导致的唤醒熔断 |
 | `orch_role` | `spawn` \| `upgrade` \| `retire` \| `list` | `runId`, `role`, `tier?` / `targetTier`, `reason?` | 动态扩编角色、按 `upgradeTiers` 跨档升格模型（保留原 Worktree）、或显式退役成员 |
 | `orch_tasks` | `add` \| `amend` \| `reassign` \| `cancel` \| `park` \| `unpark` \| `promote` \| `list` \| `detail` | `runId`, `tasks[]` / `taskId`, `inScope?`, `verifyCommands?`, `reviewQuorum?`, `planApprovalRequired?` | 动态建图与契约治理；`X` 级任务必填 `whyNotSplittable`；`park`/`unpark` 原位暂挂与恢复依赖等待；`promote` 将 `light` 升格为强契约任务 |
 | `orch_message` | `direct` \| `nudge` \| `broadcast` | `runId`, `targetRole`, `text`, `busyBehavior?` (`steer`\|`queue`\|`interrupt`) | 向成员点对点发信、针对特定任务催办，或按 `working`/`idle` 状态广播 |
 | `orch_note` | `write` \| `read` \| `list` | `runId`, `key`, `title?`, `body?`, `expectedRevision?` | 读写拉取式共享笔记（单篇上限 `32 KB`，推荐“前 3,000 字结构化摘要 + 后附详细签名表”） |
-| `orch_merge` | `status` \| `enqueue` \| `retry` \| `resolve` \| `deliver` | `runId`, `taskId?` / `entryId?`, `targetBranch?`, `requireClean?` | 查看队列、手动入队/重试、派 `integrator` 解决冲突、或将集成分支安全合入目标分支 |
+| `orch_merge` | `status` \| `enqueue` \| `retry` \| `resolve` \| `deliver` | `runId`, `taskId?` / `entryId?`, `targetBranch?`, `requireClean?`, `skipFullVerify?`, `skipReason?` | 查看队列、手动入队/重试、派 `integrator` 解决冲突，或经 `executeDeliverWithGate` 受保护分支门禁将集成分支安全合入目标分支 |
 | `orch_approve` | `approve_plan` \| `reject_plan` \| `approve_risk` \| `reject_risk` \| `request_user_confirm` | `runId`, `taskId?` / `approvalId?`, `feedback?`, `summary?` | 批复成员前置实施计划、裁决风险门禁，或主动挂起请求人类用户确认 |
 
 ### 5.2 成员专属工具（5 个）
@@ -204,11 +226,12 @@ Baton 插件的 Direct-MCP 服务端默认监听 **`127.0.0.1:18787`**（独立 
 
 ### 8.1 关键路径与环境变量一览
 
-| 配置 / 数据项 | Baton v1.1.0 优先路径（及自动回退路径） | 覆盖环境变量 / 备注 |
+| 配置 / 数据项 | Baton v1.2.0 优先路径（及自动回退路径） | 覆盖环境变量 / 备注 |
 | :--- | :--- | :--- |
 | **全局配置根目录** | `~/.config/baton`（若不存在且 `~/.config/orchestrator` 存在则回退复用后者） | `BATON_CONFIG_DIR`（次优 `ORCH_CONFIG_DIR`） |
 | **全局逻辑团队与路由** | `<configDir>/logical-teams.json`、`<configDir>/host-routes.json` | 双向同步 Paseo Host Settings |
 | **工作区团队绑定** | Paseo Workspace Metadata `orchestrator.teamConfig`（本地原子镜像 `<configDir>/workspace-teams.json`） | 带 `revision` 乐观并发锁（OCC） |
+| **仓库验证配置** | `<repoRoot>/.baton/verify.{yaml,yml}`（回退 `.orchestrator/verify.{yaml,yml}` → 静态 `auto-probe`） | 4 槽位 `typecheck` / `lint` / `unit` / `e2e` |
 | **仓库内置团队模板** | `<repoRoot>/.baton/teams/*.{yaml,yml,json}`（回退 `.orchestrator/teams/`） | 内置 `mixed-team`（15 档位）与 `agy-team` |
 | **Run 状态快照与日志** | 插件：`<configDir>/runs`；独立 CLI：`<repoRoot>/.baton/runs`（回退 `.orchestrator/runs`） | `ORCH_RUNS_DIR` |
 | **独立 CLI IPC Socket** | `~/.local/share/baton/baton.sock`（回退 `~/.local/share/orchestrator/orch.sock`） | `--ipc <sock\|url>`（权限 `0600`） |

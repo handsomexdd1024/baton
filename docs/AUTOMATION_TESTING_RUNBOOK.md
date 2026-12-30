@@ -1,6 +1,6 @@
-# Baton v1.0.0 自动化测试全流程 Runbook
+# Baton v1.2.0 自动化测试全流程 Runbook
 
-本手册是 **Baton v1.0.0**（`@baton/*` 5 包 Monorepo，Paseo 插件 `id="baton"`）的**可执行自动化测试运维文档**，统一覆盖从本地静态门禁、Vitest 单元/契约/真实 Git 套件、隔离沙箱 `test-paseo-live`、隔离测试主机 `venti-test` 部署验证、Windows CUA 桌面 UI 实测、Mobile Web Playwright E2E 到编排器契约自验证闭环的全部流程。
+本手册是 **Baton v1.2.0**（`@baton/*` 5 包 Monorepo，Paseo 插件 `id="baton"`）的**可执行自动化测试运维文档**，统一覆盖从本地静态门禁、GitHub Actions CI 双 Job、`pnpm test:quiet` 与 Verifier 输出预算、Vitest 单元/契约/真实 Git 套件、隔离沙箱 `test-paseo-live`、隔离测试主机 `venti-test` 部署验证、Windows CUA 桌面 UI 实测、Mobile Web Playwright E2E 到编排器契约自验证闭环的全部流程。
 
 > **安全边界总则**：一切探索性测试、自动化脚本与 UI 回归**严禁污染生产 Paseo Daemon（`192.168.13.3:6767`）与生产目录（`/home/billy/.local/share/paseo`、`~/.config/baton`、`~/.config/orchestrator`）**；未经显式授权禁止对生产主机执行重载或写操作。
 
@@ -8,28 +8,29 @@
 
 ## 一、事实基准与自动化测试总览
 
-### 1.1 事实基准与能力边界（Baton v1.0.0）
+### 1.1 事实基准与能力边界（Baton v1.2.0）
 
 | 项目 | 已核对事实 |
 | :--- | :--- |
-| **品牌与包版本** | **Baton `1.0.0`**（`@baton/{protocol,core,isolation,server,paseo-plugin}`），Paseo 插件 manifest `id: "baton"`、`name: "Baton"`，CLI 主命令 `baton`（兼容别名 `orch`） |
-| **运行时与工具链** | Node.js `>=22.0.0`（宿主机实测 `v24.22.3`）、pnpm `>=12.0.0`（`pnpm@12.29.0`）、TypeScript `^5.9.3`、Vitest `^4.1.11` |
+| **品牌与包版本** | **Baton `1.2.0`**（`@baton/{protocol,core,isolation,server,paseo-plugin}`），Paseo 插件 manifest `id: "baton"`、`name: "Baton"`，CLI 主命令 `baton`（兼容别名 `orch`），MCP server `{ name: "baton", version: "1.2.0" }` |
+| **运行时与工具链** | Node.js `>=22.0.0`（宿主机实测 `v24.22.3`）、pnpm `>=12.0.0`（`pnpm@12.29.0`）、TypeScript `^5.9.3`、Vitest `^4.1.11`（实装 `4.1.12`） |
 | **Paseo 兼容契约** | `requirements.paseo >= 0.22.1`（**Paseo `0.23.0` ready**；历史 `venti-test` 与 CUA 实测记录基于 `0.22.4`） |
-| **配置与协议兼容** | 配置优先 `BATON_CONFIG_DIR`（回退 `ORCH_CONFIG_DIR`）、`~/.config/baton`（回退已有 `~/.config/orchestrator`）、`.baton/teams`（回退 `.orchestrator/teams`）；底层 MCP 工具短名（`orch_*` / `member_*`）、`<orchestrator_inbox>`、`orch.*` RPC 名与 `orchestrator.teamConfig` 键完整保留 |
-| **v1.0.0 自动化验证基线** | `pnpm build` & `pnpm typecheck` 5/5 包通过；`pnpm lint:paseo-dom` **0 violations**；`pnpm lint:ui-i18n` **0 violations（22 文件）**；`pnpm test` **41/41 files、515/515 tests passed**；`pnpm test:e2e-mobile` **26 passed / 2 skipped / 0 failed**（`390×844` Light/Dark 双主题） |
-| **能力边界与未执行项** | 1. **移动端自动化**：L1 Web 移动视口 Playwright 套件已落地（[../e2e/mobile-web/README.md](../e2e/mobile-web/README.md)，`pnpm test:e2e-mobile`）；L2 原生 Android（Agent Device / 真机或模拟器）**尚未在本机执行**（历史调研归档已随 v1.0.0 文档整理移除）。<br>2. **上行 `<orchestrator_inbox>` 传输**：已正式固定为单路径架构（运输层统一 N:1 XML `CaptainOutboxScheduler`，表现层由 `InboxCard` 单来源角色徽标与连续保活折叠承担），不再拆分原生 `sourceAgentId` 双路径。 |
+| **配置与协议兼容** | 配置优先 `BATON_CONFIG_DIR`（回退 `ORCH_CONFIG_DIR`）、`~/.config/baton`（回退已有 `~/.config/orchestrator`）、`.baton/teams`（回退 `.orchestrator/teams`）、`.baton/verify.{yaml,yml}`（回退 `.orchestrator/verify.{yaml,yml}` → 零执行静态 `auto-probe`）；底层 MCP 工具短名（`orch_*` / `member_*`）、`<orchestrator_inbox>`、`orch.*` RPC 名与 `orchestrator.teamConfig` 键完整保留 |
+| **v1.2.0 自动化验证基线** | `pnpm build` & `pnpm typecheck` 5/5 包通过；`pnpm lint:paseo-dom` **0 violations**；`pnpm lint:ui-i18n` **0 violations（25 文件）**；`pnpm test:quiet` **54/54 files、685/685 tests passed**；GitHub Actions CI 双 Job（[`.github/workflows/ci.yml`](../.github/workflows/ci.yml)）与 `.baton/verify.yaml` 已落地；Playwright 套件含 7 个 spec 文件 / 4 个 project（历史 v1.1.0 实测基线：`33 passed / 2 skipped / 0 failed`） |
+| **能力边界与未执行项** | 1. **移动端自动化**：L1 Web 移动视口 Playwright 套件已落地（[../e2e/mobile-web/README.md](../e2e/mobile-web/README.md)，`pnpm test:e2e-mobile`）；L2 原生 Android（Agent Device / 真机或模拟器）**尚未在本机执行**（历史调研归档已随 v1.0.0 文档整理移除）。<br>2. **CI 中 `mobile-web-e2e` 的 Paseo 运行时**：若 Runner 未预装 `/opt/Paseo/resources/bin/paseo` 且未配置 `vars.PASEO_CLI_INSTALL_CMD`，`push`/`pull_request` 会发出 warning 并显式 skip（`workflow_dispatch` 硬失败）。<br>3. **上行 `<orchestrator_inbox>` 传输**：已正式固定为单路径架构（运输层统一 N:1 XML `CaptainOutboxScheduler`，表现层由 `InboxCard` 单来源角色徽标与连续保活折叠承担），不再拆分原生 `sourceAgentId` 双路径。 |
 
 ### 1.2 全流程自动化测试总览表
 
 | 流程层级 | 入口脚本 / 工具 | 运行环境与前置条件 | 核心命令 | 证据与输出 | 隔离与安全边界 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **L0 静态门禁** | `package.json` + `scripts/lint-boundaries.mjs` + `scripts/lint-ui-i18n.mjs` | 本地/CI；已执行 `pnpm install` | `pnpm build && pnpm typecheck && pnpm lint:paseo-dom && pnpm lint:ui-i18n` | `tsc` 退出码、`Boundary checks passed (0 violations).`、`UI i18n check passed (0 violations across 22 file(s)).` | 纯只读静态检查，无外部副作用 |
-| **L1/L2 Vitest 全量套件** | `vitest.config.ts`（41 文件） | 本地/CI；支持真实 `git` CLI 与系统临时目录 | `pnpm test` | **41/41 files、515/515 tests passed** | 仅在 `os.tmpdir()` 创建临时 Git 仓库与 `FsStore`，用例结束自动清理 |
-| **Mobile Web E2E (L1)** | `e2e/mobile-web/`（5 spec / 28 用例 = Light + Dark） | 隔离临时 HOME + Playwright Chromium | `pnpm test:e2e-mobile` | **26 passed / 2 skipped / 0 failed**；产物 `e2e/mobile-web/.artifacts/{screenshots,test-results,html-report}` | `assertIsolatedHome()` 拦截任何生产目录或 symlink 穿透 |
+| **L0 静态门禁** | `package.json` + `scripts/lint-boundaries.mjs` + `scripts/lint-ui-i18n.mjs` | 本地/CI；已执行 `pnpm install` | `pnpm build && pnpm typecheck && pnpm lint:paseo-dom && pnpm lint:ui-i18n` | `tsc` 退出码、`Boundary checks passed (0 violations).`、`UI i18n check passed (0 violations across 25 file(s)).` | 纯只读静态检查，无外部副作用 |
+| **L1/L2 Vitest 全量套件** | `vitest.config.ts`（54 文件） | 本地/CI；支持真实 `git` CLI 与系统临时目录 | `pnpm test:quiet`（或 `pnpm test`） | **54/54 files、685/685 tests passed** | 仅在 `os.tmpdir()` 创建临时 Git 仓库与 `FsStore`，用例结束自动清理 |
+| **GitHub Actions CI 双 Job** | `.github/workflows/ci.yml` | GitHub Actions（`push` / `pull_request` / `workflow_dispatch`） | `static-and-unit` + 4 路 `mobile-web-e2e` 矩阵 | `static-and-unit` 必跑 5 项门禁；`mobile-web-e2e` 按路径过滤并发跑 4 个 project，失败上传 `.artifacts/`（7 天） | 只读 `contents: read`；`workflow_dispatch` 缺 Paseo CLI 时硬失败 |
+| **Mobile Web E2E (L1)** | `e2e/mobile-web/`（7 spec / 4 project） | 隔离临时 HOME + Playwright Chromium | `pnpm test:e2e-mobile` | 4 个 project：`mobile-web-chromium-light`、`mobile-web-chromium-dark`、`desktop-chromium-light`、`mobile-web-chromium-zh`；产物 `e2e/mobile-web/.artifacts/{screenshots,test-results,html-report}` | `assertIsolatedHome()` 拦截任何生产目录或 symlink 穿透 |
 | **L3 真实 Paseo E2E** | `scripts/test-paseo-live.mjs` | 宿主机（非受限沙箱）；就绪 LLM Provider + 显式授权 | `pnpm test:paseo-live` | Stages 0–6 结构化日志、`paseo ls` 洁净度断言 | **默认强制隔离沙箱**：自动创建 `dpo-live-sandbox-*` 并拒绝命中生产 `$HOME`（除非显式 `--allow-prod-home`）；默认 `PLUGIN_ID="baton"` |
 | **隔离主机 `venti-test` 插件部署验证** | `paseo` CLI + `systemctl --user` | Linux 测试服务 `paseo-test-daemon.service`（`192.168.13.3:6770`） | `pnpm build && paseo --host tcp://192.168.13.3:6770 plugin reload baton --json` | `plugin ls`（`running`/`enabled`/空 `ERROR`）、`plugin logs` 出现 `Plugin ready` | 严格隔离于 `/home/billy/.local/share/paseo-test` 与 `/home/billy/.cache/orchestrator-test/*`；禁用生产 `6767` |
 | **Windows CUA 桌面 UI 实测** | Paseo MCP `mcp__paseo__send_agent_prompt` + `cua_run_code` | Windows `exusiai` 桌面已解锁；Paseo Desktop 直连 `venti-test`（`192.168.13.3:6770`） | 向 CUA Agent 下发用例指令（见第五节模板） | `C:\Users\venti\Documents\paseo-venti-evidence\<case>\` 截图 + 界面文本 + UI 断言 | 禁止 `host add`、禁止改 `exusiai` 本地主机、禁止访问生产 `6767`；非无头 CI |
-| **编排器契约任务自验证闭环** | `KernelVerifier` + `member_task(done)` + `member_verdict` | 活跃 Run（持有有效 `AttemptLease`） | 任务内 `verifyCommands` 实跑 + 独立审查员 `member_verdict`（L3 `L`/`X` 默认 `reviewQuorum = 2` 双审） | 受限 `git -z` diff、`resultTreeHash` / `artifact-bundle` SHA-256、审查 findings | `inScope` 强校验、`HARD_BLOCKED_SECRET_GLOBS` 硬阻断、严禁自审自验 |
+| **编排器契约任务自验证闭环** | `KernelVerifier` + `executeDeliverWithGate` + `member_task(done)` + `member_verdict` | 活跃 Run（持有有效 `AttemptLease`） | `.baton/verify.yaml` 4 槽位 / `auto-probe` + `verifyCommands` + 锁外 detached worktree 试合并与 CAS + 独立审查员 `member_verdict` | 受限 `git -z` diff、输出预算摘要（`DEFAULT_VERIFIER_OUTPUT_BUDGET`）、`resultTreeHash` / `artifact-bundle` SHA-256、审查 findings | `inScope` 强校验、`HARD_BLOCKED_SECRET_GLOBS` 硬阻断、严禁自审自验 |
 
 ---
 
@@ -43,8 +44,8 @@
 # 依赖安装（Node >= 22, pnpm >= 12）
 pnpm install
 
-# Baton v1.0.0 全量静态门禁 + 单元/契约/场景测试
-pnpm build && pnpm typecheck && pnpm lint:paseo-dom && pnpm lint:ui-i18n && pnpm test
+# Baton v1.2.0 全量静态门禁 + 单元/契约/场景测试（静默预算输出）
+pnpm build && pnpm typecheck && pnpm lint:paseo-dom && pnpm lint:ui-i18n && pnpm test:quiet
 ```
 
 | 脚本 | 实际执行命令 | 说明 |
@@ -52,9 +53,10 @@ pnpm build && pnpm typecheck && pnpm lint:paseo-dom && pnpm lint:ui-i18n && pnpm
 | `pnpm build` | `tsc -b tsconfig.json && pnpm --filter @baton/paseo-plugin typecheck` | 编译 `protocol`/`core`/`isolation`/`server`，并对 `paseo-plugin` 做类型检查 |
 | `pnpm typecheck` | `pnpm -r typecheck` | 对全部 5 个 `@baton/*` workspace 包执行 `tsc --noEmit` |
 | `pnpm lint:paseo-dom` | `node scripts/lint-boundaries.mjs` | 跨层边界与无 DOM/无 `node:` 静态检查 |
-| `pnpm lint:ui-i18n` | `node scripts/lint-ui-i18n.mjs` | AST 剥离注释后扫描 UI 硬编码中文（排除 `client/i18n.ts` 与测试/fixture，覆盖 22 文件） |
-| `pnpm test` | `vitest run` | 单次运行全部 **41 个** Vitest 测试文件（开发态可用 `pnpm test:watch`） |
-| `pnpm test:e2e-mobile` | `node e2e/mobile-web/scripts/run-playwright.mjs test` | 运行隔离沙箱 Mobile Web Playwright E2E（Light/Dark 双主题 28 用例） |
+| `pnpm lint:ui-i18n` | `node scripts/lint-ui-i18n.mjs` | AST 剥离注释后扫描 UI 硬编码中文（排除 `client/i18n.ts` 与测试/fixture，覆盖 25 文件） |
+| `pnpm test:quiet` | `NO_COLOR=1 CI=true vitest run --reporter=dot --silent=true` | 静默预算全量运行全部 **54 个** Vitest 测试文件（支持透传路径参数；CI 默认使用） |
+| `pnpm test` | `vitest run` | 单次常规运行全部 **54 个** Vitest 测试文件（开发态可用 `pnpm test:watch`） |
+| `pnpm test:e2e-mobile` | `node e2e/mobile-web/scripts/run-playwright.mjs test` | 运行隔离沙箱 Mobile Web / Desktop Playwright E2E（4 个 project，7 个 spec 文件） |
 | `pnpm test:paseo-live` | `node scripts/test-paseo-live.mjs` | 真实 Paseo Daemon L3 E2E 验证（**不随 `pnpm test` 自动执行**） |
 
 ### 2.2 静态边界门禁规则（`scripts/lint-boundaries.mjs`）
@@ -66,17 +68,17 @@ pnpm build && pnpm typecheck && pnpm lint:paseo-dom && pnpm lint:ui-i18n && pnpm
 | `paseo-client-no-dom-or-node` | `packages/paseo-plugin/client` | `document.`、`window.`、`localStorage`、`navigator.`、`node:`、`../server`、HTML 标签（`<div>`/`<span>`/`<button>` 等）、`className=`、`onClick=` | 排除 `client/web.ts` |
 | `paseo-server-no-client-or-react` | `packages/paseo-plugin/server` | `from "../client"`、`react`、`react-native` | 无 |
 
-### 2.3 5 包 / 41 测试文件分层清单
+### 2.3 5 包 / 54 测试文件分层清单
 
-根目录 `vitest.config.ts` 匹配 `packages/*/test/**/*.test.{ts,tsx}` 与 `tests/**/*.test.ts`，在 Baton v1.0.0 共计 **41 个测试文件 / 515 个用例**（实际数字以当次 `pnpm test` 输出为准）：
+根目录 `vitest.config.ts` 匹配 `packages/*/test/**/*.test.{ts,tsx}` 与 `tests/**/*.test.ts`，在 Baton v1.2.0 共计 **54 个测试文件 / 685 个用例**（实际数字以当次 `pnpm test:quiet` 输出为准）：
 
 | 分层 / 包 | 文件数 | 测试文件清单与核心覆盖 |
 | :--- | :---: | :--- |
-| **`@baton/protocol`** | 3 | `protocol.test.ts`、`error-hints.test.ts`、`tools-close.test.ts`（协议零 `node:` 纯净度、Zod 契约、自愈错误 `hint`/`nextSteps`、关闭护栏） |
-| **`@baton/core`** | 8 | `dag.test.ts`、`lease.test.ts`、`mode-gate.test.ts`、`routing-comm.test.ts`、`liveness-parked.test.ts`、`liveness-prompts-store.test.ts`、`naming.test.ts`、`audit-regressions.test.ts`（`MODE_POLICY_TABLE`、DAG 与 `reviewQuorum`、单调租约、`comm.ts` 中 `CaptainOutbox` 与 `SharedNotes`、`waiting_dependency` 暂挂免告警、自动语义命名、`FsStore`） |
-| **`@baton/isolation`** | 4 | `git.test.ts`、`worktree.test.ts`、`verifier.test.ts`、`merge-queue.test.ts`（异步 Git、血缘级 Worktree 与回滚锚点、NUL 安全路径与秘密扫描、串行合并队列） |
-| **`@baton/server`** | 11 | `workspace-team.test.ts`、`mcp.test.ts`、`ipc-cli.test.ts`、`error-hints.test.ts`、`dynamic-lease.test.ts`、`member-lifecycle.test.ts`、`outbox-keepalive.test.ts`、`parked-state.test.ts`、`review-quorum.test.ts`、`worktree-lineage.test.ts`、`audit-regressions.test.ts`（`ActiveLeaseRegistry` 与 5 门控热复用、快慢双档保活、双审 180s 尾随窗口、CLI `baton`/`orch` 回退链、HTTP IPC / Streamable HTTP MCP） |
-| **`@baton/paseo-plugin`** | 8 | `workspace-teams.test.ts`、`logger.test.ts`、`contracts.test.ts`、`plugin.test.ts`、`activity-inbox.test.ts`、`command-center-skeleton.test.ts`、`deliver-view.test.ts`、`tasks-view.test.ts`（21 RPC + `orch.run.events` 订阅、异步 `orch.teams.assist`、统一指挥舱 UI 视图、`InboxCard` 折叠、`docs/routes.example.yaml` 解析校验） |
+| **`@baton/protocol`** | 4 | `protocol.test.ts`、`error-hints.test.ts`、`tools-close.test.ts`、`v1-2-schemas.test.ts`（协议零 `node:` 纯净度、Zod 契约、Verify/RunOverlay/ConfigPatch/Events v1.2 Schema、自愈错误 `hint`/`nextSteps`、关闭护栏） |
+| **`@baton/core`** | 10 | `dag.test.ts`、`lease.test.ts`、`mode-gate.test.ts`、`routing-comm.test.ts`、`liveness-parked.test.ts`、`liveness-prompts-store.test.ts`、`naming.test.ts`、`stall-triage.test.ts`、`v1-2-core.test.ts`、`audit-regressions.test.ts`（`MODE_POLICY_TABLE.verificationPolicy`、DAG 与 `reviewQuorum`、单调租约、`.baton/verify.yaml` + 零执行静态 `auto-probe`、`applyRunRouteOverlay`、`ConfigPatch` 与 4 配方、`stall-triage`、`FsStore`） |
+| **`@baton/isolation`** | 4 | `git.test.ts`、`worktree.test.ts`、`verifier.test.ts`、`merge-queue.test.ts`（异步 Git、血缘级 Worktree 与回滚锚点、NUL 安全路径与秘密扫描、`DEFAULT_VERIFIER_OUTPUT_BUDGET` 输出预算截断、串行合并队列） |
+| **`@baton/server`** | 14 | `workspace-team.test.ts`、`mcp.test.ts`、`ipc-cli.test.ts`、`error-hints.test.ts`、`dynamic-lease.test.ts`、`member-lifecycle.test.ts`、`outbox-keepalive.test.ts`、`parked-state.test.ts`、`review-quorum.test.ts`、`l1-l2-inplace.test.ts`、`stall-triage.test.ts`、`worktree-lineage.test.ts`、`v1-2-server.test.ts`、`audit-regressions.test.ts`（`ActiveLeaseRegistry` 与 5 门控热复用、L1/L2 原地并发、`executeDeliverWithGate` 锁外 detached worktree 试合并与 CAS、`runConfigAssistDryRun`、`rawVerifyProvided` 前移探测、HTTP IPC / Streamable HTTP MCP） |
+| **`@baton/paseo-plugin`** | 15 | `workspace-teams.test.ts`、`logger.test.ts`、`contracts.test.ts`、`plugin.test.ts`、`activity-inbox.test.ts`、`command-center-skeleton.test.ts`、`deliver-view.test.ts`、`members-view.test.ts`、`run-pill.test.ts`、`runs-screen.test.ts`、`stall-triage-sidecar.test.ts`、`tasks-view.test.ts`、`teams-screen.test.ts`、`ui-primitives.test.ts`、`v1-2-assist.test.ts`（**22 RPC** + `orch.run.events` 订阅、异步 `orch.teams.assist` + `patch` 模式硬拦截 `orch_config_save` + `orch.teams.assist.apply` 双 revision 原子提交、`TeamsScreen` 配方与语义 Diff 抽屉、`MembersView` / `RunPill` / `RunsScreen`、`InboxCard` 折叠、`docs/routes.example.yaml` 解析校验） |
 | **`tests/e2e-git`** | 4 | `worktree.test.ts`、`verifier.test.ts`、`merge-queue.test.ts`、`audit-regressions.test.ts`（真实 `git` 并发隔离 Worktree、脏文件净变化基线、`HARD_BLOCKED_SECRET_GLOBS`、超时强杀） |
 | **`tests/e2e-scenarios`** | 2 | `chaos.test.ts`、`r1-regressions.test.ts`（7 大混沌端到端场景与 R1 阻塞回归） |
 | **`tests/` 根目录** | 1 | `test-paseo-live.test.ts`（验证 `scripts/test-paseo-live.mjs` 沙箱路径隔离守卫与 `--allow-prod-home` 拦截逻辑） |
@@ -236,8 +238,8 @@ paseo --host tcp://<当前控制面daemon地址:端口> permit allow <agentId> <
 
 L1 Web 移动视口自动化套件已落地于 [../e2e/mobile-web/README.md](../e2e/mobile-web/README.md)：
 
-- **覆盖范围**：5 个 spec 文件、Light/Dark 双主题共 28 个用例（实测 **26 passed / 2 skipped / 0 failed**，2 个 skip 为隔离沙箱无真实 provider/model 凭据所致，XML 契约已由单元测试解析校验）。
-- **运行命令**：在仓库根目录直接执行 `pnpm test:e2e-mobile`。
+- **覆盖范围**：7 个 spec 文件（`command-center.spec.ts`、`desktop-wave3.spec.ts`、`mobile-zh-wave3.spec.ts`、`plugin-approval.spec.ts`、`seeder-and-surfaces.spec.ts`、`sidebar-screens.spec.ts`、`workspace-panels.spec.ts`）、4 个 Playwright project（`mobile-web-chromium-light`、`mobile-web-chromium-dark`、`desktop-chromium-light`、`mobile-web-chromium-zh`；历史 v1.1.0 实测基线为 **33 passed / 2 skipped / 0 failed**，2 个 skip 为隔离沙箱无真实 provider/model 凭据所致）。
+- **运行命令**：在仓库根目录直接执行 `pnpm test:e2e-mobile`（或通过 `-- --project=<name>` 指定单路，CI `.github/workflows/ci.yml` 默认 4 路矩阵并发）。
 - **产物目录**：`e2e/mobile-web/.artifacts/{screenshots,test-results,html-report}`（可通过 `npm --prefix e2e/mobile-web run report` 查看 HTML 报告）。
 - **边界说明**：L1 运行于 `react-native-web` 视口，不覆盖原生 Android/iOS 手势、IME 避让与安全区；L2 原生 Android 自动化（Agent Device）目前尚未在本机执行，且严禁未经用户明确授权使用日常生产手机（如 `192.168.13.14`）。
 
@@ -260,7 +262,8 @@ flowchart LR
     Verdict -->|pass| MQ["进入串行 MergeQueue<br/>rebase/merge + smokeCommands -> deliver"]
 ```
 
-- **`worktree` 任务**：使用 `git -c core.quotepath=false ... -z` 按 NUL 字节核验路径（封堵中文/空格秘密路径绕过），核验 `inScope` / `outOfScope` / `HARD_BLOCKED_SECRET_GLOBS`，异步子进程组（超时强杀 `-pid`）实跑 `verifyCommands`，固化不可变 `resultTreeHash`。
+- **`worktree` 任务**：使用 `git -c core.quotepath=false ... -z` 按 NUL 字节核验路径（封堵中文/空格秘密路径绕过），核验 `inScope` / `outOfScope` / `HARD_BLOCKED_SECRET_GLOBS`，异步子进程组（超时强杀 `-pid`）实跑 `verifyCommands`（默认启用 `DEFAULT_VERIFIER_OUTPUT_BUDGET`：`passMaxChars: 240`、`failHeadChars: 512`、`failTailChars: 1_536`，同时记录 `stdoutBytes`/`stderrBytes`/`truncated`），固化不可变 `resultTreeHash`。
+- **`.baton/verify.yaml` 4 槽位与受保护分支交付门禁**：支持 `typecheck` / `lint` / `unit` / `e2e`（回退 `.orchestrator/verify.{yaml,yml}` 与零执行静态 `probeRepoVerifyConfig`）；L3 交付命中受保护分支（默认 `["main", "master", "release/*", "hotfix/*"]`）时，3 个交付入口统一走 `executeDeliverWithGate`，在锁外临时 detached worktree 试合并并跑全量槽位验证（精确覆盖时跳过重跑），再于 `withRunLock` 内通过 CAS 防止提交漂移。
 - **`read-only` / `shared-soft` 任务**：按相对租约签发基线（`baselineDirty`）的净变化路径校验。
 - **`remote-env` / `artifact-bundle` 任务**：校验位于 `artifacts/<attemptId>/` 且已登记 `.manifest.json` 的 `artifactPaths`（SHA-256 + 字节大小）与全部 `passed: true` 的 `assertions`。
 - **独立双审栅栏**：`kind === "review"` 任务严禁调 `member_task(done)`，须调 `member_verdict`；L3 下 `L`/`X` 核心切片默认 `reviewQuorum = 2`，强制异源互斥（`author !== reviewerA !== reviewerB`）。
@@ -272,8 +275,8 @@ flowchart LR
 ### 8.1 推荐执行顺序（分层门禁漏斗）
 
 1. **阶段 1 — 全量构建、类型与静态/国际化门禁**：`pnpm build && pnpm typecheck && pnpm lint:paseo-dom && pnpm lint:ui-i18n`
-2. **阶段 2 — 全量 Vitest 套件**：`pnpm test`（**41/41 files、515/515 tests**）
-3. **阶段 3 — Mobile Web Playwright E2E (L1)**：`pnpm test:e2e-mobile`（**26 passed / 2 skipped**）
+2. **阶段 2 — 全量 Vitest 套件（静默预算）**：`pnpm test:quiet`（**54/54 files、685/685 tests**）
+3. **阶段 3 — Mobile Web / Desktop Playwright E2E (L1)**：`pnpm test:e2e-mobile`（4 个 project，7 个 spec；CI 经 `.github/workflows/ci.yml` 矩阵并发）
 4. **阶段 4 — 真实 Paseo Live E2E（显式授权后）**：`pnpm test:paseo-live`（默认自动隔离沙箱，默认 `PLUGIN_ID="baton"`）
 5. **阶段 5 — 隔离主机部署与 Windows CUA 实测**：`venti-test`（`192.168.13.3:6770`）`plugin reload baton` → Windows CUA 场景验证
 
@@ -282,10 +285,10 @@ flowchart LR
 - [ ] `pnpm build`（4 库编译 + 插件 typecheck exit 0）
 - [ ] `pnpm typecheck`（5/5 包 exit 0）
 - [ ] `pnpm lint:paseo-dom`（`0 violations`）
-- [ ] `pnpm lint:ui-i18n`（`0 violations across 22 file(s)`）
-- [ ] `pnpm test`（`41/41` files / `515/515` tests passed）
-- [ ] `pnpm test:e2e-mobile`（`26 passed / 2 skipped / 0 failed`）
-- [ ] 核对工作树无临时产物或越界改动；确认 `docs/routes.example.yaml` 完整保留
+- [ ] `pnpm lint:ui-i18n`（`0 violations across 25 file(s)`）
+- [ ] `pnpm test:quiet`（`54/54` files / `685/685` tests passed）
+- [ ] `pnpm test:e2e-mobile`（4 个 project 矩阵通过；无凭据 surface 按基线 explicit skip）
+- [ ] 核对工作树无临时产物或越界改动；确认 `docs/routes.example.yaml` 与 `.baton/verify.yaml` 完整保留
 - [ ] （显式授权）`venti-test` 热重载 `baton` 确认 `status=running` / `enabled=yes` / `Plugin ready`
 
 ### 8.3 常见故障排查
@@ -323,8 +326,9 @@ flowchart LR
 
 ## 相关文档
 
-- [README.md](../README.md) — Baton v1.0.0 项目概览与快速上手
+- [README.md](../README.md) — Baton v1.2.0 项目概览与快速上手
 - [CONTRIBUTING.md](../CONTRIBUTING.md) — 5 包 Monorepo 边界约束与贡献指南
-- [docs/USER_GUIDE.md](./USER_GUIDE.md) — 详细使用说明与运维调优手册
+- [docs/USER_GUIDE.md](./USER_GUIDE.md) — Baton v1.2.0 详细使用说明与运维调优手册
 - [docs/DESIGN_PHILOSOPHY.md](./DESIGN_PHILOSOPHY.md) — 设计思路与架构演进录
+- [docs/dev/RFC_V1_2_VERIFY_AND_CONFIG_ASSIST.md](./dev/RFC_V1_2_VERIFY_AND_CONFIG_ASSIST.md) — v1.2.0 验证体系与配置辅助架构契约（已实现）
 - [e2e/mobile-web/README.md](../e2e/mobile-web/README.md) — L1 Mobile Web Playwright E2E 套件说明
