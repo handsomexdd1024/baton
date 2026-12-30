@@ -1,0 +1,15 @@
+node_modules/
+dist/
+coverage/
+.orchestrator/*
+!.orchestrator/teams/
+!.orchestrator/teams/**
+.baton/*
+!.baton/teams/
+!.baton/teams/**
+*.log
+*.tsbuildinfo
+.DS_Store
+
+# 本地临时调研目录（不入库）
+.research-tmp/

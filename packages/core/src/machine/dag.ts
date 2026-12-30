@@ -1,0 +1,2013 @@
+import {
+  agentRefEquals,
+  err,
+  ok,
+  type KernelResult,
+  type NewTaskInput,
+  type OrchEvent,
+  type ReviewFinding,
+  type ReviewVerdict,
+  type RunState,
+  type TaskAmendInput,
+  type TaskContract,
+  type TaskIsolation,
+} from "@baton/protocol";
+import { pruneStaleMemberDeliveries } from "./comm.js";
+import {
+  MODE_POLICY_TABLE,
+  hasIndependentReviewPass,
+  isPhase2WriteKind,
+  isReadOnlyTaskKind,
+  isWorkspaceWriterKind,
+  resolveDefaultIsolation,
+  resolveEffectiveReviewQuorum,
+} from "./mode.js";
+
+function isTerminalStatus(status: TaskContract["status"]): boolean {
+  return status === "done" || status === "cancelled";
+}
+
+function normalizeScope(pattern: string): string {
+  return pattern
+    .trim()
+    .replaceAll("\\", "/")
+    .replace(/^\.\//, "")
+    .replace(/\/+$/, "");
+}
+
+function scopeFixedPrefix(pattern: string): string {
+  const norm = normalizeScope(pattern);
+  const idx = norm.search(/[*?[\]]/);
+  if (idx === -1) return norm;
+  const before = norm.slice(0, idx);
+  const slash = before.lastIndexOf("/");
+  return slash === -1 ? "" : before.slice(0, slash);
+}
+
+function isWildcard(pattern: string): boolean {
+  return /[*?[\]]/.test(pattern);
+}
+
+function segmentPrefix(prefix: string, full: string): boolean {
+  if (prefix === "") return true;
+  if (full === prefix) return true;
+  return full.startsWith(`${prefix}/`);
+}
+
+function scopesOverlap(rawA: string, rawB: string): boolean {
+  const a = normalizeScope(rawA);
+  const b = normalizeScope(rawB);
+  if (a.length === 0 || b.length === 0) return false;
+  if (a === b) return true;
+  if (a === "**" || b === "**") return true;
+
+  const wildA = isWildcard(a);
+  const wildB = isWildcard(b);
+  const preA = scopeFixedPrefix(a);
+  const preB = scopeFixedPrefix(b);
+
+  if (!wildA && !wildB) {
+    return segmentPrefix(a, b) || segmentPrefix(b, a);
+  }
+  if (wildA && wildB) {
+    return segmentPrefix(preA, preB) || segmentPrefix(preB, preA);
+  }
+  if (wildA) {
+    return segmentPrefix(preA, b);
+  }
+  return segmentPrefix(preB, a);
+}
+
+function findCyclePath(
+  tasks: Record<string, TaskContract>,
+  candidates: Set<string>,
+): string[] {
+  const state = new Map<string, 0 | 1 | 2>();
+  const stack: string[] = [];
+
+  const sortedCandidates = [...candidates].sort();
+  const dfs = (id: string): string[] | null => {
+    state.set(id, 1);
+    stack.push(id);
+    const task = tasks[id];
+    const deps = task ? [...task.after].sort() : [];
+    for (const dep of deps) {
+      if (!candidates.has(dep)) continue;
+      const s = state.get(dep) ?? 0;
+      if (s === 1) {
+        const start = stack.indexOf(dep);
+        return [...stack.slice(start), dep];
+      }
+      if (s === 0) {
+        const found = dfs(dep);
+        if (found) return found;
+      }
+    }
+    stack.pop();
+    state.set(id, 2);
+    return null;
+  };
+
+  for (const id of sortedCandidates) {
+    if ((state.get(id) ?? 0) === 0) {
+      const cycle = dfs(id);
+      if (cycle) return cycle;
+    }
+  }
+  return sortedCandidates;
+}
+
+export function validateAcyclic(
+  tasks: Record<string, TaskContract>,
+): KernelResult<string[]> {
+  const ids = Object.keys(tasks).sort();
+  const inDegree = new Map<string, number>();
+  const dependents = new Map<string, string[]>();
+
+  for (const id of ids) {
+    inDegree.set(id, 0);
+    dependents.set(id, []);
+  }
+
+  for (const id of ids) {
+    const task = tasks[id];
+    if (!task) continue;
+    const seen = new Set<string>();
+    for (const dep of task.after) {
+      if (!Object.prototype.hasOwnProperty.call(tasks, dep) || seen.has(dep)) {
+        continue;
+      }
+      seen.add(dep);
+      inDegree.set(id, (inDegree.get(id) ?? 0) + 1);
+      const list = dependents.get(dep);
+      if (list) list.push(id);
+    }
+  }
+
+  const queue: string[] = [];
+  for (const id of ids) {
+    if ((inDegree.get(id) ?? 0) === 0) {
+      queue.push(id);
+    }
+  }
+
+  const ordered: string[] = [];
+  while (queue.length > 0) {
+    queue.sort();
+    const current = queue.shift()!;
+    ordered.push(current);
+    const nextList = dependents.get(current) ?? [];
+    for (const nextId of nextList) {
+      const updated = (inDegree.get(nextId) ?? 0) - 1;
+      inDegree.set(nextId, updated);
+      if (updated === 0) {
+        queue.push(nextId);
+      }
+    }
+  }
+
+  if (ordered.length !== ids.length) {
+    const remaining = ids.filter((id) => (inDegree.get(id) ?? 0) > 0);
+    const cycle = findCyclePath(tasks, new Set(remaining));
+    return err(
+      "ERR_DAG_CYCLE",
+      `Cycle detected in task DAG: ${cycle.join(" -> ")}`,
+      { cycle, remaining },
+    );
+  }
+
+  return ok(ordered);
+}
+
+export function computeReadyTaskIds(state: RunState): string[] {
+  const ready: string[] = [];
+  for (const [id, task] of Object.entries(state.tasks)) {
+    if (task.status !== "todo") continue;
+    const allDepsDone = task.after.every((depId) => {
+      const dep = state.tasks[depId];
+      return dep !== undefined && dep.status === "done";
+    });
+    if (allDepsDone) {
+      ready.push(id);
+    }
+  }
+  ready.sort();
+  return ready;
+}
+
+function buildAncestorMap(
+  tasks: Record<string, TaskContract>,
+): Map<string, Set<string>> {
+  const memo = new Map<string, Set<string>>();
+  const visit = (id: string, visiting: Set<string>): Set<string> => {
+    const cached = memo.get(id);
+    if (cached) return cached;
+    const result = new Set<string>();
+    if (visiting.has(id)) return result;
+    visiting.add(id);
+    const task = tasks[id];
+    if (task) {
+      for (const dep of task.after) {
+        if (!Object.prototype.hasOwnProperty.call(tasks, dep)) continue;
+        result.add(dep);
+        for (const anc of visit(dep, visiting)) {
+          result.add(anc);
+        }
+      }
+    }
+    visiting.delete(id);
+    memo.set(id, result);
+    return result;
+  };
+  for (const id of Object.keys(tasks)) {
+    visit(id, new Set());
+  }
+  return memo;
+}
+
+function resolveIsolationForMode(
+  mode: RunState["mode"],
+  input: NewTaskInput,
+  hostIsRemote: boolean,
+): TaskIsolation {
+  if (mode === "delegation" && !hostIsRemote) {
+    // L1 enforces read-only for read tasks and shared-soft for write/other tasks.
+    if (isReadOnlyTaskKind(input.kind)) return "read-only";
+    return "shared-soft";
+  }
+  if (input.isolation) return input.isolation;
+  return resolveDefaultIsolation(mode, input.kind, undefined, hostIsRemote);
+}
+
+export interface AddTasksToRunContext {
+  /** Select isolation using the host policy (for example remote-git / remote-env). */
+  hostIsRemote?: boolean;
+  /** Reject unsplit L tasks and parallel inScope overlaps instead of warning. */
+  strict?: boolean;
+  /** Explicitly allow L tasks to remain unsplit even under strict policy. */
+  allowUnsplit?: boolean;
+}
+
+function allocateTaskId(existing: Record<string, TaskContract>): string {
+  let maxNum = 0;
+  for (const id of Object.keys(existing)) {
+    const m = /^T(\d+)$/.exec(id);
+    if (m && m[1]) {
+      const n = Number.parseInt(m[1], 10);
+      if (n > maxNum) maxNum = n;
+    }
+  }
+  return `T${maxNum + 1}`;
+}
+
+function allocateUniqueId(
+  base: string,
+  tasks: Record<string, TaskContract>,
+): string {
+  if (!Object.prototype.hasOwnProperty.call(tasks, base)) return base;
+  let suffix = 2;
+  while (Object.prototype.hasOwnProperty.call(tasks, `${base}-${suffix}`)) {
+    suffix += 1;
+  }
+  return `${base}-${suffix}`;
+}
+
+const WRITE_REVIEWED_KINDS: ReadonlySet<TaskContract["kind"]> = new Set([
+  "implementation",
+  "repair",
+  "integration",
+  "skeleton",
+]);
+
+function resolveRepairRole(
+  state: RunState,
+  reviewedTask: TaskContract,
+): KernelResult<string> {
+  const preferredRole = reviewedTask.authorRole ?? reviewedTask.role;
+  const preferredMember = state.members[preferredRole];
+  if (!preferredMember || preferredMember.state !== "retired") {
+    return ok(preferredRole);
+  }
+
+  const alternateRole =
+    reviewedTask.role !== preferredRole ? reviewedTask.role : null;
+  const alternateMember = alternateRole
+    ? state.members[alternateRole]
+    : undefined;
+  if (alternateRole && alternateMember && alternateMember.state !== "retired") {
+    return ok(alternateRole);
+  }
+
+  const tier = preferredMember.tier;
+  const candidates = Object.values(state.members)
+    .filter(
+      (member) =>
+        member.tier === tier &&
+        member.state !== "retired" &&
+        member.role !== preferredRole &&
+        member.role !== alternateRole,
+    )
+    .sort((a, b) => {
+      const idleA = a.state === "idle" ? 0 : 1;
+      const idleB = b.state === "idle" ? 0 : 1;
+      if (idleA !== idleB) return idleA - idleB;
+      return a.role.localeCompare(b.role);
+    });
+  const fallback = candidates[0];
+  if (fallback) return ok(fallback.role);
+
+  return err(
+    "ERR_INVALID_STATE",
+    `Author role "${preferredRole}" is retired and no available role remains in tier "${tier}" to spawn repair for "${reviewedTask.id}"`,
+    {
+      reviewedTaskId: reviewedTask.id,
+      role: preferredRole,
+      tier,
+    },
+  );
+}
+
+function unlockPendingDependents(
+  tasks: Record<string, TaskContract>,
+  now: number,
+): Record<string, TaskContract> {
+  let nextTasks: Record<string, TaskContract> | null = null;
+  for (const [id, task] of Object.entries(tasks)) {
+    if (task.status !== "pending") continue;
+    const allDepsDone = task.after.every((depId) => {
+      const dep = tasks[depId];
+      return dep !== undefined && dep.status === "done";
+    });
+    if (allDepsDone) {
+      if (!nextTasks) nextTasks = { ...tasks };
+      nextTasks[id] = { ...task, status: "todo", updatedAt: now };
+    }
+  }
+  return nextTasks ?? tasks;
+}
+
+export function addTasksToRun(
+  state: RunState,
+  inputs: NewTaskInput[],
+  now: number,
+  context?: boolean | AddTasksToRunContext,
+): KernelResult<{
+  state: RunState;
+  addedIds: string[];
+  warnings: string[];
+  events: OrchEvent[];
+}> {
+  if (inputs.length === 0) {
+    return err("ERR_CONTRACT_VIOLATION", "At least one task is required");
+  }
+
+  const policy = MODE_POLICY_TABLE[state.mode];
+  const existingActiveCount = Object.values(state.tasks).filter(
+    (t) => !isTerminalStatus(t.status),
+  ).length;
+
+  // L0 (none) forbids orchestration tasks entirely.
+  if (state.mode === "none") {
+    return err(
+      "ERR_TIER_LIMIT",
+      `L0 (none) does not allow orchestration tasks; escalate to L1 (delegation) or L2 (team)`,
+      {
+        mode: state.mode,
+        tier: policy.tier,
+        limit: 0,
+        requested: inputs.length,
+        recommendedMode: "delegation",
+      },
+    );
+  }
+
+  // Enforce active non-terminal task cap (L1: <= 3).
+  if (
+    policy.maxActiveTasks !== null &&
+    existingActiveCount + inputs.length > policy.maxActiveTasks
+  ) {
+    return err(
+      "ERR_TIER_LIMIT",
+      `${policy.tier} (${state.mode}) allows at most ${policy.maxActiveTasks} active non-terminal tasks (currently ${existingActiveCount}, adding ${inputs.length}); escalate to L2 (team)`,
+      {
+        mode: state.mode,
+        tier: policy.tier,
+        activeTasks: existingActiveCount,
+        requested: inputs.length,
+        limit: policy.maxActiveTasks,
+        recommendedMode: "team",
+      },
+    );
+  }
+
+  const nextTasks: Record<string, TaskContract> = { ...state.tasks };
+  const addedIds: string[] = [];
+  const warnings: string[] = [];
+  const normalizedContext =
+    typeof context === "boolean" ? { hostIsRemote: context } : (context ?? {});
+  const hostIsRemote = normalizedContext.hostIsRemote === true;
+  const rejectUnsplitL =
+    normalizedContext.allowUnsplit === false ||
+    (normalizedContext.strict === true && normalizedContext.allowUnsplit !== true);
+
+  for (const input of inputs) {
+    if (state.mode === "delegation") {
+      if (input.kind === "review") {
+        return err(
+          "ERR_TIER_LIMIT",
+          `L1 (delegation) does not allow independent review tasks ("${input.title}"); escalate to L2 (team)`,
+          {
+            mode: state.mode,
+            tier: policy.tier,
+            taskId: input.id ?? null,
+            kind: input.kind,
+            recommendedMode: "team",
+          },
+        );
+      }
+      if (input.grade !== "light") {
+        return err(
+          "ERR_TIER_LIMIT",
+          `L1 (delegation) only allows grade='light' tasks ("${input.title}" has grade='${input.grade}'); escalate to L2 (team)`,
+          {
+            mode: state.mode,
+            tier: policy.tier,
+            taskId: input.id ?? null,
+            grade: input.grade,
+            recommendedMode: "team",
+          },
+        );
+      }
+      if (input.isolation === "worktree") {
+        return err(
+          "ERR_TIER_LIMIT",
+          `L1 (delegation) forbids worktree isolation for task "${input.title}"; escalate to L2 (team)`,
+          {
+            mode: state.mode,
+            tier: policy.tier,
+            taskId: input.id ?? null,
+            isolation: input.isolation,
+            recommendedMode: "team",
+          },
+        );
+      }
+    }
+
+    const resolvedIsolation = resolveIsolationForMode(
+      state.mode,
+      input,
+      hostIsRemote,
+    );
+
+    if (state.mode === "contract" && isPhase2WriteKind(input.kind)) {
+      if (input.grade !== "contract") {
+        return err(
+          "ERR_TIER_LIMIT",
+          `L3 (contract) requires phase-2 write task "${input.title}" to have grade='contract' (got '${input.grade}')`,
+          {
+            mode: state.mode,
+            tier: policy.tier,
+            taskId: input.id ?? null,
+            kind: input.kind,
+            grade: input.grade,
+          },
+        );
+      }
+      if (!policy.allowedWriteIsolations.includes(resolvedIsolation)) {
+        return err(
+          "ERR_TIER_LIMIT",
+          `L3 (contract) forbids isolation '${resolvedIsolation}' for write task "${input.title}"; use one of [${policy.allowedWriteIsolations.join(", ")}]`,
+          {
+            mode: state.mode,
+            tier: policy.tier,
+            taskId: input.id ?? null,
+            kind: input.kind,
+            isolation: resolvedIsolation,
+            allowedWriteIsolations: [...policy.allowedWriteIsolations],
+          },
+        );
+      }
+      if (!input.inScope.some((entry) => entry.trim().length > 0)) {
+        return err(
+          "ERR_CONTRACT_VIOLATION",
+          `Contract write task "${input.title}" requires a non-empty inScope`,
+          { taskId: input.id ?? null },
+        );
+      }
+    }
+    if (
+      input.difficulty === "X" &&
+      (!input.whyNotSplittable || input.whyNotSplittable.trim().length === 0)
+    ) {
+      return err(
+        "ERR_CONTRACT_VIOLATION",
+        `Task "${input.title}" has difficulty 'X' and requires a non-empty whyNotSplittable justification`,
+      );
+    }
+    if (input.difficulty === "L") {
+      if (rejectUnsplitL) {
+        return err(
+          "ERR_CONTRACT_VIOLATION",
+          `Task "${input.title}" is marked difficulty 'L' — pre-split into S/M slices`,
+          { taskId: input.id ?? null },
+        );
+      }
+      warnings.push(
+        `Task "${input.title}" is marked difficulty 'L' — consider pre-splitting into S/M slices`,
+      );
+    }
+
+    const id = input.id ? input.id.trim() : allocateTaskId(nextTasks);
+    if (id.length === 0) {
+      return err("ERR_CONTRACT_VIOLATION", "Task id must be non-empty");
+    }
+    if (Object.prototype.hasOwnProperty.call(nextTasks, id)) {
+      return err("ERR_CONTRACT_VIOLATION", `Duplicate task id: ${id}`, { taskId: id });
+    }
+
+    let normalizedRootTaskId: string | undefined;
+    if (input.rootTaskId !== undefined) {
+      const trimmedRoot = input.rootTaskId.trim();
+      if (trimmedRoot.length === 0) {
+        return err(
+          "ERR_CONTRACT_VIOLATION",
+          `Task "${input.title}" rootTaskId must be non-empty when provided`,
+        );
+      }
+      normalizedRootTaskId = trimmedRoot;
+    }
+
+    const dedupedAfter = [...new Set(input.after)];
+    const contract: TaskContract = {
+      id,
+      grade: input.grade,
+      kind: input.kind,
+      title: input.title,
+      objective: input.objective,
+      role: input.role,
+      after: dedupedAfter,
+      difficulty: input.difficulty,
+      whyNotSplittable: input.whyNotSplittable,
+      inScope: [...input.inScope],
+      outOfScope: [...input.outOfScope],
+      acceptance: [...input.acceptance],
+      verifyCommands: [...input.verifyCommands],
+      isolation: resolvedIsolation,
+      reviewedTaskId: input.reviewedTaskId,
+      ...(input.reviewQuorum !== undefined
+        ? { reviewQuorum: input.reviewQuorum }
+        : {}),
+      ...(normalizedRootTaskId !== undefined
+        ? { rootTaskId: normalizedRootTaskId }
+        : {}),
+      maxRepairRounds: input.maxRepairRounds,
+      repairRound: 0,
+      contractRevision: 1,
+      status: "pending",
+      planApprovalRequired: input.planApprovalRequired,
+      plan: null,
+      activeAttemptId: null,
+      leaseEpoch: 0,
+      authorAgentRef: null,
+      authorRole: null,
+      evidence: null,
+      verdict: null,
+      summary: "",
+      failureStreak: 0,
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    nextTasks[id] = contract;
+    addedIds.push(id);
+  }
+
+  for (const id of addedIds) {
+    const task = nextTasks[id]!;
+    for (const depId of task.after) {
+      if (!Object.prototype.hasOwnProperty.call(nextTasks, depId)) {
+        return err(
+          "ERR_NOT_FOUND",
+          `Task "${id}" depends on unknown task "${depId}"`,
+          { taskId: id, missingDependency: depId },
+        );
+      }
+    }
+    if (
+      task.reviewedTaskId &&
+      !Object.prototype.hasOwnProperty.call(nextTasks, task.reviewedTaskId)
+    ) {
+      return err(
+        "ERR_NOT_FOUND",
+        `Review task "${id}" references unknown reviewedTaskId "${task.reviewedTaskId}"`,
+        { taskId: id, missingReviewedTaskId: task.reviewedTaskId },
+      );
+    }
+    if (task.kind === "review" && task.reviewedTaskId) {
+      const target = nextTasks[task.reviewedTaskId];
+      if (target && task.repairRound !== target.repairRound) {
+        nextTasks[id] = { ...task, repairRound: target.repairRound };
+      }
+    }
+  }
+
+  const cycleCheck = validateAcyclic(nextTasks);
+  if (!cycleCheck.ok) {
+    return cycleCheck;
+  }
+
+  // Promote newly added tasks whose dependencies are already done to "todo".
+  for (const id of addedIds) {
+    const task = nextTasks[id]!;
+    const ready = task.after.every((depId) => nextTasks[depId]?.status === "done");
+    if (ready) {
+      nextTasks[id] = { ...task, status: "todo" };
+    }
+  }
+
+  // Detect parallel inScope overlaps and enforce L1/L2 concurrent writer policies.
+  const overlapErrors: string[] = [];
+  const ancestors = buildAncestorMap(nextTasks);
+  const areConcurrent = (idA: string, idB: string): boolean => {
+    const aDependsOnB = ancestors.get(idA)?.has(idB) ?? false;
+    const bDependsOnA = ancestors.get(idB)?.has(idA) ?? false;
+    return !aDependsOnB && !bDependsOnA;
+  };
+  const allIds = Object.keys(nextTasks).sort();
+  const addedSet = new Set(addedIds);
+
+  // L1 (delegation): reject a 2nd concurrent non-terminal workspace writer task (includes skeleton).
+  if (policy.maxConcurrentWriters !== null) {
+    const activeWriteIds = allIds.filter((id) => {
+      const task = nextTasks[id]!;
+      return !isTerminalStatus(task.status) && isWorkspaceWriterKind(task.kind);
+    });
+    for (let i = 0; i < activeWriteIds.length; i += 1) {
+      for (let j = i + 1; j < activeWriteIds.length; j += 1) {
+        const idA = activeWriteIds[i]!;
+        const idB = activeWriteIds[j]!;
+        if (!addedSet.has(idA) && !addedSet.has(idB)) continue;
+        if (areConcurrent(idA, idB)) {
+          return err(
+            "ERR_TIER_LIMIT",
+            `${policy.tier} (${state.mode}) allows at most ${policy.maxConcurrentWriters} concurrent write task(s); "${idA}" and "${idB}" would run concurrently. Escalate to L2 (team)`,
+            {
+              mode: state.mode,
+              tier: policy.tier,
+              conflictingTaskIds: [idA, idB],
+              limit: policy.maxConcurrentWriters,
+              recommendedMode: "team",
+            },
+          );
+        }
+      }
+    }
+  }
+
+  // L2 (team): keep the 1st writer as shared-soft; auto-escalate 2nd and subsequent
+  // concurrent workspace writer tasks (includes skeleton) from shared-soft to worktree.
+  if (policy.autoEscalateConcurrentWritersToWorktree) {
+    const seenExistingWriters = allIds.filter((id) => {
+      if (addedSet.has(id)) return false;
+      const task = nextTasks[id]!;
+      return !isTerminalStatus(task.status) && isWorkspaceWriterKind(task.kind);
+    });
+    const acceptedWriters = [...seenExistingWriters];
+    for (const id of addedIds) {
+      const task = nextTasks[id]!;
+      if (isTerminalStatus(task.status) || !isWorkspaceWriterKind(task.kind)) continue;
+      const hasConcurrentWriter = acceptedWriters.some((otherId) =>
+        areConcurrent(id, otherId),
+      );
+      if (hasConcurrentWriter && task.isolation === "shared-soft") {
+        nextTasks[id] = { ...task, isolation: "worktree" };
+        warnings.push(
+          `Auto-escalated concurrent write task "${id}" isolation from "shared-soft" to "worktree" under L2 (team)`,
+        );
+      }
+      acceptedWriters.push(id);
+    }
+  }
+
+  for (let i = 0; i < allIds.length; i += 1) {
+    const idA = allIds[i]!;
+    const taskA = nextTasks[idA]!;
+    if (isTerminalStatus(taskA.status) || taskA.isolation === "read-only") continue;
+    if (taskA.inScope.length === 0) continue;
+
+    for (let j = i + 1; j < allIds.length; j += 1) {
+      const idB = allIds[j]!;
+      if (!addedSet.has(idA) && !addedSet.has(idB)) continue;
+      const taskB = nextTasks[idB]!;
+      if (isTerminalStatus(taskB.status) || taskB.isolation === "read-only") continue;
+      if (taskB.inScope.length === 0) continue;
+
+      if (!areConcurrent(idA, idB)) continue;
+
+      outer: for (const scopeA of taskA.inScope) {
+        for (const scopeB of taskB.inScope) {
+          if (scopesOverlap(scopeA, scopeB)) {
+            const message = `Parallel inScope overlap between ${idA} and ${idB}: "${scopeA}" <-> "${scopeB}"`;
+            if (normalizedContext.strict === true) {
+              overlapErrors.push(message);
+            } else {
+              warnings.push(message);
+            }
+            break outer;
+          }
+        }
+      }
+    }
+  }
+
+  if (overlapErrors.length > 0) {
+    return err("ERR_CONTRACT_VIOLATION", overlapErrors.join("; "), {
+      overlaps: overlapErrors,
+    });
+  }
+
+  const nextSeq = state.eventSeq + 1;
+  const events: OrchEvent[] = [
+    {
+      seq: nextSeq,
+      runId: state.runId,
+      at: now,
+      type: "task.added",
+      taskIds: addedIds,
+    },
+  ];
+
+  const nextState: RunState = {
+    ...state,
+    tasks: nextTasks,
+    eventSeq: nextSeq,
+    updatedAt: now,
+  };
+
+  return ok({ state: nextState, addedIds, warnings, events });
+}
+
+export function amendTaskInRun(
+  state: RunState,
+  patch: TaskAmendInput,
+  now: number,
+): KernelResult<{
+  state: RunState;
+  task: TaskContract;
+  requiresRevoke: boolean;
+  events: OrchEvent[];
+}> {
+  const existing = state.tasks[patch.taskId];
+  if (!existing) {
+    return err("ERR_NOT_FOUND", `Task "${patch.taskId}" not found`, {
+      taskId: patch.taskId,
+    });
+  }
+  if (isTerminalStatus(existing.status)) {
+    return err(
+      "ERR_INVALID_STATE",
+      `Cannot amend terminal task "${patch.taskId}" in status "${existing.status}"`,
+      { taskId: patch.taskId, status: existing.status },
+    );
+  }
+
+  const nextAfter = patch.after ? [...new Set(patch.after)] : existing.after;
+  if (patch.after) {
+    for (const depId of nextAfter) {
+      if (depId === patch.taskId) {
+        return err(
+          "ERR_DAG_CYCLE",
+          `Task "${patch.taskId}" cannot depend on itself`,
+          { cycle: [patch.taskId, patch.taskId] },
+        );
+      }
+      if (!Object.prototype.hasOwnProperty.call(state.tasks, depId)) {
+        return err(
+          "ERR_NOT_FOUND",
+          `Task "${patch.taskId}" depends on unknown task "${depId}"`,
+          { taskId: patch.taskId, missingDependency: depId },
+        );
+      }
+    }
+  }
+
+  const contractChanged =
+    patch.inScope !== undefined ||
+    patch.outOfScope !== undefined ||
+    patch.acceptance !== undefined ||
+    patch.verifyCommands !== undefined ||
+    patch.objective !== undefined ||
+    patch.after !== undefined ||
+    patch.role !== undefined;
+
+  const updatedTask: TaskContract = {
+    ...existing,
+    inScope: patch.inScope ? [...patch.inScope] : existing.inScope,
+    outOfScope: patch.outOfScope ? [...patch.outOfScope] : existing.outOfScope,
+    acceptance: patch.acceptance ? [...patch.acceptance] : existing.acceptance,
+    verifyCommands: patch.verifyCommands
+      ? [...patch.verifyCommands]
+      : existing.verifyCommands,
+    objective: patch.objective ?? existing.objective,
+    after: nextAfter,
+    role: patch.role ?? existing.role,
+    contractRevision: existing.contractRevision + 1,
+    updatedAt: now,
+  };
+
+  // Recompute pending/todo status if dependencies changed and no lease is active.
+  if (patch.after !== undefined && existing.activeAttemptId === null) {
+    const allDepsDone = updatedTask.after.every(
+      (depId) => state.tasks[depId]?.status === "done",
+    );
+    if (existing.status === "pending" && allDepsDone) {
+      updatedTask.status = "todo";
+    } else if (existing.status === "todo" && !allDepsDone) {
+      updatedTask.status = "pending";
+    }
+  }
+
+  const nextTasks: Record<string, TaskContract> = {
+    ...state.tasks,
+    [patch.taskId]: updatedTask,
+  };
+
+  if (patch.after !== undefined) {
+    const cycleCheck = validateAcyclic(nextTasks);
+    if (!cycleCheck.ok) {
+      return cycleCheck;
+    }
+  }
+
+  const policy = MODE_POLICY_TABLE[state.mode];
+  if (
+    state.mode === "contract" &&
+    isPhase2WriteKind(updatedTask.kind) &&
+    updatedTask.grade === "contract" &&
+    !updatedTask.inScope.some((entry) => entry.trim().length > 0)
+  ) {
+    return err(
+      "ERR_CONTRACT_VIOLATION",
+      `Contract write task "${updatedTask.id}" requires a non-empty inScope`,
+      { taskId: updatedTask.id, mode: state.mode, tier: policy.tier },
+    );
+  }
+
+  const escalatedWriterIds: string[] = [];
+  if (
+    (patch.after !== undefined || isWorkspaceWriterKind(updatedTask.kind)) &&
+    (policy.maxConcurrentWriters !== null ||
+      policy.autoEscalateConcurrentWritersToWorktree)
+  ) {
+    const ancestors = buildAncestorMap(nextTasks);
+    const areConcurrent = (idA: string, idB: string): boolean => {
+      const aDependsOnB = ancestors.get(idA)?.has(idB) ?? false;
+      const bDependsOnA = ancestors.get(idB)?.has(idA) ?? false;
+      return !aDependsOnB && !bDependsOnA;
+    };
+    const prevAncestors = buildAncestorMap(state.tasks);
+    const wasConcurrent = (idA: string, idB: string): boolean => {
+      const aDependsOnB = prevAncestors.get(idA)?.has(idB) ?? false;
+      const bDependsOnA = prevAncestors.get(idB)?.has(idA) ?? false;
+      return !aDependsOnB && !bDependsOnA;
+    };
+    const writerIds = Object.keys(nextTasks)
+      .sort()
+      .filter((id) => {
+        const task = nextTasks[id]!;
+        return !isTerminalStatus(task.status) && isWorkspaceWriterKind(task.kind);
+      });
+
+    if (policy.maxConcurrentWriters !== null) {
+      for (let i = 0; i < writerIds.length; i += 1) {
+        for (let j = i + 1; j < writerIds.length; j += 1) {
+          const idA = writerIds[i]!;
+          const idB = writerIds[j]!;
+          if (
+            patch.after === undefined &&
+            idA !== updatedTask.id &&
+            idB !== updatedTask.id
+          ) {
+            continue;
+          }
+          if (areConcurrent(idA, idB)) {
+            return err(
+              "ERR_TIER_LIMIT",
+              `${policy.tier} (${state.mode}) allows at most ${policy.maxConcurrentWriters} concurrent write task(s); amending "${updatedTask.id}" would let "${idA}" and "${idB}" run concurrently. Escalate to L2 (team)`,
+              {
+                mode: state.mode,
+                tier: policy.tier,
+                conflictingTaskIds: [idA, idB],
+                limit: policy.maxConcurrentWriters,
+                recommendedMode: "team",
+              },
+            );
+          }
+        }
+      }
+    }
+
+    if (policy.autoEscalateConcurrentWritersToWorktree) {
+      const prioritizedWriterIds = [...writerIds].sort((a, b) => {
+        const aIsUpdated = a === updatedTask.id ? 1 : 0;
+        const bIsUpdated = b === updatedTask.id ? 1 : 0;
+        if (aIsUpdated !== bIsUpdated) return aIsUpdated - bIsUpdated;
+        const aActive = nextTasks[a]!.activeAttemptId !== null ? 0 : 1;
+        const bActive = nextTasks[b]!.activeAttemptId !== null ? 0 : 1;
+        if (aActive !== bActive) return aActive - bActive;
+        const aCreated = nextTasks[a]!.createdAt;
+        const bCreated = nextTasks[b]!.createdAt;
+        if (aCreated !== bCreated) return aCreated - bCreated;
+        return a.localeCompare(b);
+      });
+      const acceptedWriters: string[] = [];
+      for (const id of prioritizedWriterIds) {
+        const task = nextTasks[id]!;
+        const hasConcurrentWriter = acceptedWriters.some((otherId) =>
+          areConcurrent(id, otherId),
+        );
+        const hasNewlyConcurrentWriter =
+          id === updatedTask.id
+            ? hasConcurrentWriter
+            : acceptedWriters.some(
+                (otherId) =>
+                  areConcurrent(id, otherId) && !wasConcurrent(id, otherId),
+              );
+        if (hasNewlyConcurrentWriter && task.isolation === "shared-soft") {
+          if (id === updatedTask.id) {
+            updatedTask.isolation = "worktree";
+            nextTasks[patch.taskId] = updatedTask;
+          } else {
+            nextTasks[id] = {
+              ...task,
+              isolation: "worktree",
+              contractRevision: task.contractRevision + 1,
+              updatedAt: now,
+            };
+            escalatedWriterIds.push(id);
+          }
+        }
+        acceptedWriters.push(id);
+      }
+    }
+  }
+
+  const activeLease = existing.activeAttemptId
+    ? state.leases[existing.activeAttemptId]
+    : undefined;
+  const requiresRevoke =
+    contractChanged &&
+    existing.activeAttemptId !== null &&
+    (activeLease === undefined ||
+      activeLease.status === "active" ||
+      activeLease.status === "waiting_dependency");
+
+  let nextSeq = state.eventSeq + 1;
+  const events: OrchEvent[] = [
+    {
+      seq: nextSeq,
+      runId: state.runId,
+      at: now,
+      type: "task.amended",
+      taskId: updatedTask.id,
+      contractRevision: updatedTask.contractRevision,
+    },
+  ];
+  for (const escalatedId of escalatedWriterIds) {
+    nextSeq += 1;
+    const escalatedTask = nextTasks[escalatedId]!;
+    events.push({
+      seq: nextSeq,
+      runId: state.runId,
+      at: now,
+      type: "task.amended",
+      taskId: escalatedId,
+      contractRevision: escalatedTask.contractRevision,
+    });
+  }
+
+  const nextState: RunState = {
+    ...state,
+    tasks: nextTasks,
+    eventSeq: nextSeq,
+    updatedAt: now,
+  };
+
+  return ok({ state: nextState, task: updatedTask, requiresRevoke, events });
+}
+
+export const REVIEW_QUORUM_TRAILING_WINDOW_MS = 180_000;
+
+export type ReviewQuorumStatus =
+  | "single"
+  | "pending"
+  | "awaiting_sibling"
+  | "passed"
+  | "needs_revision"
+  | "rejected"
+  | "escalated";
+
+export interface ApplyReviewVerdictOptions {
+  /** Force finalize trailing window even if sibling review tasks are still in flight. */
+  forceFinalizeTrailing?: boolean;
+  /** Override trailing window duration in ms (defaults to REVIEW_QUORUM_TRAILING_WINDOW_MS). */
+  trailingWindowMs?: number;
+}
+
+export interface TrailingQuorumTimeoutCandidate {
+  reviewedTaskId: string;
+  triggerReviewTaskId: string;
+  inFlightSiblingIds: string[];
+  earliestNeedsRevisionAt: number;
+  deadlineAt: number;
+}
+
+const IN_FLIGHT_REVIEW_STATUSES: ReadonlySet<TaskContract["status"]> = new Set([
+  "pending",
+  "todo",
+  "doing",
+  "waiting_dependency",
+]);
+
+const FINDING_SEVERITY_RANK: Readonly<Record<ReviewFinding["severity"], number>> = {
+  blocker: 0,
+  high: 1,
+  medium: 2,
+  low: 3,
+};
+
+function deduplicateReviewFindings(
+  findings: readonly ReviewFinding[],
+): ReviewFinding[] {
+  const byKey = new Map<string, ReviewFinding>();
+  const order: string[] = [];
+
+  for (const finding of findings) {
+    const fileKey = (finding.file ?? "").trim().toLowerCase();
+    const lineKey = finding.line !== undefined ? String(finding.line) : "";
+    const probKey = finding.problem.trim().toLowerCase().replace(/\s+/g, " ");
+    const key =
+      fileKey.length > 0
+        ? `loc:${fileKey}:${lineKey}:${probKey}`
+        : `id:${finding.id.trim().toLowerCase()}:${probKey}`;
+
+    const existing = byKey.get(key);
+    if (!existing) {
+      byKey.set(key, finding);
+      order.push(key);
+    } else if (
+      FINDING_SEVERITY_RANK[finding.severity] <
+      FINDING_SEVERITY_RANK[existing.severity]
+    ) {
+      byKey.set(key, finding);
+    }
+  }
+
+  return order
+    .map((key) => byKey.get(key)!)
+    .sort(
+      (a, b) =>
+        FINDING_SEVERITY_RANK[a.severity] - FINDING_SEVERITY_RANK[b.severity],
+    );
+}
+
+function hasSpawnedRepairForReviewedTask(
+  tasks: Record<string, TaskContract>,
+  reviewedTaskId: string,
+): boolean {
+  const allReviewIds = new Set(
+    Object.values(tasks)
+      .filter((t) => t.kind === "review" && t.reviewedTaskId === reviewedTaskId)
+      .map((t) => t.id),
+  );
+  if (allReviewIds.size === 0) return false;
+  return Object.values(tasks).some(
+    (t) => t.kind === "repair" && t.after.some((depId) => allReviewIds.has(depId)),
+  );
+}
+
+function resolveRereviewRoles(params: {
+  effectiveQuorum: 1 | 2;
+  primaryReviewerRole: string;
+  repairRole: string;
+  roundReviews: readonly TaskContract[];
+  siblingReviews: readonly TaskContract[];
+  state: RunState;
+  reviewedTask: TaskContract;
+}): string[] {
+  const {
+    effectiveQuorum,
+    primaryReviewerRole,
+    repairRole,
+    roundReviews,
+    siblingReviews,
+    state,
+    reviewedTask,
+  } = params;
+  const isDistinctFromAuthor = (role: string): boolean =>
+    role !== reviewedTask.role &&
+    role !== repairRole &&
+    (reviewedTask.authorRole === null || role !== reviewedTask.authorRole);
+  const isActiveRole = (role: string): boolean =>
+    state.members[role]?.state !== "retired";
+
+  const roles: string[] = [];
+  if (
+    isActiveRole(primaryReviewerRole) &&
+    isDistinctFromAuthor(primaryReviewerRole)
+  ) {
+    roles.push(primaryReviewerRole);
+  }
+
+  if (roles.length >= effectiveQuorum) {
+    return roles.slice(0, effectiveQuorum);
+  }
+
+  const completedRoles = roundReviews
+    .map((r) => r.verdict?.reviewerRole)
+    .filter((r): r is string => Boolean(r))
+    .sort();
+  for (const role of completedRoles) {
+    if (roles.length >= effectiveQuorum) break;
+    if (!roles.includes(role) && isActiveRole(role) && isDistinctFromAuthor(role)) {
+      roles.push(role);
+    }
+  }
+
+  const siblingRoles = siblingReviews.map((r) => r.role).sort();
+  for (const role of siblingRoles) {
+    if (roles.length >= effectiveQuorum) break;
+    if (!roles.includes(role) && isActiveRole(role) && isDistinctFromAuthor(role)) {
+      roles.push(role);
+    }
+  }
+
+  if (roles.length < effectiveQuorum) {
+    const memberCandidates = Object.values(state.members)
+      .filter(
+        (m) =>
+          m.state !== "retired" &&
+          !roles.includes(m.role) &&
+          isDistinctFromAuthor(m.role),
+      )
+      .sort((a, b) => {
+        const revA = a.tier.toLowerCase().includes("review") ? 0 : 1;
+        const revB = b.tier.toLowerCase().includes("review") ? 0 : 1;
+        if (revA !== revB) return revA - revB;
+        const idleA = a.state === "idle" ? 0 : 1;
+        const idleB = b.state === "idle" ? 0 : 1;
+        if (idleA !== idleB) return idleA - idleB;
+        return a.role.localeCompare(b.role);
+      });
+    for (const candidate of memberCandidates) {
+      if (roles.length >= effectiveQuorum) break;
+      roles.push(candidate.role);
+    }
+  }
+
+  let fallbackIdx = 2;
+  while (roles.length < effectiveQuorum) {
+    const candidate = `${primaryReviewerRole}-${fallbackIdx}`;
+    if (
+      !roles.includes(candidate) &&
+      isActiveRole(candidate) &&
+      isDistinctFromAuthor(candidate)
+    ) {
+      roles.push(candidate);
+    }
+    fallbackIdx += 1;
+  }
+
+  return roles.slice(0, effectiveQuorum);
+}
+
+/**
+ * Pure detector for dual-review quorum rounds where at least one seat has
+ * already submitted `needs_revision` and sibling review seat(s) are either
+ * still in-flight past the 180s trailing window OR have already terminated
+ * (cancelled/escalated/failed), leaving an orphaned `awaiting_sibling` round.
+ */
+export function findExpiredTrailingReviewQuorums(
+  state: RunState,
+  now: number,
+  trailingWindowMs: number = REVIEW_QUORUM_TRAILING_WINDOW_MS,
+): TrailingQuorumTimeoutCandidate[] {
+  const candidates: TrailingQuorumTimeoutCandidate[] = [];
+  const allTasks = Object.values(state.tasks);
+
+  for (const reviewedTask of allTasks) {
+    if (reviewedTask.status === "escalated" || reviewedTask.status === "cancelled") {
+      continue;
+    }
+    const effectiveQuorum = resolveEffectiveReviewQuorum(state.mode, reviewedTask);
+    if (effectiveQuorum < 2) continue;
+
+    const roundReviews = allTasks
+      .filter(
+        (t) =>
+          t.kind === "review" &&
+          t.reviewedTaskId === reviewedTask.id &&
+          t.status !== "cancelled",
+      )
+      .sort((a, b) => a.id.localeCompare(b.id));
+
+    const needsRevisionReviews = roundReviews.filter(
+      (t) => t.status === "done" && t.verdict?.verdict === "needs_revision",
+    );
+    if (needsRevisionReviews.length === 0) continue;
+
+    const hasReject = roundReviews.some(
+      (t) => t.status === "done" && t.verdict?.verdict === "reject",
+    );
+    if (hasReject) continue;
+
+    // Skip if a repair task depending on any review targeting this reviewedTaskId already exists.
+    if (hasSpawnedRepairForReviewedTask(state.tasks, reviewedTask.id)) continue;
+
+    const inFlightSiblings = roundReviews.filter((t) =>
+      IN_FLIGHT_REVIEW_STATUSES.has(t.status),
+    );
+
+    const orderedTriggers = [...needsRevisionReviews].sort(
+      (a, b) =>
+        (a.verdict!.submittedAt ?? 0) - (b.verdict!.submittedAt ?? 0) ||
+        a.id.localeCompare(b.id),
+    );
+    const earliest = orderedTriggers[0]!;
+    const earliestAt = earliest.verdict!.submittedAt;
+
+    if (inFlightSiblings.length === 0) {
+      // Orphaned awaiting_sibling round: all siblings terminated (cancelled/escalated/failed).
+      candidates.push({
+        reviewedTaskId: reviewedTask.id,
+        triggerReviewTaskId: earliest.id,
+        inFlightSiblingIds: [],
+        earliestNeedsRevisionAt: earliestAt,
+        deadlineAt: earliestAt,
+      });
+      continue;
+    }
+
+    const deadlineAt = earliestAt + trailingWindowMs;
+    if (now < deadlineAt) continue;
+
+    candidates.push({
+      reviewedTaskId: reviewedTask.id,
+      triggerReviewTaskId: earliest.id,
+      inFlightSiblingIds: inFlightSiblings.map((t) => t.id),
+      earliestNeedsRevisionAt: earliestAt,
+      deadlineAt,
+    });
+  }
+
+  return candidates.sort((a, b) => a.reviewedTaskId.localeCompare(b.reviewedTaskId));
+}
+
+export function applyReviewVerdict(
+  state: RunState,
+  reviewTaskId: string,
+  verdict: ReviewVerdict,
+  now: number,
+  options?: ApplyReviewVerdictOptions,
+): KernelResult<{
+  state: RunState;
+  spawnedRepairId?: string;
+  spawnedRereviewId?: string;
+  spawnedRereviewIds?: string[];
+  cancelledSiblingReviewIds?: string[];
+  mergedFindings?: ReviewFinding[];
+  quorumStatus?: ReviewQuorumStatus;
+  effectiveQuorum?: 1 | 2;
+  trailingTimeoutAt?: number;
+  escalated?: boolean;
+  events: OrchEvent[];
+}> {
+  const reviewTask = state.tasks[reviewTaskId];
+  if (!reviewTask) {
+    return err("ERR_NOT_FOUND", `Review task "${reviewTaskId}" not found`, {
+      taskId: reviewTaskId,
+    });
+  }
+  if (reviewTask.kind !== "review" || !reviewTask.reviewedTaskId) {
+    return err(
+      "ERR_CONTRACT_VIOLATION",
+      `Task "${reviewTaskId}" is not a review task with reviewedTaskId`,
+      { taskId: reviewTaskId, kind: reviewTask.kind },
+    );
+  }
+
+  const reviewedTaskId = reviewTask.reviewedTaskId;
+  const reviewedTask = state.tasks[reviewedTaskId];
+  if (!reviewedTask) {
+    return err(
+      "ERR_NOT_FOUND",
+      `Reviewed task "${reviewedTaskId}" not found`,
+      { reviewTaskId, reviewedTaskId },
+    );
+  }
+
+  const trailingWindowMs =
+    options?.trailingWindowMs ?? REVIEW_QUORUM_TRAILING_WINDOW_MS;
+  const forceFinalizeTrailing = options?.forceFinalizeTrailing === true;
+  const isFinalizingExisting =
+    forceFinalizeTrailing &&
+    reviewTask.status === "done" &&
+    reviewTask.verdict !== null;
+
+  if (
+    reviewTask.status === "cancelled" ||
+    reviewTask.status === "escalated" ||
+    reviewTask.status === "failed" ||
+    (reviewTask.status === "done" && !isFinalizingExisting)
+  ) {
+    return err(
+      "ERR_INVALID_STATE",
+      reviewTask.status === "cancelled"
+        ? `Review task "${reviewTaskId}" is cancelled`
+        : `Review task "${reviewTaskId}" is already in terminal status "${reviewTask.status}"`,
+      { reviewTaskId, reviewedTaskId, status: reviewTask.status },
+    );
+  }
+
+  if (
+    reviewedTask.status === "escalated" ||
+    reviewedTask.status === "cancelled"
+  ) {
+    return err(
+      "ERR_INVALID_STATE",
+      `Reviewed task "${reviewedTaskId}" is already ${reviewedTask.status}`,
+      { reviewTaskId, reviewedTaskId, status: reviewedTask.status },
+    );
+  }
+
+  if (
+    verdict.reviewerRole === reviewedTask.role ||
+    (reviewedTask.authorRole !== null &&
+      verdict.reviewerRole === reviewedTask.authorRole) ||
+    (reviewedTask.authorAgentRef !== null &&
+      agentRefEquals(reviewedTask.authorAgentRef, verdict.reviewerRef))
+  ) {
+    return err(
+      "ERR_SELF_REVIEW_FORBIDDEN",
+      `Reviewer "${verdict.reviewerRole}" cannot review their own task "${reviewedTaskId}"`,
+      { reviewTaskId, reviewedTaskId },
+    );
+  }
+
+  if (
+    reviewedTask.evidence?.kind === "git-diff" &&
+    reviewedTask.evidence.resultTreeHash !== verdict.verdictStartTreeHash
+  ) {
+    return err(
+      "ERR_TREE_HASH_DRIFT",
+      `Tree hash mismatch on "${reviewedTaskId}": expected ${reviewedTask.evidence.resultTreeHash}, got ${verdict.verdictStartTreeHash}`,
+      {
+        reviewTaskId,
+        reviewedTaskId,
+        expectedTreeHash: reviewedTask.evidence.resultTreeHash,
+        verdictStartTreeHash: verdict.verdictStartTreeHash,
+      },
+    );
+  }
+
+  const effectiveQuorum = resolveEffectiveReviewQuorum(state.mode, reviewedTask);
+
+  if (
+    effectiveQuorum === 2 &&
+    !isFinalizingExisting &&
+    hasIndependentReviewPass(state, reviewedTask)
+  ) {
+    return err(
+      "ERR_INVALID_STATE",
+      `Reviewed task "${reviewedTaskId}" has already passed dual review quorum`,
+      { reviewTaskId, reviewedTaskId },
+    );
+  }
+
+  if (hasSpawnedRepairForReviewedTask(state.tasks, reviewedTaskId)) {
+    return err(
+      "ERR_INVALID_STATE",
+      `Repair task has already been spawned for "${reviewedTaskId}"`,
+      { reviewTaskId, reviewedTaskId },
+    );
+  }
+
+  const siblingReviews = Object.values(state.tasks)
+    .filter(
+      (candidate) =>
+        candidate.id !== reviewTaskId &&
+        candidate.kind === "review" &&
+        candidate.reviewedTaskId === reviewedTaskId &&
+        candidate.status !== "cancelled",
+    )
+    .sort((a, b) => a.id.localeCompare(b.id));
+  const doneSiblings = siblingReviews.filter(
+    (candidate) => candidate.status === "done" && candidate.verdict !== null,
+  );
+  const inFlightSiblings = siblingReviews.filter((candidate) =>
+    IN_FLIGHT_REVIEW_STATUSES.has(candidate.status),
+  );
+
+  if (effectiveQuorum === 2) {
+    for (const sibling of doneSiblings) {
+      const sv = sibling.verdict!;
+      if (
+        sv.reviewerRole === verdict.reviewerRole ||
+        agentRefEquals(sv.reviewerRef, verdict.reviewerRef)
+      ) {
+        return err(
+          "ERR_SELF_REVIEW_FORBIDDEN",
+          `Dual review quorum for "${reviewedTaskId}" requires distinct independent reviewers (conflicts with "${sibling.id}")`,
+          {
+            reviewTaskId,
+            reviewedTaskId,
+            conflictingReviewTaskId: sibling.id,
+          },
+        );
+      }
+    }
+  }
+
+  const nextLeases = { ...state.leases };
+  let nextMembers = state.members;
+  if (reviewTask.activeAttemptId && nextLeases[reviewTask.activeAttemptId]) {
+    const activeLease = nextLeases[reviewTask.activeAttemptId]!;
+    nextLeases[reviewTask.activeAttemptId] = {
+      ...activeLease,
+      status: "completed",
+      lastActivityAt: now,
+    };
+    const member = state.members[activeLease.role];
+    if (member && member.activeAttemptId === activeLease.attemptId) {
+      nextMembers = {
+        ...nextMembers,
+        [activeLease.role]: {
+          ...member,
+          state: member.state === "retired" ? "retired" : "idle",
+          activeTaskId: null,
+          activeAttemptId: null,
+          lastSeenAt: now,
+        },
+      };
+    }
+  }
+
+  const updatedReviewTask: TaskContract = {
+    ...reviewTask,
+    status: "done",
+    activeAttemptId: null,
+    verdict,
+    summary: verdict.summary,
+    failureStreak: 0,
+    updatedAt: isFinalizingExisting ? reviewTask.updatedAt : now,
+  };
+
+  let nextTasks: Record<string, TaskContract> = {
+    ...state.tasks,
+    [reviewTaskId]: updatedReviewTask,
+  };
+
+  let eventSeq = state.eventSeq;
+  const events: OrchEvent[] = [];
+  if (!isFinalizingExisting) {
+    eventSeq += 1;
+    events.push({
+      seq: eventSeq,
+      runId: state.runId,
+      at: now,
+      type: "review.verdict",
+      taskId: reviewTaskId,
+      reviewedTaskId,
+      verdict: verdict.verdict,
+    });
+  }
+
+  const cancelledSiblingReviewIds: string[] = [];
+  const cancelSiblings = (
+    targets: readonly TaskContract[],
+    reason: string,
+  ): void => {
+    for (const sibling of targets) {
+      if (sibling.activeAttemptId && nextLeases[sibling.activeAttemptId]) {
+        const sibLease = nextLeases[sibling.activeAttemptId]!;
+        nextLeases[sibling.activeAttemptId] = {
+          ...sibLease,
+          status: "revoked",
+          lastActivityAt: now,
+        };
+        const member = nextMembers[sibLease.role];
+        if (member && member.activeAttemptId === sibLease.attemptId) {
+          nextMembers = {
+            ...nextMembers,
+            [sibLease.role]: {
+              ...member,
+              state: member.state === "retired" ? "retired" : "idle",
+              activeTaskId: null,
+              activeAttemptId: null,
+              lastSeenAt: now,
+            },
+          };
+        }
+        eventSeq += 1;
+        events.push({
+          seq: eventSeq,
+          runId: state.runId,
+          at: now,
+          type: "lease.revoked",
+          taskId: sibling.id,
+          attemptId: sibLease.attemptId,
+          leaseEpoch: sibling.leaseEpoch,
+          reason,
+        });
+        nextMembers = pruneStaleMemberDeliveries(
+          { ...state, members: nextMembers },
+          sibLease.role,
+          sibLease.attemptId,
+          now,
+        ).state.members;
+      }
+      nextTasks[sibling.id] = {
+        ...sibling,
+        status: "cancelled",
+        activeAttemptId: null,
+        updatedAt: now,
+      };
+      cancelledSiblingReviewIds.push(sibling.id);
+    }
+  };
+
+  const finalizeReject = (summaryText: string, quorumStatus: ReviewQuorumStatus) => {
+    if (effectiveQuorum === 2 && inFlightSiblings.length > 0) {
+      cancelSiblings(inFlightSiblings, `quorum_rejected_by:${reviewTaskId}`);
+    }
+    nextTasks[reviewedTaskId] = {
+      ...reviewedTask,
+      status: "escalated",
+      updatedAt: now,
+    };
+    eventSeq += 1;
+    events.push({
+      seq: eventSeq,
+      runId: state.runId,
+      at: now,
+      type: "task.escalated",
+      taskId: reviewedTaskId,
+      reason: `Review rejected: ${summaryText}`,
+    });
+    const nextState: RunState = {
+      ...state,
+      tasks: nextTasks,
+      leases: nextLeases,
+      members: nextMembers,
+      eventSeq,
+      updatedAt: now,
+    };
+    return ok({
+      state: nextState,
+      escalated: true,
+      quorumStatus,
+      effectiveQuorum,
+      ...(cancelledSiblingReviewIds.length > 0
+        ? { cancelledSiblingReviewIds }
+        : {}),
+      events,
+    });
+  };
+
+  const finalizeNeedsRevision = (
+    roundReviews: readonly TaskContract[],
+    quorumStatus: ReviewQuorumStatus,
+  ): KernelResult<{
+    state: RunState;
+    spawnedRepairId?: string;
+    spawnedRereviewId?: string;
+    spawnedRereviewIds?: string[];
+    cancelledSiblingReviewIds?: string[];
+    mergedFindings?: ReviewFinding[];
+    quorumStatus?: ReviewQuorumStatus;
+    effectiveQuorum?: 1 | 2;
+    trailingTimeoutAt?: number;
+    escalated?: boolean;
+    events: OrchEvent[];
+  }> => {
+    if (
+      effectiveQuorum === 2 &&
+      forceFinalizeTrailing &&
+      inFlightSiblings.length > 0
+    ) {
+      cancelSiblings(
+        inFlightSiblings,
+        `quorum_trailing_timeout:${reviewTaskId}`,
+      );
+    }
+
+    const allFindings: ReviewFinding[] = [];
+    for (const rev of roundReviews) {
+      if (rev.verdict?.findings) {
+        allFindings.push(...rev.verdict.findings);
+      }
+    }
+    const mergedFindings =
+      effectiveQuorum === 2
+        ? deduplicateReviewFindings(allFindings)
+        : allFindings;
+
+    if (reviewedTask.repairRound >= reviewedTask.maxRepairRounds) {
+      nextTasks[reviewedTaskId] = {
+        ...reviewedTask,
+        status: "escalated",
+        updatedAt: now,
+      };
+      eventSeq += 1;
+      events.push({
+        seq: eventSeq,
+        runId: state.runId,
+        at: now,
+        type: "task.escalated",
+        taskId: reviewedTaskId,
+        reason: `Max repair rounds (${reviewedTask.maxRepairRounds}) exhausted`,
+      });
+      const nextState: RunState = {
+        ...state,
+        tasks: nextTasks,
+        leases: nextLeases,
+        members: nextMembers,
+        eventSeq,
+        updatedAt: now,
+      };
+      return ok({
+        state: nextState,
+        escalated: true,
+        quorumStatus: effectiveQuorum === 2 ? "escalated" : "single",
+        effectiveQuorum,
+        mergedFindings,
+        ...(cancelledSiblingReviewIds.length > 0
+          ? { cancelledSiblingReviewIds }
+          : {}),
+        events,
+      });
+    }
+
+    const repairRole = resolveRepairRole(state, reviewedTask);
+    if (!repairRole.ok) return repairRole;
+
+    const nextRound = reviewedTask.repairRound + 1;
+    const repairTaskId = allocateUniqueId(
+      `${reviewedTaskId}-repair-r${nextRound}`,
+      nextTasks,
+    );
+
+    const rereviewRoles = resolveRereviewRoles({
+      effectiveQuorum,
+      primaryReviewerRole: verdict.reviewerRole,
+      repairRole: repairRole.value,
+      roundReviews,
+      siblingReviews,
+      state,
+      reviewedTask,
+    });
+    const spawnedRereviewIds: string[] = [];
+    const reservedTasks: Record<string, TaskContract> = {
+      ...nextTasks,
+      [repairTaskId]: reviewedTask,
+    };
+    for (let i = 0; i < effectiveQuorum; i += 1) {
+      const baseId =
+        effectiveQuorum === 1
+          ? `${reviewedTaskId}-rereview-r${nextRound}`
+          : `${reviewedTaskId}-rereview-r${nextRound}-${i + 1}`;
+      const rereviewId = allocateUniqueId(baseId, reservedTasks);
+      spawnedRereviewIds.push(rereviewId);
+      reservedTasks[rereviewId] = reviewedTask;
+    }
+
+    const completedReviewIds = [...new Set(roundReviews.map((r) => r.id))].sort();
+    const roundSummaries = roundReviews
+      .filter((r) => r.verdict && r.verdict.summary.trim().length > 0)
+      .map((r) => `[${r.id}/${r.verdict!.reviewerRole}/${r.verdict!.verdict}] ${r.verdict!.summary}`);
+    const findingsSummary =
+      mergedFindings.length > 0
+        ? mergedFindings
+            .map(
+              (f) =>
+                `- [${f.severity}] ${f.id}${f.file ? ` (${f.file}${f.line ? `:${f.line}` : ""})` : ""}: ${f.problem} | Fix: ${f.requiredFix}`,
+            )
+            .join("\n")
+        : roundSummaries.length > 0
+          ? roundSummaries.join("\n")
+          : verdict.summary;
+
+    const repairObjectiveHeader =
+      effectiveQuorum === 2
+        ? `Address merged review findings from [${completedReviewIds.join(", ")}]${cancelledSiblingReviewIds.length > 0 ? ` (timed-out sibling cancelled: ${cancelledSiblingReviewIds.join(", ")})` : ""}:`
+        : `Address review findings from ${reviewTaskId}:`;
+
+    const repairTask: TaskContract = {
+      id: repairTaskId,
+      grade: reviewedTask.grade,
+      kind: "repair",
+      title: `Repair ${reviewedTaskId} (round ${nextRound})`,
+      objective: `${repairObjectiveHeader}\n${findingsSummary}`,
+      role: repairRole.value,
+      after: completedReviewIds,
+      difficulty: reviewedTask.difficulty,
+      whyNotSplittable: reviewedTask.whyNotSplittable,
+      inScope: [...reviewedTask.inScope],
+      outOfScope: [...reviewedTask.outOfScope],
+      acceptance: [...reviewedTask.acceptance],
+      verifyCommands: [...reviewedTask.verifyCommands],
+      isolation:
+        reviewedTask.isolation === "read-only" &&
+        WRITE_REVIEWED_KINDS.has(reviewedTask.kind)
+          ? "worktree"
+          : reviewedTask.isolation,
+      ...(reviewedTask.reviewQuorum !== undefined
+        ? { reviewQuorum: reviewedTask.reviewQuorum }
+        : {}),
+      rootTaskId: reviewedTask.rootTaskId ?? reviewedTask.id,
+      maxRepairRounds: reviewedTask.maxRepairRounds,
+      repairRound: nextRound,
+      contractRevision: 1,
+      status: "todo",
+      planApprovalRequired: false,
+      plan: null,
+      activeAttemptId: null,
+      leaseEpoch: 0,
+      authorAgentRef: null,
+      authorRole: null,
+      evidence: null,
+      verdict: null,
+      summary: "",
+      failureStreak: 0,
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    nextTasks[reviewedTaskId] = {
+      ...reviewedTask,
+      repairRound: nextRound,
+      updatedAt: now,
+    };
+    nextTasks[repairTaskId] = repairTask;
+
+    for (let i = 0; i < spawnedRereviewIds.length; i += 1) {
+      const rereviewId = spawnedRereviewIds[i]!;
+      const rereviewRole = rereviewRoles[i]!;
+      const rereviewTask: TaskContract = {
+        id: rereviewId,
+        grade: reviewTask.grade,
+        kind: "review",
+        title:
+          effectiveQuorum === 1
+            ? `Re-review ${reviewedTaskId} (round ${nextRound})`
+            : `Re-review ${reviewedTaskId} (round ${nextRound}, seat ${i + 1}/${effectiveQuorum})`,
+        objective: `Re-verify ${reviewedTaskId} after repair task ${repairTaskId} addresses round ${nextRound} findings.`,
+        role: rereviewRole,
+        after: [repairTaskId],
+        inScope: [],
+        outOfScope: [],
+        acceptance: [...reviewTask.acceptance],
+        verifyCommands: [],
+        isolation: reviewTask.isolation,
+        reviewedTaskId: repairTaskId,
+        maxRepairRounds: reviewedTask.maxRepairRounds,
+        repairRound: nextRound,
+        contractRevision: 1,
+        status: "pending",
+        planApprovalRequired: false,
+        plan: null,
+        activeAttemptId: null,
+        leaseEpoch: 0,
+        authorAgentRef: null,
+        authorRole: null,
+        evidence: null,
+        verdict: null,
+        summary: "",
+        failureStreak: 0,
+        createdAt: now,
+        updatedAt: now,
+      };
+      nextTasks[rereviewId] = rereviewTask;
+    }
+
+    // Atomically rewire downstream todo/pending tasks that depended on any review
+    // task targeting this reviewedTaskId (including previously cancelled, escalated,
+    // or failed siblings) -> all spawned rereview tasks.
+    const allTargetingReviewIds = Object.values(nextTasks)
+      .filter((t) => t.kind === "review" && t.reviewedTaskId === reviewedTaskId)
+      .map((t) => t.id);
+    const roundReviewIdSet = new Set([
+      ...allTargetingReviewIds,
+      ...completedReviewIds,
+      ...cancelledSiblingReviewIds,
+    ]);
+    const spawnedRereviewSet = new Set(spawnedRereviewIds);
+    for (const [id, task] of Object.entries(nextTasks)) {
+      if (
+        id === repairTaskId ||
+        spawnedRereviewSet.has(id) ||
+        roundReviewIdSet.has(id)
+      ) {
+        continue;
+      }
+      if (task.status !== "todo" && task.status !== "pending") {
+        continue;
+      }
+      if (!task.after.some((depId) => roundReviewIdSet.has(depId))) {
+        continue;
+      }
+      const rewiredAfter: string[] = [];
+      for (const depId of task.after) {
+        if (roundReviewIdSet.has(depId)) {
+          rewiredAfter.push(...spawnedRereviewIds);
+        } else {
+          rewiredAfter.push(depId);
+        }
+      }
+      nextTasks[id] = {
+        ...task,
+        after: [...new Set(rewiredAfter)],
+        status: "pending",
+        updatedAt: now,
+      };
+    }
+
+    const cycleCheck = validateAcyclic(nextTasks);
+    if (!cycleCheck.ok) {
+      return cycleCheck;
+    }
+
+    eventSeq += 1;
+    events.push({
+      seq: eventSeq,
+      runId: state.runId,
+      at: now,
+      type: "repair.spawned",
+      reviewedTaskId,
+      repairTaskId,
+      rereviewTaskId: spawnedRereviewIds[0]!,
+      round: nextRound,
+    });
+
+    const nextState: RunState = {
+      ...state,
+      tasks: nextTasks,
+      leases: nextLeases,
+      members: nextMembers,
+      eventSeq,
+      updatedAt: now,
+    };
+
+    return ok({
+      state: nextState,
+      spawnedRepairId: repairTaskId,
+      spawnedRereviewId: spawnedRereviewIds[0]!,
+      spawnedRereviewIds,
+      ...(cancelledSiblingReviewIds.length > 0
+        ? { cancelledSiblingReviewIds }
+        : {}),
+      mergedFindings,
+      quorumStatus,
+      effectiveQuorum,
+      events,
+    });
+  };
+
+  if (verdict.verdict === "reject") {
+    return finalizeReject(
+      verdict.summary,
+      effectiveQuorum === 2 ? "rejected" : "single",
+    );
+  }
+
+  // Single-review fast path preserves exact existing semantics while writing rootTaskId.
+  if (effectiveQuorum === 1) {
+    if (verdict.verdict === "pass") {
+      nextTasks = unlockPendingDependents(nextTasks, now);
+      const nextState: RunState = {
+        ...state,
+        tasks: nextTasks,
+        leases: nextLeases,
+        members: nextMembers,
+        eventSeq,
+        updatedAt: now,
+      };
+      return ok({
+        state: nextState,
+        quorumStatus: "single",
+        effectiveQuorum: 1,
+        events,
+      });
+    }
+    return finalizeNeedsRevision([updatedReviewTask], "single");
+  }
+
+  // effectiveQuorum === 2 join barrier.
+  const roundReviews = [updatedReviewTask, ...doneSiblings].sort((a, b) =>
+    a.id.localeCompare(b.id),
+  );
+  const rejectSibling = doneSiblings.find(
+    (s) => s.verdict!.verdict === "reject",
+  );
+  if (rejectSibling) {
+    return finalizeReject(rejectSibling.verdict!.summary, "rejected");
+  }
+
+  const hasNeedsRevision = roundReviews.some(
+    (r) => r.verdict!.verdict === "needs_revision",
+  );
+
+  if (hasNeedsRevision) {
+    if (inFlightSiblings.length > 0 && !forceFinalizeTrailing) {
+      const earliestNeedsRevAt = Math.min(
+        ...roundReviews
+          .filter((r) => r.verdict!.verdict === "needs_revision")
+          .map((r) => r.verdict!.submittedAt),
+      );
+      const nextState: RunState = {
+        ...state,
+        tasks: nextTasks,
+        leases: nextLeases,
+        members: nextMembers,
+        eventSeq,
+        updatedAt: now,
+      };
+      return ok({
+        state: nextState,
+        quorumStatus: "awaiting_sibling",
+        effectiveQuorum: 2,
+        trailingTimeoutAt: earliestNeedsRevAt + trailingWindowMs,
+        events,
+      });
+    }
+    return finalizeNeedsRevision(roundReviews, "needs_revision");
+  }
+
+  // All submitted verdicts so far are "pass".
+  const candidateState: RunState = {
+    ...state,
+    tasks: nextTasks,
+    leases: nextLeases,
+    members: nextMembers,
+    eventSeq,
+    updatedAt: now,
+  };
+  if (hasIndependentReviewPass(candidateState, reviewedTask)) {
+    if (inFlightSiblings.length > 0) {
+      cancelSiblings(inFlightSiblings, `quorum_passed_by:${reviewTaskId}`);
+    }
+    if (cancelledSiblingReviewIds.length > 0) {
+      const cancelledSet = new Set(cancelledSiblingReviewIds);
+      const passedReviewIds = roundReviews
+        .filter((r) => r.status === "done" && r.verdict?.verdict === "pass")
+        .map((r) => r.id);
+      for (const [id, task] of Object.entries(nextTasks)) {
+        if (cancelledSet.has(id)) continue;
+        if (task.status !== "todo" && task.status !== "pending") continue;
+        if (!task.after.some((depId) => cancelledSet.has(depId))) continue;
+        const rewiredAfter: string[] = [];
+        for (const depId of task.after) {
+          if (cancelledSet.has(depId)) {
+            rewiredAfter.push(...passedReviewIds);
+          } else {
+            rewiredAfter.push(depId);
+          }
+        }
+        nextTasks[id] = {
+          ...task,
+          after: [...new Set(rewiredAfter)],
+          updatedAt: now,
+        };
+      }
+      const cycleCheck = validateAcyclic(nextTasks);
+      if (!cycleCheck.ok) {
+        return cycleCheck;
+      }
+    }
+    nextTasks = unlockPendingDependents(nextTasks, now);
+    const nextState: RunState = {
+      ...candidateState,
+      tasks: nextTasks,
+      leases: nextLeases,
+      members: nextMembers,
+      eventSeq,
+      updatedAt: now,
+    };
+    return ok({
+      state: nextState,
+      quorumStatus: "passed",
+      effectiveQuorum: 2,
+      ...(cancelledSiblingReviewIds.length > 0
+        ? { cancelledSiblingReviewIds }
+        : {}),
+      events,
+    });
+  }
+
+  return ok({
+    state: candidateState,
+    quorumStatus: "pending",
+    effectiveQuorum: 2,
+    events,
+  });
+}

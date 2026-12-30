@@ -1,0 +1,855 @@
+import { promises as fs } from "node:fs";
+import type { Dirent } from "node:fs";
+import { createHash } from "node:crypto";
+import path from "node:path";
+import type { TaskContract, TaskIsolation } from "@baton/protocol";
+import type { ExecResult, GitExec } from "./git.js";
+
+export interface ProvisionedWorkspace {
+  isolation: TaskIsolation;
+  worktreePath: string | null;
+  branchName: string | null;
+  baseCommit: string | null;
+  env: Record<string, string>;
+  /**
+   * Dirty-file fingerprint snapshot captured when the workspace shares the
+   * main repo root (`read-only` / `shared-soft`). Keys are repo-relative POSIX
+   * paths; values are lowercase content sha256 hex digests, or
+   * `BASELINE_DELETED_MARKER` when the path is deleted in the working tree.
+   * Used by KernelVerifier to filter out pre-existing dirt and only judge net
+   * changes made after provisioning.
+   */
+  baselineDirty?: Record<string, string>;
+  /** Lightweight rollback anchor ref written before taking over an existing worktree. */
+  rollbackRef?: string;
+  /** Stale `.lock` files removed from the worktree gitdir during takeover. */
+  cleanedLocks?: string[];
+}
+
+export interface ProvisionWorkspaceOptions {
+  /**
+   * Task-family lineage root key used to index the physical worktree directory
+   * (`.orchestrator/wt/<runId>/<lineageKey>`) and working branch
+   * (`orch/<runId>/<lineageKey>`). Defaults to `task.rootTaskId ?? task.id`.
+   */
+  lineageKey?: string;
+  /**
+   * Lease epoch of the new attempt taking over an existing worktree. When set,
+   * writes `refs/orch/<runId>/<lineageKey>/attempt-<leaseEpoch>` pointing to
+   * the pre-takeover commit before handing the worktree to the new attempt.
+   */
+  leaseEpoch?: number;
+  /**
+   * Minimum age (in milliseconds) a `*.lock` file inside the verified worktree
+   * gitdir must reach before takeover cleanup removes it. Prevents deleting
+   * active locks held by in-flight git processes. Defaults to 10,000ms.
+   */
+  staleLockAgeMs?: number;
+}
+
+const ORCH_DIR = ".orchestrator";
+const BATON_DIR = ".baton";
+
+/** Default minimum age (ms) for removing residual `*.lock` files during takeover. */
+export const DEFAULT_STALE_LOCK_AGE_MS = 10_000;
+
+/** Marker stored in `baselineDirty` for dirty paths deleted at baseline. */
+export const BASELINE_DELETED_MARKER = "deleted";
+
+function isMissing(err: unknown): boolean {
+  const code = (err as NodeJS.ErrnoException | undefined)?.code;
+  return code === "ENOENT" || code === "ENOTDIR";
+}
+
+function assertSafeSegment(value: string, label: string): void {
+  if (
+    !value ||
+    value.trim().length === 0 ||
+    value === "@" ||
+    value.startsWith(".") ||
+    value.endsWith(".") ||
+    value.endsWith(".lock") ||
+    value.includes("..") ||
+    value.includes("@{") ||
+    // eslint-disable-next-line no-control-regex
+    /[\x00-\x1f\x7f /\\~^:?*[]/.test(value)
+  ) {
+    throw new Error(`Invalid ${label}: ${JSON.stringify(value)}`);
+  }
+}
+
+function assertSafeTaskKey(value: string, label: string): void {
+  assertSafeSegment(value, label);
+  if (value === "main") {
+    throw new Error(`Invalid ${label}: reserved name "main"`);
+  }
+}
+
+function assertSafeStaleLockAgeMs(staleLockAgeMs: number): void {
+  if (!Number.isFinite(staleLockAgeMs) || staleLockAgeMs < 0) {
+    throw new Error(`Invalid staleLockAgeMs: ${JSON.stringify(staleLockAgeMs)}`);
+  }
+}
+
+function assertSafeLeaseEpoch(leaseEpoch: number): void {
+  if (!Number.isInteger(leaseEpoch) || leaseEpoch < 0) {
+    throw new Error(`Invalid leaseEpoch: ${JSON.stringify(leaseEpoch)}`);
+  }
+}
+
+function readOptionalRootTaskId(task: TaskContract): string | undefined {
+  const raw = (task as TaskContract & { rootTaskId?: unknown }).rootTaskId;
+  if (typeof raw !== "string") return undefined;
+  const trimmed = raw.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+async function entriesOf(target: string): Promise<Dirent[]> {
+  return await fs.readdir(target, { withFileTypes: true }).catch((err) => {
+    if (isMissing(err)) return [] as Dirent[];
+    throw err;
+  });
+}
+
+function normalizeRepoRelative(raw: string): string {
+  return raw.replaceAll("\\", "/").replace(/^\.\//, "");
+}
+
+function isOrchestratorInternal(rel: string): boolean {
+  return (
+    rel === ORCH_DIR ||
+    rel.startsWith(`${ORCH_DIR}/`) ||
+    rel === BATON_DIR ||
+    rel.startsWith(`${BATON_DIR}/`)
+  );
+}
+
+function emptyRepositoryError(context: string): Error {
+  return new Error(
+    `${context}: repository has no commits; create at least one commit ` +
+      "(for example, an initial commit) before creating a worktree",
+  );
+}
+
+async function fingerprintWorkingPath(
+  git: GitExec,
+  root: string,
+  rel: string,
+): Promise<string> {
+  const abs = git.assertPathInsideRoot(root, path.join(root, rel));
+  let stat;
+  try {
+    stat = await fs.lstat(abs);
+  } catch (err) {
+    if (isMissing(err)) return BASELINE_DELETED_MARKER;
+    throw err;
+  }
+  if (stat.isDirectory()) {
+    const hash = createHash("sha256");
+    const visit = async (current: string, prefix: string): Promise<void> => {
+      const entries = await fs.readdir(current, { withFileTypes: true });
+      entries.sort((a, b) => a.name.localeCompare(b.name));
+      for (const entry of entries) {
+        if (entry.name === ".git") continue;
+        const childRel = prefix ? `${prefix}/${entry.name}` : entry.name;
+        const childAbs = path.join(current, entry.name);
+        if (entry.isDirectory()) {
+          await visit(childAbs, childRel);
+        } else if (entry.isFile()) {
+          const data = await fs.readFile(childAbs);
+          hash.update(childRel, "utf8");
+          hash.update("\0", "utf8");
+          hash.update(createHash("sha256").update(data).digest("hex"), "utf8");
+          hash.update("\0", "utf8");
+        }
+      }
+    };
+    await visit(abs, "");
+    return hash.digest("hex");
+  }
+  try {
+    const data = await fs.readFile(abs);
+    return createHash("sha256").update(data).digest("hex");
+  } catch (err) {
+    if (isMissing(err)) return BASELINE_DELETED_MARKER;
+    throw err;
+  }
+}
+
+/**
+ * Captures dirty-file fingerprints (untracked, modified, deleted, renamed) in
+ * a working tree. `.orchestrator/` and `.baton/` internals are excluded. Exported so
+ * KernelVerifier can recompute current fingerprints with the same rules when
+ * filtering net changes against a baseline snapshot.
+ */
+export async function captureDirtyFingerprints(
+  git: GitExec,
+  root: string,
+): Promise<Record<string, string>> {
+  const entries = await git.getStatusPorcelain(root);
+  const fingerprints: Record<string, string> = {};
+  for (let i = 0; i < entries.length; i += 1) {
+    const entry = entries[i]!;
+    if (entry.length < 4 || entry[2] !== " ") continue;
+    const status = entry.slice(0, 2);
+    const rel = normalizeRepoRelative(entry.slice(3));
+    const isRenameOrCopy = status.includes("R") || status.includes("C");
+    const oldEntry = isRenameOrCopy ? entries[i + 1] : undefined;
+    if (isRenameOrCopy) i += 1;
+    if (rel.length > 0 && !isOrchestratorInternal(rel)) {
+      fingerprints[rel] = await fingerprintWorkingPath(git, root, rel);
+    }
+    if (status.includes("R") && oldEntry) {
+      const oldRel = normalizeRepoRelative(oldEntry);
+      if (oldRel.length > 0 && !isOrchestratorInternal(oldRel)) {
+        fingerprints[oldRel] = BASELINE_DELETED_MARKER;
+      }
+    }
+  }
+  return fingerprints;
+}
+
+export class WorktreeManager {
+  constructor(
+    public readonly git: GitExec,
+    public readonly repoRoot: string,
+  ) {}
+
+  private get root(): string {
+    return path.resolve(this.repoRoot);
+  }
+
+  private get wtRoot(): string {
+    return path.join(this.root, ORCH_DIR, "wt");
+  }
+
+  private branch(runId: string, taskId?: string): string {
+    return taskId === undefined ? `orch/${runId}/main` : `orch/${runId}/${taskId}`;
+  }
+
+  private rollbackRefName(runId: string, lineageKey: string, leaseEpoch: number): string {
+    assertSafeSegment(runId, "runId");
+    assertSafeTaskKey(lineageKey, "lineageKey");
+    assertSafeLeaseEpoch(leaseEpoch);
+    return `refs/orch/${runId}/${lineageKey}/attempt-${leaseEpoch}`;
+  }
+
+  private taskPath(runId: string, lineageKey: string): string {
+    assertSafeSegment(runId, "runId");
+    assertSafeTaskKey(lineageKey, "lineageKey");
+    return this.git.assertPathInsideRoot(this.root, path.join(this.wtRoot, runId, lineageKey));
+  }
+
+  private cacheEnv(): Record<string, string> {
+    const base = path.join(this.root, ORCH_DIR, "cache");
+    return {
+      CARGO_TARGET_DIR: path.join(base, "cargo-target"),
+      GOCACHE: path.join(base, "go-build"),
+      PNPM_STORE_DIR: path.join(base, "pnpm-store"),
+    };
+  }
+
+  private fail(label: string, res: ExecResult): never {
+    const detail = res.stderr.trim() || res.stdout.trim() || `exit code ${res.exitCode}`;
+    throw new Error(
+      `${label} failed (exit ${res.exitCode}${res.timedOut ? ", timed out" : ""}): ${detail}`,
+    );
+  }
+
+  private async revParse(cwd: string, spec: string): Promise<string | null> {
+    const res = await this.git.run(cwd, ["rev-parse", "--verify", "--quiet", `${spec}^{commit}`]);
+    if (res.exitCode !== 0) return null;
+    return res.stdout.trim() || null;
+  }
+
+  private async headOrNull(cwd: string): Promise<string | null> {
+    return await this.git.getHeadCommit(cwd).catch(() => null);
+  }
+
+  private async mergeBase(a: string, b: string): Promise<string | null> {
+    const res = await this.git.run(this.root, ["merge-base", a, b]);
+    if (res.exitCode !== 0) return null;
+    return res.stdout.trim() || null;
+  }
+
+  private async integrationCommit(runId: string): Promise<string | null> {
+    const branchRef = `refs/heads/${this.branch(runId)}`;
+    return (await this.revParse(this.root, branchRef)) ?? (await this.headOrNull(this.root));
+  }
+
+  private async removeWorktreeDir(wtPath: string): Promise<void> {
+    this.git.assertPathInsideRoot(this.root, wtPath);
+    const res = await this.git.run(this.root, ["worktree", "remove", "--force", wtPath]);
+    if (res.exitCode !== 0) {
+      // Orphaned directory or stale registration: clean both sides.
+      await fs.rm(wtPath, { recursive: true, force: true });
+      await this.git.run(this.root, ["worktree", "prune"]);
+    }
+  }
+
+  private async deleteBranch(name: string): Promise<boolean> {
+    if (!(await this.revParse(this.root, `refs/heads/${name}`))) return false;
+    const res = await this.git.run(this.root, ["branch", "-D", name]);
+    if (res.exitCode !== 0) this.fail(`git branch -D ${name}`, res);
+    return true;
+  }
+
+  private async branchAt(wtPath: string): Promise<string | null> {
+    const res = await this.git.run(wtPath, ["symbolic-ref", "--quiet", "--short", "HEAD"]);
+    if (res.exitCode !== 0) return null;
+    return res.stdout.trim() || null;
+  }
+
+  /** Keeps .orchestrator/ and .baton/ runtime internals out of working tree status. */
+  private async ensureOrchestratorIgnored(): Promise<void> {
+    try {
+      const res = await this.git.run(this.root, ["rev-parse", "--git-common-dir"]);
+      const raw = res.stdout.trim();
+      if (res.exitCode !== 0 || !raw) return;
+      const common = path.isAbsolute(raw) ? raw : path.resolve(this.root, raw);
+      const exclude = path.join(common, "info", "exclude");
+      await fs.mkdir(path.dirname(exclude), { recursive: true });
+      const current = await fs.readFile(exclude, "utf8").catch(() => "");
+      const lines = current.split(/\r?\n/).map((line) => line.trim());
+      const additions: string[] = [];
+      if (!lines.includes(ORCH_DIR) && !lines.includes(`${ORCH_DIR}/`)) {
+        additions.push(`${ORCH_DIR}/`);
+      }
+      const hasFullBatonDirIgnore =
+        lines.includes(BATON_DIR) || lines.includes(`${BATON_DIR}/`);
+      const hasBatonWildcardIgnore =
+        hasFullBatonDirIgnore || lines.includes(`${BATON_DIR}/*`);
+      if (!hasBatonWildcardIgnore) {
+        additions.push(`${BATON_DIR}/*`);
+      }
+      if (
+        !hasFullBatonDirIgnore &&
+        !lines.includes(`!${BATON_DIR}/teams/`) &&
+        !lines.includes(`!${BATON_DIR}/teams`)
+      ) {
+        additions.push(`!${BATON_DIR}/teams/`);
+      }
+      if (additions.length === 0) return;
+      const prefix = current.length > 0 && !current.endsWith("\n") ? "\n" : "";
+      await fs.appendFile(exclude, `${prefix}${additions.join("\n")}\n`, "utf8");
+    } catch {
+      // Best-effort only; provisioning can proceed if this metadata write fails.
+    }
+  }
+
+  private async resolveLinkedWorktreeGitDir(wtPath: string): Promise<string | null> {
+    let wtStat;
+    try {
+      wtStat = await fs.lstat(wtPath);
+    } catch (err) {
+      if (isMissing(err)) return null;
+      throw err;
+    }
+    if (wtStat.isSymbolicLink()) {
+      throw new Error(`Refusing to reuse symlinked worktree path: ${wtPath}`);
+    }
+    if (!wtStat.isDirectory()) {
+      throw new Error(`Refusing to reuse non-directory worktree path: ${wtPath}`);
+    }
+
+    const dotGit = path.join(wtPath, ".git");
+    let dotGitStat;
+    try {
+      dotGitStat = await fs.lstat(dotGit);
+    } catch (err) {
+      if (isMissing(err)) return null;
+      throw err;
+    }
+    if (dotGitStat.isSymbolicLink()) {
+      throw new Error(`Refusing to reuse worktree with symlinked .git pointer: ${wtPath}`);
+    }
+    if (!dotGitStat.isFile()) {
+      throw new Error(`Refusing to reuse worktree with non-file .git entry: ${wtPath}`);
+    }
+
+    const content = await fs.readFile(dotGit, "utf8");
+    const match = /^gitdir:\s*(.+?)\s*$/m.exec(content);
+    if (!match || !match[1]) {
+      throw new Error(`Tampered worktree .git pointer missing gitdir directive: ${dotGit}`);
+    }
+    const rawGitDir = match[1];
+    const candidateGitDir = path.isAbsolute(rawGitDir)
+      ? path.resolve(rawGitDir)
+      : path.resolve(wtPath, rawGitDir);
+
+    const commonRes = await this.git.run(this.root, ["rev-parse", "--git-common-dir"]);
+    const rawCommon = commonRes.stdout.trim();
+    if (commonRes.exitCode !== 0 || !rawCommon) {
+      throw new Error(`Failed to resolve repository --git-common-dir for ${wtPath}`);
+    }
+    const commonDir = path.isAbsolute(rawCommon)
+      ? path.resolve(rawCommon)
+      : path.resolve(this.root, rawCommon);
+    const worktreesAdminDir = path.join(commonDir, "worktrees");
+
+    let realAdminDir: string;
+    let realCandidate: string;
+    try {
+      realAdminDir = await fs.realpath(worktreesAdminDir);
+    } catch (err) {
+      throw new Error(
+        `Tampered worktree .git pointer: cannot resolve admin directory ${worktreesAdminDir}: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+    try {
+      realCandidate = await fs.realpath(candidateGitDir);
+    } catch (err) {
+      throw new Error(
+        `Tampered worktree .git pointer: cannot resolve gitdir ${candidateGitDir}: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+
+    this.git.assertPathInsideRoot(realAdminDir, realCandidate);
+    if (realCandidate === realAdminDir || path.dirname(realCandidate) !== realAdminDir) {
+      throw new Error(
+        `Tampered worktree .git pointer: ${realCandidate} is not a direct child of ${realAdminDir}`,
+      );
+    }
+
+    const backLinkFile = path.join(realCandidate, "gitdir");
+    let backLinkStat;
+    try {
+      backLinkStat = await fs.lstat(backLinkFile);
+    } catch (err) {
+      throw new Error(
+        `Tampered worktree gitdir missing back-link file ${backLinkFile}: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+    if (backLinkStat.isSymbolicLink() || !backLinkStat.isFile()) {
+      throw new Error(`Tampered worktree gitdir back-link is not a regular file: ${backLinkFile}`);
+    }
+    const rawBackLink = (await fs.readFile(backLinkFile, "utf8")).trim();
+    if (!rawBackLink) {
+      throw new Error(`Tampered worktree gitdir back-link is empty: ${backLinkFile}`);
+    }
+    const resolvedBackLink = path.isAbsolute(rawBackLink)
+      ? path.resolve(rawBackLink)
+      : path.resolve(realCandidate, rawBackLink);
+    const realDotGit = await fs.realpath(dotGit);
+    const expectedDotGit = path.join(
+      await fs.realpath(path.dirname(wtPath)),
+      path.basename(wtPath),
+      ".git",
+    );
+    if (realDotGit !== expectedDotGit) {
+      throw new Error(
+        `Tampered worktree .git pointer: ${dotGit} resolves to ${realDotGit}, expected ${expectedDotGit}`,
+      );
+    }
+    let realBackLink: string;
+    try {
+      realBackLink = await fs.realpath(resolvedBackLink);
+    } catch (err) {
+      throw new Error(
+        `Tampered worktree gitdir back-link cannot be resolved (${resolvedBackLink}): ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+    if (realBackLink !== realDotGit) {
+      throw new Error(
+        `Tampered worktree .git pointer: ${backLinkFile} resolves to ${realBackLink}, expected ${realDotGit}`,
+      );
+    }
+
+    return realCandidate;
+  }
+
+  /**
+   * Safely removes residual `*.lock` regular files inside a linked worktree's
+   * verified gitdir (under `<commonDir>/worktrees/`) whose age meets or exceeds
+   * `staleLockAgeMs`. Skips symlinks, fresh locks, and git's administrative
+   * `locked` marker file.
+   */
+  private async cleanWorktreeLocks(
+    wtPath: string,
+    staleLockAgeMs: number = DEFAULT_STALE_LOCK_AGE_MS,
+    verifiedGitDir?: string,
+  ): Promise<string[]> {
+    const gitDir = verifiedGitDir ?? (await this.resolveLinkedWorktreeGitDir(wtPath));
+    if (!gitDir) return [];
+    const now = Date.now();
+    const removed: string[] = [];
+    const walk = async (dir: string): Promise<void> => {
+      for (const entry of await entriesOf(dir)) {
+        if (entry.isSymbolicLink()) continue;
+        const full = path.join(dir, entry.name);
+        this.git.assertPathInsideRoot(gitDir, full);
+        if (entry.isDirectory()) {
+          await walk(full);
+        } else if (entry.isFile() && entry.name.endsWith(".lock")) {
+          let stat;
+          try {
+            stat = await fs.lstat(full);
+          } catch (err) {
+            if (isMissing(err)) continue;
+            throw err;
+          }
+          if (stat.isSymbolicLink() || !stat.isFile()) continue;
+          if (now - stat.mtimeMs < staleLockAgeMs) continue;
+          await fs.rm(full, { force: true });
+          removed.push(full);
+        }
+      }
+    };
+    await walk(gitDir);
+    return removed.sort();
+  }
+
+  private async writeRollbackRef(
+    runId: string,
+    lineageKey: string,
+    leaseEpoch: number,
+    targetCommit: string,
+  ): Promise<string> {
+    const ref = this.rollbackRefName(runId, lineageKey, leaseEpoch);
+    const res = await this.git.run(this.root, ["update-ref", ref, targetCommit]);
+    if (res.exitCode !== 0) this.fail(`git update-ref ${ref}`, res);
+    return ref;
+  }
+
+  private async addTaskWorktree(
+    runId: string,
+    lineageKey: string,
+    wtPath: string,
+    branchName: string,
+    integrationCommit: string,
+    leaseEpoch?: number,
+    staleLockAgeMs: number = DEFAULT_STALE_LOCK_AGE_MS,
+  ): Promise<{ effectiveBaseCommit: string; rollbackRef?: string; cleanedLocks: string[] }> {
+    await fs.mkdir(path.dirname(wtPath), { recursive: true });
+    let wtStat = null;
+    try {
+      wtStat = await fs.lstat(wtPath);
+    } catch (err) {
+      if (!isMissing(err)) throw err;
+    }
+    if (wtStat) {
+      if (wtStat.isSymbolicLink()) {
+        throw new Error(`Refusing to reuse symlinked worktree path: ${wtPath}`);
+      }
+      if (wtStat.isDirectory()) {
+        const dotGit = path.join(wtPath, ".git");
+        let dotGitStat = null;
+        try {
+          dotGitStat = await fs.lstat(dotGit);
+        } catch (err) {
+          if (!isMissing(err)) throw err;
+        }
+        if (dotGitStat) {
+          // Validate .git pointer integrity before inspecting branch or removing the dir.
+          const gitDir = await this.resolveLinkedWorktreeGitDir(wtPath);
+          if (gitDir && (await this.branchAt(wtPath)) === branchName) {
+            const cleanedLocks = await this.cleanWorktreeLocks(wtPath, staleLockAgeMs, gitDir);
+            const currentHead = await this.headOrNull(wtPath);
+            let rollbackRef: string | undefined;
+            if (leaseEpoch !== undefined) {
+              const rollbackTarget = currentHead ?? integrationCommit;
+              rollbackRef = await this.writeRollbackRef(
+                runId,
+                lineageKey,
+                leaseEpoch,
+                rollbackTarget,
+              );
+            }
+            const effectiveBaseCommit =
+              currentHead !== null
+                ? ((await this.mergeBase(currentHead, integrationCommit)) ?? integrationCommit)
+                : integrationCommit;
+            return {
+              effectiveBaseCommit,
+              ...(rollbackRef !== undefined ? { rollbackRef } : {}),
+              cleanedLocks,
+            };
+          }
+        }
+      }
+      await this.removeWorktreeDir(wtPath);
+    }
+    const existingBranchCommit = await this.revParse(this.root, `refs/heads/${branchName}`);
+    const hasBranch = existingBranchCommit !== null;
+    let rollbackRef: string | undefined;
+    if (hasBranch && leaseEpoch !== undefined) {
+      rollbackRef = await this.writeRollbackRef(
+        runId,
+        lineageKey,
+        leaseEpoch,
+        existingBranchCommit,
+      );
+    }
+    await this.git.run(this.root, ["worktree", "prune"]);
+    const args = hasBranch
+      ? ["worktree", "add", wtPath, branchName]
+      : ["worktree", "add", "-b", branchName, wtPath, integrationCommit];
+    const res = await this.git.run(this.root, args);
+    if (res.exitCode !== 0) {
+      await fs.rm(wtPath, { recursive: true, force: true }).catch(() => {});
+      this.fail(`git worktree add ${branchName}`, res);
+    }
+    const effectiveBaseCommit = hasBranch
+      ? ((await this.mergeBase(existingBranchCommit, integrationCommit)) ?? integrationCommit)
+      : integrationCommit;
+    return {
+      effectiveBaseCommit,
+      ...(rollbackRef !== undefined ? { rollbackRef } : {}),
+      cleanedLocks: [],
+    };
+  }
+
+  async ensureIntegrationBranch(
+    runId: string,
+    baseBranch: string,
+  ): Promise<{ branchName: string; baseCommit: string }> {
+    assertSafeSegment(runId, "runId");
+    await this.ensureOrchestratorIgnored();
+    const branchName = this.branch(runId);
+    const baseCommit = await this.revParse(this.root, baseBranch.trim() || "HEAD");
+    if (!baseCommit) {
+      if ((await this.headOrNull(this.root)) === null) {
+        throw emptyRepositoryError(`Cannot create integration branch for ${runId}`);
+      }
+      throw new Error(`Base branch/ref not found: ${JSON.stringify(baseBranch)}`);
+    }
+    const existing = await this.revParse(this.root, `refs/heads/${branchName}`);
+    if (existing) return { branchName, baseCommit: existing };
+    const res = await this.git.run(this.root, ["branch", branchName, baseCommit]);
+    if (res.exitCode !== 0) {
+      const raced = await this.revParse(this.root, `refs/heads/${branchName}`);
+      if (raced) return { branchName, baseCommit: raced };
+      this.fail(`git branch ${branchName}`, res);
+    }
+    return { branchName, baseCommit };
+  }
+
+  async provisionWorkspace(
+    runId: string,
+    task: TaskContract,
+    opts?: ProvisionWorkspaceOptions,
+  ): Promise<ProvisionedWorkspace> {
+    const isolation = task.isolation;
+    const result = (
+      worktreePath: string | null,
+      branchName: string | null,
+      baseCommit: string | null,
+      env: Record<string, string>,
+    ): ProvisionedWorkspace => ({ isolation, worktreePath, branchName, baseCommit, env });
+    if (isolation === "read-only" || isolation === "shared-soft") {
+      const baseCommit = await this.headOrNull(this.root);
+      if (baseCommit === null) {
+        throw emptyRepositoryError(
+          `Cannot provision ${isolation} workspace for ${runId}`,
+        );
+      }
+      await this.ensureOrchestratorIgnored();
+      return {
+        ...result(this.root, null, baseCommit, this.cacheEnv()),
+        baselineDirty: await captureDirtyFingerprints(this.git, this.root),
+      };
+    }
+    if (isolation === "remote-env") return result(null, null, null, {});
+    assertSafeSegment(runId, "runId");
+    assertSafeTaskKey(task.id, "taskId");
+    const lineageKey = opts?.lineageKey ?? readOptionalRootTaskId(task) ?? task.id;
+    assertSafeTaskKey(lineageKey, "lineageKey");
+    if (opts?.leaseEpoch !== undefined) {
+      assertSafeLeaseEpoch(opts.leaseEpoch);
+    }
+    const staleLockAgeMs = opts?.staleLockAgeMs ?? DEFAULT_STALE_LOCK_AGE_MS;
+    assertSafeStaleLockAgeMs(staleLockAgeMs);
+    const branchName = this.branch(runId, lineageKey);
+    if (isolation === "remote-git") {
+      const integrationCommit = await this.integrationCommit(runId);
+      const existingBranchCommit = await this.revParse(this.root, `refs/heads/${branchName}`);
+      const baseCommit =
+        integrationCommit && existingBranchCommit
+          ? ((await this.mergeBase(existingBranchCommit, integrationCommit)) ?? integrationCommit)
+          : integrationCommit;
+      return result(null, branchName, baseCommit, {});
+    }
+    if (isolation === "worktree") {
+      const worktreePath = this.taskPath(runId, lineageKey);
+      const integrationCommit = await this.integrationCommit(runId);
+      if (!integrationCommit) {
+        if ((await this.headOrNull(this.root)) === null) {
+          throw emptyRepositoryError(`Cannot provision worktree for ${runId}`);
+        }
+        throw new Error(`Integration branch not found for ${runId}: ${this.branch(runId)}`);
+      }
+      await this.ensureOrchestratorIgnored();
+      const { effectiveBaseCommit, rollbackRef, cleanedLocks } = await this.addTaskWorktree(
+        runId,
+        lineageKey,
+        worktreePath,
+        branchName,
+        integrationCommit,
+        opts?.leaseEpoch,
+        staleLockAgeMs,
+      );
+      const provisioned = result(worktreePath, branchName, effectiveBaseCommit, this.cacheEnv());
+      if (rollbackRef !== undefined) provisioned.rollbackRef = rollbackRef;
+      if (cleanedLocks.length > 0) provisioned.cleanedLocks = cleanedLocks;
+      return provisioned;
+    }
+    throw new Error(`Unsupported isolation strategy: ${String(isolation as unknown)}`);
+  }
+
+  async measureDirtyBytes(worktreePath: string): Promise<number> {
+    const root = path.resolve(worktreePath);
+    const res = await this.git.run(root, ["status", "--porcelain=v1", "-uall", "-z"]);
+    if (res.exitCode !== 0) this.fail(`git status in ${root}`, res);
+    const records = res.stdout.split("\0");
+    let total = 0;
+    for (let i = 0; i < records.length; i++) {
+      const rec = records[i]!;
+      if (rec.length < 4) continue;
+      const status = rec.slice(0, 2);
+      const rel = rec.slice(3);
+      // With -z, rename/copy puts new path first and original path next.
+      if (status.includes("R") || status.includes("C")) i++;
+      if (!rel) continue;
+      const abs = this.git.assertPathInsideRoot(root, path.join(root, rel));
+      total += await this.bytesAt(abs);
+    }
+    return total;
+  }
+
+  private async bytesAt(target: string): Promise<number> {
+    let stat;
+    try {
+      stat = await fs.lstat(target);
+    } catch (err) {
+      if (isMissing(err)) return 0;
+      throw err;
+    }
+    if (!stat.isDirectory()) return stat.size;
+    let total = 0;
+    for (const entry of await entriesOf(target)) {
+      if (entry.name !== ".git") total += await this.bytesAt(path.join(target, entry.name));
+    }
+    return total;
+  }
+
+  async commitTaskChanges(
+    worktreePath: string,
+    message: string,
+  ): Promise<{ commit: string; treeHash: string }> {
+    const root = path.resolve(worktreePath);
+    const add = await this.git.run(root, ["add", "-A"]);
+    if (add.exitCode !== 0) this.fail("git add -A", add);
+    const diff = await this.git.run(root, ["diff", "--cached", "--quiet"]);
+    if (diff.exitCode !== 0 && diff.exitCode !== 1) {
+      this.fail("git diff --cached --quiet", diff);
+    }
+    if (diff.exitCode === 1) {
+      const commit = await this.git.run(root, [
+        "-c", "user.name=Orchestrator",
+        "-c", "user.email=orchestrator@orchestrator.local",
+        "-c", "commit.gpgsign=false",
+        "commit", "--no-verify", "-m", message,
+      ]);
+      if (commit.exitCode !== 0) this.fail("git commit", commit);
+    }
+    const commit = await this.git.getHeadCommit(root);
+    const treeHash = await this.git.writeTree(root);
+    return { commit, treeHash };
+  }
+
+  async removeTaskWorktree(runId: string, taskId: string): Promise<void> {
+    const wtPath = this.taskPath(runId, taskId);
+    await this.removeWorktreeDir(wtPath);
+    await this.deleteBranch(this.branch(runId, taskId));
+    await fs.rmdir(path.dirname(wtPath)).catch(() => {});
+  }
+
+  async gcStaleWorktrees(
+    activeRunIds: ReadonlySet<string>,
+  ): Promise<{ removedPaths: string[]; removedBranches: string[]; removedRefs: string[] }> {
+    const root = this.root;
+    const wtRoot = this.wtRoot;
+    const stale = new Set<string>();
+
+    for (const dir of await entriesOf(wtRoot)) {
+      if (dir.isDirectory() && !activeRunIds.has(dir.name)) stale.add(dir.name);
+    }
+
+    const refs = await this.git.run(root, [
+      "for-each-ref", "--format=%(refname:short)", "refs/heads/orch/",
+    ]);
+    if (refs.exitCode !== 0) this.fail("git for-each-ref refs/heads/orch/", refs);
+    const branches = refs.stdout.split(/\r?\n/).map((line) => line.trim()).filter((line) => line.length > 0);
+    const runOfBranch = (branch: string): string | null => /^orch\/([^/]+)\//.exec(branch)?.[1] ?? null;
+    for (const branch of branches) {
+      const runId = runOfBranch(branch);
+      if (runId && !activeRunIds.has(runId)) stale.add(runId);
+    }
+
+    const orchRefsRes = await this.git.run(root, [
+      "for-each-ref", "--format=%(refname)", "refs/orch/",
+    ]);
+    if (orchRefsRes.exitCode !== 0) this.fail("git for-each-ref refs/orch/", orchRefsRes);
+    const orchRefs = orchRefsRes.stdout
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter((line) => line.length > 0);
+    const runOfOrchRef = (ref: string): string | null => /^refs\/orch\/([^/]+)\//.exec(ref)?.[1] ?? null;
+    for (const ref of orchRefs) {
+      const runId = runOfOrchRef(ref);
+      if (runId && !activeRunIds.has(runId)) stale.add(runId);
+    }
+
+    const listed = await this.git.run(root, ["worktree", "list", "--porcelain"]);
+    if (listed.exitCode !== 0) this.fail("git worktree list", listed);
+    const registered = listed.stdout
+      .split(/\r?\n/)
+      .filter((line) => line.startsWith("worktree "))
+      .map((line) => line.slice("worktree ".length).trim())
+      .filter((line) => line.length > 0);
+    const runOfPath = (target: string): string | null => {
+      const rel = path.relative(wtRoot, path.resolve(target));
+      if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) return null;
+      return rel.split(path.sep)[0] ?? null;
+    };
+    for (const target of registered) {
+      const runId = runOfPath(target);
+      if (runId && !activeRunIds.has(runId)) stale.add(runId);
+    }
+
+    const removedPaths: string[] = [];
+    const removedBranches: string[] = [];
+    const removedRefs: string[] = [];
+    for (const runId of [...stale].sort()) {
+      const runDir = path.join(wtRoot, runId);
+      const paths = new Set<string>();
+      for (const target of registered) {
+        if (runOfPath(target) === runId) paths.add(path.resolve(target));
+      }
+      for (const dir of await entriesOf(runDir)) {
+        if (dir.isDirectory()) paths.add(path.join(runDir, dir.name));
+      }
+      for (const wtPath of [...paths].sort()) {
+        this.git.assertPathInsideRoot(root, wtPath);
+        await this.removeWorktreeDir(wtPath);
+        removedPaths.push(wtPath);
+      }
+      await fs.rm(runDir, { recursive: true, force: true });
+      for (const branch of branches) {
+        if (runOfBranch(branch) !== runId) continue;
+        if (await this.deleteBranch(branch).catch(() => false)) removedBranches.push(branch);
+      }
+      for (const ref of orchRefs) {
+        if (runOfOrchRef(ref) !== runId) continue;
+        const del = await this.git.run(root, ["update-ref", "-d", ref]);
+        if (del.exitCode === 0) removedRefs.push(ref);
+      }
+    }
+    await this.git.run(root, ["worktree", "prune"]);
+    return {
+      removedPaths: removedPaths.sort(),
+      removedBranches: removedBranches.sort(),
+      removedRefs: removedRefs.sort(),
+    };
+  }
+}

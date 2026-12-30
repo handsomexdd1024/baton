@@ -1,0 +1,234 @@
+version: 1
+name: mixed-team
+description: "混合运行时逻辑团队：DeepSeek 快速实现 + Antigravity 架构/主程/验证/审查"
+defaultMode: contract
+defaultGate: brief-confirm
+language: zh
+orchestratorTier: follow-session
+maxActiveMembers: 10
+tiers:
+  planner-fast:
+    summary: "快速规划、澄清、任务拆解与编排调度"
+    forbid:
+      - 重型核心实现
+      - 独立准入审查
+      - 安全仲裁
+    requiredCapabilities: []
+    optional: false
+  architect-brain:
+    summary: "架构冻结、文件级预拆与对抗式独立审查"
+    forbid:
+      - 常规批量编码
+      - 调研
+      - 测试编写
+    requiredCapabilities: []
+    optional: false
+  core-builder:
+    summary: "阶段一极简骨架、X 级不可拆核心、独立验证与根因调试"
+    forbid:
+      - 复制双主程
+      - 替代 fast-coder 接常规 S/M 切片
+      - 独立准入审查
+    requiredCapabilities: []
+    optional: false
+  fast-coder:
+    summary: "阶段二高并行 S/M 小切片编码（≤400 行，增量写盘）、调研与集成收尾"
+    forbid:
+      - 未拆 L 级大文件
+      - X 级不可拆高难核心
+      - 独立准入审查
+      - 安全仲裁
+    requiredCapabilities: []
+    optional: false
+  security-principal:
+    summary: "安全威胁建模、分布式/不可逆架构与跨角色技术死锁仲裁"
+    forbid:
+      - 常规启用
+      - 常规编码
+      - 普通审查
+    requiredCapabilities: []
+    optional: false
+  windows-ui-tester:
+    summary: "Windows 桌面/客户端 UI 实测与截图取证（专用远端节点，可选）"
+    forbid:
+      - 架构设计
+      - 业务源码修改
+      - 独立代码审查
+      - 安全仲裁
+    requiredCapabilities:
+      - windows
+      - gui
+    optional: true
+  hetero-reviewer:
+    summary: "跨厂商异构独立代码、安全与架构准入审查（与实现模型家族隔离）"
+    forbid:
+      - 业务源码修改
+      - 常规批量编码
+      - 安全仲裁
+    requiredCapabilities: []
+    optional: false
+  fast-verifier:
+    summary: "常规契约/单测/构建验证与初始根因定位"
+    forbid:
+      - 架构设计
+      - 业务源码大规模改写
+      - 独立准入审查
+      - 安全仲裁
+    requiredCapabilities: []
+    optional: false
+  fast-researcher:
+    summary: "只读代码库测绘、依赖核验与带引用文档调研"
+    forbid:
+      - 源码修改
+      - 独立准入审查
+      - 安全仲裁
+    requiredCapabilities: []
+    optional: false
+  merge-integrator:
+    summary: "跨切片接线、barrel 导出、CLI bin 与最终变更集对账集成"
+    forbid:
+      - 重写业务实现
+      - 架构设计
+      - 独立准入审查
+      - 安全仲裁
+    requiredCapabilities: []
+    optional: false
+  agy-verifier:
+    summary: "升级档验证与复杂根因调试（承接 fast-verifier 两轮未果的疑难故障）"
+    forbid:
+      - 常规批量编码
+      - 独立准入审查
+      - 安全仲裁
+    requiredCapabilities: []
+    optional: false
+  lead-escalated:
+    summary: "高难不可拆 X 级核心攻坚与跨文件卡顿驰援最高档位"
+    forbid:
+      - 常规 S/M 切片
+      - 独立准入审查
+      - 安全仲裁
+    requiredCapabilities: []
+    optional: false
+  fast-mechanical:
+    summary: "低成本批量机械修改（重命名、格式对齐、模板同步，可选）"
+    forbid:
+      - 架构设计
+      - X 级不可拆核心
+      - 独立准入审查
+      - 安全仲裁
+    requiredCapabilities: []
+    optional: true
+  re-mapper:
+    summary: "大型仓库逆向测绘、调用链还原与跨模块依赖梳理（可选）"
+    forbid:
+      - 业务源码修改
+      - 常规编码
+      - 独立准入审查
+      - 安全仲裁
+    requiredCapabilities: []
+    optional: true
+anchors:
+  - role: architect
+    tier: architect-brain
+    singleton: true
+    isolation: shared-soft
+    toolPolicy: doc-writer
+    instructions: "冻结接口契约与结构化切片清单；只落盘架构/契约文档和互斥预拆清单，不改写实现文件。"
+  - role: core-reviewer
+    tier: architect-brain
+    singleton: false
+    isolation: read-only
+    toolPolicy: read-only
+    instructions: "承接核心架构、高风险/跨模块与关键契约的深度独立审查；审查结论只写 findings，不代改实现。"
+  - role: lead-engineer
+    tier: core-builder
+    singleton: true
+    isolation: worktree
+    toolPolicy: scoped-writer
+    instructions: "阶段一仅落极简骨架与接口桩；阶段二只承接不可拆 X 级核心或卡顿驰援，严守 ≤2 文件。"
+  - role: verifier
+    tier: fast-verifier
+    singleton: false
+    isolation: worktree
+    toolPolicy: test-runner
+    instructions: "独立编写并运行契约/端到端/UI 渲染验证；完成声明必须绑定源码哈希、原始退出码与可复现命令。"
+  - role: reviewer
+    tier: hetero-reviewer
+    singleton: false
+    isolation: read-only
+    toolPolicy: read-only
+    instructions: "仅做独立代码、安全、架构与 UI 准入审查；审查结论只写 findings，不代改实现。"
+  - role: integrator
+    tier: merge-integrator
+    singleton: true
+    isolation: worktree
+    toolPolicy: merge-integrator
+    instructions: "独占跨切片接线、barrel 导出、CLI bin 与最终变更集对账，不重写业务实现。"
+dynamicRoles:
+  - pattern: "engineer-*"
+    tier: fast-coder
+    upgradeTiers:
+      - core-builder
+      - lead-escalated
+    isolation: worktree
+    toolPolicy: scoped-writer
+    maxInstances: 4
+    instructions: "并行执行互斥 S/M 切片（1–2 文件、≤400 行），增量写盘并立刻跑 typecheck 纠偏；复杂阻塞按 upgradeTiers 升档。"
+  - pattern: "mechanical-*"
+    tier: fast-mechanical
+    upgradeTiers:
+      - fast-coder
+    isolation: worktree
+    toolPolicy: scoped-writer
+    maxInstances: 2
+    instructions: "执行低风险批量机械变更（重命名、格式对齐、模板同步），保持最小 diff；超出机械边界时升档至 fast-coder。"
+  - pattern: "verifier-*"
+    tier: fast-verifier
+    upgradeTiers:
+      - agy-verifier
+      - architect-brain
+    isolation: worktree
+    toolPolicy: test-runner
+    maxInstances: 2
+    instructions: "独占测试切片并隔离端口/临时目录；与实现并行编写契约测试，落地后并发执行；遇疑难失败按 upgradeTiers 升档。"
+  - pattern: debugger
+    tier: fast-verifier
+    upgradeTiers:
+      - agy-verifier
+      - architect-brain
+    isolation: worktree
+    toolPolicy: scoped-writer
+    maxInstances: 1
+    instructions: "承接同类失败满 2 次的根因定位；保留最小复现与原始日志，修复后跑回归；两轮未果按 upgradeTiers 升档。"
+  - pattern: "researcher-*"
+    tier: fast-researcher
+    upgradeTiers:
+      - hetero-reviewer
+      - architect-brain
+    isolation: read-only
+    toolPolicy: read-only
+    maxInstances: 3
+    instructions: "只读测绘代码库、核验依赖与文档，交出带引用的证据摘要；需跨视角综合判断时按 upgradeTiers 升档。"
+  - pattern: principal
+    tier: security-principal
+    upgradeTiers: []
+    isolation: read-only
+    toolPolicy: read-only
+    maxInstances: 1
+    instructions: "仅在安全威胁、分布式/不可逆架构或技术死锁升级时介入仲裁。"
+  - pattern: "windows-ui-tester-*"
+    tier: windows-ui-tester
+    upgradeTiers: []
+    isolation: remote-env
+    toolPolicy: test-runner
+    maxInstances: 1
+    instructions: "仅负责 Windows 用户界面交互实测、状态校验与截图/日志取证（artifact-bundle 验收），严禁修改业务源码、参与架构设计或代码审查。"
+  - pattern: "re-mapper-*"
+    tier: re-mapper
+    upgradeTiers:
+      - architect-brain
+      - security-principal
+    isolation: read-only
+    toolPolicy: read-only
+    maxInstances: 2
+    instructions: "只读逆向测绘大型模块、调用链与历史兼容约束，产出结构化映射报告；涉及架构或安全边界判定时按 upgradeTiers 升档。"

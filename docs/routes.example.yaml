@@ -1,0 +1,171 @@
+# Host route profile example: copy to ~/.config/orchestrator/routes.yaml or edit
+# it in the Paseo Host Settings document "host-routes".
+#
+# For direct-mcp workers on another host (for example the Windows VM "exusiai"),
+# advertise a private LAN interface only:
+#   mcpAdvertiseHost: 192.168.13.3
+#   mcpPort: 4310
+version: 1
+toolPolicies:
+  read-only:
+    allowWrite: false
+    enforceTaskInScope: false
+    allowShell: [git-read, rg, ls]
+    allowNetwork: false
+  doc-writer:
+    allowWrite: true
+    writeGlobs: ["docs/**", "*.md"]
+    enforceTaskInScope: false
+    allowShell: [git-read]
+    allowNetwork: false
+  scoped-writer:
+    allowWrite: true
+    enforceTaskInScope: true
+    allowShell: [build, test, git-read]
+    allowNetwork: false
+  test-runner:
+    allowWrite: true
+    enforceTaskInScope: true
+    allowShell: [test, build, browser]
+    allowNetwork: false
+  merge-integrator:
+    allowWrite: true
+    enforceTaskInScope: false
+    allowShell: [git-merge, build, test]
+    allowNetwork: false
+tiers:
+  planner-fast:
+    primary:
+      provider: deepseek-harness-native
+      model: byr/deepseek-v4.1-flash-fast
+      reasoningEffort: high
+    fallback:
+      - on: [RATE_LIMIT, QUOTA, TIMEOUT]
+        provider: antigravity
+        model: gemini-4-neon
+        reasoningEffort: high
+  architect-brain:
+    primary:
+      provider: antigravity
+      model: gemini-4-neon
+      reasoningEffort: high
+    fallback:
+      - on: [QUOTA, RATE_LIMIT]
+        provider: antigravity
+        model: claude-sonnet-5-5
+        reasoningEffort: medium
+  core-builder:
+    primary:
+      provider: antigravity
+      model: gemini-helium
+      reasoningEffort: high
+    fallback:
+      - on: [QUOTA, RATE_LIMIT]
+        provider: deepseek-harness-native
+        model: byr/deepseek-v4.1-flash-fast
+        reasoningEffort: high
+  fast-coder:
+    primary:
+      provider: deepseek-harness-native
+      model: byr/deepseek-flash-lb
+      reasoningEffort: high
+    fallback:
+      - on: [RATE_LIMIT, QUOTA, TIMEOUT]
+        provider: deepseek-harness-native
+        model: byr/deepseek-v4.1-flash
+        reasoningEffort: high
+      - on: [SERVER, AUTH]
+        provider: antigravity
+        model: gemini-helium
+        reasoningEffort: medium
+    maxConcurrency: 4
+  security-principal:
+    primary:
+      provider: antigravity
+      model: gemini-4-carbon
+      reasoningEffort: high
+    fallback:
+      - on: [QUOTA, RATE_LIMIT]
+        provider: antigravity
+        model: gemini-4-neon
+        reasoningEffort: high
+  hetero-reviewer:
+    primary:
+      provider: antigravity
+      model: claude-sonnet-5-5
+      reasoningEffort: high
+    fallback:
+      - on: [QUOTA, RATE_LIMIT, TIMEOUT]
+        provider: antigravity
+        model: gemini-4-neon
+        reasoningEffort: high
+  fast-verifier:
+    primary:
+      provider: deepseek-harness-native
+      model: byr/deepseek-v4.1-flash
+      reasoningEffort: high
+    fallback:
+      - on: [RATE_LIMIT, QUOTA, TIMEOUT]
+        provider: antigravity
+        model: gemini-helium
+        reasoningEffort: medium
+  fast-researcher:
+    primary:
+      provider: deepseek-harness-native
+      model: byr/deepseek-v4.1-flash-fast
+      reasoningEffort: medium
+    fallback:
+      - on: [RATE_LIMIT, QUOTA, TIMEOUT]
+        provider: antigravity
+        model: gemini-helium
+        reasoningEffort: medium
+    maxConcurrency: 3
+  merge-integrator:
+    primary:
+      provider: deepseek-harness-native
+      model: byr/deepseek-v4.1-flash-fast
+      reasoningEffort: high
+    fallback:
+      - on: [RATE_LIMIT, QUOTA, TIMEOUT]
+        provider: antigravity
+        model: gemini-helium
+        reasoningEffort: high
+    maxConcurrency: 1
+  agy-verifier:
+    primary:
+      provider: antigravity
+      model: gemini-helium
+      reasoningEffort: high
+    fallback:
+      - on: [QUOTA, RATE_LIMIT]
+        provider: antigravity
+        model: gemini-4-neon
+        reasoningEffort: high
+  lead-escalated:
+    primary:
+      provider: antigravity
+      model: gemini-4-carbon
+      reasoningEffort: high
+    fallback:
+      - on: [QUOTA, RATE_LIMIT]
+        provider: antigravity
+        model: gemini-4-neon
+        reasoningEffort: high
+  # Remote Windows VM worker example (Paseo host label / serverId: "exusiai").
+  # Use this tier for CUA/GUI tasks; map it to a dynamic role or an explicit
+  # task tier in the team topology.
+  win-cua:
+    host: exusiai
+    os: windows
+    capabilities: [gui, cua, windows]
+    transportMode: direct-mcp
+    primary:
+      provider: deepseek-harness-native
+      model: byr/deepseek-v4.1-flash-fast
+      reasoningEffort: high
+    fallback:
+      - on: [RATE_LIMIT, QUOTA, TIMEOUT]
+        provider: antigravity
+        model: gemini-4-neon
+        reasoningEffort: high
+    maxConcurrency: 2

@@ -1,0 +1,695 @@
+import { useEffect, useState } from "react";
+import { ActivityIndicator, Pressable, Text, View } from "react-native";
+import { useTranslation } from "@getpaseo/plugin/client";
+import { ScrollView } from "@getpaseo/plugin/client/ui";
+import type {
+  ClosedRunDigest,
+  LogicalTeamSummary,
+  SelectableEscalatorMode,
+  StandbyCaptainInfo,
+} from "../../shared/ui-contracts.js";
+import { messages } from "../i18n.js";
+import {
+  resolveReadableTextOnSurface,
+  resolveSolidButtonForeground,
+  type UiLayout,
+  type UiTheme,
+} from "../ui-kit.js";
+
+const TIER_ORDER: readonly SelectableEscalatorMode[] = [
+  "delegation",
+  "team",
+  "contract",
+];
+
+export interface LaunchWizardCardProps {
+  readonly theme: UiTheme;
+  readonly layout: UiLayout;
+  readonly teams: ReadonlyArray<LogicalTeamSummary>;
+  readonly standbyCaptain?: StandbyCaptainInfo | null;
+  readonly initialTeamId?: string;
+  readonly initialMode?: SelectableEscalatorMode;
+  readonly recentClosedRuns?: ReadonlyArray<ClosedRunDigest>;
+  readonly launching?: boolean;
+  readonly errorMessage?: string | null;
+  readonly onLaunch: (input: {
+    teamId: string;
+    mode: SelectableEscalatorMode;
+  }) => void | Promise<unknown>;
+  readonly onOpenStandbyCaptain?: (agentId: string) => void;
+  readonly onOpenGlobalTeams?: () => void;
+}
+
+export function LaunchWizardCard({
+  theme,
+  layout,
+  teams,
+  standbyCaptain = null,
+  initialTeamId,
+  initialMode,
+  recentClosedRuns = [],
+  launching = false,
+  errorMessage = null,
+  onLaunch,
+  onOpenStandbyCaptain,
+  onOpenGlobalTeams,
+}: LaunchWizardCardProps) {
+  const { t } = useTranslation(messages);
+  const compact = layout.compact;
+
+  const [selectedTeamId, setSelectedTeamId] = useState<string>(
+    initialTeamId || teams[0]?.id || "",
+  );
+  const [selectedMode, setSelectedMode] = useState<SelectableEscalatorMode>(
+    initialMode || teams[0]?.defaultMode || "contract",
+  );
+  const [teamTouched, setTeamTouched] = useState(false);
+  const [modeTouched, setModeTouched] = useState(false);
+  const [teamPickerOpen, setTeamPickerOpen] = useState(false);
+  const [recentRunsOpen, setRecentRunsOpen] = useState(false);
+  const [showWizardOverride, setShowWizardOverride] = useState(false);
+  const [containerWidth, setContainerWidth] = useState<number | null>(null);
+  const stackTiers = compact || (containerWidth !== null && containerWidth < 520);
+
+  // Reset override whenever a different standby Captain session becomes active.
+  useEffect(() => {
+    setShowWizardOverride(false);
+  }, [standbyCaptain?.agentId]);
+
+  // Sync untouched defaults if workspaceTeam resolves asynchronously after mount.
+  useEffect(() => {
+    if (!teamTouched && initialTeamId) {
+      setSelectedTeamId(initialTeamId);
+    }
+  }, [teamTouched, initialTeamId]);
+
+  useEffect(() => {
+    if (!modeTouched && initialMode) {
+      setSelectedMode(initialMode);
+    }
+  }, [modeTouched, initialMode]);
+
+  const effectiveTeamId = selectedTeamId || teams[0]?.id || "";
+  const selectedTeam = teams.find((item) => item.id === effectiveTeamId) ?? teams[0];
+  const launchDisabled = launching || teams.length === 0;
+
+  const selectedTierTextColor = resolveReadableTextOnSurface(
+    theme.colors.accent,
+    theme.colors.surface2,
+  );
+  const dangerTextColor = resolveReadableTextOnSurface(
+    theme.colors.statusDanger,
+    theme.colors.surface2,
+  );
+  const launchFgColor = resolveSolidButtonForeground(
+    theme.colors.accent,
+    theme.colors.accentForeground,
+  );
+  const standbyBackFgColor = resolveReadableTextOnSurface(
+    theme.colors.foreground,
+    theme.colors.surface1,
+    { minRatio: 7 },
+  );
+  const cardConstraintStyle = compact
+    ? undefined
+    : { maxWidth: 840, width: "100%" as const, alignSelf: "center" as const };
+
+  const renderRecentClosedRunsSection = () =>
+    recentClosedRuns.length > 0 ? (
+      <View style={{ paddingTop: 4, borderTopWidth: 1, borderTopColor: theme.colors.border, gap: 4 }}>
+        <Pressable
+          testID="orch-wizard-recent-runs-toggle"
+          accessibilityRole="button"
+          accessibilityLabel={t("wizard.recentRunsTitle", { count: recentClosedRuns.length })}
+          accessibilityState={{ expanded: recentRunsOpen }}
+          onPress={() => setRecentRunsOpen((open) => !open)}
+          style={{
+            minHeight: 44,
+            flexDirection: "row",
+            alignItems: "center",
+            justifyContent: "space-between",
+          }}
+        >
+          <Text style={{ color: theme.colors.foregroundMuted, fontSize: theme.fontSize?.sm ?? 12 }}>
+            {t("wizard.recentRunsTitle", { count: recentClosedRuns.length })}
+          </Text>
+          <Text style={{ color: theme.colors.foregroundMuted, fontSize: theme.fontSize?.sm ?? 12 }}>
+            {recentRunsOpen ? t("common.collapse") : t("common.expand")}
+          </Text>
+        </Pressable>
+        {recentRunsOpen
+          ? recentClosedRuns.slice(0, 3).map((digest) => (
+              <Text
+                key={digest.runId}
+                numberOfLines={1}
+                style={{ color: theme.colors.foregroundMuted, fontSize: theme.fontSize?.sm ?? 12 }}
+              >
+                {`${digest.displayName || digest.teamName} · ${digest.mode} · ${digest.completedTasks}/${digest.totalTasks}`}
+              </Text>
+            ))
+          : null}
+      </View>
+    ) : null;
+
+  if (standbyCaptain && !showWizardOverride) {
+    const standbyTeamName =
+      standbyCaptain.teamName ||
+      selectedTeam?.name ||
+      t("wizard.standbyDefaultTeam");
+    const standbyMode: SelectableEscalatorMode =
+      standbyCaptain.mode ?? selectedMode;
+    const standbyTierLabel = t(`tier.${standbyMode}.name` as "tier.delegation.name");
+    const standbyMetaText = t("wizard.standbyMeta", {
+      team: standbyTeamName,
+      tier: standbyTierLabel,
+    });
+    const standbyStatusKey =
+      standbyCaptain.status === "running"
+        ? "wizard.standbyStatusRunning"
+        : standbyCaptain.status === "initializing"
+          ? "wizard.standbyStatusInitializing"
+          : standbyCaptain.status === "error"
+            ? "wizard.standbyStatusError"
+            : "wizard.standbyStatusIdle";
+    const statusTone =
+      standbyCaptain.status === "error"
+        ? theme.colors.statusWarning
+        : theme.colors.statusSuccess;
+    const statusTextColor = resolveReadableTextOnSurface(
+      statusTone,
+      theme.colors.surface2,
+    );
+
+    return (
+      <View
+        testID="orch-captain-standby-card"
+        style={{
+          ...cardConstraintStyle,
+          backgroundColor: theme.colors.surface1,
+          borderColor: theme.colors.accent,
+          borderWidth: 1,
+          borderRadius: compact ? 10 : 12,
+          padding: compact ? 12 : 16,
+          gap: compact ? 10 : 14,
+        }}
+      >
+        <View style={{ gap: 6 }}>
+          <View
+            style={{
+              flexDirection: "row",
+              flexWrap: "wrap",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 8,
+            }}
+          >
+            <Text
+              style={{
+                flexShrink: 1,
+                color: theme.colors.foreground,
+                fontSize: theme.fontSize?.lg ?? 16,
+                fontWeight: "700",
+              }}
+            >
+              {t("wizard.standbyTitle")}
+            </Text>
+            <View
+              style={{
+                paddingHorizontal: 8,
+                paddingVertical: 3,
+                borderRadius: 999,
+                borderWidth: 1,
+                borderColor: statusTone,
+                backgroundColor: theme.colors.surface2,
+              }}
+            >
+              <Text
+                style={{
+                  color: statusTextColor,
+                  fontSize: theme.fontSize?.sm ?? 12,
+                  fontWeight: "600",
+                }}
+              >
+                {t(standbyStatusKey)}
+              </Text>
+            </View>
+          </View>
+          <View
+            style={{
+              alignSelf: "flex-start",
+              paddingHorizontal: 10,
+              paddingVertical: 4,
+              borderRadius: 8,
+              borderWidth: 1,
+              borderColor: theme.colors.border,
+              backgroundColor: theme.colors.surface2,
+            }}
+          >
+            <Text
+              style={{
+                color: selectedTierTextColor,
+                fontSize: theme.fontSize?.sm ?? 12,
+                fontWeight: "600",
+              }}
+            >
+              {standbyMetaText}
+            </Text>
+          </View>
+          <Text
+            style={{
+              color: theme.colors.foregroundMuted,
+              fontSize: theme.fontSize?.sm ?? 12,
+              lineHeight: (theme.fontSize?.sm ?? 12) * 1.45,
+            }}
+          >
+            {t("wizard.standbySubtitle")}
+          </Text>
+        </View>
+
+        <View
+          style={{
+            flexDirection: compact ? "column" : "row",
+            gap: 8,
+            alignItems: compact ? "stretch" : "center",
+          }}
+        >
+          <Pressable
+            testID="orch-standby-open-captain-btn"
+            accessibilityRole="button"
+            accessibilityLabel={t("wizard.standbyOpenCaptainBtn")}
+            accessibilityState={{ disabled: !onOpenStandbyCaptain }}
+            disabled={!onOpenStandbyCaptain}
+            onPress={() => {
+              onOpenStandbyCaptain?.(standbyCaptain.agentId);
+            }}
+            style={({ pressed }) => ({
+              minHeight: 44,
+              paddingHorizontal: 16,
+              paddingVertical: 10,
+              borderRadius: 8,
+              backgroundColor: theme.colors.accent,
+              alignItems: "center",
+              justifyContent: "center",
+              flex: compact ? undefined : 1,
+              opacity: !onOpenStandbyCaptain ? 0.5 : pressed ? 0.8 : 1,
+            })}
+          >
+            <Text
+              style={{
+                color: launchFgColor,
+                fontSize: theme.fontSize?.base ?? 14,
+                fontWeight: "700",
+              }}
+            >
+              {t("wizard.standbyOpenCaptainBtn")}
+            </Text>
+          </Pressable>
+
+          <Pressable
+            testID="orch-standby-new-wizard-btn"
+            accessibilityRole="button"
+            accessibilityLabel={t("wizard.standbyNewWizardBtn")}
+            onPress={() => setShowWizardOverride(true)}
+            style={({ pressed }) => ({
+              minHeight: 44,
+              paddingHorizontal: 14,
+              paddingVertical: 10,
+              borderRadius: 8,
+              borderWidth: 1,
+              borderColor: theme.colors.border,
+              backgroundColor: theme.colors.surface2,
+              alignItems: "center",
+              justifyContent: "center",
+              opacity: pressed ? 0.8 : 1,
+            })}
+          >
+            <Text
+              style={{
+                color: theme.colors.foreground,
+                fontSize: theme.fontSize?.base ?? 14,
+                fontWeight: "600",
+              }}
+            >
+              {t("wizard.standbyNewWizardBtn")}
+            </Text>
+          </Pressable>
+        </View>
+
+        {renderRecentClosedRunsSection()}
+      </View>
+    );
+  }
+
+  return (
+    <View
+      testID="orch-wizard-card"
+      onLayout={(event) => {
+        const nextWidth = event?.nativeEvent?.layout?.width;
+        if (typeof nextWidth === "number" && Number.isFinite(nextWidth) && nextWidth > 0) {
+          setContainerWidth(nextWidth);
+        }
+      }}
+      style={{
+        ...cardConstraintStyle,
+        backgroundColor: theme.colors.surface1,
+        borderColor: theme.colors.border,
+        borderWidth: 1,
+        borderRadius: compact ? 10 : 12,
+        padding: compact ? 12 : 16,
+        gap: compact ? 10 : 14,
+      }}
+    >
+      <View
+        style={{
+          flexDirection: "row",
+          flexWrap: "wrap",
+          alignItems: "center",
+          justifyContent: "space-between",
+          gap: 8,
+        }}
+      >
+        <View style={{ flex: 1, minWidth: 180, gap: 2 }}>
+          <Text
+            style={{
+              color: theme.colors.foreground,
+              fontSize: theme.fontSize?.lg ?? 16,
+              fontWeight: "700",
+            }}
+          >
+            {t("wizard.title")}
+          </Text>
+          <Text
+            style={{
+              color: theme.colors.foregroundMuted,
+              fontSize: theme.fontSize?.sm ?? 12,
+            }}
+          >
+            {t("wizard.subtitle")}
+          </Text>
+        </View>
+        {standbyCaptain ? (
+          <Pressable
+            testID="orch-standby-back-btn"
+            accessibilityRole="button"
+            accessibilityLabel={t("wizard.standbyBackBtn")}
+            onPress={() => setShowWizardOverride(false)}
+            style={({ pressed }) => ({
+              minHeight: 44,
+              justifyContent: "center",
+              paddingHorizontal: 12,
+              borderRadius: 8,
+              borderWidth: 1,
+              borderColor: theme.colors.border,
+              backgroundColor: theme.colors.surface1,
+              opacity: pressed ? 0.8 : 1,
+            })}
+          >
+            <Text
+              style={{
+                color: standbyBackFgColor,
+                fontSize: theme.fontSize?.sm ?? 12,
+                fontWeight: "600",
+              }}
+            >
+              {t("wizard.standbyBackBtn")}
+            </Text>
+          </Pressable>
+        ) : null}
+      </View>
+
+      {/* Team selector */}
+      <View style={{ gap: 6 }}>
+        <Text
+          style={{
+            color: theme.colors.foregroundMuted,
+            fontSize: theme.fontSize?.sm ?? 12,
+            fontWeight: "600",
+          }}
+        >
+          {t("wizard.teamLabel")}
+        </Text>
+        <Pressable
+          testID="orch-wizard-team-select"
+          accessibilityRole="button"
+          accessibilityLabel={t("wizard.teamLabel")}
+          accessibilityState={{ expanded: teamPickerOpen, disabled: teams.length === 0 }}
+          disabled={teams.length === 0}
+          onPress={() => setTeamPickerOpen((open) => !open)}
+          style={({ pressed }) => ({
+            minHeight: 44,
+            paddingHorizontal: 12,
+            paddingVertical: 10,
+            borderRadius: 8,
+            borderWidth: 1,
+            borderColor: teamPickerOpen ? theme.colors.accent : theme.colors.border,
+            backgroundColor: theme.colors.surface2,
+            flexDirection: "row",
+            alignItems: "center",
+            justifyContent: "space-between",
+            opacity: pressed ? 0.8 : 1,
+          })}
+        >
+          <Text
+            numberOfLines={1}
+            style={{
+              flex: 1,
+              color: selectedTeam ? theme.colors.foreground : theme.colors.foregroundMuted,
+              fontSize: theme.fontSize?.base ?? 14,
+              fontWeight: "500",
+            }}
+          >
+            {selectedTeam ? selectedTeam.name : t("wizard.noTeams")}
+          </Text>
+          <Text style={{ color: theme.colors.foregroundMuted, fontSize: theme.fontSize?.sm ?? 12 }}>
+            {teamPickerOpen ? t("common.collapse") : t("common.expand")}
+          </Text>
+        </Pressable>
+
+        {teamPickerOpen && teams.length > 0 ? (
+          <ScrollView
+            style={{ maxHeight: 200 }}
+            keyboardShouldPersistTaps="handled"
+            nestedScrollEnabled
+            contentContainerStyle={{ gap: 6 }}
+          >
+            {teams.map((team) => {
+              const active = team.id === selectedTeam?.id;
+              return (
+                <Pressable
+                  key={team.id}
+                  testID={`orch-wizard-team-option-${team.id}`}
+                  accessibilityRole="button"
+                  accessibilityLabel={team.name}
+                  accessibilityState={{ selected: active }}
+                  aria-pressed={active}
+                  onPress={() => {
+                    setTeamTouched(true);
+                    setModeTouched(true);
+                    setSelectedTeamId(team.id);
+                    setSelectedMode(team.defaultMode);
+                    setTeamPickerOpen(false);
+                  }}
+                  style={{
+                    minHeight: 44,
+                    paddingHorizontal: 12,
+                    paddingVertical: 8,
+                    borderRadius: 8,
+                    borderWidth: 1,
+                    borderColor: active ? theme.colors.accent : theme.colors.border,
+                    backgroundColor: active ? theme.colors.surface2 : theme.colors.surface0,
+                    justifyContent: "center",
+                    gap: 2,
+                  }}
+                >
+                  <Text
+                    style={{
+                      color: theme.colors.foreground,
+                      fontSize: theme.fontSize?.base ?? 14,
+                      fontWeight: active ? "700" : "500",
+                    }}
+                  >
+                    {team.name}
+                  </Text>
+                  {team.description ? (
+                    <Text
+                      numberOfLines={2}
+                      style={{
+                        color: theme.colors.foregroundMuted,
+                        fontSize: theme.fontSize?.sm ?? 12,
+                      }}
+                    >
+                      {team.description}
+                    </Text>
+                  ) : null}
+                </Pressable>
+              );
+            })}
+          </ScrollView>
+        ) : null}
+      </View>
+
+      {/* Tier selector cards (stacked column in compact mode) */}
+      <View style={{ gap: 6 }}>
+        <Text
+          style={{
+            color: theme.colors.foregroundMuted,
+            fontSize: theme.fontSize?.sm ?? 12,
+            fontWeight: "600",
+          }}
+        >
+          {t("wizard.tierLabel")}
+        </Text>
+        <View
+          testID="orch-wizard-tier-group"
+          role="radiogroup"
+          accessibilityRole="radiogroup"
+          accessibilityLabel={t("wizard.tierLabel")}
+          style={{
+            flexDirection: stackTiers ? "column" : "row",
+            gap: 8,
+          }}
+        >
+          {TIER_ORDER.map((mode) => {
+            const selected = selectedMode === mode;
+            const label = t(`tier.${mode}.name` as "tier.delegation.name");
+            const tagline = t(`tier.${mode}.tagline` as "tier.delegation.tagline");
+            return (
+              <Pressable
+                key={mode}
+                testID={`orch-wizard-tier-${mode}`}
+                accessibilityRole="radio"
+                accessibilityLabel={label}
+                accessibilityState={{ selected, checked: selected }}
+                aria-checked={selected}
+                aria-selected={selected}
+                onPress={() => {
+                  setModeTouched(true);
+                  setSelectedMode(mode);
+                }}
+                style={({ pressed }) => ({
+                  flex: stackTiers ? undefined : 1,
+                  minHeight: 44,
+                  paddingHorizontal: 10,
+                  paddingVertical: 10,
+                  borderRadius: 8,
+                  borderWidth: 1,
+                  borderColor: selected ? theme.colors.accent : theme.colors.border,
+                  backgroundColor: selected ? theme.colors.surface2 : theme.colors.surface0,
+                  gap: 4,
+                  opacity: pressed ? 0.8 : 1,
+                })}
+              >
+                <Text
+                  style={{
+                    color: selected ? selectedTierTextColor : theme.colors.foreground,
+                    fontSize: theme.fontSize?.base ?? 14,
+                    fontWeight: "700",
+                  }}
+                >
+                  {label}
+                </Text>
+                <Text
+                  style={{
+                    color: theme.colors.foregroundMuted,
+                    fontSize: theme.fontSize?.sm ?? 12,
+                    lineHeight: (theme.fontSize?.sm ?? 12) * 1.35,
+                  }}
+                >
+                  {tagline}
+                </Text>
+              </Pressable>
+            );
+          })}
+        </View>
+      </View>
+
+      {errorMessage ? (
+        <View
+          accessibilityRole="alert"
+          style={{
+            borderColor: theme.colors.statusDanger,
+            borderWidth: 1,
+            borderRadius: 8,
+            padding: 10,
+            backgroundColor: theme.colors.surface2,
+          }}
+        >
+          <Text style={{ color: dangerTextColor, fontSize: theme.fontSize?.sm ?? 12 }}>
+            {errorMessage}
+          </Text>
+        </View>
+      ) : null}
+
+      <View
+        style={{
+          flexDirection: compact ? "column" : "row",
+          gap: 8,
+          alignItems: compact ? "stretch" : "center",
+        }}
+      >
+        <Pressable
+          testID="orch-wizard-launch-btn"
+          accessibilityRole="button"
+          accessibilityLabel={t("wizard.launchBtn")}
+          accessibilityState={{ disabled: launchDisabled, busy: launching }}
+          disabled={launchDisabled}
+          onPress={() => {
+            void onLaunch({ teamId: effectiveTeamId, mode: selectedMode });
+          }}
+          style={({ pressed }) => ({
+            minHeight: 44,
+            paddingHorizontal: 16,
+            paddingVertical: 10,
+            borderRadius: 8,
+            backgroundColor: theme.colors.accent,
+            flexDirection: "row",
+            alignItems: "center",
+            justifyContent: "center",
+            gap: 8,
+            flex: compact ? undefined : 1,
+            opacity: launchDisabled ? 0.5 : pressed ? 0.8 : 1,
+          })}
+        >
+          {launching ? <ActivityIndicator size="small" color={launchFgColor} /> : null}
+          <Text
+            style={{
+              color: launchFgColor,
+              fontSize: theme.fontSize?.base ?? 14,
+              fontWeight: "700",
+            }}
+          >
+            {launching ? t("wizard.launching") : t("wizard.launchBtn")}
+          </Text>
+        </Pressable>
+
+        {onOpenGlobalTeams ? (
+          <Pressable
+            testID="orch-wizard-open-teams-btn"
+            accessibilityRole="button"
+            accessibilityLabel={t("wizard.openTeamsCta")}
+            onPress={onOpenGlobalTeams}
+            style={{
+              minHeight: 44,
+              paddingHorizontal: 14,
+              paddingVertical: 10,
+              borderRadius: 8,
+              borderWidth: 1,
+              borderColor: theme.colors.border,
+              backgroundColor: theme.colors.surface2,
+              alignItems: "center",
+              justifyContent: "center",
+            }}
+          >
+            <Text style={{ color: theme.colors.foreground, fontSize: theme.fontSize?.base ?? 14, fontWeight: "600" }}>
+              {t("wizard.openTeamsCta")}
+            </Text>
+          </Pressable>
+        ) : null}
+      </View>
+
+      {renderRecentClosedRunsSection()}
+    </View>
+  );
+}
+
+export default LaunchWizardCard;

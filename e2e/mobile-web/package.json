@@ -1,0 +1,14 @@
+{
+  "name": "@baton/e2e-mobile-web",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "scripts": {
+    "test": "node scripts/run-playwright.mjs test",
+    "test:headed": "node scripts/run-playwright.mjs test --headed",
+    "report": "node scripts/run-playwright.mjs show-report .artifacts/html-report"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.66.1"
+  }
+}

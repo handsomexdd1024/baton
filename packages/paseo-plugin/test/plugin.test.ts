@@ -1,0 +1,4577 @@
+import { execFile as execFileCb } from "node:child_process";
+import { promises as fs, readdirSync, readFileSync, statSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { promisify } from "node:util";
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+vi.mock("react-native", () => ({
+  View: "View",
+  Text: "Text",
+  ScrollView: "ScrollView",
+  Pressable: "Pressable",
+  TouchableOpacity: "TouchableOpacity",
+  TextInput: "TextInput",
+  ActivityIndicator: "ActivityIndicator",
+  StyleSheet: { create: <T,>(styles: T): T => styles },
+}));
+
+vi.mock("@getpaseo/plugin/client/ui", () => ({
+  ComposerPill: "ComposerPill",
+  SidebarItem: "SidebarItem",
+  ScreenContainer: "ScreenContainer",
+  PanelContainer: "PanelContainer",
+}));
+
+vi.mock("@tanstack/react-query", () => ({
+  useQuery: () => ({ data: undefined, isLoading: false, error: null, refetch: async () => undefined }),
+  useMutation: () => ({ mutate: () => undefined, mutateAsync: async () => undefined, isPending: false }),
+  useQueryClient: () => ({ invalidateQueries: async () => undefined }),
+}));
+
+import {
+  FsStore,
+  addTasksToRun,
+  loadHostRouteProfile,
+  loadTeamTopologies,
+  resolveTierRoute,
+  submitRunBrief,
+  validateTopologyAgainstRoutes,
+} from "@baton/core";
+import { GitExec, KernelVerifier, MergeQueue, WorktreeManager } from "@baton/isolation";
+import {
+  CAPTAIN_TOOL_METADATA as PROTOCOL_CAPTAIN_TOOL_METADATA,
+  CAPTAIN_TOOL_NAMES,
+  MEMBER_TOOL_METADATA as PROTOCOL_MEMBER_TOOL_METADATA,
+  MEMBER_TOOL_NAMES,
+  OrchEventSchema,
+  type AgentRef,
+  type OrchEvent,
+  type WorkspaceTeamConfig,
+} from "@baton/protocol";
+import { MockHostDriver, OrchestratorEngine, ToolRouter } from "@baton/server";
+import contributeServer from "../index.server.js";
+import contributeClient, {
+  HEADER_TOGGLE_BUTTON_ID,
+  ORCHESTRATOR_PANEL_ID,
+} from "../index.client.js";
+import {
+  ORCH_INBOX_KIND,
+  ORCH_INBOX_VERSION,
+} from "../client/inbox/parseInbox.js";
+import {
+  canOpenInboxBoard,
+  canOpenInboxRun,
+  clearInboxNavigator,
+  hasInboxNavigator,
+  openInboxBoard,
+  openInboxRun,
+} from "../client/inbox/runtime.js";
+import { inboxRenderDataSchema } from "../client/inbox/schema.js";
+import { registerOrchestratorHooks } from "../server/hooks.js";
+import { extractQuestionAnswerText, PaseoHostDriver } from "../server/paseo-driver.js";
+import {
+  capturing,
+  capturingServer,
+  clearLivePaseo,
+  clearServerPaseo,
+  hasLivePaseo,
+  livePaseo,
+  onLivePaseo,
+  tryLivePaseo,
+} from "../server/live-paseo.js";
+import { registerOrchestratorRpcHandlers } from "../server/rpc-handlers.js";
+import {
+  CAPTAIN_TOOL_METADATA,
+  MEMBER_TOOL_METADATA,
+  createCaptainAgentTools,
+  createMemberAgentTools,
+} from "../server/tools.js";
+import { createWorkspaceTeamStore } from "../server/workspace-teams.js";
+import {
+  ORCH_RPCS,
+  ORCH_SUBSCRIPTIONS,
+  orchCaptainCreateRpc,
+  orchCatalogRpc,
+  orchNoteReadRpc,
+  orchRoutesReadRpc,
+  orchRoutesSaveRpc,
+  orchRunControlRpc,
+  orchRunDetailRpc,
+  orchRunEventsSubscription,
+  orchRunsListRpc,
+  RunSummarySchema,
+  orchTeamsAssistRpc,
+  orchTeamsAssistStatusRpc,
+  orchTeamsReadRpc,
+  orchTeamsSaveRpc,
+  orchWakeRpc,
+  orchWorkspaceTeamReadRpc,
+  orchWorkspaceTeamSaveRpc,
+} from "../shared/rpc.js";
+import {
+  DEFAULT_AGY_TEAM,
+  DEFAULT_HOST_ROUTE_PROFILE,
+  DEFAULT_LOGICAL_TEAMS,
+  DEFAULT_MIXED_TEAM,
+  WORKSPACE_TEAM_METADATA_KEY,
+  adaptDefaultRouteProfileToHosts,
+  mergeCatalogHostsWithProviders,
+} from "../shared/settings.js";
+import { makeRouteProfile, makeTaskInput, makeTopology } from "../../core/test/fixtures.js";
+
+const execFile = promisify(execFileCb);
+
+async function createTempRepo(prefix: string): Promise<string> {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), prefix));
+  const runGit = async (args: string[]) => {
+    await execFile("git", args, {
+      cwd: dir,
+      env: { ...process.env, GIT_TERMINAL_PROMPT: "0", LC_ALL: "C" },
+    });
+  };
+  await runGit(["init", "-b", "main"]);
+  await runGit(["config", "user.name", "Test"]);
+  await runGit(["config", "user.email", "test@orchestrator.local"]);
+  await runGit(["config", "commit.gpgsign", "false"]);
+  await fs.writeFile(path.join(dir, "README.md"), "# test\n", "utf8");
+  await runGit(["add", "-A"]);
+  await runGit(["commit", "-m", "init"]);
+  return dir;
+}
+
+function collectSourceFiles(dir: string): string[] {
+  const out: string[] = [];
+  for (const entry of readdirSync(dir)) {
+    const full = path.join(dir, entry);
+    const st = statSync(full);
+    if (st.isDirectory()) {
+      if (entry === "node_modules" || entry === "dist" || entry === "test") continue;
+      out.push(...collectSourceFiles(full));
+    } else if (/\.(ts|tsx|mts|cts|js|jsx|mjs|cjs)$/.test(entry)) {
+      out.push(full);
+    }
+  }
+  return out;
+}
+
+function createFakePaseoApi() {
+  return {
+    agents: {
+      ref: (id: string) => ({ id, current: () => null }),
+      subscribe: () => () => undefined,
+      list: async () => [],
+    },
+    hosts: { list: async () => [] },
+  };
+}
+
+function createMockServerContext() {
+  const settings = new Map<string, { def: { id: string; scope: string; version: number }; read: () => Promise<unknown> }>();
+  const handlers = new Map<string, (input: unknown, ctx: unknown) => unknown>();
+  const hooks = new Map<string, Array<(payload: unknown, ctx: unknown) => unknown>>();
+  const onHandlers = new Map<string, Array<(payload: unknown, ctx: unknown) => unknown>>();
+  const disposed: string[] = [];
+  const paseo = createFakePaseoApi();
+
+  const server = {
+    registerSettings(def: { id: string; scope: string; version: number }) {
+      const handle = {
+        def,
+        read: async () => ({ status: "missing" as const, revision: null, values: undefined }),
+      };
+      settings.set(def.id, handle);
+      return handle;
+    },
+    handle(def: { name: string }, fn: (input: unknown, ctx: unknown) => unknown) {
+      handlers.set(def.name, fn);
+      return () => {
+        disposed.push(`handler:${def.name}`);
+      };
+    },
+    addHook(name: string, fn: (payload: unknown, ctx: unknown) => unknown) {
+      const list = hooks.get(name) ?? [];
+      list.push(fn);
+      hooks.set(name, list);
+      return () => {
+        disposed.push(`hook:${name}`);
+      };
+    },
+    on(name: string, fn: (payload: unknown, ctx: unknown) => unknown) {
+      const list = onHandlers.get(name) ?? [];
+      list.push(fn);
+      onHandlers.set(name, list);
+      return () => {
+        disposed.push(`on:${name}`);
+      };
+    },
+  };
+
+  return { server, settings, handlers, hooks, onHandlers, disposed, paseo };
+}
+
+function createMockClientContext(
+  options: { timeline?: boolean; navigation?: boolean } = {},
+) {
+  const timelineEnabled = options.timeline !== false;
+  const navigationEnabled = options.navigation !== false;
+  const screens: string[] = [];
+  const panels: string[] = [];
+  const sidebar: string[] = [];
+  const pills: string[] = [];
+  const composerItems: string[] = [];
+  const commands: string[] = [];
+  const timelineTransformers: Array<{
+    id: string;
+    query: { itemType: string };
+    transform: (input: { item: unknown; phase: "streaming" | "complete" }) => unknown;
+  }> = [];
+  const timelineRenderers: Array<{
+    kind: string;
+    version: number;
+    schema: { parse: (value: unknown) => unknown };
+    Component: unknown;
+  }> = [];
+  const openScreenCalls: Array<{
+    screenId: string;
+    params?: Record<string, string>;
+  }> = [];
+  const workspacePanelOpens: Array<{
+    workspaceId: string;
+    target: { panelId: string; params?: Record<string, string> };
+    options?: unknown;
+  }> = [];
+  const rpcCalls: Array<{ contract: { name: string }; input: unknown }> = [];
+  const disposed: string[] = [];
+  const reg = (bucket: string[], label: string) => (def: { id: string }) => {
+    bucket.push(def.id);
+    return () => {
+      disposed.push(`${label}:${def.id}`);
+    };
+  };
+  const headerButtons: Array<{ id: string; workspaceId: string; icon?: string }> = [];
+  let workspaceListener: ((update: unknown) => void) | null = null;
+  let workspaceUnsubscribed = false;
+  const client: Record<string, unknown> = {
+    addScreen: reg(screens, "screen"),
+    addWorkspacePanel: reg(panels, "panel"),
+    addSidebarHeaderItem: reg(sidebar, "sidebar"),
+    addComposerPillItem: reg(pills, "pill"),
+    addComposerItem: reg(composerItems, "composer"),
+    addCommandCenterItem: reg(commands, "command"),
+    addHeaderButton: (def: { id: string; workspaceId: string; button?: { icon?: string } }) => {
+      headerButtons.push({ id: def.id, workspaceId: def.workspaceId, icon: def.button?.icon });
+      return {
+        update: () => undefined,
+        remove: () => {
+          disposed.push(`header:${def.id}:${def.workspaceId}`);
+        },
+      };
+    },
+    paseo: {
+      workspaces: {
+        list: async () => ({
+          requestId: "req-mock",
+          entries: [{ id: "ws-init", archivingAt: null }],
+          pageInfo: { hasNextPage: false, endCursor: null },
+        }),
+        subscribe: (handler: (update: unknown) => void) => {
+          workspaceListener = handler;
+          return () => {
+            workspaceUnsubscribed = true;
+          };
+        },
+      },
+    },
+  };
+  if (timelineEnabled) {
+    client.addTimelineTransformer = (
+      contribution: (typeof timelineTransformers)[number],
+    ) => {
+      timelineTransformers.push(contribution);
+      return () => {
+        disposed.push(`timeline:${contribution.id}`);
+      };
+    };
+    client.addTimelineRenderer = (contribution: {
+      kind: string;
+      version: number;
+      schema: { parse: (value: unknown) => unknown };
+      Component: unknown;
+    }) => {
+      timelineRenderers.push(contribution);
+      return () => {
+        disposed.push(`renderer:${contribution.kind}:${contribution.version}`);
+      };
+    };
+  }
+  if (navigationEnabled) {
+    client.openScreen = (input: {
+      screenId: string;
+      params?: Record<string, string>;
+    }) => {
+      openScreenCalls.push(input);
+    };
+    client.workspaceLayout = (workspaceId: string) => ({
+      open: (
+        target: { panelId: string; params?: Record<string, string> },
+        opts?: unknown,
+      ) => {
+        workspacePanelOpens.push({ workspaceId, target, options: opts });
+      },
+    });
+    client.rpc = (contract: { name: string }, input: unknown) => {
+      rpcCalls.push({ contract, input });
+      if (contract?.name === orchRunDetailRpc.name) {
+        return Promise.resolve({
+          run: { captainRef: { workspaceId: "ws-inbox" } },
+        });
+      }
+      return Promise.resolve({});
+    };
+  }
+  return {
+    client,
+    screens,
+    panels,
+    sidebar,
+    pills,
+    composerItems,
+    commands,
+    headerButtons,
+    emitWorkspaceUpdate: (update: unknown) => workspaceListener?.(update),
+    isWorkspaceUnsubscribed: () => workspaceUnsubscribed,
+    timelineTransformers,
+    timelineRenderers,
+    openScreenCalls,
+    workspacePanelOpens,
+    rpcCalls,
+    disposed,
+  };
+}
+
+describe("Paseo plugin bridge, hooks, RPCs, manifest & boundary audits", () => {
+  const tempDirs: string[] = [];
+  const origEnv = process.env.ORCH_REPO_ROOT;
+  const origConfigEnv = process.env.ORCH_CONFIG_DIR;
+  const origLogDirEnv = process.env.ORCH_LOG_DIR;
+
+  afterEach(async () => {
+    if (origEnv === undefined) delete process.env.ORCH_REPO_ROOT;
+    else process.env.ORCH_REPO_ROOT = origEnv;
+    if (origConfigEnv === undefined) delete process.env.ORCH_CONFIG_DIR;
+    else process.env.ORCH_CONFIG_DIR = origConfigEnv;
+    if (origLogDirEnv === undefined) delete process.env.ORCH_LOG_DIR;
+    else process.env.ORCH_LOG_DIR = origLogDirEnv;
+    clearInboxNavigator();
+    clearLivePaseo();
+    vi.restoreAllMocks();
+    while (tempDirs.length > 0) {
+      await fs.rm(tempDirs.pop()!, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    }
+  });
+
+  it("registers 2 settings, all 20 RPCs + 1 subscription, and 6 hooks via index.server.ts", async () => {
+    const repoRoot = await createTempRepo("dpo-v3-plugin-");
+    tempDirs.push(repoRoot);
+    process.env.ORCH_REPO_ROOT = repoRoot;
+    process.env.ORCH_CONFIG_DIR = path.join(repoRoot, ".dpo-test-config");
+    process.env.ORCH_LOG_DIR = path.join(repoRoot, ".dpo-test-logs");
+
+    const mock = createMockServerContext();
+    const cleanup = contributeServer(mock.server as never);
+
+    // 2 settings documents
+    expect([...mock.settings.keys()].sort()).toEqual(["host-routes", "logical-teams"]);
+
+    // Actual registry in shared/rpc.ts has 21 RPCs (incl. workspace-team.read/save, orch.note.read, orch.captain.create, orch.teams.assist.status, orch.logs.list & orch.logs.clear) + 1 subscription
+    const expectedHandlers = [
+      ...Object.keys(ORCH_RPCS),
+      ...Object.keys(ORCH_SUBSCRIPTIONS),
+    ].sort();
+    expect(Object.keys(ORCH_RPCS)).toHaveLength(21);
+    expect(Object.keys(ORCH_SUBSCRIPTIONS)).toHaveLength(1);
+    expect([...mock.handlers.keys()].sort()).toEqual(expectedHandlers);
+    for (const name of [...Object.keys(ORCH_RPCS), ...Object.keys(ORCH_SUBSCRIPTIONS)]) {
+      // Paseo rejects plugin RPC/subscription names with uppercase letters.
+      expect(name).toMatch(/^[a-z][a-z0-9._-]*$/);
+    }
+
+    // 6 hook names across the 5 hook groups
+    expect([...mock.hooks.keys()].sort()).toEqual([
+      "agent.archive.after",
+      "agent.close.after",
+      "agent.open.before",
+      "agent.permission.before",
+      "agent.turn.after",
+      "workspace.archive.before",
+    ]);
+
+    // Invoke orch.wake with mock Paseo context
+    const wake = (await mock.handlers.get(orchWakeRpc.name)!(
+      {},
+      { paseo: mock.paseo },
+    )) as { ok: boolean; bootId: string; activeRunIds: string[] };
+    expect(wake.ok).toBe(true);
+    expect(typeof wake.bootId).toBe("string");
+
+    // Cleanup disposes registered hooks cleanly without throwing
+    cleanup();
+    expect(mock.disposed.some((d) => d.startsWith("hook:"))).toBe(true);
+    await new Promise((r) => setTimeout(r, 20));
+  });
+
+  it("verifies hooks: Prefix Cache invariance, turn_finished/provider_error, member.attention, close, archive warnings", async () => {
+    const repoRoot = await createTempRepo("dpo-v3-hooks-");
+    tempDirs.push(repoRoot);
+    const store = new FsStore(path.join(repoRoot, ".orchestrator", "runs"));
+    const git = new GitExec();
+    const worktrees = new WorktreeManager(git, repoRoot);
+    const verifier = new KernelVerifier(git);
+    const mergeQueue = new MergeQueue(git, worktrees, repoRoot);
+    const driver = new MockHostDriver();
+    const engine = new OrchestratorEngine({
+      store,
+      driver,
+      worktrees,
+      verifier,
+      mergeQueue,
+      sweepIntervalMs: 0,
+      livenessPolicy: { maxL1Reminders: 2, zeroByteStallMs: 1000, idleGraceMs: 100 },
+      loadTeams: async () => ({ "default-dev": makeTopology() }),
+      loadRoutes: async () => makeRouteProfile(),
+    });
+    const router = new ToolRouter(engine);
+    await engine.start();
+
+    const captainRef: AgentRef = { hostId: "local", workspaceId: "ws-1", agentId: "cap-1" };
+    const run = await engine.createRun({
+      runId: "run-hook-1",
+      repoRoot,
+      teamName: "default-dev",
+      mode: "contract",
+      gate: "risk-gate",
+      captainRef,
+    });
+
+    // Seed active task + member + active lease + pending merge entry
+    const memberRef: AgentRef = { hostId: "local", workspaceId: "ws-1", agentId: "mem-1" };
+    const wt = await worktrees.provisionWorkspace(run.runId, {
+      id: "t1",
+      grade: "contract",
+      kind: "implementation",
+      title: "Hook test task",
+      objective: "test",
+      role: "engineer-1",
+      after: [],
+      inScope: ["a.ts"],
+      outOfScope: [],
+      acceptance: ["ok"],
+      verifyCommands: [],
+      isolation: "worktree",
+      maxRepairRounds: 2,
+      repairRound: 0,
+      contractRevision: 1,
+      status: "todo",
+      planApprovalRequired: false,
+      plan: null,
+      activeAttemptId: null,
+      leaseEpoch: 0,
+      authorAgentRef: null,
+      authorRole: null,
+      evidence: null,
+      verdict: null,
+      summary: "",
+      failureStreak: 0,
+      createdAt: engine.now(),
+      updatedAt: engine.now(),
+    });
+
+    await store.withRunLock(run.runId, async () => {
+      const s = (await store.loadSnapshot(run.runId))!;
+      const added = addTasksToRun(
+        { ...s, status: "active" },
+        [makeTaskInput({ id: "t1", title: "Hook test task", role: "engineer-1" })],
+        engine.now(),
+      );
+      if (!added.ok) throw new Error(added.error.message);
+      const t1 = added.value.state.tasks.t1!;
+      await engine.persistAndEmit(
+        {
+          ...added.value.state,
+          tasks: {
+            ...added.value.state.tasks,
+            t1: { ...t1, status: "doing", activeAttemptId: "att-h1", leaseEpoch: 1 },
+          },
+          leases: {
+            "att-h1": {
+              attemptId: "att-h1",
+              taskId: "t1",
+              role: "engineer-1",
+              agentRef: memberRef,
+              leaseEpoch: 1,
+              contractRevision: 1,
+              baseCommit: wt.baseCommit,
+              worktreePath: wt.worktreePath,
+              branchName: wt.branchName,
+              status: "active",
+              startedAt: engine.now(),
+              lastActivityAt: engine.now(),
+              remindersSent: 0,
+              degradedCapabilities: [],
+            },
+          },
+          members: {
+            "engineer-1": {
+              role: "engineer-1",
+              tier: "dev",
+              agentRef: memberRef,
+              transportMode: "direct-mcp",
+              state: "working",
+              activeTaskId: "t1",
+              activeAttemptId: "att-h1",
+              degradedCapabilities: [],
+              pendingDeliveries: [],
+              spawnedAt: engine.now(),
+              lastSeenAt: engine.now(),
+            },
+          },
+          mergeQueue: [
+            {
+              id: "mq-1",
+              taskId: "t1",
+              attemptId: "att-h1",
+              branchName: wt.branchName ?? "orch/run-hook-1/t1",
+              resultTreeHash: "a".repeat(40),
+              status: "queued",
+              conflictFiles: [],
+              enqueuedAt: engine.now(),
+              updatedAt: engine.now(),
+            },
+          ],
+        },
+        [],
+      );
+    });
+
+    const mock = createMockServerContext();
+    const hooksHandle = registerOrchestratorHooks(mock.server as never, {
+      engine,
+      router,
+      getCacheEnv: () => ({ PNPM_STORE_DIR: "/shared/pnpm" }),
+      resolveMcpEndpoint: async () => ({
+        url: "http://127.0.0.1:4310/mcp",
+        bearerToken: "tok-test",
+        artifactsUrl: "http://127.0.0.1:4310/artifacts/run-hook-1/att-h1",
+      }),
+    });
+
+    // 1. agent.open.before — captain Prefix Cache invariance & read-only capabilities
+    const openHook = mock.hooks.get("agent.open.before")![0]!;
+    const caps1 = {
+      appendSystemPrompt: true,
+      tools: true,
+      mcpServers: true,
+      disabledTools: ["orch_merge"],
+    };
+    const reqCap1 = {
+      agentId: "cap-a",
+      workspaceId: "ws-1",
+      provider: "openai",
+      cwd: repoRoot,
+      reason: "initial",
+      purpose: "chat",
+      title: "Session A",
+      labels: { "orchestrator": "captain" },
+      metadata: {},
+      capabilities: caps1,
+      tools: [],
+      env: {},
+      mcpServers: {},
+    };
+    const reqCap2 = {
+      ...reqCap1,
+      agentId: "cap-b",
+      workspaceId: "ws-2",
+      title: "Completely Different Session Title",
+      metadata: { extra: 42 },
+      capabilities: { ...caps1, disabledTools: [] },
+    };
+
+    const resCap1 = (await openHook({ request: reqCap1 }, { paseo: mock.paseo })) as {
+      appendSystemPrompt: string[];
+      tools: Array<{ name: string }>;
+    };
+    const resCap2 = (await openHook({ request: reqCap2 }, { paseo: mock.paseo })) as {
+      appendSystemPrompt: string[];
+      tools: Array<{ name: string }>;
+    };
+
+    // Static prefix is byte-identical regardless of session metadata/title/agentId
+    expect(resCap1.appendSystemPrompt[0]).toBe(resCap2.appendSystemPrompt[0]);
+    expect(resCap1.appendSystemPrompt[0]!.length).toBeGreaterThan(20);
+    // disabledTools respected & capabilities object not mutated
+    expect(resCap1.tools.map((t) => t.name)).not.toContain("orch_merge");
+    expect(resCap1.tools).toHaveLength(CAPTAIN_TOOL_NAMES.length - 1);
+    expect(resCap2.tools).toHaveLength(CAPTAIN_TOOL_NAMES.length);
+    expect(reqCap1.capabilities).toEqual(caps1);
+
+    // Member open gets all 5 member tools + cache env + direct-mcp server config
+    const resMem = (await openHook(
+      {
+        request: {
+          agentId: "mem-1",
+          workspaceId: "ws-1",
+          provider: "byr",
+          cwd: wt.worktreePath!,
+          reason: "initial",
+          purpose: "task",
+          title: "Member",
+          labels: {
+            "orchestrator": "member",
+            "orchestrator.run": run.runId,
+            "orchestrator.role": "engineer-1",
+            "orchestrator.task": "t1",
+            "orchestrator.attempt": "att-h1",
+          },
+          metadata: {},
+          capabilities: { appendSystemPrompt: true, tools: true, mcpServers: true, disabledTools: [] },
+          tools: [],
+          env: {},
+          mcpServers: {},
+        },
+      },
+      { paseo: mock.paseo },
+    )) as {
+      tools: Array<{ name: string }>;
+      env: Record<string, string>;
+      mcpServers: Record<string, { url: string; headers: Record<string, string> }>;
+    };
+    expect(resMem.tools.map((t) => t.name).sort()).toEqual([...MEMBER_TOOL_NAMES].sort());
+    expect(resMem.env.PNPM_STORE_DIR).toBe("/shared/pnpm");
+    expect(resMem.mcpServers["orchestrator"]).toMatchObject({
+      url: "http://127.0.0.1:4310/mcp",
+      headers: { Authorization: "Bearer tok-test" },
+    });
+
+    // 2. workspace.archive.before — returns active-run, unmerged-worktree & pending-merge warnings
+    const archiveBefore = mock.hooks.get("workspace.archive.before")![0]!;
+    const warnRes = (await archiveBefore(
+      { workspace: { cwd: repoRoot } },
+      { paseo: mock.paseo },
+    )) as { warnings: Array<{ code: string }> };
+    const codes = warnRes.warnings.map((w) => w.code);
+    expect(codes).toContain("orchestrator-active-run");
+    expect(codes).toContain("orchestrator-unmerged-worktree");
+    expect(codes).toContain("orchestrator-pending-merge");
+
+    // 3. agent.permission.before — emits typed member.attention event & updates member state
+    const seenEvents: OrchEvent[] = [];
+    engine.subscribe(run.runId, (ev) => seenEvents.push(ev));
+    const permHook = mock.hooks.get("agent.permission.before")![0]!;
+    await permHook(
+      {
+        agent: { id: "mem-1", workspaceId: "ws-1", metadata: {} },
+        request: { kind: "tool", name: "bash", title: "Allow rm -rf?" },
+      },
+      { paseo: mock.paseo },
+    );
+    const attention = seenEvents.find((e) => e.type === "member.attention");
+    expect(attention).toBeDefined();
+    expect(() => OrchEventSchema.parse(attention)).not.toThrow();
+    expect((await engine.getRun(run.runId))!.members["engineer-1"]?.state).toBe("attention");
+
+    // 4. agent.turn.after — completed triggers L1 reminder while active lease held
+    const turnHook = mock.hooks.get("agent.turn.after")![0]!;
+    await turnHook(
+      {
+        agent: { id: "mem-1", workspaceId: "ws-1", metadata: {} },
+        outcome: { kind: "completed" },
+      },
+      { paseo: mock.paseo },
+    );
+    expect((await engine.getRun(run.runId))!.leases["att-h1"]?.remindersSent).toBe(1);
+
+    // 5. agent.close.after — removes tracked ref, retires member & revokes lease
+    const closeHook = mock.hooks.get("agent.close.after")![0]!;
+    await closeHook(
+      { agent: { id: "mem-1", workspaceId: "ws-1", metadata: {} } },
+      { paseo: mock.paseo },
+    );
+    const afterClose = (await engine.getRun(run.runId))!;
+    expect(afterClose.members["engineer-1"]?.state).toBe("retired");
+    expect(afterClose.leases["att-h1"]?.status).toBe("revoked");
+    expect(hooksHandle.getTrackedAgentRefs().has("mem-1")).toBe(false);
+
+    hooksHandle.dispose();
+    await engine.stop();
+  });
+
+  it("keeps orch.run.events subscription alive synchronously and cleans up on abort/dispose", async () => {
+    const repoRoot = await createTempRepo("dpo-v3-rpc-");
+    tempDirs.push(repoRoot);
+    const store = new FsStore(path.join(repoRoot, ".orchestrator", "runs"));
+    const git = new GitExec();
+    const worktrees = new WorktreeManager(git, repoRoot);
+    const verifier = new KernelVerifier(git);
+    const mergeQueue = new MergeQueue(git, worktrees, repoRoot);
+    const driver = new MockHostDriver();
+    const engine = new OrchestratorEngine({
+      store,
+      driver,
+      worktrees,
+      verifier,
+      mergeQueue,
+      sweepIntervalMs: 0,
+      loadTeams: async () => ({ "default-dev": makeTopology() }),
+      loadRoutes: async () => makeRouteProfile(),
+    });
+    await engine.start();
+
+    const mock = createMockServerContext();
+    registerOrchestratorRpcHandlers(mock.server as never, {
+      engine,
+      teamsSettings: mock.server.registerSettings({
+        id: "logical-teams",
+        scope: "host",
+        version: 1,
+      }) as never,
+      routesSettings: mock.server.registerSettings({
+        id: "host-routes",
+        scope: "host",
+        version: 1,
+      }) as never,
+    });
+
+    const run = await engine.createRun({
+      runId: "run-sub-1",
+      repoRoot,
+      teamName: "default-dev",
+      mode: "contract",
+      gate: "risk-gate",
+      captainRef: { hostId: "local", workspaceId: "ws", agentId: "cap" },
+    });
+
+    // Subscription handler MUST be synchronous and return cleanup fn (NOT a Promise)
+    const ac = new AbortController();
+    const pushed: OrchEvent[] = [];
+    const cleanup = mock.handlers.get(orchRunEventsSubscription.name)!(
+      { runId: run.runId },
+      {
+        paseo: mock.paseo,
+        signal: ac.signal,
+        push: (ev: OrchEvent) => pushed.push(ev),
+      },
+    );
+    expect(typeof cleanup).toBe("function");
+
+    // Emit event -> pushed live
+    const ev1: OrchEvent = {
+      seq: 2,
+      runId: run.runId,
+      at: engine.now(),
+      type: "run.mode_changed",
+      from: "contract",
+      to: "team",
+    };
+    await engine.persistAndEmit({ ...run, mode: "team", eventSeq: 2 }, [ev1]);
+    expect(pushed).toHaveLength(1);
+    expect(pushed[0]).toMatchObject({ seq: 2, type: "run.mode_changed" });
+
+    // Abort stops further delivery
+    ac.abort();
+    const ev2: OrchEvent = {
+      seq: 3,
+      runId: run.runId,
+      at: engine.now(),
+      type: "run.mode_changed",
+      from: "team",
+      to: "contract",
+    };
+    await engine.persistAndEmit({ ...run, mode: "contract", eventSeq: 3 }, [ev2]);
+    expect(pushed).toHaveLength(1);
+    (cleanup as () => void)();
+
+    // Check core RPCs: runs.list, run.detail (commLog + sharedNotes), note.read, resume_captain_wake, teams/routes, run.control
+    const listRes = (await mock.handlers.get(orchRunsListRpc.name)!({}, { paseo: mock.paseo })) as {
+      runs: Array<{ runId: string }>;
+    };
+    expect(listRes.runs.map((r) => r.runId)).toEqual([run.runId]);
+
+    // Write a shared note and a comm log entry via store to verify orch.run.detail & orch.note.read
+    const noteBody = "# Architecture Decision\nUse single-line captain outbox.";
+    const noteBytes = Buffer.byteLength(noteBody, "utf8");
+    await engine.deps.store.writeSharedNote(run.runId, "arch-decision", noteBody);
+    await engine.deps.store.appendCommLog(run.runId, {
+      seq: 1,
+      runId: run.runId,
+      at: engine.now(),
+      direction: "member_to_captain",
+      fromRole: "engineer-1",
+      toRole: "captain",
+      kind: "finding",
+      text: "See note:arch-decision",
+      taskId: null,
+      attemptId: null,
+      leaseEpoch: 0,
+      refs: ["note:arch-decision"],
+      outboxId: null,
+      deliveryStatus: "logged",
+      deliveredAt: null,
+    });
+    await engine.deps.store.withRunLock(run.runId, async () => {
+      const latest = (await engine.deps.store.loadSnapshot(run.runId))!;
+      await engine.persistAndEmit(
+        {
+          ...latest,
+          captainWakePaused: true,
+          sharedNotes: {
+            "arch-decision": {
+              key: "arch-decision",
+              title: "Architecture Decision",
+              authorRole: "engineer-1",
+              updatedByRole: "engineer-1",
+              revision: 1,
+              bytes: noteBytes,
+              createdAt: engine.now(),
+              updatedAt: engine.now(),
+            },
+          },
+        },
+        [],
+      );
+    });
+
+    const detailRes = (await mock.handlers.get(orchRunDetailRpc.name)!(
+      { runId: run.runId },
+      { paseo: mock.paseo },
+    )) as {
+      run: { runId: string; captainWakePaused: boolean };
+      commLog: Array<{ seq: number; kind: string; refs: string[] }>;
+      commTruncated: boolean;
+      totalComm: number;
+      sharedNotes: Array<{ key: string; title: string }>;
+    };
+    expect(detailRes.run.runId).toBe(run.runId);
+    expect(detailRes.run.captainWakePaused).toBe(true);
+    expect(detailRes.commLog).toHaveLength(1);
+    expect(detailRes.commLog[0]).toMatchObject({ seq: 1, kind: "finding", refs: ["note:arch-decision"] });
+    expect(detailRes.commTruncated).toBe(false);
+    expect(detailRes.totalComm).toBe(1);
+    expect(detailRes.sharedNotes.map((n) => n.key)).toEqual(["arch-decision"]);
+
+    const noteRes = (await mock.handlers.get(orchNoteReadRpc.name)!(
+      { runId: run.runId, key: "arch-decision" },
+      { paseo: mock.paseo },
+    )) as { meta: { key: string; revision: number }; body: string };
+    expect(noteRes.meta.key).toBe("arch-decision");
+    expect(noteRes.body).toBe(noteBody);
+
+    const resumeWakeRes = (await mock.handlers.get(orchRunControlRpc.name)!(
+      { action: "resume_captain_wake", runId: run.runId, reason: "user clicked resume" },
+      { paseo: mock.paseo },
+    )) as { action: string; run: { captainWakePaused: boolean } };
+    expect(resumeWakeRes.action).toBe("resume_captain_wake");
+    expect(resumeWakeRes.run.captainWakePaused).toBe(false);
+
+    const teamsRead = (await mock.handlers.get(orchTeamsReadRpc.name)!({}, { paseo: mock.paseo })) as {
+      teams: unknown[];
+      source: string;
+    };
+    expect(teamsRead.source).toBe("defaults");
+    expect(teamsRead.teams.length).toBe(DEFAULT_LOGICAL_TEAMS.length);
+
+    const savedTeams = (await mock.handlers.get(orchTeamsSaveRpc.name)!(
+      { teams: DEFAULT_LOGICAL_TEAMS },
+      { paseo: mock.paseo },
+    )) as { saved: boolean };
+    expect(savedTeams.saved).toBe(true);
+
+    // Subsequent saves succeed directly without requiring a revision token
+    const resavedTeams = (await mock.handlers.get(orchTeamsSaveRpc.name)!(
+      { teams: DEFAULT_LOGICAL_TEAMS },
+      { paseo: mock.paseo },
+    )) as { saved: boolean };
+    expect(resavedTeams.saved).toBe(true);
+    await expect(
+      Promise.resolve().then(() =>
+        mock.handlers.get(orchTeamsSaveRpc.name)!(
+          { teams: DEFAULT_LOGICAL_TEAMS, revision: null },
+          { paseo: mock.paseo },
+        ),
+      ),
+    ).rejects.toMatchObject({ code: "ERR_CONFLICT" });
+
+    const routesRead = (await mock.handlers.get(orchRoutesReadRpc.name)!({}, { paseo: mock.paseo })) as {
+      source: string;
+    };
+    expect(routesRead.source).toBe("defaults");
+
+    const routesSave = (await mock.handlers.get(orchRoutesSaveRpc.name)!(
+      { profile: DEFAULT_HOST_ROUTE_PROFILE },
+      { paseo: mock.paseo },
+    )) as { saved: boolean };
+    expect(routesSave.saved).toBe(true);
+    await expect(
+      Promise.resolve().then(() =>
+        mock.handlers.get(orchRoutesSaveRpc.name)!(
+          { profile: DEFAULT_HOST_ROUTE_PROFILE, revision: null },
+          { paseo: mock.paseo },
+        ),
+      ),
+    ).rejects.toMatchObject({ code: "ERR_CONFLICT" });
+
+    const modeRes = (await mock.handlers.get(orchRunControlRpc.name)!(
+      { action: "set_mode", runId: run.runId, mode: "delegation" },
+      { paseo: mock.paseo },
+    )) as { action: string; run: { mode: string } };
+    expect(modeRes.run.mode).toBe("delegation");
+
+    const strategyRes = (await mock.handlers.get(orchRunControlRpc.name)!(
+      { action: "set_merge_strategy", runId: run.runId, mergeStrategy: "merge" },
+      { paseo: mock.paseo },
+    )) as { action: string; run: { mergeStrategy: string } };
+    expect(strategyRes.action).toBe("set_merge_strategy");
+    expect(strategyRes.run.mergeStrategy).toBe("merge");
+    const strategyRun = (await engine.getRun(run.runId))!;
+    expect(strategyRun.mergeStrategy).toBe("merge");
+
+    await engine.stop();
+  });
+
+  it("registers client UI surfaces cleanly and validates paseo-plugin.json manifest & static boundaries", async () => {
+    // Client entrypoint registration
+    const clientMock = createMockClientContext();
+    const clientCleanup = contributeClient(clientMock.client as never);
+    await new Promise((r) => setTimeout(r, 0));
+    expect(clientMock.screens).toEqual(["teams", "runs"]);
+    expect(clientMock.panels).toEqual([ORCHESTRATOR_PANEL_ID]);
+    expect(clientMock.sidebar).toHaveLength(1);
+    expect(clientMock.pills).toEqual(["run-pill"]);
+    expect(clientMock.composerItems).toEqual([
+      "captain-team",
+      "captain-mode",
+      "captain-gate",
+    ]);
+    expect(clientMock.commands).toEqual([
+      "open-orchestrator",
+      "open-teams",
+      "gc-worktrees",
+    ]);
+    expect(HEADER_TOGGLE_BUTTON_ID).toBe("toggle-orchestrator");
+    expect(clientMock.headerButtons).toContainEqual({
+      id: HEADER_TOGGLE_BUTTON_ID,
+      workspaceId: "ws-init",
+      icon: "Cpu",
+    });
+    clientMock.emitWorkspaceUpdate({
+      kind: "upsert",
+      workspace: { id: "ws-live", archivingAt: null },
+    });
+    expect(clientMock.headerButtons).toContainEqual({
+      id: HEADER_TOGGLE_BUTTON_ID,
+      workspaceId: "ws-live",
+      icon: "Cpu",
+    });
+    expect(clientMock.timelineTransformers).toHaveLength(1);
+    expect(clientMock.timelineTransformers[0]!.id).toBe("orch-inbox");
+    expect(clientMock.timelineTransformers[0]!.query).toEqual({
+      itemType: "user_message",
+    });
+    expect(clientMock.timelineRenderers).toHaveLength(1);
+    expect(clientMock.timelineRenderers[0]!.kind).toBe(ORCH_INBOX_KIND);
+    expect(clientMock.timelineRenderers[0]!.version).toBe(ORCH_INBOX_VERSION);
+    expect(clientMock.timelineRenderers[0]!.schema).toBe(inboxRenderDataSchema);
+    expect(typeof clientMock.timelineRenderers[0]!.Component).toBe("function");
+    expect(hasInboxNavigator()).toBe(true);
+    const allClientIds = [
+      ...clientMock.screens,
+      ...clientMock.panels,
+      ...clientMock.sidebar,
+      ...clientMock.pills,
+      ...clientMock.composerItems,
+      ...clientMock.commands,
+      HEADER_TOGGLE_BUTTON_ID,
+      ...clientMock.timelineTransformers.map((entry) => entry.id),
+    ];
+    for (const id of allClientIds) {
+      expect(id).toMatch(/^[a-z0-9][a-z0-9-]*$/);
+    }
+    clientCleanup();
+    expect(clientMock.isWorkspaceUnsubscribed()).toBe(true);
+    expect(clientMock.disposed).toContain(`header:${HEADER_TOGGLE_BUTTON_ID}:ws-init`);
+    expect(clientMock.disposed).toContain(`header:${HEADER_TOGGLE_BUTTON_ID}:ws-live`);
+    // 2 screens + 1 panel + 1 sidebar + 1 pill + 3 composer + 3 commands + 2 timeline + 2 header buttons = 15
+    expect(clientMock.disposed).toHaveLength(15);
+    expect(clientMock.disposed).toContain("timeline:orch-inbox");
+    expect(clientMock.disposed).toContain(
+      `renderer:${ORCH_INBOX_KIND}:${ORCH_INBOX_VERSION}`,
+    );
+    expect(hasInboxNavigator()).toBe(false);
+
+    // Manifest validation against Paseo 0.22.x conventions
+    const rootDir = process.cwd();
+    const manifestRaw = readFileSync(
+      path.join(rootDir, "packages/paseo-plugin/paseo-plugin.json"),
+      "utf8",
+    );
+    const manifest = JSON.parse(manifestRaw) as {
+      id: string;
+      name: string;
+      description: string;
+      requirements: { paseo: string };
+      translations?: Record<string, { name: string; description: string }>;
+    };
+    expect(manifest.id).toBe("baton");
+    expect(manifest.name).toBe("Baton");
+    expect(manifest.description.length).toBeGreaterThan(0);
+    expect(manifest.description).not.toMatch(/scoped blackboard/i);
+    expect(manifest.requirements.paseo).toMatch(/^>=\s*0\.22\./);
+    expect(manifest.translations?.["zh-CN"]?.name).toBe("Baton");
+    expect(manifest.translations?.["zh-CN"]?.description.length).toBeGreaterThan(0);
+    expect(manifest.translations?.["zh-CN"]?.description).not.toContain("作用域黑板");
+
+    // Static audit: zero execSync / spawnSync / NOT_IMPLEMENTED across production sources
+    const scanDirs = [
+      path.join(rootDir, "packages/protocol/src"),
+      path.join(rootDir, "packages/core/src"),
+      path.join(rootDir, "packages/isolation/src"),
+      path.join(rootDir, "packages/server/src"),
+      path.join(rootDir, "packages/paseo-plugin/client"),
+      path.join(rootDir, "packages/paseo-plugin/server"),
+      path.join(rootDir, "packages/paseo-plugin/shared"),
+    ];
+    const forbidden = /\b(execSync|spawnSync|NOT_IMPLEMENTED)\b/;
+    const hits: string[] = [];
+    for (const dir of scanDirs) {
+      for (const file of collectSourceFiles(dir)) {
+        const lines = readFileSync(file, "utf8").split("\n");
+        lines.forEach((line, idx) => {
+          if (forbidden.test(line)) {
+            hits.push(`${path.relative(rootDir, file)}:${idx + 1}: ${line.trim()}`);
+          }
+        });
+      }
+    }
+    expect(hits).toEqual([]);
+  });
+
+  it("inbox transformer folds only orchestrator_inbox messages and navigates via host spies", () => {
+    const clientMock = createMockClientContext();
+    const cleanup = contributeClient(clientMock.client as never);
+    const transformer = clientMock.timelineTransformers[0]!;
+
+    const runId = "run-inbox-abcdef";
+    const batch = [
+      `<orchestrator_inbox batch_id="batch-1" batch_size="2" run_id="${runId}">`,
+      "  <kernel_events>",
+      `    <event seq="1" kind="blocker" role="captain" taskId="t-1" leaseEpoch="2" refs="note:design,note:spec">Need &lt;review&gt; &amp; fix</event>`,
+      "  </kernel_events>",
+      '  <progress_summary count="1">',
+      `    <item seq="2" kind="plan" role="engineer-1">Working on parser</item>`,
+      "  </progress_summary>",
+      "  <handling_directive>secret directive body</handling_directive>",
+      "</orchestrator_inbox>",
+    ].join("\n");
+
+    // Normal user messages are never swallowed.
+    expect(
+      transformer.transform({
+        item: { type: "user_message", text: "hello team" },
+        phase: "complete",
+      }),
+    ).toBeUndefined();
+    // Tag appearing mid-text is not recognized.
+    expect(
+      transformer.transform({
+        item: { type: "user_message", text: `prefix ${batch}` },
+        phase: "complete",
+      }),
+    ).toBeUndefined();
+    // Non-user items are ignored.
+    expect(
+      transformer.transform({
+        item: { type: "assistant_message", text: batch },
+        phase: "complete",
+      }),
+    ).toBeUndefined();
+
+    // Leading whitespace still identifies the inbox.
+    const complete = transformer.transform({
+      item: { type: "user_message", text: `\n  ${batch}` },
+      phase: "complete",
+    }) as {
+      items: Array<{
+        type: string;
+        id: string;
+        kind: string;
+        version: number;
+        data: Record<string, unknown>;
+      }>;
+    };
+    expect(complete.items).toHaveLength(1);
+    const item = complete.items[0]!;
+    expect(item.type).toBe("plugin");
+    expect(item.kind).toBe(ORCH_INBOX_KIND);
+    expect(item.version).toBe(ORCH_INBOX_VERSION);
+    expect(item.id).toBe("orch-inbox:batch-1");
+    expect(item.data.batchId).toBe("batch-1");
+    expect(item.data.runId).toBe(runId);
+    expect(item.data.hasDirective).toBe(true);
+    expect(item.data.complete).toBe(true);
+    expect(item.data.parseFailed).toBe(false);
+    expect(JSON.stringify(item.data)).not.toContain("<orchestrator_inbox");
+    expect(JSON.stringify(item.data)).not.toContain("secret directive body");
+    const events = item.data.kernelEvents as Array<Record<string, unknown>>;
+    expect(events[0]!.text).toBe("Need <review> & fix");
+    expect(events[0]!.refs).toEqual(["note:design", "note:spec"]);
+    expect(inboxRenderDataSchema.safeParse(item.data).success).toBe(true);
+
+    // Deterministic output for identical inputs.
+    const again = transformer.transform({
+      item: { type: "user_message", text: `\n  ${batch}` },
+      phase: "complete",
+    });
+    expect(again).toEqual(complete);
+
+    // Streaming placeholder: structured, zero counts, no raw XML.
+    const streaming = transformer.transform({
+      item: { type: "user_message", text: `<orchestrator_inbox batch_id="batch-1"` },
+      phase: "streaming",
+    }) as typeof complete;
+    expect(streaming.items).toHaveLength(1);
+    expect(streaming.items[0]!.data.complete).toBe(false);
+    expect(streaming.items[0]!.data.parseFailed).toBe(false);
+    expect(streaming.items[0]!.data.kernelEvents).toEqual([]);
+    expect(JSON.stringify(streaming.items[0]!.data)).not.toContain(
+      "<orchestrator_inbox",
+    );
+
+    // Malformed / truncated input never throws and never leaks raw XML.
+    const malformed = transformer.transform({
+      item: {
+        type: "user_message",
+        text: '<orchestrator_inbox batch_id="broken" run_id="run-x"><kernel_events><event seq="1" kind="err">partial',
+      },
+      phase: "complete",
+    }) as typeof complete;
+    expect(malformed.items).toHaveLength(1);
+    expect(malformed.items[0]!.data.parseFailed).toBe(false);
+    expect(malformed.items[0]!.data.complete).toBe(false);
+    expect(malformed.items[0]!.data.truncated).toBe(true);
+    expect(JSON.stringify(malformed.items[0]!.data)).not.toContain(
+      "<orchestrator_inbox",
+    );
+    expect(inboxRenderDataSchema.safeParse(malformed.items[0]!.data).success).toBe(
+      true,
+    );
+
+    // Invoke real runtime bridge functions wired by contributeClient (not raw mocks).
+    expect(clientMock.openScreenCalls).toEqual([]);
+    expect(() => {
+      const card = clientMock.timelineRenderers[0]!.Component;
+      expect(typeof card).toBe("function");
+    }).not.toThrow();
+    expect(openInboxRun(runId)).toBe(true);
+    expect(clientMock.openScreenCalls).toEqual([
+      { screenId: "runs", params: { runId } },
+    ]);
+    return openInboxBoard(runId).then((opened) => {
+      expect(opened).toBe(true);
+      expect(clientMock.rpcCalls.at(-1)).toEqual({
+        contract: orchRunDetailRpc,
+        input: { runId },
+      });
+      expect(clientMock.workspacePanelOpens).toEqual([
+        {
+          workspaceId: "ws-inbox",
+          target: { panelId: ORCHESTRATOR_PANEL_ID, params: { tab: "activity", runId } },
+          options: { placement: { type: "explorer" } },
+        },
+      ]);
+      cleanup();
+      expect(hasInboxNavigator()).toBe(false);
+    });
+  });
+
+  it("legacy host without timeline/navigation APIs still contributes other surfaces and cleans up", () => {
+    const legacy = createMockClientContext({
+      timeline: false,
+      navigation: false,
+    });
+    let legacyCleanup: (() => void) | undefined;
+    expect(() => {
+      legacyCleanup = contributeClient(legacy.client as never);
+    }).not.toThrow();
+    expect(legacy.screens).toEqual(["teams", "runs"]);
+    expect(legacy.panels).toEqual([ORCHESTRATOR_PANEL_ID]);
+    expect(legacy.sidebar).toHaveLength(1);
+    expect(legacy.pills).toEqual(["run-pill"]);
+    expect(legacy.composerItems).toEqual([
+      "captain-team",
+      "captain-mode",
+      "captain-gate",
+    ]);
+    expect(legacy.commands).toEqual([
+      "open-orchestrator",
+      "open-teams",
+      "gc-worktrees",
+    ]);
+    expect(legacy.timelineTransformers).toHaveLength(0);
+    expect(legacy.timelineRenderers).toHaveLength(0);
+    expect(hasInboxNavigator()).toBe(false);
+    expect(legacy.client.addTimelineTransformer).toBeUndefined();
+    legacyCleanup?.();
+    expect(legacy.disposed).toHaveLength(11);
+    expect(hasInboxNavigator()).toBe(false);
+
+    // Partial legacy hosts (only one of addTimelineTransformer / addTimelineRenderer) skip registration cleanly.
+    const transformerOnly = createMockClientContext({ timeline: true, navigation: true });
+    delete transformerOnly.client.addTimelineRenderer;
+    const cleanupTransformerOnly = contributeClient(transformerOnly.client as never);
+    expect(transformerOnly.timelineTransformers).toHaveLength(0);
+    expect(transformerOnly.timelineRenderers).toHaveLength(0);
+    expect(hasInboxNavigator()).toBe(false);
+    cleanupTransformerOnly();
+    expect(transformerOnly.disposed).toHaveLength(11);
+
+    const rendererOnly = createMockClientContext({ timeline: true, navigation: true });
+    delete rendererOnly.client.addTimelineTransformer;
+    const cleanupRendererOnly = contributeClient(rendererOnly.client as never);
+    expect(rendererOnly.timelineTransformers).toHaveLength(0);
+    expect(rendererOnly.timelineRenderers).toHaveLength(0);
+    expect(hasInboxNavigator()).toBe(false);
+    cleanupRendererOnly();
+    expect(rendererOnly.disposed).toHaveLength(11);
+
+    // Timeline APIs present without navigation APIs register transformer/renderer but disable navigation.
+    const timelineNoNav = createMockClientContext({ timeline: true, navigation: false });
+    const cleanupTimelineNoNav = contributeClient(timelineNoNav.client as never);
+    expect(timelineNoNav.timelineTransformers).toHaveLength(1);
+    expect(timelineNoNav.timelineRenderers).toHaveLength(1);
+    expect(hasInboxNavigator()).toBe(false);
+    cleanupTimelineNoNav();
+    expect(timelineNoNav.disposed).toHaveLength(13);
+    expect(hasInboxNavigator()).toBe(false);
+
+    // Re-contribute the previous mock cleanup path through a fresh normal host.
+    const normal = createMockClientContext();
+    const cleanup = contributeClient(normal.client as never);
+    cleanup();
+    expect(normal.disposed).toHaveLength(13);
+    expect(hasInboxNavigator()).toBe(false);
+  });
+
+  it("board-only host navigation executes board opens, rejects run opens, and reports false when no destination exists", async () => {
+    const runId = "run-board-only-abcdef";
+    const boardOnly = createMockClientContext({ timeline: true, navigation: true });
+    delete boardOnly.client.openScreen;
+    const cleanupBoardOnly = contributeClient(boardOnly.client as never);
+    expect(hasInboxNavigator()).toBe(true);
+    expect(canOpenInboxRun()).toBe(false);
+    expect(canOpenInboxBoard()).toBe(true);
+    expect(openInboxRun(runId)).toBe(false);
+    expect(boardOnly.openScreenCalls).toEqual([]);
+    expect(await openInboxBoard(runId)).toBe(true);
+    expect(boardOnly.rpcCalls.at(-1)).toEqual({
+      contract: orchRunDetailRpc,
+      input: { runId },
+    });
+    expect(boardOnly.workspacePanelOpens).toEqual([
+      {
+        workspaceId: "ws-inbox",
+        target: { panelId: ORCHESTRATOR_PANEL_ID, params: { tab: "activity", runId } },
+        options: { placement: { type: "explorer" } },
+      },
+    ]);
+    cleanupBoardOnly();
+    expect(boardOnly.disposed).toContain(`header:${HEADER_TOGGLE_BUTTON_ID}:ws-init`);
+    expect(boardOnly.disposed).toHaveLength(14);
+    expect(hasInboxNavigator()).toBe(false);
+    expect(canOpenInboxRun()).toBe(false);
+    expect(canOpenInboxBoard()).toBe(false);
+
+    const rpcOnlyHost = createMockClientContext({ timeline: true, navigation: true });
+    delete rpcOnlyHost.client.openScreen;
+    delete rpcOnlyHost.client.workspaceLayout;
+    const cleanupRpcOnly = contributeClient(rpcOnlyHost.client as never);
+    expect(hasInboxNavigator()).toBe(false);
+    expect(canOpenInboxRun()).toBe(false);
+    expect(canOpenInboxBoard()).toBe(false);
+    expect(openInboxRun(runId)).toBe(false);
+    expect(await openInboxBoard(runId)).toBe(false);
+    cleanupRpcOnly();
+    expect(hasInboxNavigator()).toBe(false);
+  });
+
+  it("R1 regressions: F-B5 blocks GC on active/paused runs, F-M3 suppresses duplicate local events and prompt injection", async () => {
+    const repoRoot = await createTempRepo("dpo-v4-paseo-r1-");
+    tempDirs.push(repoRoot);
+    const store = new FsStore(path.join(repoRoot, ".orchestrator", "runs"));
+    const git = new GitExec();
+    const worktrees = new WorktreeManager(git, repoRoot);
+    const verifier = new KernelVerifier(git);
+    const mergeQueue = new MergeQueue(git, worktrees, repoRoot);
+    const driver = new MockHostDriver();
+    const engine = new OrchestratorEngine({
+      store,
+      driver,
+      worktrees,
+      verifier,
+      mergeQueue,
+      sweepIntervalMs: 0,
+      loadTeams: async () => ({ "default-dev": makeTopology() }),
+      loadRoutes: async () => makeRouteProfile(),
+    });
+    const router = new ToolRouter(engine);
+    await engine.start();
+
+    const captainRef: AgentRef = { hostId: "local", workspaceId: "ws-gc", agentId: "cap-gc" };
+    const activeRun = await engine.createRun({
+      runId: "run-active-gc",
+      repoRoot,
+      teamName: "default-dev",
+      mode: "contract",
+      gate: "risk-gate",
+      captainRef,
+    });
+    const wt = await worktrees.provisionWorkspace(activeRun.runId, {
+      id: "t-gc",
+      grade: "contract",
+      kind: "implementation",
+      title: "Active worktree",
+      objective: "keep safe",
+      role: "engineer-1",
+      after: [],
+      inScope: ["src/a.ts"],
+      outOfScope: [],
+      acceptance: ["ok"],
+      verifyCommands: [],
+      isolation: "worktree",
+      maxRepairRounds: 2,
+      repairRound: 0,
+      contractRevision: 1,
+      status: "todo",
+      planApprovalRequired: false,
+      plan: null,
+      activeAttemptId: null,
+      leaseEpoch: 0,
+      authorAgentRef: null,
+      authorRole: null,
+      evidence: null,
+      verdict: null,
+      summary: "",
+      failureStreak: 0,
+      createdAt: engine.now(),
+      updatedAt: engine.now(),
+    });
+    await store.withRunLock(activeRun.runId, async () => {
+      const s = (await store.loadSnapshot(activeRun.runId))!;
+      await engine.persistAndEmit({ ...s, status: "active" }, []);
+    });
+
+    const mock = createMockServerContext();
+    registerOrchestratorRpcHandlers(mock.server as never, { engine });
+
+    // F-B5: explicit GC on active run rejected with ERR_INVALID_STATE
+    await expect(
+      Promise.resolve().then(() =>
+        mock.handlers.get(orchRunControlRpc.name)!(
+          { action: "gc", runId: activeRun.runId },
+          { paseo: mock.paseo },
+        ),
+      ),
+    ).rejects.toThrow(/ERR_INVALID_STATE/);
+
+    // F-B5: pause run -> explicit GC on paused run also rejected
+    await mock.handlers.get(orchRunControlRpc.name)!(
+      { action: "pause", runId: activeRun.runId, reason: "check gc" },
+      { paseo: mock.paseo },
+    );
+    await expect(
+      Promise.resolve().then(() =>
+        mock.handlers.get(orchRunControlRpc.name)!(
+          { action: "gc", runId: activeRun.runId },
+          { paseo: mock.paseo },
+        ),
+      ),
+    ).rejects.toThrow(/ERR_INVALID_STATE/);
+
+    // Global GC (no runId) must preserve non-closed worktree on disk
+    await mock.handlers.get(orchRunControlRpc.name)!(
+      { action: "gc" },
+      { paseo: mock.paseo },
+    );
+    await expect(fs.stat(wt.worktreePath!)).resolves.toBeDefined();
+
+    // F-M3 (hooks): agent.open.before skips duplicate member system prompt when label orchestrator.system-prompt=injected
+    const hooksHandle = registerOrchestratorHooks(mock.server as never, { engine, router });
+    const openHook = mock.hooks.get("agent.open.before")![0]!;
+    const opened = (await openHook(
+      {
+        request: {
+          agentId: "drv-mem-1",
+          workspaceId: "ws-gc",
+          provider: "byr",
+          cwd: wt.worktreePath!,
+          reason: "initial",
+          purpose: "task",
+          title: "Driver-spawned member",
+          labels: {
+            "orchestrator": "member",
+            "orchestrator.run": activeRun.runId,
+            "orchestrator.role": "engineer-1",
+            "orchestrator.system-prompt": "injected",
+          },
+          metadata: {},
+          capabilities: { appendSystemPrompt: true, tools: true, mcpServers: true, disabledTools: [] },
+          tools: [],
+          env: {},
+          mcpServers: {},
+        },
+      },
+      { paseo: mock.paseo },
+    )) as { appendSystemPrompt?: string[] };
+    expect(opened.appendSystemPrompt ?? []).toEqual([]);
+
+    // F-M3 (driver): local-host agent updates suppress duplicate turn_finished/permission_waiting/agent_closed
+    let agentListener: ((update: unknown) => void) | null = null;
+    const fakePaseo = {
+      agents: {
+        ref: (id: string) => ({ id, current: () => null }),
+        subscribe: (cb: (update: unknown) => void) => {
+          agentListener = cb;
+          return () => {
+            agentListener = null;
+          };
+        },
+        list: async () => [],
+      },
+      hosts: {
+        list: async () => ({
+          self: { id: "local", label: "Local Paseo" },
+          hosts: [],
+        }),
+      },
+    };
+    capturing(fakePaseo as never);
+    const paseoDriver = new PaseoHostDriver({ pollIntervalMs: 0 });
+    const received: unknown[] = [];
+    paseoDriver.subscribeEvents((ev) => received.push(ev));
+    await paseoDriver.listHosts(); // triggers subscribe
+    expect(agentListener).not.toBeNull();
+    agentListener!({
+      kind: "upsert",
+      agent: {
+        id: "local-ag-1",
+        workspaceId: "ws-gc",
+        status: "running",
+        pendingPermissions: [{ title: "allow?" }],
+      },
+    });
+    agentListener!({
+      kind: "upsert",
+      agent: {
+        id: "local-ag-1",
+        workspaceId: "ws-gc",
+        status: "idle",
+        pendingPermissions: [],
+      },
+    });
+    agentListener!({ kind: "remove", agentId: "local-ag-1" });
+    expect(received).toEqual([]);
+
+    paseoDriver.dispose();
+    clearLivePaseo();
+    hooksHandle.dispose();
+    await engine.stop();
+  });
+
+  it("supports 1-click Captain creation via orch.captain.create RPC and metadata toggle in agent.open.before", async () => {
+    const repoRoot = await createTempRepo("dpo-captain-create-");
+    tempDirs.push(repoRoot);
+    const store = new FsStore(path.join(repoRoot, ".orchestrator", "runs"));
+    const git = new GitExec();
+    const worktrees = new WorktreeManager(git, repoRoot);
+    const verifier = new KernelVerifier(git);
+    const mergeQueue = new MergeQueue(git, worktrees, repoRoot);
+    const driver = new MockHostDriver();
+    const engine = new OrchestratorEngine({
+      store,
+      driver,
+      worktrees,
+      verifier,
+      mergeQueue,
+      sweepIntervalMs: 0,
+      loadTeams: async () => ({ "default-dev": makeTopology() }),
+      loadRoutes: async () => makeRouteProfile(),
+    });
+    const router = new ToolRouter(engine);
+    await engine.start();
+
+    const mock = createMockServerContext();
+    const createdCalls: Array<{ workspaceId: string; options: Record<string, unknown> }> = [];
+    const paseoWithWorkspaces = {
+      ...mock.paseo,
+      workspaces: {
+        list: async () => ({
+          entries: [
+            {
+              id: "ws-main",
+              name: "demo-repo",
+              title: "Demo Repo",
+              workspaceDirectory: repoRoot,
+              branch: "main",
+              archivingAt: null,
+            },
+          ],
+        }),
+        ref: (workspaceId: string) => ({
+          agents: {
+            create: async (options: Record<string, unknown>) => {
+              createdCalls.push({ workspaceId, options });
+              return { id: "ag-cap-created" };
+            },
+          },
+        }),
+      },
+    };
+    registerOrchestratorRpcHandlers(mock.server as never, { engine });
+    const hooksHandle = registerOrchestratorHooks(mock.server as never, {
+      engine,
+      router,
+      loadTeams: async () => ({ "default-dev": makeTopology() }),
+    });
+
+    const created = (await mock.handlers.get(orchCaptainCreateRpc.name)!(
+      { workspaceId: "ws-main", teamName: "default-dev" },
+      { paseo: paseoWithWorkspaces },
+    )) as { ok: boolean; agentId: string; workspaceId: string };
+    expect(created.ok).toBe(true);
+    expect(created.agentId).toBe("ag-cap-created");
+    expect(created.workspaceId).toBe("ws-main");
+    expect(createdCalls).toHaveLength(1);
+    expect(createdCalls[0]?.options.labels).toMatchObject({
+      "orchestrator": "captain",
+      "orchestrator.team": "default-dev",
+    });
+    expect(createdCalls[0]?.options.metadata).toMatchObject({
+      "orchestrator.captain": true,
+      "orchestrator.team": "default-dev",
+    });
+
+    // Composer toggle path: metadata["orchestrator.captain"] === true without explicit label
+    const openHook = mock.hooks.get("agent.open.before")![0]!;
+    const opened = (await openHook(
+      {
+        request: {
+          agentId: "ag-draft-cap",
+          workspaceId: "ws-main",
+          cwd: repoRoot,
+          labels: {},
+          metadata: { "orchestrator.captain": true },
+          tools: [],
+          env: {},
+          mcpServers: {},
+          capabilities: {
+            appendSystemPrompt: true,
+            tools: true,
+            mcpServers: true,
+            disabledTools: [],
+          },
+        },
+      },
+      { paseo: paseoWithWorkspaces },
+    )) as { tools: Array<{ name: string }>; appendSystemPrompt?: string[] };
+    expect(opened.tools.map((t) => t.name).sort()).toEqual([
+      "orch_approve",
+      "orch_merge",
+      "orch_message",
+      "orch_note",
+      "orch_role",
+      "orch_run",
+      "orch_status",
+      "orch_tasks",
+    ]);
+    expect((opened.appendSystemPrompt ?? []).length).toBeGreaterThan(0);
+
+    hooksHandle.dispose();
+    await engine.stop();
+  });
+
+  it("extracts completed interactive question answers while rejecting failed/aborted or unrelated tool calls", () => {
+    expect(
+      extractQuestionAnswerText({
+        type: "tool_call",
+        name: "ask_user_question",
+        status: "completed",
+        error: null,
+        detail: {
+          type: "unknown",
+          output: JSON.stringify({
+            answers: [
+              { id: "confirm_brief", selected: ["确认按此 Brief 启动验收 (Recommended)"] },
+            ],
+          }),
+        },
+      }),
+    ).toBe("确认按此 Brief 启动验收 (Recommended)");
+
+    expect(
+      extractQuestionAnswerText({
+        type: "tool_call",
+        name: "AskUserQuestion",
+        status: "completed",
+        error: null,
+        detail: {
+          type: "unknown",
+          output: { answers: { confirm: "Go ahead" } },
+        },
+      }),
+    ).toBe("Go ahead");
+
+    expect(
+      extractQuestionAnswerText({
+        type: "tool_call",
+        name: "ask_user_question",
+        status: "failed",
+        error: { message: "Error: ask_user_question was aborted before the user answered" },
+        detail: {
+          type: "unknown",
+          output: "Error: ask_user_question was aborted before the user answered",
+        },
+      }),
+    ).toBeNull();
+
+    expect(
+      extractQuestionAnswerText({
+        type: "tool_call",
+        name: "bash",
+        status: "completed",
+        error: null,
+        detail: { type: "shell", command: "echo hi", output: "hi" },
+      }),
+    ).toBeNull();
+  });
+
+  it("PaseoHostDriver.sendMessage uses activeTurnBehavior=steer on busy agents and falls back to queue on legacy hosts", async () => {
+    const sentCalls: Array<{ text: string; opts: unknown }> = [];
+    let failSteer = false;
+    let status: "running" | "idle" = "running";
+    const fakePaseo = {
+      agents: {
+        ref: (id: string) => ({
+          id,
+          current: () => ({
+            id,
+            status,
+            activeTurn: status === "running" ? { id: "turn-1" } : null,
+            archivedAt: null,
+          }),
+          refresh: async () => ({
+            agent: {
+              id,
+              status,
+              activeTurn: status === "running" ? { id: "turn-1" } : null,
+              archivedAt: null,
+            },
+          }),
+          send: async (text: string, opts?: Record<string, unknown>) => {
+            sentCalls.push({ text, opts });
+            if (failSteer && opts?.activeTurnBehavior === "steer") {
+              throw new Error(
+                "Update the Paseo host to steer a running turn from an agent. Leave the behavior out to queue the message, or use interrupt.",
+              );
+            }
+          },
+        }),
+        subscribe: () => () => {},
+      },
+      hosts: {
+        list: async () => ({ hosts: [] }),
+        subscribe: () => () => {},
+      },
+    };
+    capturing(fakePaseo as unknown as Parameters<typeof capturing>[0]);
+    const driver = new PaseoHostDriver({ pollIntervalMs: 0 });
+    const targetRef = { hostId: "local", workspaceId: "ws-1", agentId: "worker-1" };
+
+    // 1. Busy agent with busyBehavior="steer" sends activeTurnBehavior="steer" + sourceAgentId
+    expect(
+      await driver.sendMessage(targetRef, "请抓紧收口", {
+        queueIfBusy: true,
+        busyBehavior: "steer",
+        sourceAgentId: "captain-1",
+      }),
+    ).toBe(true);
+    expect(sentCalls[0]).toEqual({
+      text: "请抓紧收口",
+      opts: { activeTurnBehavior: "steer", sourceAgentId: "captain-1" },
+    });
+
+    // 2. Legacy host rejecting steer gracefully falls back to activeTurnBehavior="queue"
+    failSteer = true;
+    expect(
+      await driver.sendMessage(targetRef, "请增量落盘", {
+        queueIfBusy: true,
+        busyBehavior: "steer",
+        sourceAgentId: "captain-1",
+      }),
+    ).toBe(true);
+    expect(sentCalls[1]?.opts).toEqual({
+      activeTurnBehavior: "steer",
+      sourceAgentId: "captain-1",
+    });
+    expect(sentCalls[2]?.opts).toEqual({
+      activeTurnBehavior: "queue",
+      sourceAgentId: "captain-1",
+    });
+
+    // 3. Idle agent starts a fresh turn without activeTurnBehavior
+    failSteer = false;
+    status = "idle";
+    expect(
+      await driver.sendMessage(targetRef, "开始下一步", {
+        queueIfBusy: true,
+        busyBehavior: "steer",
+        sourceAgentId: "captain-1",
+      }),
+    ).toBe(true);
+    expect(sentCalls[3]).toEqual({
+      text: "开始下一步",
+      opts: { sourceAgentId: "captain-1" },
+    });
+  });
+
+  it("deduplicates repeated agent.permission.before notices by requestId/role/reason while notifying distinct requestIds", async () => {
+    const tmp = await createTempRepo("dpo-perm-dedup-");
+    try {
+      const driver = new MockHostDriver();
+      const cap = await driver.spawnAgent({
+        runId: "meta",
+        role: "captain",
+        hostId: "local",
+        workspaceId: "ws-1",
+        title: "cap",
+        cwd: null,
+        endpoint: { provider: "openai", model: "gpt-5" },
+        systemPrompt: "cap",
+        initialPrompt: "",
+        env: {},
+        labels: {},
+        transportMode: "proxy-relay",
+      });
+      const mem = await driver.spawnAgent({
+        runId: "run-perm-dedup",
+        role: "engineer-1",
+        hostId: "local",
+        workspaceId: "ws-1",
+        title: "eng",
+        cwd: tmp,
+        endpoint: { provider: "openai", model: "gpt-5" },
+        systemPrompt: "eng",
+        initialPrompt: "",
+        env: {},
+        labels: {},
+        transportMode: "proxy-relay",
+      });
+      const store = new FsStore(path.join(tmp, "runs"));
+      const git = new GitExec();
+      const wt = new WorktreeManager(git, tmp);
+      const engine = new OrchestratorEngine({
+        store,
+        driver,
+        worktrees: wt,
+        verifier: new KernelVerifier(git),
+        mergeQueue: new MergeQueue(git, wt, tmp),
+        loadTeams: async () => ({}),
+        loadRoutes: async () => ({ hosts: { local: { role: "coordinator" } }, tiers: {} } as never),
+        sweepIntervalMs: 0,
+      });
+      const run = await engine.createRun({
+        runId: "run-perm-dedup",
+        repoRoot: tmp,
+        teamName: "mixed-team",
+        captainRef: cap.agentRef,
+      });
+      await store.withRunLock(run.runId, async () => {
+        const cur = (await store.loadSnapshot(run.runId))!;
+        const now = engine.now();
+        await engine.persistAndEmit(
+          {
+            ...cur,
+            status: "active",
+            members: {
+              "engineer-1": {
+                role: "engineer-1",
+                tier: "dev",
+                agentRef: mem.agentRef,
+                transportMode: "proxy-relay",
+                state: "working",
+                activeTaskId: null,
+                activeAttemptId: null,
+                degradedCapabilities: [],
+                pendingDeliveries: [],
+                spawnedAt: now,
+                lastSeenAt: now,
+              },
+            },
+          },
+          [],
+        );
+      });
+
+      const mock = createMockServerContext();
+      registerOrchestratorHooks(mock.server, {
+        engine,
+        router: new ToolRouter(engine),
+        defaultHostId: "local",
+      });
+
+      const permHook = mock.hooks.get("agent.permission.before")![0]!;
+      const before = driver.calls.length;
+      await permHook(
+        {
+          agent: { id: mem.agentRef.agentId, workspaceId: "ws-1", metadata: {} },
+          request: { id: "req-1", kind: "tool", name: "bash", title: "Run rm?" },
+        },
+        { paseo: mock.paseo },
+      );
+      // Same requestId + role + reason -> deduped
+      await permHook(
+        {
+          agent: { id: mem.agentRef.agentId, workspaceId: "ws-1", metadata: {} },
+          request: { id: "req-1", kind: "tool", name: "bash", title: "Run rm?" },
+        },
+        { paseo: mock.paseo },
+      );
+      // Distinct requestId -> delivered
+      await permHook(
+        {
+          agent: { id: mem.agentRef.agentId, workspaceId: "ws-1", metadata: {} },
+          request: { id: "req-2", kind: "tool", name: "bash", title: "Run rm?" },
+        },
+        { paseo: mock.paseo },
+      );
+
+      // Both distinct requestIds are enqueued in captainOutbox; duplicate req-1 is deduped.
+      const beforeFlush = (await engine.getRun(run.runId))!;
+      expect(
+        beforeFlush.captainOutbox.filter((item) => item.text.includes("[permission_waiting]")),
+      ).toHaveLength(2);
+      expect(await engine.flushCaptainOutbox(run.runId)).toBe(true);
+
+      const capNotices = driver.calls
+        .slice(before)
+        .filter((c) => c.method === "sendMessage" && c.agentRef.agentId === cap.agentRef.agentId && c.text.includes("[permission_waiting]"));
+      expect(capNotices).toHaveLength(1);
+      expect(capNotices[0]!.text).toContain("<orchestrator_inbox");
+      expect((capNotices[0]!.text.match(/\[permission_waiting\]/g) ?? [])).toHaveLength(2);
+
+      // F-06: agent.permission_resolved clears attention and permission_waiting dedup prefix
+      const resolvedHandler = mock.onHandlers.get("agent.permission_resolved")?.[0];
+      expect(resolvedHandler).toBeDefined();
+      await resolvedHandler!(
+        {
+          agent: { id: mem.agentRef.agentId, workspaceId: "ws-1", metadata: {} },
+          requestId: "req-2",
+        },
+        { paseo: mock.paseo },
+      );
+      expect((await engine.getRun(run.runId))!.members["engineer-1"]?.state).toBe("idle");
+      expect(
+        (await engine.getRun(run.runId))!.captainDedupKeys.some((k) =>
+          k.startsWith(`permission_waiting:${run.runId}:engineer-1:`),
+        ),
+      ).toBe(false);
+
+      const beforeAfterResolve = driver.calls.length;
+      await permHook(
+        {
+          agent: { id: mem.agentRef.agentId, workspaceId: "ws-1", metadata: {} },
+          request: { id: "req-1", kind: "tool", name: "bash", title: "Run rm?" },
+        },
+        { paseo: mock.paseo },
+      );
+      expect(await engine.flushCaptainOutbox(run.runId)).toBe(true);
+      const resentNotices = driver.calls
+        .slice(beforeAfterResolve)
+        .filter((c) => c.method === "sendMessage" && c.agentRef.agentId === cap.agentRef.agentId && c.text.includes("[permission_waiting]"));
+      expect(resentNotices).toHaveLength(1);
+      expect((resentNotices[0]!.text.match(/\[permission_waiting\]/g) ?? [])).toHaveLength(1);
+
+      // R2-02: agent.permission_resolved preserves member.state === "attention" for parked leases
+      await store.withRunLock(run.runId, async () => {
+        const cur = (await store.loadSnapshot(run.runId))!;
+        const now = engine.now();
+        const attemptId = "att-parked-perm-1";
+        await engine.persistAndEmit(
+          {
+            ...cur,
+            leases: {
+              ...cur.leases,
+              [attemptId]: {
+                attemptId,
+                taskId: "T-PARKED",
+                role: "engineer-1",
+                agentRef: mem.agentRef,
+                leaseEpoch: 1,
+                contractRevision: 1,
+                baseCommit: null,
+                worktreePath: null,
+                branchName: null,
+                status: "waiting_dependency",
+                startedAt: now,
+                lastActivityAt: now,
+                remindersSent: 0,
+                degradedCapabilities: [],
+              },
+            },
+            members: {
+              ...cur.members,
+              "engineer-1": {
+                ...cur.members["engineer-1"]!,
+                state: "attention",
+                activeTaskId: "T-PARKED",
+                activeAttemptId: attemptId,
+                lastSeenAt: now,
+              },
+            },
+          },
+          [],
+        );
+      });
+      await resolvedHandler!(
+        {
+          agent: { id: mem.agentRef.agentId, workspaceId: "ws-1", metadata: {} },
+          requestId: "req-1",
+        },
+        { paseo: mock.paseo },
+      );
+      const afterParkedResolve = (await engine.getRun(run.runId))!;
+      expect(afterParkedResolve.members["engineer-1"]?.state).toBe("attention");
+      expect(afterParkedResolve.members["engineer-1"]?.activeAttemptId).toBe("att-parked-perm-1");
+    } finally {
+      await fs.rm(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("shares tool metadata with @baton/protocol and wraps 8 captain + 5 member tools", () => {
+    const fakeRouter = {} as ToolRouter;
+    const captainTools = createCaptainAgentTools(fakeRouter);
+    const memberTools = createMemberAgentTools(fakeRouter);
+
+    expect(CAPTAIN_TOOL_METADATA).toBe(PROTOCOL_CAPTAIN_TOOL_METADATA);
+    expect(MEMBER_TOOL_METADATA).toBe(PROTOCOL_MEMBER_TOOL_METADATA);
+
+    expect(captainTools).toHaveLength(8);
+    expect(captainTools.map((t) => t.name)).toEqual([...CAPTAIN_TOOL_NAMES]);
+    expect(captainTools.map((t) => t.name)).toContain("orch_note");
+    expect(captainTools.map((t) => t.name)).not.toContain("orch_board");
+    for (const tool of captainTools) {
+      const meta = PROTOCOL_CAPTAIN_TOOL_METADATA[tool.name as keyof typeof PROTOCOL_CAPTAIN_TOOL_METADATA];
+      expect(tool.title).toBe(meta.title);
+      expect(tool.description).toBe(meta.description);
+    }
+
+    expect(memberTools).toHaveLength(5);
+    expect(memberTools.map((t) => t.name)).toEqual([...MEMBER_TOOL_NAMES]);
+    expect(memberTools.map((t) => t.name)).toEqual([
+      "member_task",
+      "member_report",
+      "member_note",
+      "member_plan",
+      "member_verdict",
+    ]);
+    for (const tool of memberTools) {
+      const meta = PROTOCOL_MEMBER_TOOL_METADATA[tool.name as keyof typeof PROTOCOL_MEMBER_TOOL_METADATA];
+      expect(tool.title).toBe(meta.title);
+      expect(tool.description).toBe(meta.description);
+    }
+  });
+
+  it("passes error hint/nextSteps and ok:true payloads unchanged through agent tool wrappers", async () => {
+    const errPayload = {
+      ok: false,
+      code: "ERR_NOT_FOUND",
+      message: 'Task "t-9" not found',
+      hint: "Use an exact task id.",
+      nextSteps: ["List tasks first."],
+      details: { taskId: "t-9" },
+    };
+    const okPayload = { ok: true, runCount: 1 };
+    const stubRouter = {
+      callCaptainTool: vi.fn(async (name: string) =>
+        name === "orch_status"
+          ? { isError: false, text: JSON.stringify(okPayload), data: okPayload }
+          : { isError: true, text: JSON.stringify(errPayload), data: errPayload },
+      ),
+      callMemberTool: vi.fn(async () => ({
+        isError: true,
+        text: JSON.stringify(errPayload),
+        data: errPayload,
+      })),
+    } as unknown as ToolRouter;
+
+    const captainTools = createCaptainAgentTools(stubRouter);
+    const memberTools = createMemberAgentTools(stubRouter);
+    const ctx = {
+      agent: { id: "ag-1", workspaceId: "ws-1", metadata: { hostId: "local" } },
+    } as never;
+
+    const statusTool = captainTools.find((t) => t.name === "orch_status")!;
+    const okRes = await statusTool.execute({}, ctx);
+    expect(okRes.isError).toBeUndefined();
+    expect(okRes.structuredContent).toEqual(okPayload);
+    expect(okRes.structuredContent).not.toHaveProperty("hint");
+    expect(okRes.structuredContent).not.toHaveProperty("nextSteps");
+
+    const tasksTool = captainTools.find((t) => t.name === "orch_tasks")!;
+    const capErr = await tasksTool.execute({ action: "list", runId: "r-1" }, ctx);
+    expect(capErr.isError).toBe(true);
+    expect(capErr.structuredContent).toEqual(errPayload);
+    expect(JSON.parse(capErr.text)).toEqual(errPayload);
+
+    const memTaskTool = memberTools.find((t) => t.name === "member_task")!;
+    const memErr = await memTaskTool.execute({ action: "show", runId: "r-1", taskId: "t-9" }, ctx);
+    expect(memErr.isError).toBe(true);
+    expect(memErr.structuredContent).toEqual(errPayload);
+    expect(JSON.parse(memErr.text)).toEqual(errPayload);
+  });
+
+  it("agent.turn.after(canceled) forwards turn_canceled and never forwards turn_finished", async () => {
+    const tmp = await createTempRepo("dpo-cancel-hook-");
+    try {
+      const store = new FsStore(path.join(tmp, "runs"));
+      const git = new GitExec();
+      const wt = new WorktreeManager(git, tmp);
+      const driver = new MockHostDriver();
+      const engine = new OrchestratorEngine({
+        store,
+        driver,
+        worktrees: wt,
+        verifier: new KernelVerifier(git),
+        mergeQueue: new MergeQueue(git, wt, tmp),
+        loadTeams: async () => ({}),
+        loadRoutes: async () => ({ hosts: { local: { role: "coordinator" } }, tiers: {} } as never),
+        sweepIntervalMs: 0,
+      });
+      const spy = vi.spyOn(engine, "handleHostEvent").mockResolvedValue(undefined);
+      const mock = createMockServerContext();
+      registerOrchestratorHooks(mock.server as never, {
+        engine,
+        router: new ToolRouter(engine),
+        defaultHostId: "local",
+      });
+
+      const turnHook = mock.hooks.get("agent.turn.after")![0]!;
+      await turnHook(
+        {
+          agent: { id: "cap-cancel", workspaceId: "ws-1", metadata: {} },
+          outcome: { kind: "canceled", reason: "user_stopped" },
+        },
+        { paseo: mock.paseo },
+      );
+
+      expect(spy).toHaveBeenCalledTimes(1);
+      const forwarded = spy.mock.calls[0]![0];
+      expect(forwarded.type).toBe("turn_canceled");
+      expect(forwarded.type).not.toBe("turn_finished");
+      if (forwarded.type === "turn_canceled") {
+        expect(forwarded.reason).toBe("user_stopped");
+        expect(forwarded.agentRef.agentId).toBe("cap-cancel");
+      }
+    } finally {
+      await fs.rm(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("PaseoHostDriver.readRecentUserMessages filters out <orchestrator_inbox injected messages", async () => {
+    const fakePaseo = {
+      agents: {
+        ref: (id: string) => ({
+          id,
+          current: () => ({ id, status: "idle", archivedAt: null }),
+          timeline: {
+            refetch: async () => ({
+              entries: [
+                {
+                  provider: "openai",
+                  seqStart: 1,
+                  seqEnd: 1,
+                  timestamp: "2026-12-28T10:00:00.000Z",
+                  item: {
+                    type: "user_message",
+                    text: '<orchestrator_inbox batch_id="b1" batch_size="1" run_id="r1"></orchestrator_inbox>',
+                  },
+                },
+                {
+                  provider: "openai",
+                  seqStart: 2,
+                  seqEnd: 2,
+                  timestamp: "2026-12-28T10:00:05.000Z",
+                  item: {
+                    type: "user_message",
+                    text: "   <orchestrator_inbox batch_id=\"b2\" batch_size=\"1\" run_id=\"r1\"></orchestrator_inbox>",
+                  },
+                },
+                {
+                  provider: "openai",
+                  seqStart: 3,
+                  seqEnd: 3,
+                  timestamp: "2026-12-28T10:00:10.000Z",
+                  item: {
+                    type: "user_message",
+                    text: "确认按此 Brief 启动",
+                  },
+                },
+              ],
+              startCursor: null,
+              hasOlder: false,
+            }),
+          },
+        }),
+        subscribe: () => () => {},
+      },
+      hosts: {
+        list: async () => ({ hosts: [] }),
+        subscribe: () => () => {},
+      },
+    };
+    capturing(fakePaseo as unknown as Parameters<typeof capturing>[0]);
+    const driver = new PaseoHostDriver({ pollIntervalMs: 0 });
+    const msgs = await driver.readRecentUserMessages(
+      { hostId: "local", workspaceId: "ws-1", agentId: "cap-1" },
+      Date.parse("2026-12-28T09:59:00.000Z"),
+    );
+    expect(msgs).toEqual([
+      {
+        text: "确认按此 Brief 启动",
+        at: Date.parse("2026-12-28T10:00:10.000Z"),
+      },
+    ]);
+    clearLivePaseo(fakePaseo as unknown as Parameters<typeof clearLivePaseo>[0]);
+  });
+
+  it("supports orch.workspace-team.read/save with authoritative metadata, cache sync, revision conflict, and null clear", async () => {
+    const repoRoot = await createTempRepo("dpo-ws-team-store-");
+    tempDirs.push(repoRoot);
+    const configDir = path.join(repoRoot, ".ws-config-cache");
+    const store = new FsStore(path.join(repoRoot, ".orchestrator", "runs"));
+    const git = new GitExec();
+    const worktrees = new WorktreeManager(git, repoRoot);
+    const verifier = new KernelVerifier(git);
+    const mergeQueue = new MergeQueue(git, worktrees, repoRoot);
+    const engine = new OrchestratorEngine({
+      store,
+      driver: new MockHostDriver(),
+      worktrees,
+      verifier,
+      mergeQueue,
+      sweepIntervalMs: 0,
+      loadTeams: async () => ({ "default-dev": makeTopology() }),
+      loadRoutes: async () => makeRouteProfile(),
+    });
+    await engine.start();
+
+    const wsTeamStore = createWorkspaceTeamStore({ configDir });
+    const mock = createMockServerContext();
+    registerOrchestratorRpcHandlers(mock.server as never, {
+      engine,
+      loadWorkspaceTeam: (workspaceId, paseo) => wsTeamStore.read(workspaceId, paseo),
+      saveWorkspaceTeam: (workspaceId, config, paseo, expectedRevision) =>
+        wsTeamStore.save(workspaceId, config, paseo, expectedRevision),
+    });
+
+    const workspaceMetadata: Record<string, unknown> = {};
+    let failSetMetadata = false;
+    const paseoWithWs = {
+      ...mock.paseo,
+      workspaces: {
+        ref: (wsId: string) =>
+          wsId === "ws-team-1"
+            ? {
+                current: () => ({ id: wsId, metadata: { ...workspaceMetadata } }),
+                refresh: async () => ({ id: wsId, metadata: { ...workspaceMetadata } }),
+                setMetadata: async (patch: Record<string, unknown>) => {
+                  if (failSetMetadata) throw new Error("disk full");
+                  Object.assign(workspaceMetadata, patch);
+                },
+              }
+            : null,
+      },
+    };
+
+    const readHandler = mock.handlers.get(orchWorkspaceTeamReadRpc.name)!;
+    const saveHandler = mock.handlers.get(orchWorkspaceTeamSaveRpc.name)!;
+
+    // 1. Initially empty
+    const emptyRead = (await readHandler(
+      { workspaceId: "ws-team-1" },
+      { paseo: paseoWithWs },
+    )) as { workspaceId: string; config: unknown; revision: string | null };
+    expect(emptyRead).toEqual({
+      workspaceId: "ws-team-1",
+      config: null,
+      revision: null,
+    });
+
+    const wsConfig: WorkspaceTeamConfig = {
+      version: 1,
+      id: "wst-rpc-1",
+      baseTemplate: "default-dev",
+      profile: {
+        agentProfileId: "prof-neon",
+        agentProfileName: "Captain Neon",
+        provider: "antigravity",
+        model: "gemini-4-neon",
+        modeId: "agent",
+        thinkingOptionId: "high",
+        featureValues: { fast: true },
+        options: { temperature: 0.1 },
+        systemPrompt: "Be concise.",
+        notes: "Workspace profile note",
+      },
+      topology: makeTopology({
+        name: "ws-custom-team",
+        description: "Workspace tailored topology",
+        defaultMode: "contract",
+        defaultGate: "auto",
+        mergeStrategy: "merge",
+        language: "en",
+      }),
+      createdAt: 1_735_300_000_000,
+      updatedAt: 1_735_300_000_000,
+    };
+
+    // 2. Save writes authoritative Paseo metadata + configDir cache file
+    const saved = (await saveHandler(
+      { workspaceId: "ws-team-1", config: wsConfig, revision: null },
+      { paseo: paseoWithWs },
+    )) as { saved: boolean; config: WorkspaceTeamConfig; revision: string };
+    expect(saved.saved).toBe(true);
+    expect(saved.revision).toMatch(/^[a-f0-9]{16}$/);
+    expect(workspaceMetadata[WORKSPACE_TEAM_METADATA_KEY]).toEqual(wsConfig);
+
+    const cachePath = path.join(configDir, "workspace-teams.json");
+    const cacheOnDisk = JSON.parse(await fs.readFile(cachePath, "utf8")) as {
+      version: number;
+      workspaces: Record<string, WorkspaceTeamConfig>;
+    };
+    expect(cacheOnDisk.version).toBe(1);
+    expect(cacheOnDisk.workspaces["ws-team-1"]).toEqual(wsConfig);
+
+    // 2b. Concurrent first-create with stale null revision conflicts instead of overwriting
+    const nullRevisionAttempt: WorkspaceTeamConfig = {
+      ...wsConfig,
+      topology: { ...wsConfig.topology, description: "null revision overwrite" },
+      updatedAt: wsConfig.updatedAt + 500,
+    };
+    await expect(
+      Promise.resolve().then(() =>
+        saveHandler(
+          { workspaceId: "ws-team-1", config: nullRevisionAttempt, revision: null },
+          { paseo: paseoWithWs },
+        ),
+      ),
+    ).rejects.toMatchObject({ code: "ERR_CONFLICT" });
+    expect(
+      (workspaceMetadata[WORKSPACE_TEAM_METADATA_KEY] as WorkspaceTeamConfig).topology.description,
+    ).toBe("Workspace tailored topology");
+
+    // 3. Read returns metadata and falls back to cache when workspace API is unavailable
+    const reread = (await readHandler(
+      { workspaceId: "ws-team-1" },
+      { paseo: paseoWithWs },
+    )) as { config: WorkspaceTeamConfig; revision: string };
+    expect(reread.config).toEqual(wsConfig);
+    expect(reread.revision).toBe(saved.revision);
+
+    const cachedFallback = (await readHandler(
+      { workspaceId: "ws-team-1" },
+      { paseo: mock.paseo },
+    )) as { config: WorkspaceTeamConfig; revision: string };
+    expect(cachedFallback.config).toEqual(wsConfig);
+    expect(cachedFallback.revision).toBe(saved.revision);
+
+    // 4. Stale revision throws ERR_CONFLICT without mutating metadata or cache
+    const attemptedUpdate: WorkspaceTeamConfig = {
+      ...wsConfig,
+      topology: { ...wsConfig.topology, description: "stale overwrite" },
+      updatedAt: wsConfig.updatedAt + 1000,
+    };
+    await expect(
+      Promise.resolve().then(() =>
+        saveHandler(
+          { workspaceId: "ws-team-1", config: attemptedUpdate, revision: "stale-0000000000" },
+          { paseo: paseoWithWs },
+        ),
+      ),
+    ).rejects.toMatchObject({ code: "ERR_CONFLICT" });
+    expect((workspaceMetadata[WORKSPACE_TEAM_METADATA_KEY] as WorkspaceTeamConfig).topology.description).toBe(
+      "Workspace tailored topology",
+    );
+
+    // 5. Metadata write failure surfaces ERR_METADATA_WRITE_FAILED
+    failSetMetadata = true;
+    await expect(
+      Promise.resolve().then(() =>
+        saveHandler(
+          { workspaceId: "ws-team-1", config: attemptedUpdate, revision: saved.revision },
+          { paseo: paseoWithWs },
+        ),
+      ),
+    ).rejects.toMatchObject({ code: "ERR_METADATA_WRITE_FAILED" });
+    failSetMetadata = false;
+
+    // 6. config=null with matching revision clears metadata and cache entry
+    const cleared = (await saveHandler(
+      { workspaceId: "ws-team-1", config: null, revision: saved.revision },
+      { paseo: paseoWithWs },
+    )) as { saved: boolean; config: null; revision: null };
+    expect(cleared).toEqual({
+      workspaceId: "ws-team-1",
+      config: null,
+      revision: null,
+      saved: true,
+    });
+    expect(workspaceMetadata[WORKSPACE_TEAM_METADATA_KEY]).toBeNull();
+    const cacheAfterClear = JSON.parse(await fs.readFile(cachePath, "utf8")) as {
+      workspaces: Record<string, WorkspaceTeamConfig>;
+    };
+    expect(cacheAfterClear.workspaces["ws-team-1"]).toBeUndefined();
+
+    // 7. Invalid config schema rejected on save before mutating metadata
+    await expect(
+      Promise.resolve().then(() =>
+        saveHandler(
+          { workspaceId: "ws-team-1", config: { version: 1, id: "" }, revision: null },
+          { paseo: paseoWithWs },
+        ),
+      ),
+    ).rejects.toThrow();
+    expect(workspaceMetadata[WORKSPACE_TEAM_METADATA_KEY]).toBeNull();
+
+    // 8. Direct fallback handlers (no loadWorkspaceTeam/saveWorkspaceTeam deps) enforce metadata OCC
+    const directMock = createMockServerContext();
+    registerOrchestratorRpcHandlers(directMock.server as never, { engine });
+    const directSaved = (await directMock.handlers.get(orchWorkspaceTeamSaveRpc.name)!(
+      { workspaceId: "ws-team-1", config: wsConfig, revision: null },
+      { paseo: paseoWithWs },
+    )) as { saved: boolean; revision: string };
+    expect(directSaved.saved).toBe(true);
+    await expect(
+      Promise.resolve().then(() =>
+        directMock.handlers.get(orchWorkspaceTeamSaveRpc.name)!(
+          { workspaceId: "ws-team-1", config: attemptedUpdate, revision: null },
+          { paseo: paseoWithWs },
+        ),
+      ),
+    ).rejects.toMatchObject({ code: "ERR_CONFLICT" });
+    await expect(
+      Promise.resolve().then(() =>
+        directMock.handlers.get(orchWorkspaceTeamSaveRpc.name)!(
+          { workspaceId: "ws-team-1", config: attemptedUpdate, revision: "wrong-rev-000000" },
+          { paseo: paseoWithWs },
+        ),
+      ),
+    ).rejects.toMatchObject({ code: "ERR_CONFLICT" });
+    const directRead = (await directMock.handlers.get(orchWorkspaceTeamReadRpc.name)!(
+      { workspaceId: "ws-team-1" },
+      { paseo: paseoWithWs },
+    )) as { config: WorkspaceTeamConfig; revision: string };
+    expect(directRead.config.topology.description).toBe("Workspace tailored topology");
+    expect(directRead.revision).toBe(directSaved.revision);
+
+    // 9. Direct fallback handlers fail closed when authoritative metadata is unavailable
+    for (const mode of ["throw", "null"] as const) {
+      const unavailableSetMetadata = vi.fn(async () => undefined);
+      const unavailablePaseo = {
+        ...mock.paseo,
+        workspaces: {
+          ref: (wsId: string) =>
+            wsId === "ws-team-1"
+              ? {
+                  metadata: null,
+                  current: () => null,
+                  refresh: async () => {
+                    if (mode === "throw") throw new Error("refresh failed");
+                    return null;
+                  },
+                  setMetadata: unavailableSetMetadata,
+                }
+              : null,
+          list: async () => ({ entries: [] }),
+        },
+      };
+      await expect(
+        Promise.resolve().then(() =>
+          directMock.handlers.get(orchWorkspaceTeamSaveRpc.name)!(
+            { workspaceId: "ws-team-1", config: attemptedUpdate, revision: null },
+            { paseo: unavailablePaseo },
+          ),
+        ),
+      ).rejects.toMatchObject({ code: "ERR_UNAVAILABLE" });
+      expect(unavailableSetMetadata).not.toHaveBeenCalled();
+      expect(
+        (workspaceMetadata[WORKSPACE_TEAM_METADATA_KEY] as WorkspaceTeamConfig).topology.description,
+      ).toBe("Workspace tailored topology");
+    }
+    await expect(
+      Promise.resolve().then(() =>
+        directMock.handlers.get(orchWorkspaceTeamSaveRpc.name)!(
+          { workspaceId: "ws-missing", config: attemptedUpdate, revision: null },
+          { paseo: paseoWithWs },
+        ),
+      ),
+    ).rejects.toMatchObject({ code: "ERR_NOT_FOUND" });
+
+    await engine.stop();
+  });
+
+  it("maps orch.catalog profiles safely and creates Captains from workspace profile with global fallback", async () => {
+    const repoRoot = await createTempRepo("dpo-ws-catalog-cap-");
+    tempDirs.push(repoRoot);
+    const store = new FsStore(path.join(repoRoot, ".orchestrator", "runs"));
+    const git = new GitExec();
+    const worktrees = new WorktreeManager(git, repoRoot);
+    const verifier = new KernelVerifier(git);
+    const mergeQueue = new MergeQueue(git, worktrees, repoRoot);
+    const driver = new MockHostDriver();
+    const engine = new OrchestratorEngine({
+      store,
+      driver,
+      worktrees,
+      verifier,
+      mergeQueue,
+      sweepIntervalMs: 0,
+      loadTeams: async () => ({ "default-dev": makeTopology() }),
+      loadRoutes: async () => makeRouteProfile(),
+    });
+    await engine.start();
+
+    const wsConfig: WorkspaceTeamConfig = {
+      version: 1,
+      id: "wst-cap-42",
+      baseTemplate: "default-dev",
+      profile: {
+        agentProfileId: "prof-cap-1",
+        agentProfileName: "Workspace Captain",
+        provider: "antigravity",
+        model: "gemini-4-neon",
+        modeId: "agent",
+        thinkingOptionId: "xhigh",
+        featureValues: { streaming: true },
+        options: { maxTokens: 8192 },
+        systemPrompt: "Workspace captain extra prompt",
+        notes: "Bound to ws-cap",
+      },
+      topology: makeTopology({
+        name: "ws-team-alpha",
+        description: "Alpha workspace team",
+        defaultMode: "contract",
+        defaultGate: "auto",
+        mergeStrategy: "merge",
+        language: "en",
+        orchestratorTier: "lead",
+      }),
+      createdAt: 1_735_300_000_000,
+      updatedAt: 1_735_300_000_000,
+    };
+
+    const mock = createMockServerContext();
+    let configShouldThrow = false;
+    const createdCalls: Array<{ workspaceId: string; options: Record<string, unknown> }> = [];
+    const buildPaseo = (
+      wsId: string,
+      withConfig: boolean,
+      config: WorkspaceTeamConfig = wsConfig,
+    ) => ({
+      ...mock.paseo,
+      config: {
+        get: async () => {
+          if (configShouldThrow) throw new Error("config read error");
+          return {
+            config: {
+              agentProfiles: [
+                {
+                  id: "prof-cap-1",
+                  name: "Workspace Captain",
+                  icon: "rocket",
+                  color: "#0088ff",
+                  provider: "antigravity",
+                  model: "gemini-4-neon",
+                  modeId: "agent",
+                  thinkingOptionId: "xhigh",
+                  featureValues: { streaming: true },
+                  options: { maxTokens: 8192 },
+                  systemPrompt: "Workspace captain extra prompt",
+                  notes: "Bound to ws-cap",
+                },
+                {
+                  // Invalid entry (missing provider) should be skipped
+                  id: "bad-prof",
+                  name: "Broken",
+                },
+              ],
+            },
+          };
+        },
+      },
+      workspaces: {
+        list: async () => ({
+          entries: [
+            {
+              id: wsId,
+              name: "repo",
+              title: "Repo",
+              workspaceDirectory: repoRoot,
+              branch: "main",
+              archivingAt: null,
+              metadata: withConfig ? { [WORKSPACE_TEAM_METADATA_KEY]: config } : {},
+            },
+          ],
+        }),
+        ref: (id: string) => ({
+          current: () => ({
+            id,
+            metadata: withConfig ? { [WORKSPACE_TEAM_METADATA_KEY]: config } : {},
+          }),
+          refresh: async () => ({
+            id,
+            metadata: withConfig ? { [WORKSPACE_TEAM_METADATA_KEY]: config } : {},
+          }),
+          agents: {
+            create: async (options: Record<string, unknown>) => {
+              createdCalls.push({ workspaceId: id, options });
+              return { id: `ag-cap-${createdCalls.length}` };
+            },
+          },
+        }),
+      },
+    });
+
+    registerOrchestratorRpcHandlers(mock.server as never, { engine });
+
+    // 1. orch.catalog maps valid agentProfiles and safely skips invalid / failing reads
+    const catalogHandler = mock.handlers.get(orchCatalogRpc.name)!;
+    const cat = (await catalogHandler({}, { paseo: buildPaseo("ws-cap", true) })) as {
+      profiles: Array<{ id: string; provider: string; model?: string; thinkingOptionId?: string }>;
+    };
+    expect(cat.profiles).toHaveLength(1);
+    expect(cat.profiles[0]).toMatchObject({
+      id: "prof-cap-1",
+      name: "Workspace Captain",
+      icon: "rocket",
+      color: "#0088ff",
+      provider: "antigravity",
+      model: "gemini-4-neon",
+      modeId: "agent",
+      thinkingOptionId: "xhigh",
+      featureValues: { streaming: true },
+      options: { maxTokens: 8192 },
+      systemPrompt: "Workspace captain extra prompt",
+      notes: "Bound to ws-cap",
+    });
+
+    configShouldThrow = true;
+    const catFallback = (await catalogHandler({}, { paseo: buildPaseo("ws-cap", true) })) as {
+      profiles: unknown[];
+    };
+    expect(catFallback.profiles).toEqual([]);
+    configShouldThrow = false;
+
+    // 2. orch.captain.create uses workspace profile + sets orchestrator.teamConfigId
+    const createHandler = mock.handlers.get(orchCaptainCreateRpc.name)!;
+    await createHandler({ workspaceId: "ws-cap" }, { paseo: buildPaseo("ws-cap", true) });
+    expect(createdCalls[0]?.options).toMatchObject({
+      config: {
+        provider: "antigravity/gemini-4-neon",
+        modeId: "agent",
+        thinkingOptionId: "xhigh",
+        featureValues: { streaming: true },
+        options: { maxTokens: 8192 },
+        systemPrompt: "Workspace captain extra prompt",
+      },
+      labels: {
+        orchestrator: "captain",
+        "orchestrator.team": "ws-team-alpha",
+        "orchestrator.mode": "contract",
+        "orchestrator.gate": "auto",
+        "orchestrator.teamConfigId": "wst-cap-42",
+      },
+      metadata: {
+        "orchestrator.captain": true,
+        "orchestrator.team": "ws-team-alpha",
+        "orchestrator.mode": "contract",
+        "orchestrator.gate": "auto",
+        "orchestrator.teamConfigId": "wst-cap-42",
+      },
+    });
+
+    // 3. No workspace config -> falls back to global defaults without teamConfigId
+    await createHandler({ workspaceId: "ws-global" }, { paseo: buildPaseo("ws-global", false) });
+    const globalMeta = createdCalls[1]?.options.metadata as Record<string, unknown>;
+    const globalLabels = createdCalls[1]?.options.labels as Record<string, unknown>;
+    const globalCfg = createdCalls[1]?.options.config as Record<string, unknown>;
+    expect(globalMeta["orchestrator.teamConfigId"]).toBeUndefined();
+    expect(globalLabels["orchestrator.teamConfigId"]).toBeUndefined();
+    expect(globalCfg.modeId).toBeUndefined();
+    expect(globalCfg.featureValues).toBeUndefined();
+    expect(globalCfg.options).toBeUndefined();
+    expect(globalCfg.systemPrompt).toBeUndefined();
+
+    // 4. Non-matching teamName falls back to global template without teamConfigId
+    await createHandler(
+      { workspaceId: "ws-cap", teamName: "mixed-team" },
+      { paseo: buildPaseo("ws-cap", true) },
+    );
+    const mismatchMeta = createdCalls[2]?.options.metadata as Record<string, unknown>;
+    expect(mismatchMeta["orchestrator.team"]).toBe("mixed-team");
+    expect(mismatchMeta["orchestrator.teamConfigId"]).toBeUndefined();
+
+    // 5. With live providers.snapshot matching workspace profile, thinking option is validated and kept
+    const paseoWithSnapshot = {
+      ...buildPaseo("ws-cap", true),
+      providers: {
+        snapshot: async () => ({
+          entries: [
+            {
+              provider: "antigravity",
+              enabled: true,
+              status: "ready",
+              models: [
+                {
+                  id: "gemini-4-neon",
+                  label: "Gemini 4 Neon",
+                  isSelectable: true,
+                  thinkingOptions: [{ id: "high" }, { id: "xhigh" }],
+                },
+              ],
+            },
+          ],
+        }),
+      },
+    };
+    await createHandler({ workspaceId: "ws-cap" }, { paseo: paseoWithSnapshot });
+    expect(createdCalls[3]?.options).toMatchObject({
+      config: {
+        provider: "antigravity/gemini-4-neon",
+        modeId: "agent",
+        thinkingOptionId: "xhigh",
+        featureValues: { streaming: true },
+        options: { maxTokens: 8192 },
+        systemPrompt: "Workspace captain extra prompt",
+      },
+      metadata: {
+        "orchestrator.teamConfigId": "wst-cap-42",
+      },
+    });
+
+    // 6. Workspace profile without model uses its own provider model and never
+    // mixes the global planner route model/reasoningEffort across providers.
+    const capabilities = {
+      supportsReasoningEffort: true,
+      supportsToolPolicies: true,
+      supportsMcpServers: true,
+      supportsAppendSystemPrompt: true,
+    };
+    driver.addProvider({
+      hostId: "local",
+      provider: "antigravity",
+      ready: true,
+      models: [{ id: "gemini-4-neon", label: "Gemini 4 Neon" }],
+      capabilities,
+    });
+    const noModelConfig: WorkspaceTeamConfig = {
+      ...wsConfig,
+      id: "wst-cap-nomodel",
+      profile: {
+        ...wsConfig.profile,
+        model: undefined,
+        thinkingOptionId: undefined,
+      },
+    };
+    await createHandler(
+      { workspaceId: "ws-cap" },
+      { paseo: buildPaseo("ws-cap", true, noModelConfig) },
+    );
+    const noModelConfigOut = createdCalls[4]?.options.config as Record<string, unknown>;
+    expect(noModelConfigOut).toMatchObject({
+      provider: "antigravity/gemini-4-neon",
+      modeId: "agent",
+      featureValues: { streaming: true },
+      options: { maxTokens: 8192 },
+      systemPrompt: "Workspace captain extra prompt",
+    });
+    expect(noModelConfigOut.thinkingOptionId).toBeUndefined();
+
+    // 7. Cross-provider fallback drops provider-specific profile fields and
+    // falls back to the global planner primary route semantics.
+    driver.addProvider({
+      hostId: "local",
+      provider: "openai",
+      ready: true,
+      models: [{ id: "gpt-5", label: "GPT-5" }],
+      capabilities,
+    });
+    driver.addProvider({
+      hostId: "local",
+      provider: "antigravity",
+      ready: false,
+      models: [{ id: "gemini-4-neon", label: "Gemini 4 Neon" }],
+      capabilities,
+    });
+    const beforeCrossProvider = createdCalls.length;
+    await createHandler({ workspaceId: "ws-cap" }, { paseo: buildPaseo("ws-cap", true) });
+    const crossProviderOptions = createdCalls[beforeCrossProvider]?.options as Record<string, unknown>;
+    const crossProviderConfig = crossProviderOptions.config as Record<string, unknown>;
+    expect(crossProviderConfig).toMatchObject({
+      provider: "openai/gpt-5",
+      thinkingOptionId: "high",
+    });
+    expect(crossProviderConfig.modeId).toBeUndefined();
+    expect(crossProviderConfig.featureValues).toBeUndefined();
+    expect(crossProviderConfig.options).toBeUndefined();
+    expect(crossProviderConfig.systemPrompt).toBeUndefined();
+
+    await engine.stop();
+  });
+
+  it("hooks: captain open catalog includes workspace team and member open uses run.teamTopology snapshot", async () => {
+    const repoRoot = await createTempRepo("dpo-ws-hooks-");
+    tempDirs.push(repoRoot);
+    const store = new FsStore(path.join(repoRoot, ".orchestrator", "runs"));
+    const git = new GitExec();
+    const worktrees = new WorktreeManager(git, repoRoot);
+    const verifier = new KernelVerifier(git);
+    const mergeQueue = new MergeQueue(git, worktrees, repoRoot);
+    let globalTeams: Record<string, ReturnType<typeof makeTopology>> = {
+      "default-dev": makeTopology({ description: "Global default description" }),
+    };
+    const engine = new OrchestratorEngine({
+      store,
+      driver: new MockHostDriver(),
+      worktrees,
+      verifier,
+      mergeQueue,
+      sweepIntervalMs: 0,
+      loadTeams: async () => globalTeams,
+      loadRoutes: async () => makeRouteProfile(),
+    });
+    const router = new ToolRouter(engine);
+    await engine.start();
+
+    const wsConfig: WorkspaceTeamConfig = {
+      version: 1,
+      id: "wst-hook-1",
+      baseTemplate: "default-dev",
+      profile: { provider: "antigravity", model: "gemini-4-neon" },
+      topology: makeTopology({
+        name: "ws-special-team",
+        description: "WORKSPACE_CATALOG_DESC_TOKEN",
+        defaultMode: "contract",
+        defaultGate: "auto",
+        anchors: [
+          {
+            role: "architect",
+            tier: "lead",
+            singleton: true,
+            isolation: "read-only",
+            toolPolicy: "read-only",
+            instructions: "MEMBER_SNAPSHOT_PROMPT_TOKEN",
+          },
+        ],
+      }),
+      createdAt: 1_735_300_000_000,
+      updatedAt: 1_735_300_000_000,
+    };
+
+    const run = await engine.createRun({
+      runId: "run-ws-hook",
+      repoRoot,
+      teamName: wsConfig.topology.name,
+      teamTopology: wsConfig.topology,
+      captainRef: { hostId: "local", workspaceId: "ws-hook", agentId: "cap-hook" },
+    });
+
+    // Wipe global teams to prove member open reads run.teamTopology snapshot
+    globalTeams = {};
+
+    const mock = createMockServerContext();
+    const hooksHandle = registerOrchestratorHooks(mock.server as never, {
+      engine,
+      router,
+      resolveWorkspaceTeam: async (workspaceId) =>
+        workspaceId === "ws-hook" ? wsConfig : null,
+    });
+    const openHook = mock.hooks.get("agent.open.before")![0]!;
+
+    // 1. Captain open includes workspace team in static catalog and binding note fallback
+    const capRes = (await openHook(
+      {
+        request: {
+          agentId: "cap-hook",
+          workspaceId: "ws-hook",
+          provider: "antigravity",
+          cwd: repoRoot,
+          reason: "initial",
+          purpose: "chat",
+          title: "WS Captain",
+          labels: { orchestrator: "captain" },
+          metadata: { "orchestrator.captain": true },
+          capabilities: {
+            appendSystemPrompt: true,
+            tools: true,
+            mcpServers: true,
+            disabledTools: [],
+          },
+          tools: [],
+          env: {},
+          mcpServers: {},
+        },
+      },
+      { paseo: mock.paseo },
+    )) as { appendSystemPrompt: string[] };
+    const capJoined = capRes.appendSystemPrompt.join("\n");
+    expect(capRes.appendSystemPrompt[0]).toContain("ws-special-team");
+    expect(capRes.appendSystemPrompt[0]).toContain("WORKSPACE_CATALOG_DESC_TOKEN");
+    expect(capJoined).toContain("contract");
+    expect(capJoined).toContain("auto");
+
+    // 2. Member open uses run.teamTopology snapshot even when loadTeams returns {}
+    const memRes = (await openHook(
+      {
+        request: {
+          agentId: "mem-hook",
+          workspaceId: "ws-hook",
+          provider: "openai",
+          cwd: repoRoot,
+          reason: "initial",
+          purpose: "task",
+          title: "architect",
+          labels: {
+            orchestrator: "member",
+            "orchestrator.run": run.runId,
+            "orchestrator.role": "architect",
+          },
+          metadata: {},
+          capabilities: {
+            appendSystemPrompt: true,
+            tools: true,
+            mcpServers: true,
+            disabledTools: [],
+          },
+          tools: [],
+          env: {},
+          mcpServers: {},
+        },
+      },
+      { paseo: mock.paseo },
+    )) as { appendSystemPrompt: string[] };
+    expect(memRes.appendSystemPrompt.join("\n")).toContain("MEMBER_SNAPSHOT_PROMPT_TOKEN");
+
+    // 3. Binding note does not mix workspace defaults when metadata names another team
+    const mismatchRes = (await openHook(
+      {
+        request: {
+          agentId: "cap-hook-mismatch",
+          workspaceId: "ws-hook",
+          provider: "antigravity",
+          cwd: repoRoot,
+          reason: "initial",
+          purpose: "chat",
+          title: "Mismatched Team Captain",
+          labels: { orchestrator: "captain" },
+          metadata: {
+            "orchestrator.captain": true,
+            "orchestrator.team": "mixed-team",
+          },
+          capabilities: {
+            appendSystemPrompt: true,
+            tools: true,
+            mcpServers: true,
+            disabledTools: [],
+          },
+          tools: [],
+          env: {},
+          mcpServers: {},
+        },
+      },
+      { paseo: mock.paseo },
+    )) as { appendSystemPrompt: string[] };
+    const mismatchNote = mismatchRes.appendSystemPrompt.find((entry) =>
+      entry.includes('"mixed-team"'),
+    );
+    expect(mismatchNote).toBeDefined();
+    expect(mismatchNote).not.toContain('"contract"');
+    expect(mismatchNote).not.toContain('"auto"');
+
+    hooksHandle.dispose();
+    await engine.stop();
+  });
+
+  it("M1-4: orch.teams.assist returns jobId immediately, polls status to terminal states, serializes per agentId, and enforces TTL/capacity", async () => {
+    const repoRoot = await createTempRepo("dpo-m1-4-assist-");
+    tempDirs.push(repoRoot);
+    const store = new FsStore(path.join(repoRoot, ".orchestrator", "runs"));
+    const git = new GitExec();
+    const worktrees = new WorktreeManager(git, repoRoot);
+    const verifier = new KernelVerifier(git);
+    const mergeQueue = new MergeQueue(git, worktrees, repoRoot);
+    const driver = new MockHostDriver();
+    const engine = new OrchestratorEngine({
+      store,
+      driver,
+      worktrees,
+      verifier,
+      mergeQueue,
+      sweepIntervalMs: 0,
+      loadTeams: async () => ({ "default-dev": makeTopology() }),
+      loadRoutes: async () => makeRouteProfile(),
+    });
+    await engine.start();
+
+    let currentNow = 1_700_000_000_000;
+    const sendOrder: string[] = [];
+    const deferredTurns: Array<{
+      agentId: string;
+      resolve: (status: "completed" | "failed" | "canceled" | "timeout") => void;
+    }> = [];
+    const timelineEntriesByAgent = new Map<
+      string,
+      Array<{ seqEnd: number; item: { type: string; messageId?: string; text?: string } }>
+    >();
+    let seqCounter = 0;
+    let shouldFailNextSend = false;
+
+    const fakePaseo = {
+      workspaces: {
+        list: async () => ({
+          entries: [
+            {
+              id: "ws-assist",
+              name: "assist-ws",
+              title: "Assist WS",
+              workspaceDirectory: repoRoot,
+              archivingAt: null,
+            },
+          ],
+        }),
+        ref: (wsId: string) => ({
+          id: wsId,
+          agents: {
+            create: async () => ({
+              id: "designer-new-1",
+              workspaceId: wsId,
+            }),
+          },
+        }),
+      },
+      agents: {
+        ref: (agentId: string) => ({
+          id: agentId,
+          current: () => ({
+            id: agentId,
+            status: "idle",
+            archivedAt: null,
+          }),
+          refresh: async () => ({
+            agent: {
+              id: agentId,
+              status: "idle",
+              archivedAt: null,
+            },
+          }),
+          timeline: {
+            refetch: async () => ({
+              entries: timelineEntriesByAgent.get(agentId) ?? [],
+            }),
+          },
+          send: async (message: string) => {
+            if (shouldFailNextSend) {
+              shouldFailNextSend = false;
+              throw new Error("send boom");
+            }
+            sendOrder.push(message);
+          },
+        }),
+        subscribe: () => () => undefined,
+        list: async () => [],
+      },
+      hosts: { list: async () => ({ self: { id: "local", label: "Local" }, hosts: [] }) },
+    };
+
+    const mock = createMockServerContext();
+    const rpcHandle = registerOrchestratorRpcHandlers(mock.server as never, {
+      engine,
+      assistJobTtlMs: 1_000,
+      assistJobMaxEntries: 2,
+      now: () => currentNow,
+      waitForTurn: (agentId) =>
+        new Promise<"completed" | "failed" | "canceled" | "timeout">((resolve) => {
+          deferredTurns.push({ agentId, resolve });
+        }),
+    });
+
+    const invokeAssist = (input: Record<string, unknown>) =>
+      mock.handlers.get(orchTeamsAssistRpc.name)!(input, { paseo: fakePaseo }) as Promise<{
+        ok: boolean;
+        jobId: string;
+        status: string;
+        agentId: string;
+        workspaceId: string;
+        reply?: string;
+        teams?: unknown[];
+        profile?: unknown;
+        updated?: boolean;
+        turnStatus?: string;
+        error?: string;
+      }>;
+    const invokeStatus = (jobId: string) =>
+      Promise.resolve().then(() =>
+        mock.handlers.get(orchTeamsAssistStatusRpc.name)!({ jobId }, { paseo: fakePaseo }),
+      ) as Promise<{
+        ok: boolean;
+        jobId: string;
+        status: string;
+        agentId: string;
+        workspaceId: string;
+        reply?: string;
+        teams?: unknown[];
+        profile?: unknown;
+        updated?: boolean;
+        turnStatus?: string;
+        error?: string;
+      }>;
+
+    // Helper to wait briefly until deferred turn queue reaches expected length
+    const waitForTurns = async (count: number) => {
+      for (let i = 0; i < 50 && deferredTurns.length < count; i += 1) {
+        await new Promise((r) => setTimeout(r, 5));
+      }
+      expect(deferredTurns.length).toBeGreaterThanOrEqual(count);
+    };
+
+    // 1. Unknown jobId returns ERR_NOT_FOUND
+    await expect(invokeStatus("assist-does-not-exist")).rejects.toMatchObject({
+      code: "ERR_NOT_FOUND",
+    });
+
+    // 2. Default async return: returns jobId & status=running immediately without blocking on waitForTurn
+    const startMs = Date.now();
+    const job1Start = await invokeAssist({
+      workspaceId: "ws-assist",
+      message: "first design request",
+    });
+    expect(Date.now() - startMs).toBeLessThan(500);
+    expect(job1Start).toMatchObject({
+      ok: true,
+      status: "running",
+      agentId: "designer-new-1",
+      workspaceId: "ws-assist",
+    });
+    expect(job1Start.jobId).toMatch(/^assist-/);
+    expect((await invokeStatus(job1Start.jobId)).status).toBe("running");
+
+    await waitForTurns(1);
+
+    // 3. Same agentId serialization: second request returns running immediately but does NOT call send() until first finishes
+    const job2Start = await invokeAssist({
+      workspaceId: "ws-assist",
+      agentId: "designer-new-1",
+      async: true,
+      message: "second design request",
+    });
+    expect(job2Start.status).toBe("running");
+    expect(job2Start.jobId).not.toBe(job1Start.jobId);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(sendOrder).toEqual(["first design request"]);
+    expect(deferredTurns).toHaveLength(1);
+
+    // Complete job1 while simulating a saved team mutation and a new assistant message
+    const updatedTeams = [
+      ...DEFAULT_LOGICAL_TEAMS,
+      { ...DEFAULT_LOGICAL_TEAMS[0]!, name: "m1-4-added-team" },
+    ];
+    await rpcHandle.saveTeams(updatedTeams);
+    seqCounter += 1;
+    timelineEntriesByAgent.set("designer-new-1", [
+      {
+        seqEnd: seqCounter,
+        item: { type: "assistant_message", messageId: "m-1", text: "Updated team catalog!" },
+      },
+    ]);
+    deferredTurns.shift()!.resolve("completed");
+
+    // Poll job1 until terminal completed
+    let job1Done = await invokeStatus(job1Start.jobId);
+    for (let i = 0; i < 50 && job1Done.status === "running"; i += 1) {
+      await new Promise((r) => setTimeout(r, 5));
+      job1Done = await invokeStatus(job1Start.jobId);
+    }
+    expect(job1Done).toMatchObject({
+      ok: true,
+      jobId: job1Start.jobId,
+      status: "completed",
+      turnStatus: "completed",
+      agentId: "designer-new-1",
+      reply: "Updated team catalog!",
+      updated: true,
+    });
+    expect(Array.isArray(job1Done.teams)).toBe(true);
+    expect(job1Done.profile).toBeDefined();
+
+    // Now job2 should have acquired the lock and sent its message
+    await waitForTurns(1);
+    expect(sendOrder).toEqual(["first design request", "second design request"]);
+
+    // Resolve job2 as timeout
+    deferredTurns.shift()!.resolve("timeout");
+    let job2Done = await invokeStatus(job2Start.jobId);
+    for (let i = 0; i < 50 && job2Done.status === "running"; i += 1) {
+      await new Promise((r) => setTimeout(r, 5));
+      job2Done = await invokeStatus(job2Start.jobId);
+    }
+    expect(job2Done).toMatchObject({
+      ok: true,
+      jobId: job2Start.jobId,
+      status: "timeout",
+      turnStatus: "timeout",
+      updated: false,
+    });
+    expect(job2Done.reply).toContain("超时");
+
+    // 4. Failed state when waitForTurn returns "failed" + bounded fast-wait (waitMs)
+    const job3Fast = invokeAssist({
+      workspaceId: "ws-assist",
+      agentId: "designer-new-1",
+      waitMs: 2_000,
+      message: "fast fail request",
+    });
+    await waitForTurns(1);
+    deferredTurns.shift()!.resolve("failed");
+    const job3Done = await job3Fast;
+    expect(job3Done).toMatchObject({
+      ok: true,
+      status: "failed",
+      turnStatus: "failed",
+      updated: false,
+    });
+    // Because maxEntries=2 and job1/job2/job3 are all terminal, oldest (job1) was evicted
+    await expect(invokeStatus(job1Start.jobId)).rejects.toMatchObject({
+      code: "ERR_NOT_FOUND",
+    });
+
+    // 5. Failed state when send() throws inside background job
+    shouldFailNextSend = true;
+    const job4Start = await invokeAssist({
+      workspaceId: "ws-assist",
+      agentId: "designer-new-1",
+      message: "send error request",
+    });
+    let job4Done = await invokeStatus(job4Start.jobId);
+    for (let i = 0; i < 50 && job4Done.status === "running"; i += 1) {
+      await new Promise((r) => setTimeout(r, 5));
+      job4Done = await invokeStatus(job4Start.jobId);
+    }
+    expect(job4Done).toMatchObject({
+      ok: true,
+      status: "failed",
+      turnStatus: "failed",
+    });
+    expect(job4Done.error).toContain("send boom");
+    // Drain the unused waitForTurn entry created before send() threw in job4.
+    deferredTurns.splice(0, deferredTurns.length);
+
+    // 6. TTL expiry cleanup removes terminal jobs once clock advances past assistJobTtlMs
+    currentNow += 2_000;
+    await expect(invokeStatus(job3Done.jobId)).rejects.toMatchObject({
+      code: "ERR_NOT_FOUND",
+    });
+    await expect(invokeStatus(job4Start.jobId)).rejects.toMatchObject({
+      code: "ERR_NOT_FOUND",
+    });
+
+    // 7. Bounded fast-wait (waitMs) elapsing while turn is still pending returns running cleanly,
+    //    and polling subsequently observes the "canceled" terminal state.
+    const waitStartMs = Date.now();
+    const job5Wait = await invokeAssist({
+      workspaceId: "ws-assist",
+      agentId: "designer-new-1",
+      waitMs: 25,
+      message: "bounded wait then cancel",
+    });
+    expect(Date.now() - waitStartMs).toBeLessThan(500);
+    expect(job5Wait.status).toBe("running");
+    await waitForTurns(1);
+    deferredTurns.shift()!.resolve("canceled");
+    let job5Done = await invokeStatus(job5Wait.jobId);
+    for (let i = 0; i < 50 && job5Done.status === "running"; i += 1) {
+      await new Promise((r) => setTimeout(r, 5));
+      job5Done = await invokeStatus(job5Wait.jobId);
+    }
+    expect(job5Done).toMatchObject({
+      ok: true,
+      jobId: job5Wait.jobId,
+      status: "canceled",
+      turnStatus: "canceled",
+      updated: false,
+    });
+    expect(job5Done.reply).toContain("已取消");
+
+    // 8. Eviction order regression (REV-M1-4-02): a long-running job started earlier that completes
+    //    AFTER a younger terminal job must be retained over the older-completed job when capacity is exceeded.
+    //    Start long-running jobA (createdAt=t0) and younger jobB (createdAt=t0+10), complete jobB first (t0+20),
+    //    complete jobA second (t0+30), then create jobC (t0+40) so capacity=2 forces eviction of jobB (not jobA).
+    currentNow += 10_000;
+    const jobA = await invokeAssist({
+      workspaceId: "ws-assist",
+      agentId: "designer-long-a",
+      message: "long job A",
+    });
+    currentNow += 10;
+    const jobB = await invokeAssist({
+      workspaceId: "ws-assist",
+      agentId: "designer-short-b",
+      message: "short job B",
+    });
+    await waitForTurns(2);
+    const idxB = deferredTurns.findIndex((t) => t.agentId === "designer-short-b");
+    expect(idxB).toBeGreaterThanOrEqual(0);
+    currentNow += 10;
+    deferredTurns.splice(idxB, 1)[0]!.resolve("completed");
+    let jobBDone = await invokeStatus(jobB.jobId);
+    for (let i = 0; i < 50 && jobBDone.status === "running"; i += 1) {
+      await new Promise((r) => setTimeout(r, 5));
+      jobBDone = await invokeStatus(jobB.jobId);
+    }
+    expect(jobBDone.status).toBe("completed");
+
+    const idxA = deferredTurns.findIndex((t) => t.agentId === "designer-long-a");
+    expect(idxA).toBeGreaterThanOrEqual(0);
+    currentNow += 10;
+    deferredTurns.splice(idxA, 1)[0]!.resolve("completed");
+    let jobADone = await invokeStatus(jobA.jobId);
+    for (let i = 0; i < 50 && jobADone.status === "running"; i += 1) {
+      await new Promise((r) => setTimeout(r, 5));
+      jobADone = await invokeStatus(jobA.jobId);
+    }
+    expect(jobADone.status).toBe("completed");
+
+    currentNow += 10;
+    const jobC = await invokeAssist({
+      workspaceId: "ws-assist",
+      agentId: "designer-new-c",
+      message: "evicting job C",
+    });
+    expect(jobC.status).toBe("running");
+    // jobB completed earlier than jobA so jobB must be evicted while jobA & jobC remain.
+    await expect(invokeStatus(jobB.jobId)).rejects.toMatchObject({
+      code: "ERR_NOT_FOUND",
+    });
+    expect((await invokeStatus(jobA.jobId)).status).toBe("completed");
+    expect((await invokeStatus(jobC.jobId)).status).toBe("running");
+    await waitForTurns(1);
+    deferredTurns.shift()!.resolve("completed");
+
+    // 9. Upfront agent API check (REV-M1-4-03): missing paseo.agents.ref fails fast with ERR_UNAVAILABLE
+    //    before creating a new Designer agent.
+    let createdCount = 0;
+    const noAgentsPaseo = {
+      workspaces: {
+        list: fakePaseo.workspaces.list,
+        ref: (wsId: string) => ({
+          id: wsId,
+          agents: {
+            create: async () => {
+              createdCount += 1;
+              return { id: "should-not-exist", workspaceId: wsId };
+            },
+          },
+        }),
+      },
+      hosts: fakePaseo.hosts,
+    };
+    await expect(
+      mock.handlers.get(orchTeamsAssistRpc.name)!(
+        { workspaceId: "ws-assist", message: "create without agents api" },
+        { paseo: noAgentsPaseo },
+      ),
+    ).rejects.toMatchObject({ code: "ERR_UNAVAILABLE" });
+    expect(createdCount).toBe(0);
+
+    rpcHandle.dispose();
+    await engine.stop();
+  });
+
+  it("v1.1 end-to-end: auto-naming on brief, customDisplayName preservation, and waitingTaskCount projection in orch_run/orch_status/orch.runs.list", async () => {
+    const repoRoot = await createTempRepo("dpo-v11-wiring-");
+    tempDirs.push(repoRoot);
+    const store = new FsStore(path.join(repoRoot, ".orchestrator", "runs"));
+    const git = new GitExec();
+    const worktrees = new WorktreeManager(git, repoRoot);
+    const verifier = new KernelVerifier(git);
+    const mergeQueue = new MergeQueue(git, worktrees, repoRoot);
+    const driver = new MockHostDriver();
+    const engine = new OrchestratorEngine({
+      store,
+      driver,
+      worktrees,
+      verifier,
+      mergeQueue,
+      sweepIntervalMs: 0,
+      loadTeams: async () => ({ "default-dev": makeTopology() }),
+      loadRoutes: async () => makeRouteProfile(),
+    });
+    const router = new ToolRouter(engine);
+    await engine.start();
+
+    const mock = createMockServerContext();
+    const rpcHandle = registerOrchestratorRpcHandlers(mock.server as never, {
+      engine,
+    });
+    const captainRef: AgentRef = { hostId: "local", workspaceId: "ws-1", agentId: "cap-v11" };
+
+    // 1) Auto-named run: brief derives readable displayName and exposes it in orch_run / orch_status / orch.runs.list
+    const autoCreate = await router.handleCaptainTool(
+      "orch_run",
+      {
+        action: "create",
+        teamName: "default-dev",
+        mode: "contract",
+        gate: "brief-confirm",
+        language: "zh",
+        repoRoot,
+      },
+      captainRef,
+    );
+    expect(autoCreate.isError).toBeFalsy();
+    const autoCreateData = autoCreate.data as {
+      runId: string;
+      displayName: string;
+      customDisplayName: boolean;
+    };
+    expect(autoCreateData.customDisplayName).toBe(false);
+    expect(autoCreateData.displayName).toBe("default-dev");
+
+    const autoBrief = await router.handleCaptainTool(
+      "orch_run",
+      {
+        action: "brief",
+        runId: autoCreateData.runId,
+        title: "修复登录并发竞态",
+        goal: "修复多端同时刷新 token 导致的登出问题",
+        acceptance: ["单测全绿"],
+      },
+      captainRef,
+    );
+    expect(autoBrief.isError).toBeFalsy();
+    const autoBriefData = autoBrief.data as {
+      displayName: string;
+      customDisplayName: boolean;
+    };
+    expect(autoBriefData.customDisplayName).toBe(false);
+    expect(autoBriefData.displayName).toContain("修复登录并发竞态");
+    expect(autoBriefData.displayName).toContain("L3");
+
+    const autoStatus = await router.handleCaptainTool(
+      "orch_status",
+      { runId: autoCreateData.runId },
+      captainRef,
+    );
+    expect((autoStatus.data as { displayName: string }).displayName).toBe(
+      autoBriefData.displayName,
+    );
+
+    // 2) Custom-named run: explicit displayName sets customDisplayName=true and brief without displayName does not overwrite it
+    const customCreate = await router.handleCaptainTool(
+      "orch_run",
+      {
+        action: "create",
+        teamName: "default-dev",
+        displayName: "发布护航专班",
+        mode: "contract",
+        gate: "brief-confirm",
+        language: "zh",
+        repoRoot,
+      },
+      captainRef,
+    );
+    const customCreateData = customCreate.data as {
+      runId: string;
+      displayName: string;
+      customDisplayName: boolean;
+    };
+    expect(customCreateData.customDisplayName).toBe(true);
+    expect(customCreateData.displayName).toBe("发布护航专班");
+
+    const customBrief = await router.handleCaptainTool(
+      "orch_run",
+      {
+        action: "brief",
+        runId: customCreateData.runId,
+        title: "完全不同的标题不应覆盖自定义名",
+        goal: "验证自定义名称不会被覆盖",
+        acceptance: ["自定义名保持不变"],
+      },
+      captainRef,
+    );
+    expect((customBrief.data as { displayName: string }).displayName).toBe("发布护航专班");
+    expect((customBrief.data as { customDisplayName: boolean }).customDisplayName).toBe(true);
+
+    // 3) waiting_dependency task/lease projects into waitingTaskCount (and not active/stalled) in orch.runs.list
+    await store.withRunLock(autoCreateData.runId, async () => {
+      const s = (await store.loadSnapshot(autoCreateData.runId))!;
+      const added = addTasksToRun(
+        { ...s, status: "active" },
+        [makeTaskInput({ id: "t-wait", title: "Wait for upstream", role: "engineer-1" })],
+        engine.now(),
+      );
+      if (!added.ok) throw new Error(added.error.message);
+      const tWait = added.value.state.tasks["t-wait"]!;
+      await engine.persistAndEmit(
+        {
+          ...added.value.state,
+          tasks: {
+            ...added.value.state.tasks,
+            "t-wait": {
+              ...tWait,
+              status: "waiting_dependency",
+              activeAttemptId: "att-wait-1",
+              leaseEpoch: 1,
+            },
+          },
+          leases: {
+            "att-wait-1": {
+              attemptId: "att-wait-1",
+              taskId: "t-wait",
+              role: "engineer-1",
+              agentRef: { hostId: "local", workspaceId: "ws-1", agentId: "ag-w1" },
+              leaseEpoch: 1,
+              contractRevision: 1,
+              baseCommit: "abc123",
+              worktreePath: null,
+              branchName: null,
+              status: "waiting_dependency",
+              startedAt: engine.now(),
+              lastActivityAt: engine.now(),
+              remindersSent: 0,
+              degradedCapabilities: [],
+            },
+          },
+        },
+        [],
+      );
+    });
+
+    const listRes = (await mock.handlers.get(orchRunsListRpc.name)!(
+      { includeClosed: true },
+      { paseo: mock.paseo },
+    )) as {
+      runs: Array<{
+        runId: string;
+        displayName?: string;
+        customDisplayName: boolean;
+        activeTaskCount: number;
+        stalledTaskCount: number;
+        waitingTaskCount: number;
+      }>;
+    };
+    const autoRow = listRes.runs.find((r) => r.runId === autoCreateData.runId)!;
+    expect(autoRow.displayName).toBe(autoBriefData.displayName);
+    expect(autoRow.customDisplayName).toBe(false);
+    expect(autoRow.waitingTaskCount).toBe(1);
+    expect(autoRow.activeTaskCount).toBe(0);
+    expect(autoRow.stalledTaskCount).toBe(0);
+
+    const customRow = listRes.runs.find((r) => r.runId === customCreateData.runId)!;
+    expect(customRow.displayName).toBe("发布护航专班");
+    expect(customRow.customDisplayName).toBe(true);
+
+    rpcHandle.dispose();
+    await engine.stop();
+  });
+
+  it("v1.1 regression: legacy snapshot/RunSummary compatibility, whitespace-only displayName non-override, and brief-level custom displayName preservation", async () => {
+    // 1) RunSummarySchema parses historical entries missing displayName, customDisplayName, and waitingTaskCount
+    const parsedLegacy = RunSummarySchema.parse({
+      runId: "run-legacy-rpc",
+      teamName: "legacy-team",
+      mode: "team",
+      gate: "auto",
+      status: "active",
+      repoRoot: "/repo",
+      baseBranch: "main",
+      integrationBranch: "orch/run-legacy-rpc/main",
+      taskCount: 2,
+      activeTaskCount: 1,
+      stalledTaskCount: 0,
+      activeMemberCount: 1,
+      pendingApprovalCount: 0,
+      updatedAt: 1000,
+    });
+    expect(parsedLegacy.displayName).toBeUndefined();
+    expect(parsedLegacy.customDisplayName).toBe(false);
+    expect(parsedLegacy.waitingTaskCount).toBe(0);
+
+    const repoRoot = await createTempRepo("dpo-v11-legacy-");
+    tempDirs.push(repoRoot);
+    const runsDir = path.join(repoRoot, ".orchestrator", "runs");
+    const store = new FsStore(runsDir);
+    const git = new GitExec();
+    const worktrees = new WorktreeManager(git, repoRoot);
+    const verifier = new KernelVerifier(git);
+    const mergeQueue = new MergeQueue(git, worktrees, repoRoot);
+    const driver = new MockHostDriver();
+    const engine = new OrchestratorEngine({
+      store,
+      driver,
+      worktrees,
+      verifier,
+      mergeQueue,
+      sweepIntervalMs: 0,
+      loadTeams: async () => ({ "default-dev": makeTopology() }),
+      loadRoutes: async () => makeRouteProfile(),
+    });
+    const router = new ToolRouter(engine);
+    await engine.start();
+
+    const mock = createMockServerContext();
+    const rpcHandle = registerOrchestratorRpcHandlers(mock.server as never, {
+      engine,
+    });
+    const captainRef: AgentRef = { hostId: "local", workspaceId: "ws-1", agentId: "cap-v11-r1" };
+
+    // 2) On-disk legacy snapshot.json without displayName / customDisplayName loads cleanly & falls back to teamName
+    const seededRes = await router.handleCaptainTool(
+      "orch_run",
+      {
+        action: "create",
+        teamName: "default-dev",
+        mode: "team",
+        gate: "auto",
+        language: "zh",
+        repoRoot,
+      },
+      captainRef,
+    );
+    expect(seededRes.isError).toBeFalsy();
+    const legacyRunId = (seededRes.data as { runId: string }).runId;
+    const snapshotPath = path.join(runsDir, legacyRunId, "snapshot.json");
+    const rawSnapshot = JSON.parse(await fs.readFile(snapshotPath, "utf8")) as Record<string, unknown>;
+    delete rawSnapshot.displayName;
+    delete rawSnapshot.customDisplayName;
+    await fs.writeFile(snapshotPath, JSON.stringify(rawSnapshot, null, 2), "utf8");
+
+    const legacyLoaded = await store.loadSnapshot(legacyRunId);
+    expect(legacyLoaded).not.toBeNull();
+    expect(legacyLoaded!.displayName).toBeUndefined();
+    expect(legacyLoaded!.customDisplayName).toBe(false);
+
+    const legacyStatus = await router.handleCaptainTool(
+      "orch_status",
+      { runId: legacyRunId },
+      captainRef,
+    );
+    expect(legacyStatus.isError).toBeFalsy();
+    expect((legacyStatus.data as { displayName: string }).displayName).toBe("default-dev");
+    expect((legacyStatus.data as { customDisplayName: boolean }).customDisplayName).toBe(false);
+
+    // 3) Whitespace-only displayName on create & brief does not override auto-derivation
+    const wsCreate = await router.handleCaptainTool(
+      "orch_run",
+      {
+        action: "create",
+        teamName: "default-dev",
+        displayName: "   ",
+        mode: "contract",
+        gate: "brief-confirm",
+        language: "zh",
+        repoRoot,
+      },
+      captainRef,
+    );
+    const wsCreateData = wsCreate.data as {
+      runId: string;
+      displayName: string;
+      customDisplayName: boolean;
+    };
+    expect(wsCreateData.customDisplayName).toBe(false);
+    expect(wsCreateData.displayName).toBe("default-dev");
+
+    const wsBrief = await router.handleCaptainTool(
+      "orch_run",
+      {
+        action: "brief",
+        runId: wsCreateData.runId,
+        displayName: "   \t  ",
+        title: "优化缓存失效策略",
+        goal: "修复多节点缓存一致性问题",
+        acceptance: ["单测通过"],
+      },
+      captainRef,
+    );
+    const wsBriefData = wsBrief.data as {
+      displayName: string;
+      customDisplayName: boolean;
+    };
+    expect(wsBriefData.customDisplayName).toBe(false);
+    expect(wsBriefData.displayName).toContain("优化缓存失效策略");
+
+    // 4) Brief-level explicit displayName sets customDisplayName=true and is preserved on a second brief
+    const briefCustom1 = await router.handleCaptainTool(
+      "orch_run",
+      {
+        action: "brief",
+        runId: wsCreateData.runId,
+        displayName: "缓存一致性专班",
+        title: "第一版简报",
+        goal: "首轮目标",
+        acceptance: ["通过"],
+      },
+      captainRef,
+    );
+    expect((briefCustom1.data as { displayName: string }).displayName).toBe("缓存一致性专班");
+    expect((briefCustom1.data as { customDisplayName: boolean }).customDisplayName).toBe(true);
+
+    const briefCustom2 = await router.handleCaptainTool(
+      "orch_run",
+      {
+        action: "brief",
+        runId: wsCreateData.runId,
+        title: "第二版完全不同的标题",
+        goal: "不应覆盖 brief 级自定义名称",
+        acceptance: ["通过"],
+      },
+      captainRef,
+    );
+    expect((briefCustom2.data as { displayName: string }).displayName).toBe("缓存一致性专班");
+    expect((briefCustom2.data as { customDisplayName: boolean }).customDisplayName).toBe(true);
+
+    // 5) Direct submitRunBrief regression (F-04): corrupted whitespace-only custom displayName falls back to derivation
+    const corruptedState = {
+      ...(await store.loadSnapshot(wsCreateData.runId))!,
+      displayName: "   ",
+      customDisplayName: true,
+    };
+    const res = submitRunBrief(
+      corruptedState,
+      {
+        title: "清理空白名称回归",
+        goal: "空白自定义名应回退自动派生",
+        acceptance: ["单测通过"],
+        estimatedRoles: [],
+        risks: [],
+      },
+      engine.now(),
+    );
+    if (!res.ok) throw new Error(res.error.message);
+    expect(res.value.state.customDisplayName).toBe(false);
+    expect(res.value.state.displayName).toContain("清理空白名称回归");
+
+    const listRes = (await mock.handlers.get(orchRunsListRpc.name)!(
+      { includeClosed: true },
+      { paseo: mock.paseo },
+    )) as {
+      runs: Array<{
+        runId: string;
+        displayName?: string;
+        customDisplayName: boolean;
+        waitingTaskCount: number;
+      }>;
+    };
+    const legacyRow = listRes.runs.find((r) => r.runId === legacyRunId)!;
+    expect(legacyRow.displayName).toBe("default-dev");
+    expect(legacyRow.customDisplayName).toBe(false);
+    expect(legacyRow.waitingTaskCount).toBe(0);
+
+    const customBriefRow = listRes.runs.find((r) => r.runId === wsCreateData.runId)!;
+    expect(customBriefRow.displayName).toBe("缓存一致性专班");
+    expect(customBriefRow.customDisplayName).toBe(true);
+
+    rpcHandle.dispose();
+    await engine.stop();
+  });
+
+  it("P0-1 & P2-9: toggle-orchestrator toggles via layout.get()/close() and addChatFooterItem registers & cleans up captain-standby", async () => {
+    const mock = createMockClientContext();
+    let headerPress: (() => void) | null = null;
+    const chatFooterItems: Array<{ id: string; Component: unknown }> = [];
+    const layoutActions: string[] = [];
+    let layoutState = {
+      panes: [] as Array<{ id: string; kind: "main" | "explorer"; tabIds: string[]; activeTabId: string | null }>,
+      tabs: [] as Array<{ id: string; paneId: string | null; panelId: string; params: Record<string, never>; locations: string[]; title: string; modified: boolean }>,
+      focusedPaneId: null as string | null,
+      focusedTabId: null as string | null,
+      explorer: { visible: false },
+    };
+
+    mock.client.addHeaderButton = (def: {
+      id: string;
+      workspaceId: string;
+      button?: { behavior?: { onPress?: () => void } };
+    }) => {
+      if (def.workspaceId === "ws-toggle") {
+        headerPress = def.button?.behavior?.onPress ?? null;
+      }
+      return {
+        update: () => undefined,
+        remove: () => {
+          mock.disposed.push(`header:${def.id}:${def.workspaceId}`);
+        },
+      };
+    };
+    mock.client.addChatFooterItem = (def: { id: string; Component: unknown }) => {
+      chatFooterItems.push(def);
+      return () => {
+        mock.disposed.push(`chat-footer:${def.id}`);
+      };
+    };
+    mock.client.workspaceLayout = () => ({
+      open: () => {
+        layoutActions.push("open");
+      },
+      close: (tabId: string) => {
+        layoutActions.push(`close:${tabId}`);
+      },
+      get: () => layoutState,
+    });
+
+    const cleanup = contributeClient(mock.client as never);
+    await new Promise((r) => setTimeout(r, 0));
+
+    expect(chatFooterItems.map((item) => item.id)).toEqual(["captain-standby"]);
+
+    mock.emitWorkspaceUpdate({
+      kind: "upsert",
+      workspace: { id: "ws-toggle", archivingAt: null },
+    });
+    expect(headerPress).not.toBeNull();
+
+    // 1) Not open -> opens
+    headerPress!();
+    expect(layoutActions).toEqual(["open"]);
+
+    // 2) Active in visible Explorer pane -> closes
+    layoutState = {
+      panes: [{ id: "exp-1", kind: "explorer", tabIds: ["tab-orch"], activeTabId: "tab-orch" }],
+      tabs: [{ id: "tab-orch", paneId: "exp-1", panelId: `baton/${ORCHESTRATOR_PANEL_ID}`, params: {}, locations: ["explorer"], title: "Baton", modified: false }],
+      focusedPaneId: "main-1",
+      focusedTabId: "tab-chat",
+      explorer: { visible: true },
+    };
+    headerPress!();
+    expect(layoutActions).toEqual(["open", "close:tab-orch"]);
+
+    // 3) Explorer hidden -> reopens/reveals
+    layoutState = { ...layoutState, explorer: { visible: false } };
+    headerPress!();
+    expect(layoutActions).toEqual(["open", "close:tab-orch", "open"]);
+
+    // 4) Focused in main pane -> closes
+    layoutState = {
+      panes: [{ id: "main-1", kind: "main", tabIds: ["tab-orch"], activeTabId: "tab-orch" }],
+      tabs: [{ id: "tab-orch", paneId: "main-1", panelId: `baton/${ORCHESTRATOR_PANEL_ID}`, params: {}, locations: ["workspace"], title: "Baton", modified: false }],
+      focusedPaneId: "main-1",
+      focusedTabId: "tab-orch",
+      explorer: { visible: false },
+    };
+    headerPress!();
+    expect(layoutActions).toEqual(["open", "close:tab-orch", "open", "close:tab-orch"]);
+
+    cleanup();
+    expect(mock.disposed).toContain("chat-footer:captain-standby");
+  });
+
+  it("F-01 / F-03: orch.routes.read and index.server.ts loadRoutes adapt defaults only when no custom config or routes.yaml exists", async () => {
+    const repoRoot = await createTempRepo("dpo-cua-r1-routes-");
+    const fakeHome = await fs.mkdtemp(path.join(os.tmpdir(), "dpo-cua-r1-home-"));
+    tempDirs.push(repoRoot, fakeHome);
+    const origHome = process.env.HOME;
+    const origUserProfile = process.env.USERPROFILE;
+    const origXdgConfig = process.env.XDG_CONFIG_HOME;
+
+    try {
+      process.env.HOME = fakeHome;
+      process.env.USERPROFILE = fakeHome;
+      process.env.XDG_CONFIG_HOME = path.join(fakeHome, ".config");
+      process.env.ORCH_REPO_ROOT = repoRoot;
+      process.env.ORCH_CONFIG_DIR = path.join(repoRoot, ".dpo-test-config");
+      process.env.ORCH_LOG_DIR = path.join(repoRoot, ".dpo-test-logs");
+
+      // 1) orch.routes.read RPC: default adapts to single-provider host, saved custom settings pass through verbatim
+      const store = new FsStore(path.join(repoRoot, ".orchestrator", "runs"));
+      const git = new GitExec();
+      const worktrees = new WorktreeManager(git, repoRoot);
+      const verifier = new KernelVerifier(git);
+      const mergeQueue = new MergeQueue(git, worktrees, repoRoot);
+      const driver = new MockHostDriver();
+      vi.spyOn(driver, "listHosts").mockResolvedValue([
+        {
+          hostId: "local",
+          label: "venti-test",
+          online: true,
+          os: "windows",
+          capabilities: ["windows"],
+        },
+      ]);
+      vi.spyOn(driver, "listProviders").mockResolvedValue([
+        {
+          hostId: "local",
+          provider: "antigravity",
+          ready: true,
+          models: [
+            { id: "gemini-4-neon" },
+            { id: "gemini-helium" },
+            { id: "gemini-4-carbon" },
+          ],
+        },
+      ]);
+      const rpcEngine = new OrchestratorEngine({
+        store,
+        driver,
+        worktrees,
+        verifier,
+        mergeQueue,
+        sweepIntervalMs: 0,
+        loadTeams: async () => ({ "default-dev": makeTopology() }),
+        loadRoutes: async () => makeRouteProfile(),
+      });
+      await rpcEngine.start();
+
+      const rpcMock = createMockServerContext();
+      const defaultRoutesSettings = {
+        def: { id: "host-routes", scope: "host", version: 1 },
+        read: async () => ({ status: "missing" as const, revision: null, values: undefined }),
+      };
+      registerOrchestratorRpcHandlers(rpcMock.server as never, {
+        engine: rpcEngine,
+        routesSettings: defaultRoutesSettings as never,
+      });
+      const defaultRead = (await rpcMock.handlers.get(orchRoutesReadRpc.name)!(
+        {},
+        { paseo: rpcMock.paseo },
+      )) as {
+        source: string;
+        profile: typeof DEFAULT_HOST_ROUTE_PROFILE;
+      };
+      expect(defaultRead.source).toBe("defaults");
+      expect(defaultRead.profile.hosts?.local?.capabilities).toEqual(["windows"]);
+      expect(defaultRead.profile.tiers["planner-fast"]?.primary.provider).toBe("antigravity");
+      expect(defaultRead.profile.tiers["planner-fast"]?.os).toBe("windows");
+      expect(defaultRead.profile.tiers["planner-fast"]?.fallback).toEqual([]);
+      expect(defaultRead.profile.tiers["fast-coder"]?.primary.provider).toBe("antigravity");
+
+      // Custom saved routesSettings containing unavailable provider must NOT be rewritten
+      const customMock = createMockServerContext();
+      const customSettings = {
+        def: { id: "host-routes", scope: "host", version: 1 },
+        read: async () => ({
+          status: "ready" as const,
+          revision: "rev-custom-1",
+          values: DEFAULT_HOST_ROUTE_PROFILE,
+        }),
+      };
+      registerOrchestratorRpcHandlers(customMock.server as never, {
+        engine: rpcEngine,
+        routesSettings: customSettings as never,
+      });
+      const customRead = (await customMock.handlers.get(orchRoutesReadRpc.name)!(
+        {},
+        { paseo: customMock.paseo },
+      )) as {
+        source: string;
+        profile: typeof DEFAULT_HOST_ROUTE_PROFILE;
+      };
+      expect(customRead.source).toBe("settings");
+      expect(customRead.profile.tiers["planner-fast"]?.primary.provider).toBe(
+        "deepseek-harness-native",
+      );
+      expect(customRead.profile.hosts?.local?.capabilities).toEqual(["linux"]);
+      await rpcEngine.stop();
+
+      // 2) index.server.ts loadRoutes() integration:
+      //    capture the real engine instance while avoiding opening a real MCP HTTP port
+      const capturedEngines: OrchestratorEngine[] = [];
+      vi.spyOn(OrchestratorEngine.prototype, "start").mockImplementation(async function (
+        this: OrchestratorEngine,
+      ) {
+        capturedEngines.push(this);
+      });
+      vi.spyOn(OrchestratorEngine.prototype, "stop").mockResolvedValue(undefined);
+      vi.spyOn(PaseoHostDriver.prototype, "listHosts").mockResolvedValue([
+        {
+          hostId: "local",
+          label: "venti-test",
+          online: true,
+          os: "windows",
+          capabilities: ["windows"],
+        },
+      ]);
+      vi.spyOn(PaseoHostDriver.prototype, "listProviders").mockResolvedValue([
+        {
+          hostId: "local",
+          provider: "antigravity",
+          ready: true,
+          models: [
+            { id: "gemini-4-neon" },
+            { id: "gemini-helium" },
+            { id: "gemini-4-carbon" },
+          ],
+        },
+      ]);
+
+      const srvMock = createMockServerContext();
+      // Replace loadRoutes invocation safely by letting cleanup run with no stray MCP port
+      const routesYamlPath = path.join(process.env.ORCH_CONFIG_DIR, "routes.yaml");
+      await fs.mkdir(path.dirname(routesYamlPath), { recursive: true });
+      const srvCleanup = contributeServer(srvMock.server as never);
+      await new Promise((r) => setTimeout(r, 10));
+      const realEngine = capturedEngines[0]!;
+      expect(realEngine).toBeDefined();
+
+      // 2a) No routes.yaml -> adapts DEFAULT_HOST_ROUTE_PROFILE (non-empty tiers, single provider)
+      const adaptedLoaded = await realEngine.deps.loadRoutes();
+      expect(Object.keys(adaptedLoaded.tiers).length).toBe(
+        Object.keys(DEFAULT_HOST_ROUTE_PROFILE.tiers).length,
+      );
+      expect(adaptedLoaded.tiers["planner-fast"]?.primary.provider).toBe("antigravity");
+      expect(adaptedLoaded.tiers["planner-fast"]?.os).toBe("windows");
+      expect(adaptedLoaded.tiers["planner-fast"]?.fallback).toEqual([]);
+      expect(adaptedLoaded.hosts?.local?.capabilities).toEqual(["windows"]);
+
+      // 2b) Valid custom routes.yaml with unavailable provider -> returned verbatim, NOT adapted
+      await fs.writeFile(
+        routesYamlPath,
+        [
+          "version: 1",
+          "tiers:",
+          "  planner-fast:",
+          "    primary:",
+          "      provider: deepseek-harness-native",
+          "      model: byr/deepseek-v4.1-flash-fast",
+          "    host: local",
+          "    os: linux",
+          "",
+        ].join("\n"),
+        "utf8",
+      );
+      const customYamlLoaded = await realEngine.deps.loadRoutes();
+      expect(Object.keys(customYamlLoaded.tiers)).toEqual(["planner-fast"]);
+      expect(customYamlLoaded.tiers["planner-fast"]?.primary.provider).toBe(
+        "deepseek-harness-native",
+      );
+      expect(customYamlLoaded.tiers["planner-fast"]?.os).toBe("linux");
+
+      // 2c) Broken/invalid custom routes.yaml -> returns loaded.profile (tiers: {}), NEVER silently replaced by defaults
+      await fs.writeFile(routesYamlPath, "version: 999\ntiers: not-an-object\n", "utf8");
+      const brokenYamlLoaded = await realEngine.deps.loadRoutes();
+      expect(brokenYamlLoaded.tiers).toEqual({});
+
+      srvCleanup();
+      await new Promise((r) => setTimeout(r, 20));
+
+      // 2d) Startup-captured configDir consistency: if startup resolved ~/.config/orchestrator
+      //     and ~/.config/baton is created later at runtime, loadRoutes() must still read
+      //     routes.yaml from the startup-resolved configDir rather than drifting.
+      const origBatonCfg = process.env.BATON_CONFIG_DIR;
+      const origOrchCfg = process.env.ORCH_CONFIG_DIR;
+      const driftHome = await fs.mkdtemp(path.join(os.tmpdir(), "dpo-routes-drift-"));
+      tempDirs.push(driftHome);
+      const legacyCfgDir = path.join(driftHome, ".config", "orchestrator");
+      const batonCfgDir = path.join(driftHome, ".config", "baton");
+      await fs.mkdir(legacyCfgDir, { recursive: true });
+      await fs.writeFile(
+        path.join(legacyCfgDir, "routes.yaml"),
+        [
+          "version: 1",
+          "tiers:",
+          "  planner-fast:",
+          "    primary:",
+          "      provider: deepseek-harness-native",
+          "      model: byr/deepseek-v4.1-flash-fast",
+          "    host: local",
+          "    os: linux",
+          "",
+        ].join("\n"),
+        "utf8",
+      );
+      try {
+        process.env.HOME = driftHome;
+        process.env.USERPROFILE = driftHome;
+        process.env.XDG_CONFIG_HOME = path.join(driftHome, ".config");
+        delete process.env.BATON_CONFIG_DIR;
+        delete process.env.ORCH_CONFIG_DIR;
+
+        capturedEngines.length = 0;
+        const driftSrvMock = createMockServerContext();
+        const driftCleanup = contributeServer(driftSrvMock.server as never);
+        await new Promise((r) => setTimeout(r, 10));
+        const driftEngine = capturedEngines[0]!;
+        expect(driftEngine).toBeDefined();
+
+        // Create ~/.config/baton AFTER startup without routes.yaml
+        await fs.mkdir(batonCfgDir, { recursive: true });
+
+        const driftLoaded = await driftEngine.deps.loadRoutes();
+        expect(Object.keys(driftLoaded.tiers)).toEqual(["planner-fast"]);
+        expect(driftLoaded.tiers["planner-fast"]?.primary.provider).toBe(
+          "deepseek-harness-native",
+        );
+
+        driftCleanup();
+        await new Promise((r) => setTimeout(r, 20));
+      } finally {
+        if (origBatonCfg === undefined) delete process.env.BATON_CONFIG_DIR;
+        else process.env.BATON_CONFIG_DIR = origBatonCfg;
+        if (origOrchCfg === undefined) delete process.env.ORCH_CONFIG_DIR;
+        else process.env.ORCH_CONFIG_DIR = origOrchCfg;
+      }
+    } finally {
+      if (origHome === undefined) delete process.env.HOME;
+      else process.env.HOME = origHome;
+      if (origUserProfile === undefined) delete process.env.USERPROFILE;
+      else process.env.USERPROFILE = origUserProfile;
+      if (origXdgConfig === undefined) delete process.env.XDG_CONFIG_HOME;
+      else process.env.XDG_CONFIG_HOME = origXdgConfig;
+    }
+  });
+
+  it("F-02 / F-03: orch.captain.create formats title and ignores cross-workspace captains when list ignores filter", async () => {
+    const repoRoot = await createTempRepo("dpo-cua-r1-cap-title-");
+    tempDirs.push(repoRoot);
+    const store = new FsStore(path.join(repoRoot, ".orchestrator", "runs"));
+    const git = new GitExec();
+    const worktrees = new WorktreeManager(git, repoRoot);
+    const verifier = new KernelVerifier(git);
+    const mergeQueue = new MergeQueue(git, worktrees, repoRoot);
+    const driver = new MockHostDriver();
+    vi.spyOn(driver, "listProviders").mockResolvedValue([
+      {
+        hostId: "local",
+        provider: "antigravity",
+        ready: true,
+        models: [{ id: "gemini-4-neon" }],
+      },
+    ]);
+    const engine = new OrchestratorEngine({
+      store,
+      driver,
+      worktrees,
+      verifier,
+      mergeQueue,
+      sweepIntervalMs: 0,
+      loadTeams: async () => ({ "default-dev": makeTopology() }),
+      loadRoutes: async () => makeRouteProfile(),
+    });
+    await engine.start();
+
+    const createdCalls: Array<{ workspaceId: string; options: Record<string, unknown> }> = [];
+    const listedAgents: Array<Record<string, unknown>> = [
+      {
+        id: "cap-other-ws-1",
+        workspaceId: "ws-other",
+        title: "Captain L2 · default-dev",
+        status: "idle",
+        metadata: { "orchestrator.captain": true, "orchestrator.team": "default-dev" },
+      },
+    ];
+    const mock = createMockServerContext();
+    const paseo = {
+      ...mock.paseo,
+      agents: {
+        ...mock.paseo.agents,
+        // Intentionally ignores filter.workspaceId to simulate cross-workspace host list
+        list: async () => ({ entries: listedAgents }),
+      },
+      workspaces: {
+        list: async () => ({
+          entries: [{ id: "ws-target", title: "Target", cwd: repoRoot }],
+        }),
+        ref: (workspaceId: string) => ({
+          agents: {
+            create: async (options: Record<string, unknown>) => {
+              createdCalls.push({ workspaceId, options });
+              return { id: `ag-cap-${createdCalls.length}` };
+            },
+          },
+        }),
+      },
+    };
+    registerOrchestratorRpcHandlers(mock.server as never, { engine });
+
+    const first = (await mock.handlers.get(orchCaptainCreateRpc.name)!(
+      { workspaceId: "ws-target", teamName: "default-dev", mode: "team" },
+      { paseo },
+    )) as { ok: boolean; title?: string };
+    expect(first.ok).toBe(true);
+    expect(createdCalls[0]?.options.title).toBe("Captain L2 · default-dev");
+
+    // Add a same-workspace Captain -> next creation increments to #2
+    listedAgents.push({
+      id: "cap-target-1",
+      workspaceId: "ws-target",
+      title: "Captain L2 · default-dev",
+      status: "idle",
+      metadata: { "orchestrator.captain": true, "orchestrator.team": "default-dev" },
+    });
+    const second = (await mock.handlers.get(orchCaptainCreateRpc.name)!(
+      { workspaceId: "ws-target", teamName: "default-dev", mode: "team" },
+      { paseo },
+    )) as { ok: boolean };
+    expect(second.ok).toBe(true);
+    expect(createdCalls[1]?.options.title).toBe("Captain L2 #2 · default-dev");
+
+    await engine.stop();
+  });
+
+  it("Paseo 0.23.0 live-paseo: capturingServer takes precedence over caller-scoped capturing() and supports 0.22.x fallback", () => {
+    clearLivePaseo();
+    const serverPaseo = createFakePaseoApi();
+    const callerPaseo = createFakePaseoApi();
+    const otherPaseo = createFakePaseoApi();
+    const seen: unknown[] = [];
+    const unsubscribe = onLivePaseo((api) => {
+      seen.push(api);
+    });
+
+    try {
+      expect(hasLivePaseo()).toBe(false);
+      expect(tryLivePaseo()).toBeNull();
+
+      // 1. Register long-lived server.paseo
+      expect(capturingServer(serverPaseo as never)).toBe(serverPaseo);
+      expect(hasLivePaseo()).toBe(true);
+      expect(livePaseo()).toBe(serverPaseo);
+      expect(tryLivePaseo()).toBe(serverPaseo);
+      expect(seen).toEqual([serverPaseo]);
+
+      // 2. Caller-scoped capturing(context) must NOT overwrite server.paseo or re-fire listeners
+      const callerCtx = { paseo: callerPaseo };
+      expect(capturing(callerCtx as never)).toBe(callerCtx);
+      expect(capturing(callerPaseo as never)).toBe(callerPaseo);
+      expect(livePaseo()).toBe(serverPaseo);
+      expect(tryLivePaseo()).toBe(serverPaseo);
+      expect(seen).toEqual([serverPaseo]);
+
+      // 3. clearServerPaseo(nonMatching) is a no-op; clearServerPaseo(serverPaseo) clears cleanly
+      clearServerPaseo(otherPaseo as never);
+      expect(tryLivePaseo()).toBe(serverPaseo);
+      clearServerPaseo(serverPaseo as never);
+      expect(hasLivePaseo()).toBe(false);
+      expect(tryLivePaseo()).toBeNull();
+
+      // 4. Without server.paseo (Paseo 0.22.x fallback), capturing(context) works as before
+      expect(capturing(callerCtx as never)).toBe(callerCtx);
+      expect(hasLivePaseo()).toBe(true);
+      expect(livePaseo()).toBe(callerPaseo);
+      expect(tryLivePaseo()).toBe(callerPaseo);
+      expect(seen).toEqual([serverPaseo, callerPaseo]);
+
+      // 5. clearLivePaseo() clears both serverActive and active; targeted clear matches individually
+      capturingServer(serverPaseo as never);
+      expect(tryLivePaseo()).toBe(serverPaseo);
+      clearLivePaseo(serverPaseo as never);
+      expect(tryLivePaseo()).toBe(callerPaseo);
+      capturingServer(serverPaseo as never);
+      clearLivePaseo();
+      expect(hasLivePaseo()).toBe(false);
+      expect(tryLivePaseo()).toBeNull();
+    } finally {
+      unsubscribe();
+      clearLivePaseo();
+    }
+  });
+
+  it("Paseo 0.23.0 contribute(server): registers server.paseo immediately, cleans up on dispose, and falls back when server.paseo is absent", async () => {
+    const repoRoot = await createTempRepo("dpo-paseo-023-contrib-");
+    tempDirs.push(repoRoot);
+    process.env.ORCH_REPO_ROOT = repoRoot;
+    process.env.ORCH_CONFIG_DIR = path.join(repoRoot, ".dpo-test-config");
+    process.env.ORCH_LOG_DIR = path.join(repoRoot, ".dpo-test-logs");
+
+    // 1. Paseo 0.23.0: server.paseo is captured immediately before any hook/RPC runs
+    clearLivePaseo();
+    const mock23 = createMockServerContext();
+    const serverPaseo = createFakePaseoApi();
+    const callerPaseo = createFakePaseoApi();
+    const serverWithPaseo = { ...mock23.server, paseo: serverPaseo };
+    const dispose23 = contributeServer(serverWithPaseo as never);
+
+    expect(hasLivePaseo()).toBe(true);
+    expect(tryLivePaseo()).toBe(serverPaseo);
+
+    // Invoking an RPC with caller-scoped context.paseo must NOT overwrite server.paseo
+    await mock23.handlers.get(orchWakeRpc.name)!({}, { paseo: callerPaseo });
+    expect(tryLivePaseo()).toBe(serverPaseo);
+
+    // Disposing clears server.paseo immediately
+    dispose23();
+    expect(hasLivePaseo()).toBe(false);
+    expect(tryLivePaseo()).toBeNull();
+    await new Promise((r) => setTimeout(r, 20));
+
+    // 2. Paseo 0.22.x: server.paseo absent -> falls back to capturing(context)
+    clearLivePaseo();
+    const mock22 = createMockServerContext();
+    const dispose22 = contributeServer(mock22.server as never);
+    expect(hasLivePaseo()).toBe(false);
+    expect(tryLivePaseo()).toBeNull();
+
+    await mock22.handlers.get(orchWakeRpc.name)!({}, { paseo: mock22.paseo });
+    expect(hasLivePaseo()).toBe(true);
+    expect(tryLivePaseo()).toBe(mock22.paseo);
+
+    dispose22();
+    await new Promise((r) => setTimeout(r, 20));
+  });
+
+  it("Paseo 0.23.0 orch.teams.assist: background execution uses long-lived server.paseo after handler returns", async () => {
+    const repoRoot = await createTempRepo("dpo-paseo-023-assist-");
+    tempDirs.push(repoRoot);
+    const store = new FsStore(path.join(repoRoot, ".orchestrator", "runs"));
+    const git = new GitExec();
+    const worktrees = new WorktreeManager(git, repoRoot);
+    const verifier = new KernelVerifier(git);
+    const mergeQueue = new MergeQueue(git, worktrees, repoRoot);
+    const driver = new MockHostDriver();
+    const engine = new OrchestratorEngine({
+      store,
+      driver,
+      worktrees,
+      verifier,
+      mergeQueue,
+      sweepIntervalMs: 0,
+      loadTeams: async () => ({ "default-dev": makeTopology() }),
+      loadRoutes: async () => makeRouteProfile(),
+    });
+    await engine.start();
+
+    let handlerReturned = false;
+    let callerAfterReturnCalls = 0;
+    const serverCalls: string[] = [];
+    const deferredTurns: Array<(outcome: "completed" | "failed" | "canceled" | "timeout") => void> = [];
+    let timelineEntries: Array<{
+      seqEnd: number;
+      item: { type: "assistant_message"; messageId?: string; text: string };
+    }> = [];
+
+    const assertCallerStillValid = () => {
+      if (handlerReturned) {
+        callerAfterReturnCalls += 1;
+        throw new Error(
+          "Caller-scoped context.paseo cannot be used after its handler returned; use the current handler's context.paseo or server.paseo.",
+        );
+      }
+    };
+
+    const serverPaseo = {
+      workspaces: {
+        list: async () => ({
+          entries: [
+            { id: "ws-assist", name: "assist", title: "Assist", workspaceDirectory: repoRoot, archivingAt: null },
+          ],
+        }),
+      },
+      agents: {
+        ref: (agentId: string) => ({
+          id: agentId,
+          current: () => {
+            serverCalls.push(`current:${agentId}`);
+            return { id: agentId, status: "idle", archivedAt: null };
+          },
+          refresh: async () => {
+            serverCalls.push(`refresh:${agentId}`);
+            return { agent: { id: agentId, status: "idle", archivedAt: null } };
+          },
+          timeline: {
+            refetch: async () => {
+              serverCalls.push(`timeline:${agentId}`);
+              return { entries: timelineEntries };
+            },
+          },
+          send: async (message: string) => {
+            serverCalls.push(`send:${agentId}:${message}`);
+          },
+        }),
+        subscribe: () => () => undefined,
+        list: async () => [],
+      },
+      hosts: { list: async () => ({ self: { id: "local", label: "Local" }, hosts: [] }) },
+    };
+
+    const callerScopedPaseo = {
+      workspaces: {
+        list: async () => {
+          assertCallerStillValid();
+          return {
+            entries: [
+              { id: "ws-assist", name: "assist", title: "Assist", workspaceDirectory: repoRoot, archivingAt: null },
+            ],
+          };
+        },
+      },
+      agents: {
+        ref: (agentId: string) => {
+          assertCallerStillValid();
+          return {
+            id: agentId,
+            current: () => {
+              assertCallerStillValid();
+              return { id: agentId, status: "idle", archivedAt: null };
+            },
+            refresh: async () => {
+              assertCallerStillValid();
+              return { agent: { id: agentId, status: "idle", archivedAt: null } };
+            },
+            timeline: {
+              refetch: async () => {
+                assertCallerStillValid();
+                return { entries: timelineEntries };
+              },
+            },
+            send: async () => {
+              assertCallerStillValid();
+            },
+          };
+        },
+        subscribe: () => () => undefined,
+        list: async () => [],
+      },
+      hosts: { list: async () => ({ self: { id: "local", label: "Local" }, hosts: [] }) },
+    };
+
+    // Register long-lived server.paseo just as contribute(server) does on Paseo 0.23.0
+    capturingServer(serverPaseo as never);
+
+    const mock = createMockServerContext();
+    const rpcHandle = registerOrchestratorRpcHandlers(mock.server as never, {
+      engine,
+      waitForTurn: () =>
+        new Promise<"completed" | "failed" | "canceled" | "timeout">((resolve) => {
+          deferredTurns.push(resolve);
+        }),
+    });
+
+    const started = (await mock.handlers.get(orchTeamsAssistRpc.name)!(
+      {
+        workspaceId: "ws-assist",
+        agentId: "designer-023",
+        async: true,
+        message: "add rust tier",
+      },
+      { paseo: callerScopedPaseo },
+    )) as { ok: boolean; jobId: string; status: string };
+
+    // Immediately invalidate caller-scoped context.paseo upon handler return
+    handlerReturned = true;
+    expect(started.ok).toBe(true);
+    expect(started.status).toBe("running");
+
+    for (let i = 0; i < 50 && deferredTurns.length === 0; i += 1) {
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    expect(deferredTurns).toHaveLength(1);
+
+    timelineEntries = [
+      {
+        seqEnd: 1,
+        item: { type: "assistant_message", messageId: "m-023", text: "Updated via server.paseo!" },
+      },
+    ];
+    deferredTurns.shift()!("completed");
+
+    let statusRes = (await Promise.resolve().then(() =>
+      mock.handlers.get(orchTeamsAssistStatusRpc.name)!({ jobId: started.jobId }, { paseo: serverPaseo }),
+    )) as { status: string; reply?: string; error?: string };
+    for (let i = 0; i < 50 && statusRes.status === "running"; i += 1) {
+      await new Promise((r) => setTimeout(r, 5));
+      statusRes = (await Promise.resolve().then(() =>
+        mock.handlers.get(orchTeamsAssistStatusRpc.name)!({ jobId: started.jobId }, { paseo: serverPaseo }),
+      )) as { status: string; reply?: string; error?: string };
+    }
+
+    expect(statusRes).toMatchObject({
+      status: "completed",
+      reply: "Updated via server.paseo!",
+    });
+    expect(statusRes.error).toBeUndefined();
+    expect(callerAfterReturnCalls).toBe(0);
+    expect(serverCalls).toContain("send:designer-023:add rust tier");
+    expect(serverCalls.filter((c) => c === "timeline:designer-023").length).toBeGreaterThanOrEqual(2);
+
+    rpcHandle.dispose();
+    clearServerPaseo(serverPaseo as never);
+    await engine.stop();
+  });
+
+  it("1.0.0 mixed-team tiers, upgradeTiers, YAML presets and default routes stay aligned and single-provider adaptive", async () => {
+    const repoRoot = path.resolve(import.meta.dirname, "../../..");
+
+    const expectedRequiredTiers = [
+      "planner-fast",
+      "architect-brain",
+      "core-builder",
+      "fast-coder",
+      "security-principal",
+      "hetero-reviewer",
+      "fast-verifier",
+      "fast-researcher",
+      "merge-integrator",
+      "agy-verifier",
+      "lead-escalated",
+    ];
+    const expectedOptionalTiers = [
+      "windows-ui-tester",
+      "fast-mechanical",
+      "re-mapper",
+    ];
+    const expectedAllTiers = [...expectedRequiredTiers, ...expectedOptionalTiers].sort();
+
+    const expectedAnchors = [
+      { role: "architect", tier: "architect-brain", singleton: true, isolation: "shared-soft", toolPolicy: "doc-writer" },
+      { role: "core-reviewer", tier: "architect-brain", singleton: false, isolation: "read-only", toolPolicy: "read-only" },
+      { role: "lead-engineer", tier: "core-builder", singleton: true, isolation: "worktree", toolPolicy: "scoped-writer" },
+      { role: "verifier", tier: "fast-verifier", singleton: false, isolation: "worktree", toolPolicy: "test-runner" },
+      { role: "reviewer", tier: "hetero-reviewer", singleton: false, isolation: "read-only", toolPolicy: "read-only" },
+      { role: "integrator", tier: "merge-integrator", singleton: true, isolation: "worktree", toolPolicy: "merge-integrator" },
+    ];
+
+    const expectedDynamicRoles = [
+      { pattern: "engineer-*", tier: "fast-coder", upgradeTiers: ["core-builder", "lead-escalated"], isolation: "worktree", toolPolicy: "scoped-writer", maxInstances: 4 },
+      { pattern: "mechanical-*", tier: "fast-mechanical", upgradeTiers: ["fast-coder"], isolation: "worktree", toolPolicy: "scoped-writer", maxInstances: 2 },
+      { pattern: "verifier-*", tier: "fast-verifier", upgradeTiers: ["agy-verifier", "architect-brain"], isolation: "worktree", toolPolicy: "test-runner", maxInstances: 2 },
+      { pattern: "debugger", tier: "fast-verifier", upgradeTiers: ["agy-verifier", "architect-brain"], isolation: "worktree", toolPolicy: "scoped-writer", maxInstances: 1 },
+      { pattern: "researcher-*", tier: "fast-researcher", upgradeTiers: ["hetero-reviewer", "architect-brain"], isolation: "read-only", toolPolicy: "read-only", maxInstances: 3 },
+      { pattern: "principal", tier: "security-principal", upgradeTiers: [], isolation: "read-only", toolPolicy: "read-only", maxInstances: 1 },
+      { pattern: "windows-ui-tester-*", tier: "windows-ui-tester", upgradeTiers: [], isolation: "remote-env", toolPolicy: "test-runner", maxInstances: 1 },
+      { pattern: "re-mapper-*", tier: "re-mapper", upgradeTiers: ["architect-brain", "security-principal"], isolation: "read-only", toolPolicy: "read-only", maxInstances: 2 },
+    ];
+
+    const assertTopologyShape = (topology: typeof DEFAULT_MIXED_TEAM) => {
+      expect(topology.orchestratorTier).toBe("follow-session");
+      expect(Object.keys(topology.tiers).sort()).toEqual(expectedAllTiers);
+      for (const tier of expectedRequiredTiers) {
+        expect(topology.tiers[tier]?.optional).toBe(false);
+      }
+      for (const tier of expectedOptionalTiers) {
+        expect(topology.tiers[tier]?.optional).toBe(true);
+      }
+      expect(
+        topology.anchors.map(({ role, tier, singleton, isolation, toolPolicy }) => ({
+          role,
+          tier,
+          singleton,
+          isolation,
+          toolPolicy,
+        })),
+      ).toEqual(expectedAnchors);
+      expect(
+        topology.dynamicRoles.map(({ pattern, tier, upgradeTiers, isolation, toolPolicy, maxInstances }) => ({
+          pattern,
+          tier,
+          upgradeTiers,
+          isolation,
+          toolPolicy,
+          maxInstances,
+        })),
+      ).toEqual(expectedDynamicRoles);
+    };
+
+    assertTopologyShape(DEFAULT_MIXED_TEAM);
+    assertTopologyShape(DEFAULT_AGY_TEAM);
+
+    // YAML preset parses cleanly and equals the built-in mixed-team schema
+    const loadedTeams = await loadTeamTopologies(repoRoot);
+    expect(loadedTeams.errors).toEqual([]);
+    const yamlMixedTeam = loadedTeams.teams["mixed-team"];
+    expect(yamlMixedTeam).toBeDefined();
+    assertTopologyShape(yamlMixedTeam!);
+    expect(yamlMixedTeam).toEqual(DEFAULT_MIXED_TEAM);
+
+    // docs/routes.example.yaml parses cleanly and matches DEFAULT_HOST_ROUTE_PROFILE
+    // across all non-optional tiers
+    const exampleRoutes = await loadHostRouteProfile(
+      path.join(repoRoot, "docs", "routes.example.yaml"),
+    );
+    expect(exampleRoutes.errors).toEqual([]);
+    for (const tier of expectedRequiredTiers) {
+      expect(DEFAULT_HOST_ROUTE_PROFILE.tiers[tier]).toBeDefined();
+      expect(exampleRoutes.profile.tiers[tier]).toEqual(
+        DEFAULT_HOST_ROUTE_PROFILE.tiers[tier],
+      );
+    }
+    for (const tier of expectedOptionalTiers) {
+      expect(DEFAULT_HOST_ROUTE_PROFILE.tiers[tier]).toBeUndefined();
+    }
+
+    // hetero-reviewer must remain cross-vendor/distinct from fast-coder and fast-researcher
+    // and use a distinct model family from core-builder / architect-brain
+    const heteroPrimary = DEFAULT_HOST_ROUTE_PROFILE.tiers["hetero-reviewer"]!.primary;
+    const fastCoderPrimary = DEFAULT_HOST_ROUTE_PROFILE.tiers["fast-coder"]!.primary;
+    const fastResearcherPrimary = DEFAULT_HOST_ROUTE_PROFILE.tiers["fast-researcher"]!.primary;
+    expect(heteroPrimary.provider).not.toBe(fastCoderPrimary.provider);
+    expect(heteroPrimary.provider).not.toBe(fastResearcherPrimary.provider);
+    expect(heteroPrimary.model).not.toBe(fastCoderPrimary.model);
+    expect(heteroPrimary.model).not.toBe(fastResearcherPrimary.model);
+    expect(heteroPrimary.model).not.toBe(DEFAULT_HOST_ROUTE_PROFILE.tiers["core-builder"]!.primary.model);
+    expect(heteroPrimary.model).not.toBe(DEFAULT_HOST_ROUTE_PROFILE.tiers["architect-brain"]!.primary.model);
+
+    // Zero validation errors/warnings across built-in teams, YAML preset, and route profiles
+    for (const topology of [DEFAULT_MIXED_TEAM, DEFAULT_AGY_TEAM, yamlMixedTeam!]) {
+      expect(validateTopologyAgainstRoutes(topology, DEFAULT_HOST_ROUTE_PROFILE)).toEqual([]);
+      expect(validateTopologyAgainstRoutes(topology, exampleRoutes.profile)).toEqual([]);
+    }
+
+    // Single-provider antigravity host (venti-test) adapts cleanly with 0 warnings;
+    // keep gemini-4-neon out of index 0 to verify same-provider fallback promotion
+    const ventiHosts = mergeCatalogHostsWithProviders(
+      [{ hostId: "local", online: true, os: "windows", capabilities: ["windows"] }],
+      [
+        {
+          hostId: "local",
+          provider: "antigravity",
+          ready: true,
+          models: [
+            { id: "gemini-helium" },
+            { id: "gemini-4-carbon" },
+            { id: "gemini-4-neon" },
+          ],
+        },
+      ],
+    );
+    const adapted = adaptDefaultRouteProfileToHosts(DEFAULT_HOST_ROUTE_PROFILE, ventiHosts);
+    const readyVentiModels = new Set(["gemini-4-neon", "gemini-helium", "gemini-4-carbon"]);
+    expect(Object.keys(adapted.tiers).sort()).toEqual([...expectedRequiredTiers].sort());
+    expect(adapted.tiers["hetero-reviewer"]?.primary).toEqual({
+      provider: "antigravity",
+      model: "gemini-4-neon",
+      reasoningEffort: "high",
+    });
+    expect(adapted.tiers["hetero-reviewer"]?.fallback).toEqual([]);
+    for (const tier of expectedRequiredTiers) {
+      const route = adapted.tiers[tier]!;
+      expect(route.primary.provider).toBe("antigravity");
+      expect(readyVentiModels.has(route.primary.model)).toBe(true);
+      expect(route.os).toBe("windows");
+      for (const fb of route.fallback) {
+        expect(fb.provider).toBe("antigravity");
+        expect(readyVentiModels.has(fb.model)).toBe(true);
+        expect(fb.model).not.toBe(route.primary.model);
+      }
+    }
+    expect(adapted.hosts?.local?.capabilities).toEqual(["windows"]);
+    for (const topology of [DEFAULT_MIXED_TEAM, DEFAULT_AGY_TEAM, yamlMixedTeam!]) {
+      expect(validateTopologyAgainstRoutes(topology, adapted)).toEqual([]);
+    }
+
+    // resolveTierRoute() succeeds for all 11 non-optional tiers across default, example and adapted profiles
+    for (const profile of [DEFAULT_HOST_ROUTE_PROFILE, exampleRoutes.profile, adapted]) {
+      for (const tier of expectedRequiredTiers) {
+        const resolved = resolveTierRoute(DEFAULT_MIXED_TEAM, profile, tier);
+        expect(resolved.ok).toBe(true);
+      }
+    }
+  });
+});

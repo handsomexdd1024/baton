@@ -1,0 +1,184 @@
+import { z } from "zod";
+import {
+  AgentRefSchema,
+  EpochMsSchema,
+  HumanGateSchema,
+  MergeStrategySchema,
+  PromptLanguageSchema,
+  ReasoningEffortSchema,
+  RunModeSchema,
+  TeamTopologySchema,
+  TransportModeSchema,
+} from "./team.js";
+import { TaskContractSchema } from "./task.js";
+import {
+  CaptainOutboxItemSchema,
+  MemberPendingDeliverySchema,
+  SharedNoteMetaSchema,
+} from "./comm.js";
+
+export const LeaseStatusSchema = z.enum([
+  "active",
+  "waiting_dependency",
+  "completed",
+  "revoked",
+  "stalled",
+  "failed",
+  "interrupted",
+  "host_offline",
+]);
+export type LeaseStatus = z.infer<typeof LeaseStatusSchema>;
+
+export const AttemptLeaseSchema = z.object({
+  attemptId: z.string().min(1),
+  taskId: z.string().min(1),
+  role: z.string().min(1),
+  agentRef: AgentRefSchema,
+  leaseEpoch: z.number().int().positive(),
+  contractRevision: z.number().int().positive(),
+  baseCommit: z.string().nullable(),
+  worktreePath: z.string().nullable(),
+  branchName: z.string().nullable(),
+  status: LeaseStatusSchema,
+  startedAt: EpochMsSchema,
+  lastActivityAt: EpochMsSchema,
+  remindersSent: z.number().int().nonnegative().default(0),
+  degradedCapabilities: z.array(z.string()).default([]),
+});
+export type AttemptLease = z.infer<typeof AttemptLeaseSchema>;
+
+export const RunStatusSchema = z.enum([
+  "draft",
+  "awaiting_brief",
+  "active",
+  "paused",
+  "closed",
+]);
+export type RunStatus = z.infer<typeof RunStatusSchema>;
+
+export const RunBriefSchema = z.object({
+  title: z.string().min(1),
+  goal: z.string().min(1),
+  acceptance: z.array(z.string()).min(1),
+  estimatedRoles: z.array(z.string()).default([]),
+  risks: z.array(z.string()).default([]),
+  submittedAt: EpochMsSchema,
+  confirmedAt: EpochMsSchema.optional(),
+  userConfirmation: z.string().optional(),
+});
+export type RunBrief = z.infer<typeof RunBriefSchema>;
+
+export const MergeQueueStatusSchema = z.enum([
+  "queued",
+  "merging",
+  "merged",
+  "conflict",
+  "smoke_failed",
+  "failed",
+  "aborted",
+]);
+export type MergeQueueStatus = z.infer<typeof MergeQueueStatusSchema>;
+
+export const MergeQueueEntrySchema = z.object({
+  id: z.string().min(1),
+  taskId: z.string().min(1),
+  attemptId: z.string().min(1),
+  branchName: z.string().min(1),
+  resultTreeHash: z.string().min(1),
+  strategy: MergeStrategySchema.optional(),
+  status: MergeQueueStatusSchema,
+  conflictFiles: z.array(z.string()).default([]),
+  error: z.string().optional(),
+  enqueuedAt: EpochMsSchema,
+  updatedAt: EpochMsSchema,
+});
+export type MergeQueueEntry = z.infer<typeof MergeQueueEntrySchema>;
+
+export const ApprovalKindSchema = z.enum(["plan", "risk_action", "user_confirm"]);
+export type ApprovalKind = z.infer<typeof ApprovalKindSchema>;
+
+export const ApprovalStatusSchema = z.enum(["pending", "approved", "rejected"]);
+export type ApprovalStatus = z.infer<typeof ApprovalStatusSchema>;
+
+export const ApprovalRequestSchema = z.object({
+  id: z.string().min(1),
+  kind: ApprovalKindSchema,
+  taskId: z.string().optional(),
+  role: z.string().optional(),
+  summary: z.string().min(1),
+  status: ApprovalStatusSchema,
+  feedback: z.string().default(""),
+  createdAt: EpochMsSchema,
+  resolvedAt: EpochMsSchema.optional(),
+});
+export type ApprovalRequest = z.infer<typeof ApprovalRequestSchema>;
+
+export const MemberStateSchema = z.enum([
+  "idle",
+  "working",
+  "attention",
+  "stalled",
+  "offline",
+  "retired",
+]);
+export type MemberState = z.infer<typeof MemberStateSchema>;
+
+export const MemberRecordSchema = z.object({
+  role: z.string().min(1),
+  tier: z.string().min(1),
+  provider: z.string().min(1).optional(),
+  model: z.string().min(1).optional(),
+  reasoningEffort: ReasoningEffortSchema.optional(),
+  agentRef: AgentRefSchema,
+  transportMode: TransportModeSchema,
+  state: MemberStateSchema,
+  activeTaskId: z.string().nullable().default(null),
+  activeAttemptId: z.string().nullable().default(null),
+  degradedCapabilities: z.array(z.string()).default([]),
+  pendingDeliveries: z.array(MemberPendingDeliverySchema).default([]),
+  spawnedAt: EpochMsSchema,
+  lastSeenAt: EpochMsSchema,
+});
+export type MemberRecord = z.infer<typeof MemberRecordSchema>;
+
+export const BudgetLimitsSchema = z.object({
+  maxWallTimeMs: z.number().int().positive().optional(),
+  maxTotalAttempts: z.number().int().positive().optional(),
+  maxRepairRoundsGlobal: z.number().int().positive().optional(),
+});
+export type BudgetLimits = z.infer<typeof BudgetLimitsSchema>;
+
+export const RunStateSchema = z.object({
+  runId: z.string().min(1),
+  bootId: z.string().min(1),
+  repoRoot: z.string().min(1),
+  baseBranch: z.string().min(1),
+  integrationBranch: z.string().min(1),
+  teamName: z.string().min(1),
+  displayName: z.string().min(1).optional(),
+  customDisplayName: z.boolean().default(false),
+  teamTopology: TeamTopologySchema.optional(),
+  mode: RunModeSchema,
+  gate: HumanGateSchema,
+  mergeStrategy: MergeStrategySchema.default("rebase"),
+  status: RunStatusSchema,
+  language: PromptLanguageSchema,
+  captainRef: AgentRefSchema,
+  brief: RunBriefSchema.nullable().default(null),
+  budget: BudgetLimitsSchema.default({}),
+  integrationSmokeCommands: z.array(z.string()).default([]),
+  tasks: z.record(z.string(), TaskContractSchema).default({}),
+  leases: z.record(z.string(), AttemptLeaseSchema).default({}),
+  members: z.record(z.string(), MemberRecordSchema).default({}),
+  mergeQueue: z.array(MergeQueueEntrySchema).default([]),
+  approvals: z.record(z.string(), ApprovalRequestSchema).default({}),
+  commSeq: z.number().int().nonnegative().default(0),
+  captainWakePaused: z.boolean().default(false),
+  captainOutbox: z.array(CaptainOutboxItemSchema).default([]),
+  captainDedupKeys: z.array(z.string()).default([]),
+  sharedNotes: z.record(z.string(), SharedNoteMetaSchema).default({}),
+  eventSeq: z.number().int().nonnegative().default(0),
+  createdAt: EpochMsSchema,
+  updatedAt: EpochMsSchema,
+});
+export type RunState = z.infer<typeof RunStateSchema>;

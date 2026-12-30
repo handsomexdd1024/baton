@@ -1,0 +1,245 @@
+import type {
+  AttemptLease,
+  CapabilityTier,
+  MemberPendingDelivery,
+  PromptLanguage,
+  TaskContract,
+} from "@baton/protocol";
+import { t } from "./i18n.js";
+
+export const MAX_DEP_SUMMARY_CHARS = 2_000;
+export const MAX_TOTAL_DEP_SUMMARY_CHARS = 12_000;
+
+/**
+ * Fallback team label for callers that do not know the run's team name. Callers
+ * that have the run state should pass the real teamName instead.
+ */
+const DEFAULT_TEAM_LABEL = "Orchestrator";
+
+/**
+ * Roles that own independent review / verification. Their system prompt must state
+ * that review tasks are concluded via member_verdict and never member_task(done).
+ */
+function isReviewRole(role: string): boolean {
+  const normalized = role.toLowerCase();
+  return normalized.includes("review") || normalized.includes("verif");
+}
+
+function listOrNone(values: readonly string[], none: string): string {
+  return values.length > 0 ? values.join(", ") : none;
+}
+
+function bulletList(values: readonly string[], none: string): string {
+  return values.length > 0
+    ? values.map((value) => `- ${value}`).join("\n")
+    : none;
+}
+
+/**
+ * Member system prompt: only this role's tier duties, forbidden areas, role
+ * instructions and the common member safety red lines. Captain dispatch rules and
+ * other roles' rules are deliberately absent to keep the prompt small.
+ */
+export function buildMemberSystemPrompt(
+  role: string,
+  tier: CapabilityTier,
+  roleInstructions: string,
+  lang: PromptLanguage,
+  teamName: string = DEFAULT_TEAM_LABEL,
+): string {
+  const none = t(lang, "member.initial.none");
+  const resolvedTeamName =
+    teamName.trim().length > 0 ? teamName : DEFAULT_TEAM_LABEL;
+
+  const sections: string[] = [
+    t(lang, "member.system.header", {
+      teamName: resolvedTeamName,
+      role,
+      tier: tier.id,
+    }),
+    t(lang, "run.tail.tierLine", {
+      tier: tier.id,
+      summary: tier.summary,
+      forbid: listOrNone(tier.forbid, none),
+      requiredCapabilities: listOrNone(tier.requiredCapabilities, none),
+    }),
+  ];
+
+  if (roleInstructions.trim().length > 0) {
+    sections.push(
+      t(lang, "member.system.instructions", { instructions: roleInstructions }),
+    );
+  } else {
+    sections.push(t(lang, "member.system.noInstructions"));
+  }
+
+  sections.push(
+    t(lang, "member.system.boundaries"),
+    t(lang, "member.system.reporting"),
+  );
+
+  if (isReviewRole(role)) {
+    sections.push(t(lang, "member.system.reviewRule"));
+  }
+
+  return sections.join("\n\n");
+}
+
+/** Full artifact paths already recorded as evidence for a completed dependency. */
+function artifactPathsOf(dep: TaskContract): string[] {
+  const evidence = dep.evidence;
+  if (!evidence) return [];
+  if (evidence.kind === "artifact-bundle") {
+    return evidence.artifacts.map((artifact) => artifact.path);
+  }
+  return [...evidence.actualChangedPaths];
+}
+
+/**
+ * Initial task packet for the first turn of a lease: full contract fields plus
+ * directly completed dependency summaries. Each dependency summary is capped at
+ * MAX_DEP_SUMMARY_CHARS and the combined summary text at
+ * MAX_TOTAL_DEP_SUMMARY_CHARS with deterministic head truncation; artifact
+ * paths and a task_show lookup handle stay attached for retrieval.
+ */
+export function buildInitialTaskPacket(
+  task: TaskContract,
+  lease: AttemptLease,
+  completedDeps: readonly TaskContract[],
+  lang: PromptLanguage,
+  pendingDeliveries?: readonly MemberPendingDelivery[],
+): string {
+  const none = t(lang, "member.initial.none");
+  const sections: string[] = [
+    t(lang, "member.initial.header", { taskId: task.id, title: task.title }),
+    t(lang, "member.initial.lease", {
+      attemptId: lease.attemptId,
+      leaseEpoch: lease.leaseEpoch,
+      isolation: task.isolation,
+      worktreePath: lease.worktreePath ?? none,
+    }),
+    t(lang, "member.initial.objective", { objective: task.objective }),
+    t(lang, "member.initial.inScope", {
+      value: bulletList(task.inScope, none),
+    }),
+    t(lang, "member.initial.outOfScope", {
+      value: bulletList(task.outOfScope, none),
+    }),
+    t(lang, "member.initial.acceptance", {
+      value: bulletList(task.acceptance, none),
+    }),
+    t(lang, "member.initial.verifyCommands", {
+      value: bulletList(task.verifyCommands, none),
+    }),
+  ];
+
+  if (completedDeps.length > 0) {
+    const depLines: string[] = [
+      t(lang, "member.deps.header", { count: completedDeps.length }),
+    ];
+    let remainingTotal = MAX_TOTAL_DEP_SUMMARY_CHARS;
+
+    for (const dep of completedDeps) {
+      const original = dep.summary;
+      const originalChars = original.length;
+      const allowed = Math.min(
+        MAX_DEP_SUMMARY_CHARS,
+        Math.max(0, remainingTotal),
+      );
+      const kept = original.slice(0, allowed);
+      const keptChars = kept.length;
+      const truncated = keptChars < originalChars;
+      remainingTotal -= keptChars;
+
+      const annotations: string[] = [];
+      const paths = artifactPathsOf(dep);
+      if (paths.length > 0) {
+        annotations.push(`artifacts: ${paths.join(", ")}`);
+      }
+      annotations.push(`task_show: ${dep.id}`);
+
+      const body = keptChars > 0 ? kept : none;
+      const summary = `${body} (${annotations.join("; ")})`;
+
+      depLines.push(
+        t(lang, "member.deps.line", {
+          taskId: dep.id,
+          title: dep.title,
+          summary,
+        }),
+      );
+      if (truncated) {
+        depLines.push(
+          t(lang, "member.deps.truncated", { originalChars, keptChars }),
+        );
+      }
+    }
+
+    sections.push(depLines.join("\n"));
+  }
+
+  if (task.isolation === "remote-env") {
+    sections.push(
+      t(lang, "member.initial.artifactBundle", {
+        attemptId: lease.attemptId,
+      }),
+    );
+  }
+
+  if (pendingDeliveries && pendingDeliveries.length > 0) {
+    const packet = buildMemberPendingDeliveriesPacket(pendingDeliveries, lang, {
+      lease,
+    });
+    if (packet.length > 0) {
+      sections.push(packet);
+    }
+  }
+
+  return sections.join("\n\n");
+}
+
+/**
+ * Renders pending 1:1 fallback deliveries destined for a member (filtering out
+ * expired items and items scoped to a foreign lease epoch / attempt / task).
+ */
+export function buildMemberPendingDeliveriesPacket(
+  deliveries: readonly MemberPendingDelivery[],
+  lang: PromptLanguage,
+  opts?: { lease?: AttemptLease; now?: number },
+): string {
+  const lease = opts?.lease;
+  const now = opts?.now;
+  const fresh = deliveries.filter((item) => {
+    if (now !== undefined && item.expiresAt <= now) return false;
+    if (!lease) {
+      return item.leaseEpoch === 0 && item.attemptId === null && item.taskId === null;
+    }
+    if (item.leaseEpoch !== 0 && item.leaseEpoch !== lease.leaseEpoch) {
+      return false;
+    }
+    if (item.attemptId !== null && item.attemptId !== lease.attemptId) {
+      return false;
+    }
+    if (item.taskId !== null && item.taskId !== lease.taskId) {
+      return false;
+    }
+    return true;
+  });
+
+  if (fresh.length === 0) return "";
+
+  const lines: string[] = [
+    t(lang, "member.piggyback.header", { count: fresh.length }),
+  ];
+  for (const item of fresh) {
+    const refsSuffix =
+      item.refs.length > 0 ? ` [refs: ${item.refs.join(", ")}]` : "";
+    lines.push(
+      t(lang, "member.piggyback.line", {
+        from: item.from,
+        text: `${item.text}${refsSuffix}`,
+      }),
+    );
+  }
+  return lines.join("\n");
+}
