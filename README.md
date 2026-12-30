@@ -3,7 +3,7 @@
 > **Agents bound by verifiable contracts and clean handoffs — not noisy group chat.**  
 > 面向真实软件工程的双平面、契约驱动（Contract-Driven）多智能体协作与交棒编排引擎。以 **原生 Paseo 全平台插件**（`id: "baton"`）与 **独立 Daemon / MCP Server / CLI**（`baton`）双形态运行。
 
-[![Version](https://img.shields.io/badge/version-1.0.0-blue.svg)](#) [![Node](https://img.shields.io/badge/node-%3E%3D22.0.0-brightgreen.svg)](#) [![Paseo](https://img.shields.io/badge/Paseo-%3E%3D0.22.1%20%280.23.0%20ready%29-purple.svg)](#) [![Tests](https://img.shields.io/badge/vitest-515%2F515%20passed-success.svg)](#)
+[![Version](https://img.shields.io/badge/version-1.1.0-blue.svg)](#) [![Node](https://img.shields.io/badge/node-%3E%3D22.0.0-brightgreen.svg)](#) [![Paseo](https://img.shields.io/badge/Paseo-%3E%3D0.22.1%20%280.23.0%20ready%29-purple.svg)](#) [![Tests](https://img.shields.io/badge/vitest-602%2F602%20passed-success.svg)](#)
 
 *注：这份 README 由 Carbon 先写完，我在此基础上小改，可能出现人话和哈基米语混杂的情况。不过我觉得，总比 GPT-6 的满嘴龙语没有人话好。*
 
@@ -37,15 +37,21 @@ Baton 的来源是我 2026 年 12 月底开始准备毕设，做一套面向自�
 
 当然代价是什么呢，我很快就得升级哈基米 $200 订阅了（哭）
 
+## v1.1.0 新增能力摘要
+
+- **Wave 1 · L1/L2 原地 `shared-soft` 与验证互斥**：L1（`maxActiveTasks: 4` / 单写者）与 L2（并发写者 `<=3`）统一在主工作区原地 `shared-soft` 协作，关闭自动升格 `worktree` 与 `MergeQueue`；引入 `inScope` 派发锁防止并发写冲突，并通过 `VerifyMutex`（`withRepoVerifyMutex`）串行化同仓验证与基线还原；`OrchestratorPanel` 按模式动态显示/隐藏 `DeliverView` Tab。
+- **Wave 2 · 停滞遥测漏斗与 `stall-inspector` 侧车**：新增 Layer-1 停滞遥测漏斗（活动重复率、零输出硬墙时间等）与无状态双切片 `stall-inspector` 侧车诊断（`stall-triage-runner.ts`），支持路由降级链与失败熔断保护。
+- **Wave 3 · 指挥舱与跨端体验精修**：新增 `MembersView` 成员面板（形成动态 `Tasks / Members / [Deliver] / Activity` 视图）；`RunPill` 升级为 4 行速览 Popover；`TeamsScreen` 引入紧凑概览、全局 `[✨ AI 定制]` 抽屉与宽屏 `>=840px` `MasterDetailSplit` 主从布局；统一接入 `ConfirmModal` 二次确认安全门禁并补齐桌面与中文窄屏 E2E 及 WCAG AA 对比度修复。
+
 ## L0–L3 渐进协作档位速览
 
 | 维度 | L0 单兵直出 (`none`) | L1 轻量委派 (`delegation`) | L2 团队协作 (`team`) | L3 契约工程 (`contract`) |
 | :---- | :---- | :---- | :---- | :---- |
-| **典型场景** | 普通单 Agent 对话与顺手改码 | 1–3 个只读检索、日志排查或单文件无冲突小修 | 2–6 角色需求探索、中小型特性并行开发 | 5–30+ 切片重型工程、跨模块重构、跨机无人值守交付 |
+| **典型场景** | 普通单 Agent 对话与顺手改码 | 1–4 个只读检索、日志排查或单文件无冲突小修 | 2–6 角色需求探索、中小型特性原地并行开发 | 5–30+ 切片重型工程、跨模块重构、跨机无人值守交付 |
 | **人工门禁** | `auto`（锁定） | `auto`（锁定，**跳过简报与 kickoff**） | 默认 `brief-confirm`（可切 `risk-gate` / `auto`） | 默认 `brief-confirm` + **强制两阶段建图** |
-| **并发与隔离** | 主工作区直写 | 活跃任务 ≤3、写者 ≤1；`read-only` / `shared-soft`（**禁建 Worktree**） | 单写 `shared-soft`；**并发写 ≥2 自动升格 `worktree`** | 阶段二写切片强制 `contract` + `worktree` / `remote-*` |
-| **验收与审查** | 无 | 摘要或轻量命令；不进审查与合并队列 | `KernelVerifier` 实跑命令与范围/秘密扫描 | `KernelVerifier` + **强制独立审查（`L`/`X` 默认异构双审）** |
-| **合入与交付** | 直接落工作区 | 直接落工作区 | `MergeQueue` 串行合入集成分支 → 一键 `Deliver` | 审查 `pass` 后入 `MergeQueue` + 冒烟测试 → 一键 `Deliver` |
+| **并发与隔离** | 主工作区直写 | 活跃任务 ≤4、写者 ≤1；原地 `shared-soft`（**禁建 Worktree**） | 并发写者 ≤3；**原地 `shared-soft` + `inScope` 派发锁 + `VerifyMutex`**（禁自动升格 `worktree`） | 阶段二写切片强制 `contract` + `worktree` / `remote-*` |
+| **验收与审查** | 无 | 摘要或轻量命令；不进审查与合并队列 | `KernelVerifier`（经 `VerifyMutex`）实跑命令与范围/秘密扫描；可按需审查 | `KernelVerifier` + **强制独立审查（`L`/`X` 默认异构双审）** |
+| **合入与交付** | 直接落工作区 | 直接落工作区（隐藏 `DeliverView` Tab） | 直接落工作区（无 `MergeQueue`，隐藏 `DeliverView` Tab） | 审查 `pass` 后入 `MergeQueue` + 冒烟测试 → 一键 `Deliver` |
 
 目前只有 L3 档在项目开发（包括自举迭代）中经过实战验证，其它团队模式还有待打磨。
 
@@ -103,18 +109,18 @@ baton gc-worktrees --repo /path/to/repo
 
 ## 深入阅读文档
 
-- 📖 [**详细使用说明与运维调优手册 (`docs/USER_GUIDE.md`)**](./docs/USER_GUIDE.md)：完整 UI 导览、13 个队长/成员 MCP 工具参数速查、14 档位异构模型团队与 `billion-context`（DCP）四实例分池调优配置、跨机 Windows CUA 接线与故障排查。  
+- 📖 [**详细使用说明与运维调优手册 (`docs/USER_GUIDE.md`)**](./docs/USER_GUIDE.md)：完整 UI 导览、13 个队长/成员 MCP 工具参数速查、15 档位异构模型团队与 `billion-context`（DCP）四实例分池调优配置、跨机 Windows CUA 接线与故障排查。  
 - 🏛️ [**设计思路与架构演进录 (`docs/DESIGN_PHILOSOPHY.md`)**](./docs/DESIGN_PHILOSOPHY.md)：从实战痛点与前代方案复盘到双平面契约内核、血缘 Worktree 原位交棒、5 门控热复用、异构双审栅栏及 Prefix Cache 调度经济学的完整设计推演。
 - 🛠️ [**二次开发与贡献指南 (`CONTRIBUTING.md`)**](./CONTRIBUTING.md)：5 包 Monorepo 拓扑与职责边界、静态/国际化红线门禁、本地构建与 Mobile E2E 测试命令及扩展入口。
-- 🧪 [**自动化测试全流程 Runbook (`docs/AUTOMATION_TESTING_RUNBOOK.md`)**](./docs/AUTOMATION_TESTING_RUNBOOK.md)：静态门禁、Vitest `41/41` 套件（`515/515` 用例）、隔离沙箱 `test-paseo-live`、Mobile Web Playwright E2E（`26 passed / 2 skipped`）与跨机 Windows CUA 实测指南。
+- 🧪 [**自动化测试全流程 Runbook (`docs/AUTOMATION_TESTING_RUNBOOK.md`)**](./docs/AUTOMATION_TESTING_RUNBOOK.md)：自动化测试全流程 Runbook（静态门禁、Vitest 单元测试、隔离沙箱 `test-paseo-live`、Playwright 桌面/窄屏 E2E 与跨机 Windows CUA 实测指南；当前 v1.1.0 实测基线见下方「质量门禁与致谢」）。
 
 ---
 
 ## 质量门禁与致谢（Built with Baton）
 
-Baton v1.0.0 通过了严格的工程质量与跨端真机验收基线：
+Baton v1.1.0 通过了严格的工程质量与跨端真机验收基线：
 
-- **静态边界与国际化审计**：`5/5` 包 TypeScript 严格类型检查通过；`@baton/protocol` 零 `node:` 依赖；客户端零 HTML/DOM 泄漏、22 个 UI 文件零硬编码中文（`pnpm lint:ui-i18n` 0 违规）。  
-- **自动化与真机测试套件**：Vitest `41/41` 测试文件、**`515/515` 用例全绿**；隔离环境 Mobile Web Playwright E2E（`390×844` Light/Dark 双主题）通过；Windows 11 Desktop CUA R3 真机全链路验收零缺陷通过。
+- **静态边界与国际化审计**：`5/5` 包 TypeScript 严格类型检查与构建通过；`@baton/protocol` 零 `node:` 依赖；客户端零 HTML/DOM 泄漏（`pnpm lint:paseo-dom` 0 违规）、25 个 UI 文件零硬编码中文（`pnpm lint:ui-i18n` 0 违规）。  
+- **自动化与真机测试套件**：Vitest **`50/50` 测试文件、`602/602` 用例全绿**；隔离环境 Playwright E2E（4 套视口/双语 project：`mobile-web-chromium-light`、`mobile-web-chromium-dark`、`desktop-chromium-light`、`mobile-web-chromium-zh`）**`33 passed / 2 skipped / 0 failed`**；Windows 11 Desktop CUA R3 真机全链路验收零缺陷通过。
 
 本项目由人类架构师（作者）与 *Gemini Carbon* 主导设计，并由 **Baton 自身编排智能体团队**（*Gemini Neon、DeepSeek V4.1 Flash、Gemini Helium、Kimi K3.1 Pro、Qwen 3.8 Flash*）在物理隔离 Worktree 与独立双审门禁下自举协作完成。

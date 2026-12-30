@@ -1,6 +1,12 @@
-# Baton v1.0.0 详细使用说明与运维调优手册
+# Baton v1.1.0 详细使用说明与运维调优手册
 
-本手册基于 **Baton v1.0.0**（`@baton/*` 5 包 Monorepo）真实代码实现编写，面向日常使用 Baton 推进多智能体研发的开发者、配置异构模型路由与上下文压缩（DCP / `billion-context`）的技术负责人，以及执行跨机验收与排障的运维工程师。
+本手册基于 **Baton v1.1.0**（`@baton/*` 5 包 Monorepo）真实代码实现编写，面向日常使用 Baton 推进多智能体研发的开发者、配置异构模型路由与上下文压缩（DCP / `billion-context`）的技术负责人，以及执行跨机验收与排障的运维工程师。
+
+> **v1.1.0 新增能力摘要**
+> - **Wave 1（原地协作与验证互斥）**：L1/L2 改为原地 `shared-soft` 协作并禁用自动升格 `worktree`，引入 `inScope` 派发锁防止并发写冲突，新增 `VerifyMutex`（`withRepoVerifyMutex`）串行化同仓验证与基线还原；`OrchestratorPanel` 按模式动态显示/隐藏 `DeliverView` Tab。
+> - **Wave 2（停滞诊断侧车）**：新增 Layer-1 停滞遥测漏斗与无状态双切片 `stall-inspector` 侧车诊断（`stall-triage-runner.ts`），配合路由降级链与熔断保护减少误催办。
+> - **Wave 3（界面精修与安全门禁）**：新增 `MembersView` 成员面板；`RunPill` 升级为 4 行速览 Popover；`TeamsScreen` 提供紧凑概览、全局 `[✨ AI 定制]` 抽屉与宽屏 `>=840px` `MasterDetailSplit`；统一引入 `ConfirmModal` 二次确认安全门禁。
+> - **实测验收基线**：Vitest **`50/50` 文件 `602/602` 用例全绿**；Playwright 4 套视口/双语 project（`mobile-web-chromium-light`、`mobile-web-chromium-dark`、`desktop-chromium-light`、`mobile-web-chromium-zh`）**`33 passed / 2 skipped / 0 failed`**；`lint:paseo-dom` 0 违规；`lint:ui-i18n` **25 文件 0 违规**。
 
 ---
 
@@ -37,7 +43,7 @@ paseo plugin add ./packages/paseo-plugin
 ```
 
 ### 1.3 从旧版 `orchestrator` 无感平滑迁移说明
-Baton v1.0.0 对包作用域（`@baton/*`）、插件 ID（`"baton"`）与 CLI（`baton`）完成了品牌升级，同时设计了**零破坏回退兼容链**：
+Baton 在初版 `1.0.0` 发布时对包作用域（`@baton/*`）、插件 ID（`"baton"`）与 CLI（`baton`）完成了品牌升级，在 `v1.1.0` 中继续保持这套**零破坏回退兼容链**：
 - **配置目录自动发现**：`resolveConfigDir()` 按 `BATON_CONFIG_DIR` → `ORCH_CONFIG_DIR` → `~/.config/baton`（若已存在）→ **`~/.config/orchestrator`（若已存在则直接无缝复用！）** → 全新默认 `~/.config/baton` 的顺序解析。你此前调优好的 `logical-teams.json`、`host-routes.json` 与 `workspace-teams.json` 无需手动搬迁即可自动生效。
 - **工作区与 CLI 兼容**：仓库内置团队模板优先读取 `.baton/teams/` 并自动回退 `.orchestrator/teams/`；CLI 同时提供 `baton` 主命令与 `orch` 兼容别名。
 - **协议层恒定兼容**：为保护模型训练先验、历史快照与 DCP 工具保护规则，底层 MCP 工具短名（`orch_*` / `member_*`）、时间线传输标签（`<orchestrator_inbox>`）、插件内部 RPC 名（`orch.*`）与工作区元数据键（`orchestrator.teamConfig`）均完整保留不变。
@@ -75,14 +81,14 @@ Baton v1.0.0 对包作用域（`@baton/*`）、插件 ID（`"baton"`）与 CLI�
 | :--- | :--- | :--- | :--- | :--- |
 | **默认 / 锁定门禁** | `auto`（锁定） | `auto`（锁定） | `brief-confirm`（可切） | `brief-confirm`（可切） |
 | **跳过简报与 Kickoff** | `true` | `true` | `false` | `false` |
-| **最大活跃任务 / 并发写者** | `0` / `0` | **`3` / `1`** | 无限制 / 无限制 | 无限制 / 无限制 |
+| **最大活跃任务 / 并发写者** | `0` / `0` | **`4` / `1`** | 无限制 / **`3`** | 无限制 / 无限制 |
 | **允许任务等级** | — | 仅 `light` | `light`、`contract` | `light`（仅阶段一）、**阶段二写强制 `contract`** |
-| **物理写隔离策略** | 主工作区 | 仅 `shared-soft`（禁 Worktree） | 单写 `shared-soft`，**≥2 并发写自动升 `worktree`** | 强制 `worktree` / `remote-env` / `remote-git` |
-| **共享笔记 (`SharedNotes`)** | 禁用 | 禁用 | 启用 | 启用 |
-| **独立审查与合并队列** | 禁用 | 禁用 | 按需启用 | **强制独立审查后方可入 `MergeQueue`** |
+| **物理写隔离策略** | 主工作区 | 仅 `shared-soft`（禁 Worktree） | **原地 `shared-soft` + `inScope` 派发锁 + `VerifyMutex`**（可显式 `remote-*`，禁自动建/升 `worktree`） | 强制 `worktree` / `remote-env` / `remote-git` |
+| **共享笔记 (`SharedNotes`)** | 禁用 | 启用 | 启用 | 启用 |
+| **独立审查与合并队列** | 禁用 | 禁用 | 允许审查；**禁用 `MergeQueue`**（隐藏 `DeliverView` Tab） | **强制独立审查后方可入 `MergeQueue`** |
 | **核心切片异构双审** | — | — | 可选显式指定 | **`L` / `X` 难度默认 `reviewQuorum = 2`** |
 
-> **动态升降档守卫**：在 L1 尝试突破 3 任务/单写者上限时，内核会返回 `ERR_TIER_LIMIT` 并指引调用 `orch_run(set_mode)` 升至 L2；而在存在未合入 Worktree、活跃 `contract` 租约、待审任务或非空合并队列时，内核严禁向低档位降级，杜绝状态丢失。
+> **动态升降档守卫**：在 L1 尝试突破 4 任务/单写者上限，或在 L1/L2 请求 `worktree` / `MergeQueue` 时，内核会返回 `ERR_TIER_LIMIT` 并指引升档；而在 L2 下，超过 3 并发写者上限或发生 `inScope` 重叠时并不在建图阶段报错，自动派发会由 `shared-soft` 派发锁排队延后（显式 `member_task(claim)` 触发并发写上限返回 `ERR_CONCURRENCY_LIMIT`，作用域重叠返回 `ERR_LEASE_CONFLICT`）。在存在未合入 Worktree、活跃 `contract` 租约、待审任务或非空合并队列时，内核严禁向低档位降级，杜绝状态丢失。升级到 L3（`contract`）前，还需先清空在途的 `shared-soft` 写租约，且不存在不兼容的非终态阶段二写任务。
 
 ### 3.2 三种 Run 级人工门禁与任务级“先审计划再写盘”
 - **Run 级门禁（`HumanGate`）**：
@@ -106,10 +112,13 @@ Baton 客户端严格基于 React Native 原语构建，桌面端、Web 与手�
 通过工作区顶栏 **「Baton 指挥舱」** 按钮或 Command Center `Baton：打开 Baton 指挥舱` 呼出：
 1. **紧凑头部（`CompactTeamHeader`）**：单行展示运行名、档位徽标、成员/任务/暂挂计数，以及直达 Captain 对话按钮和 **「换绑 Profile」** 折叠抽屉（支持乐观锁 `revision` 冲突检测与一键重载）。
 2. **置顶唯一主行动横幅（`NextActionBanner`）**：永远只聚合当前最需要你干预的 **1 个最高优先级动作**（恢复暂停运行 → 审批计划/高危门禁 → 确认简报并开跑 → 处理合并冲突 → 处置停滞/失败切片 → 一键交付至目标分支）；平稳运行时自动收起为极窄进度条。
-3. **三大核心子视图**：
-   - **「任务」（`TasksView`）**：按 *需关注 → 进行中 → 等待中（`waiting_dependency`） → 排队中 → 已完成（默认折叠）* 分组；内嵌任务级计划审批盒、重试/升档/取消按钮及联动「查看动态」入口。
-   - **「交付」（`DeliverView`）**：展示 `<集成分支> → <目标分支> (+N commits)`、主工作区未提交脏文件风险提示、合并队列逐项状态（支持失败重试或一键交由 `integrator` 解冲突）及顶部主按钮 **「交付至 `<branch>`」**。
+3. **动态核心子视图**（按模式自动显隐 `交付` Tab）：
+   - **「任务」（`TasksView`）**：按 *需关注 → 进行中 → 等待中（`waiting_dependency`） → 排队中 → 已完成（默认折叠）* 分组；内嵌任务级计划审批盒、重试/升档/取消（接入统一 `ConfirmModal` 二次确认安全门禁）按钮及联动「查看动态」入口。
+   - **「成员」（`MembersView`）**：v1.1.0 新增，集中展示 Captain 与各活跃/退役成员的能力档位、关联任务、实时活动态与快捷跳会话入口。
+   - **「交付」（`DeliverView`，L1/L2 自动隐藏）**：仅在启用 `MergeQueue` 的模式下动态呈现；展示 `<集成分支> → <目标分支> (+N commits)`、主工作区未提交脏文件风险提示、合并队列逐项状态（支持失败重试或一键交由 `integrator` 解冲突）及顶部主按钮 **「交付至 `<branch>`」**。
    - **「动态」（`ActivityView`）**：合一呈现系统事件、成员汇报、`SharedNotes`（点击懒加载全文并本地缓存）与结构化错误日志，支持 *全部 / 笔记 / 错误* 精准过滤与单任务聚焦。
+
+此外，输入框上方的 **`RunPill`** 在 v1.1.0 中升级为 **4 行速览 Popover**，可在不切出对话的情况下快速查看当前 Run 状态、待处理阻塞/审批与快捷跳转。
 
 ### 4.2 时间线折叠卡（`InboxCard`）
 发往 Captain 对话框的 `<orchestrator_inbox>` 微批 XML 会被自动转换为清爽的折叠卡片：
@@ -118,8 +127,8 @@ Baton 客户端严格基于 React Native 原语构建，桌面端、Web 与手�
 - `210s` 慢档 Prefix Cache 保活包（`kind="keepalive" action_required="false"`）渲染为极简细灰状态条（显示在途耗时与实时 diff 行数），绝不喧宾夺主。
 
 ### 4.3 全局「Baton 运行」（`RunsScreen`）与「团队与路由」（`TeamsScreen`）
-- **`RunsScreen`**：跨工作区总览所有活跃、暂停、待审与已关闭的 Run，提供 `2×2` 指标卡、一键暂停/恢复/关闭、Worktree GC 以及包含 *全量沟通流 / 状态总览 / 日志* 的展开详情面板。
-- **`TeamsScreen`**：集中维护全局 **「逻辑团队」**（4 子标签深编辑 + 异步轮询防 30s 超时的 **AI 团队设计助手**）与 **「主机路由」**（Direct-MCP 监听地址、`coordinator` / `worker-only` 节点策略、在线宿主自动适配以及按 `RATE_LIMIT` / `QUOTA` / `TIMEOUT` / `SERVER` / `AUTH` 触发的多级 `fallback` 链）。
+- **`RunsScreen`**：跨工作区总览所有活跃、暂停、待审与已关闭的 Run，提供 `2×2` 指标卡、一键暂停/恢复/关闭（危险操作接入 `ConfirmModal` 二次确认）、Worktree GC 以及包含 *全量沟通流 / 状态总览 / 日志* 的展开详情面板。
+- **`TeamsScreen`**：v1.1.0 引入紧凑概览头、全局 **`[✨ AI 定制]`** 抽屉（异步轮询防 30s 超时）以及宽屏 **`>=840px` `MasterDetailSplit`** 主从分栏布局（窄屏自动回退单列手风琴）；集中维护全局 **「逻辑团队」**（4 子标签深编辑）与 **「主机路由」**（Direct-MCP 监听地址、`coordinator` / `worker-only` 节点策略、在线宿主自动适配、无状态双切片 `stall-inspector` 侧车路由，以及按 `RATE_LIMIT` / `QUOTA` / `TIMEOUT` / `SERVER` / `AUTH` 触发的多级 `fallback` 链）。
 
 ---
 
@@ -152,7 +161,7 @@ Baton 客户端严格基于 React Native 原语构建，桌面端、Web 与手�
 
 ## 6. 异构模型团队拓扑与 `billion-context` (DCP) 生产级协同调优
 
-Baton 内置的 `mixed-team`（14 能力档位：11 必选 + 3 可选）专为 **“旗舰模型主控攻坚与双审席 A + 高性价比大模型多路并发扇出与异构双审席 B”** 打造。当配合 `billion-context`（`bili` 动态上下文折叠代理）运行时，遵循以下生产验证规范可将前缀缓存命中率稳定在 **95%–99%** 并消除卡顿。
+Baton 内置的 `mixed-team`（15 能力档位：11 必选 + 4 可选，含 Wave 2 新增的 `stall-inspector`）专为 **“旗舰模型主控攻坚与双审席 A + 高性价比大模型多路并发扇出与异构双审席 B”** 打造。当配合 `billion-context`（`bili` 动态上下文折叠代理）运行时，遵循以下生产验证规范可将前缀缓存命中率稳定在 **95%–99%** 并消除卡顿。
 
 ### 6.1 本地端口避让与四实例物理分池拓扑
 Baton 插件的 Direct-MCP 服务端默认监听 **`127.0.0.1:18787`**（独立 CLI `baton serve --mcp http` 默认 `4310`）。为彻底避免多进程争抢同一 SQLite `index.db` 引发秒级 `slow-ingest` 阻塞，建议将 `bili` 按职责池拆分为独立端口与独立 `sessions.dir`：
@@ -195,12 +204,12 @@ Baton 插件的 Direct-MCP 服务端默认监听 **`127.0.0.1:18787`**（独立 
 
 ### 8.1 关键路径与环境变量一览
 
-| 配置 / 数据项 | Baton v1.0.0 优先路径（及自动回退路径） | 覆盖环境变量 / 备注 |
+| 配置 / 数据项 | Baton v1.1.0 优先路径（及自动回退路径） | 覆盖环境变量 / 备注 |
 | :--- | :--- | :--- |
 | **全局配置根目录** | `~/.config/baton`（若不存在且 `~/.config/orchestrator` 存在则回退复用后者） | `BATON_CONFIG_DIR`（次优 `ORCH_CONFIG_DIR`） |
 | **全局逻辑团队与路由** | `<configDir>/logical-teams.json`、`<configDir>/host-routes.json` | 双向同步 Paseo Host Settings |
 | **工作区团队绑定** | Paseo Workspace Metadata `orchestrator.teamConfig`（本地原子镜像 `<configDir>/workspace-teams.json`） | 带 `revision` 乐观并发锁（OCC） |
-| **仓库内置团队模板** | `<repoRoot>/.baton/teams/*.{yaml,yml,json}`（回退 `.orchestrator/teams/`） | 内置 `mixed-team`（14 档位）与 `agy-team` |
+| **仓库内置团队模板** | `<repoRoot>/.baton/teams/*.{yaml,yml,json}`（回退 `.orchestrator/teams/`） | 内置 `mixed-team`（15 档位）与 `agy-team` |
 | **Run 状态快照与日志** | 插件：`<configDir>/runs`；独立 CLI：`<repoRoot>/.baton/runs`（回退 `.orchestrator/runs`） | `ORCH_RUNS_DIR` |
 | **独立 CLI IPC Socket** | `~/.local/share/baton/baton.sock`（回退 `~/.local/share/orchestrator/orch.sock`） | `--ipc <sock\|url>`（权限 `0600`） |
 | **临时物理 Worktree 池** | `<repoRoot>/.orchestrator/wt/<runId>/<lineageKey>`（已自动写入 `.git/info/exclude` 与秘密拦截表） | 随合入自动销毁或通过 `gc-worktrees` 回收 |
@@ -210,7 +219,7 @@ Baton 插件的 Direct-MCP 服务端默认监听 **`127.0.0.1:18787`**（独立 
 | 现象或错误码 | 根因分析 | 解决方案 |
 | :--- | :--- | :--- |
 | **`ERR_BRIEF_UNCONFIRMED`** | `brief-confirm` 门禁下，Captain 提交简报后时间线内尚无真实人类回复（或仅有空白/`>` 引用行） | 在 Captain 聊天框输入明确确认意见后再由 Captain 调用 `orch_run(kickoff)` |
-| **`ERR_TIER_LIMIT`** | 当前档位不允许该操作（如在 L1 创建第 4 个任务、第 2 个写者或请求 `worktree`） | 按错误返回中的 `nextSteps` 指引，先调用 `orch_run(action="set_mode", mode="team"\|"contract")` 升档 |
+| **`ERR_TIER_LIMIT`** | 当前档位不允许该操作（如在 L1 创建第 5 个任务、第 2 个写者，或在 L1/L2 请求 `worktree` / `MergeQueue`） | 按错误返回中的 `nextSteps` 指引，先调用 `orch_run(action="set_mode", mode="team"\|"contract")` 升档 |
 | **`ERR_RISK_GATE_REQUIRED`（关闭 Run 时）** | 默认保队护栏阻止了未确认的自动解散 | 若仅阶段性完工请保持 Run 活跃以便后续复用；确需解散时显式传 `confirmDisband: true` |
 | **`ERR_INVALID_STATE` (`leaseStatus: "waiting_dependency"`)** | 任务正处于 `park` 原位暂挂等待前置依赖态（租约仍存活，放行 `show` 与 `member_report`，阻断写提交） | 勿丢弃工作区代码，等待前置任务完工后由 Captain 调用 `orch_tasks(action="unpark")` 恢复 |
 | **`ERR_LEASE_REVOKED`（MCP 或 403 上传）** | 该尝试已完结解绑、被新 `leaseEpoch` 顶替（如重派/升档）或 Run 已暂停/归档 | 旧实例立即停止写盘；若属服务重启触发冷恢复 `paused`，在指挥舱横幅点 **「恢复运行」** 即可 |
