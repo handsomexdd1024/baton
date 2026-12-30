@@ -4426,6 +4426,7 @@ describe("Paseo plugin bridge, hooks, RPCs, manifest & boundary audits", () => {
       "windows-ui-tester",
       "fast-mechanical",
       "re-mapper",
+      "stall-inspector",
     ];
     const expectedAllTiers = [...expectedRequiredTiers, ...expectedOptionalTiers].sort();
 

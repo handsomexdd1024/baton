@@ -62,6 +62,11 @@ import {
   type OrchTeamsAssistTurnStatus,
 } from "../shared/rpc.js";
 import { capturing, tryLivePaseo, type PaseoApi } from "./live-paseo.js";
+import {
+  buildThinkingCatalogFromSnapshot,
+  sanitizeThinkingOption,
+  type ThinkingCatalog,
+} from "./thinking-options.js";
 
 type TeamsRead = {
   teams: TeamTopology[];
@@ -410,11 +415,6 @@ type LaunchCandidate = {
   capabilities?: { supportsReasoningEffort?: boolean };
 };
 
-type ThinkingCatalog = Map<
-  string,
-  Map<string, { thinkingOptions?: ReadonlyArray<{ id: string }> }>
->;
-
 async function readProviderSnapshot(
   paseo: PaseoApi | undefined,
 ): Promise<{
@@ -429,20 +429,12 @@ async function readProviderSnapshot(
   try {
     const snapshot = await providersApi.snapshot();
     const candidates: LaunchCandidate[] = [];
-    const thinking: ThinkingCatalog = new Map();
+    const thinking = buildThinkingCatalogFromSnapshot(snapshot.entries);
     for (const entry of snapshot.entries ?? []) {
       if (entry.enabled === false || entry.status === "unavailable") continue;
       const models = (entry.models ?? []).filter(
         (model) => model.isSelectable !== false,
       );
-      const byModel = new Map<
-        string,
-        { thinkingOptions?: ReadonlyArray<{ id: string }> }
-      >();
-      for (const model of models) {
-        byModel.set(model.id, { thinkingOptions: model.thinkingOptions });
-      }
-      thinking.set(entry.provider, byModel);
       candidates.push({
         provider: entry.provider,
         ready: entry.status === "ready",
@@ -952,31 +944,24 @@ export function registerOrchestratorRpcHandlers(
       );
     }
 
-    let thinking = input.thinking?.trim() || undefined;
-    if (!thinking && preferred?.reasoningEffort) {
-      thinking = preferred.reasoningEffort;
+    const rawThinking =
+      input.thinking?.trim() || preferred?.reasoningEffort || undefined;
+    const sanitized = sanitizeThinkingOption({
+      thinkingCatalog: snapshot.thinking,
+      provider,
+      model,
+      desired: rawThinking,
+      supportsReasoningEffort: candidates.find(
+        (candidate) => candidate.provider === provider,
+      )?.capabilities?.supportsReasoningEffort,
+    });
+    if (sanitized.cleared && rawThinking) {
+      logWarn(
+        "clear_unsupported_thinking",
+        `clearing unsupported thinking option "${rawThinking}" for ${provider}/${model}`,
+      );
     }
-    if (thinking) {
-      const modelMap = snapshot.thinking.get(provider);
-      const modelDef = modelMap?.get(model);
-      let valid: boolean | null = null;
-      if (modelMap && modelDef) {
-        const options = modelDef.thinkingOptions ?? [];
-        valid = options.some((option) => option.id === thinking);
-      } else {
-        const capability = candidates.find(
-          (candidate) => candidate.provider === provider,
-        )?.capabilities?.supportsReasoningEffort;
-        if (capability === false) valid = false;
-      }
-      if (valid === false) {
-        logWarn(
-          "clear_unsupported_thinking",
-          `clearing unsupported thinking option "${thinking}" for ${provider}/${model}`,
-        );
-        thinking = undefined;
-      }
-    }
+    const thinking = sanitized.thinking;
 
     return {
       provider,

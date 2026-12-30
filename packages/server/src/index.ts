@@ -2,6 +2,7 @@ export * from "./captain-outbox.js";
 export * from "./driver.js";
 export * from "./engine.js";
 export * from "./engine-dispatch.js";
+export * from "./stall-triage-runner.js";
 export * from "./lease-registry.js";
 export * from "./tool-router.js";
 export * from "./tool-router-captain.js";

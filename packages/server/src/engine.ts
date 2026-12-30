@@ -19,6 +19,7 @@ import {
   reconcileColdBoot,
   recordCommLog,
   resetInflightCaptainOutbox,
+  resolveHardZeroOutputWallMs,
   resolveTierRoute,
   restoreHostOnline,
   revokeActiveLease,
@@ -39,6 +40,7 @@ import {
   CAPTAIN_DEDUP_WINDOW_SIZE,
   agentRefEquals,
   type AgentRef,
+  type AttemptLease,
   type CaptainOutboxSource,
   type CommKind,
   type HostRouteProfile,
@@ -61,6 +63,10 @@ import {
   dispatchReadyTasks,
   processMergeQueueForRun,
 } from "./engine-dispatch.js";
+import {
+  StallTriageRunner,
+  type LeaseTelemetrySample,
+} from "./stall-triage-runner.js";
 import { routeCaptainTool } from "./tool-router-captain.js";
 import {
   formatReviewVerdictNotice,
@@ -314,6 +320,19 @@ export interface CreateRunInput {
   integrationSmokeCommands?: string[];
 }
 
+const WRITABLE_ZERO_BYTE_TASK_KINDS: ReadonlySet<TaskContract["kind"]> = new Set([
+  "implementation",
+  "repair",
+  "integration",
+  "skeleton",
+  "custom",
+]);
+
+function isZeroByteStallEligible(task: TaskContract | undefined): boolean {
+  if (!task) return false;
+  return task.isolation === "worktree" && WRITABLE_ZERO_BYTE_TASK_KINDS.has(task.kind);
+}
+
 export class OrchestratorEngine {
   readonly bootId: string;
   readonly concurrency: ConcurrencyTracker = createConcurrencyTracker();
@@ -322,6 +341,7 @@ export class OrchestratorEngine {
   readonly livenessPolicy: LivenessPolicy;
   readonly logger: OrchestratorLogger;
   readonly captainOutbox: CaptainOutboxScheduler;
+  readonly stallTriage: StallTriageRunner;
 
   private readonly listeners = new Map<string, Set<(ev: OrchEvent) => void>>();
   private readonly repoWorktrees = new Map<string, WorktreeManager>();
@@ -338,6 +358,7 @@ export class OrchestratorEngine {
   private readonly abortBarriers = new Map<string, Set<Promise<void>>>();
   private unsubscribeDriver: (() => void) | null = null;
   private sweepTimer: NodeJS.Timeout | null = null;
+  private sweepInFlight: Promise<void> | null = null;
   private started = false;
 
   constructor(public readonly deps: EngineDeps) {
@@ -377,6 +398,7 @@ export class OrchestratorEngine {
         ? { policy: deps.captainOutboxPolicy }
         : {}),
     });
+    this.stallTriage = new StallTriageRunner(this);
   }
 
   now(): number {
@@ -393,6 +415,7 @@ export class OrchestratorEngine {
 
   releaseLeaseTier(attemptId: string): void {
     this.leaseBaselineDirty.delete(attemptId);
+    this.stallTriage.clearAttemptState(attemptId, { clearGraceOutcome: false });
     const tierId = this.leaseTierMap.get(attemptId);
     if (!tierId) return;
     this.leaseTierMap.delete(attemptId);
@@ -1139,6 +1162,7 @@ export class OrchestratorEngine {
   async start(): Promise<void> {
     if (this.started) return;
     this.started = true;
+    this.stallTriage.reset();
     this.logger.info("engine", "start", `Engine starting (bootId=${this.bootId})`, {
       details: { bootId: this.bootId, sweepIntervalMs: this.deps.sweepIntervalMs ?? DEFAULT_SWEEP_INTERVAL_MS },
     });
@@ -1269,8 +1293,10 @@ export class OrchestratorEngine {
     this.started = false;
     this.advanceQueued.clear();
     await Promise.allSettled([
+      ...(this.sweepInFlight ? [this.sweepInFlight] : []),
       ...this.advanceInFlight.values(),
       ...this.pendingEventNotifications,
+      this.stallTriage.dispose(),
     ]);
     this.pendingEventNotifications.clear();
     await this.captainOutbox.dispose();
@@ -1622,8 +1648,25 @@ export class OrchestratorEngine {
   }
 
   async reconcileSweep(): Promise<void> {
+    if (this.sweepInFlight) {
+      return this.sweepInFlight;
+    }
+    const promise = this.runReconcileSweep().finally(() => {
+      if (this.sweepInFlight === promise) {
+        this.sweepInFlight = null;
+      }
+    });
+    this.sweepInFlight = promise;
+    return promise;
+  }
+
+  private async runReconcileSweep(): Promise<void> {
     const runIds = await this.deps.store.listRunIds();
     const now = this.now();
+    this.stallTriage.reapStaleInFlight(now);
+    const routeProfile = await this.deps.loadRoutes().catch(() => null);
+    const triageConfig = this.stallTriage.resolveConfig(routeProfile);
+    const sweepIntervalMs = this.deps.sweepIntervalMs ?? DEFAULT_SWEEP_INTERVAL_MS;
 
     for (const runId of runIds) {
       const dirtyBytesByTask: Record<string, number> = {};
@@ -1643,13 +1686,49 @@ export class OrchestratorEngine {
         continue;
       }
 
+      const hasTelemetryDriver =
+        typeof this.deps.driver.readRecentActivities === "function" ||
+        typeof this.deps.driver.getAgentContextTokens === "function";
+      const telemetryByAttempt = new Map<string, LeaseTelemetrySample>();
+
       for (const lease of Object.values(snapshot.leases)) {
-        if (lease.status !== "active" || !lease.worktreePath) continue;
-        try {
-          dirtyBytesByTask[lease.taskId] =
-            await this.worktreesFor(snapshot.repoRoot).measureDirtyBytes(lease.worktreePath);
-        } catch {
-          // Missing or unreadable worktree is skipped rather than throwing sweep.
+        if (lease.status !== "active") continue;
+        const task = snapshot.tasks[lease.taskId];
+        const zeroByteEligible = isZeroByteStallEligible(task);
+        let dirtyBytes: number | undefined;
+        // Strictly restrict dirtyBytes===0 stall checks to isolated writable worktree tasks;
+        // read-only and shared-soft leases share repoRoot and must never be killed as zero-output.
+        if (lease.worktreePath && zeroByteEligible) {
+          try {
+            dirtyBytes = await this.worktreesFor(snapshot.repoRoot).measureDirtyBytes(
+              lease.worktreePath,
+            );
+            dirtyBytesByTask[lease.taskId] = dirtyBytes;
+            if (dirtyBytes > 0 && (lease.stallGraceCount ?? 0) >= 1) {
+              this.stallTriage.recordGraceOutcome(lease.attemptId, "progressed_or_done");
+            }
+          } catch {
+            // Missing or unreadable worktree is skipped rather than throwing sweep.
+          }
+        }
+        const needsInitialBaseline =
+          zeroByteEligible && hasTelemetryDriver && lease.lastObservedActivityAt == null;
+        const needsPeriodicBaseline =
+          zeroByteEligible &&
+          hasTelemetryDriver &&
+          lease.lastObservedActivityAt != null &&
+          now - lease.lastObservedActivityAt >= sweepIntervalMs;
+        const needsStallTelemetry =
+          zeroByteEligible &&
+          dirtyBytes === 0 &&
+          (hasTelemetryDriver || triageConfig.phase2AutoGraceEnabled);
+        if (needsInitialBaseline || needsPeriodicBaseline || needsStallTelemetry) {
+          const sample = await this.stallTriage.collectTelemetrySample(
+            lease,
+            triageConfig,
+            now,
+          );
+          telemetryByAttempt.set(lease.attemptId, sample);
         }
       }
 
@@ -1660,6 +1739,23 @@ export class OrchestratorEngine {
         kind?: string;
         taskId: string;
         attemptId?: string;
+        wakeRequired?: boolean;
+        phase1Trigger?: {
+          task: TaskContract;
+          lease: AttemptLease;
+          dirtyBytes: number;
+          sample?: LeaseTelemetrySample;
+        };
+      }> = [];
+      const earlyGreyZoneQueue: Array<{
+        task: TaskContract;
+        lease: AttemptLease;
+        sample: LeaseTelemetrySample;
+      }> = [];
+      const phase2GateQueue: Array<{
+        task: TaskContract;
+        lease: AttemptLease;
+        sample: LeaseTelemetrySample;
       }> = [];
       const abortedSiblingRefs: AgentRef[] = [];
       const abortedSiblingAttemptIds: string[] = [];
@@ -1781,19 +1877,354 @@ export class OrchestratorEngine {
             );
           }
 
+          const excludedFromSweep = new Set<string>();
+          const baselineUpdates = new Map<string, AttemptLease>();
+          const resetRemindersIds = new Set<string>();
+          const forcedEvents: OrchEvent[] = [];
+          const forcedReleasedAttempts: string[] = [];
+          let mutatedWithoutSweep = false;
+
+          const recordBaseline = (lease: AttemptLease, sample: LeaseTelemetrySample): AttemptLease => {
+            const nextLease: AttemptLease = {
+              ...lease,
+              lastObservedContextTokens: sample.newBaselineTokens,
+              lastObservedTimelineSeq: sample.newBaselineSeq,
+              lastObservedActivityAt: sample.newBaselineActivityAt ?? now,
+            };
+            baselineUpdates.set(lease.attemptId, nextLease);
+            return nextLease;
+          };
+
+          for (const attemptId of Object.keys(working.leases).sort()) {
+            const lease = working.leases[attemptId];
+            if (!lease || lease.status !== "active") continue;
+            const task = working.tasks[lease.taskId];
+            if (!task || task.status === "waiting_dependency") continue;
+
+            const sample = telemetryByAttempt.get(attemptId);
+            const dirtyBytes = dirtyBytesByTask[lease.taskId];
+
+            // Persist initial or periodic baseline even if dirtyBytes > 0.
+            if (
+              sample &&
+              sample.hasTelemetrySource &&
+              (lease.lastObservedActivityAt == null ||
+                now - lease.lastObservedActivityAt >= sweepIntervalMs)
+            ) {
+              recordBaseline(lease, sample);
+            }
+
+            // Active Quiet Grace TTL: pause escalation without modifying lastActivityAt.
+            if (
+              lease.stallGraceUntil !== null &&
+              lease.stallGraceUntil !== undefined &&
+              now < lease.stallGraceUntil
+            ) {
+              excludedFromSweep.add(attemptId);
+              continue;
+            }
+
+            // In-flight Phase 2 sidecar: skip (never re-dispatch, never hit cooldown -> L2).
+            if (this.stallTriage.isAttemptInFlight(attemptId)) {
+              excludedFromSweep.add(attemptId);
+              continue;
+            }
+
+            if (
+              sample &&
+              sample.hasTelemetrySource &&
+              dirtyBytes !== undefined &&
+              isZeroByteStallEligible(task)
+            ) {
+              const funnel = this.stallTriage.evaluateLayer1(
+                lease,
+                task,
+                dirtyBytes,
+                sample,
+                triageConfig,
+                this.livenessPolicy.idleGraceMs,
+                now,
+              );
+
+              if (funnel.verdict === "healthy_fast_pass") {
+                recordBaseline(lease, sample);
+                resetRemindersIds.add(attemptId);
+                excludedFromSweep.add(attemptId);
+                mutatedWithoutSweep = true;
+                continue;
+              }
+
+              if (funnel.verdict === "exploration_baseline_skip") {
+                recordBaseline(lease, sample);
+                excludedFromSweep.add(attemptId);
+                mutatedWithoutSweep = true;
+                continue;
+              }
+
+              if (
+                funnel.verdict === "hard_ceiling_l2" ||
+                funnel.verdict === "silent_dead"
+              ) {
+                excludedFromSweep.add(attemptId);
+                const escalated = this.stallTriage.forceEscalateSingleLease(
+                  working,
+                  attemptId,
+                  now,
+                  dirtyBytes,
+                );
+                if (escalated.decision) {
+                  working = escalated.state;
+                  forcedEvents.push(...escalated.events);
+                  forcedReleasedAttempts.push(attemptId);
+                  if ((lease.stallGraceCount ?? 0) >= 1) {
+                    this.stallTriage.recordGraceOutcome(attemptId, "escalated_after_ttl");
+                  }
+                  const ceilingMs = resolveHardZeroOutputWallMs(task, triageConfig);
+                  const summaryText = this.stallTriage.buildDeterministicL2Summary({
+                    baseL2Message: escalated.decision.message ?? "",
+                    task,
+                    lease,
+                    classification:
+                      funnel.verdict === "silent_dead" ? "silent_dead" : "unavailable",
+                    elapsedWallMs: funnel.elapsedZeroOutputMs,
+                    ceilingWallMs: ceilingMs,
+                    dirtyBytes,
+                    sample,
+                    evidenceNote:
+                      funnel.verdict === "silent_dead"
+                        ? `activeTurn=true 且连续 ${Math.round(sample.noStreamOrUsageDeltaMs / 1000)}s 无流式/usage 增量`
+                        : "触及绝对零产出挂钟红线，强制升级 L2",
+                    maxActivities: triageConfig.maxActivities,
+                  });
+                  captainNotes.push({
+                    text: summaryText,
+                    dedupKey: `l2_stalled:${attemptId}`,
+                    kind: "l2_stalled",
+                    taskId: task.id,
+                    attemptId,
+                    wakeRequired: true,
+                  });
+                  mutatedWithoutSweep = true;
+                }
+                continue;
+              }
+
+              if (funnel.verdict === "idle_l1_reminder") {
+                excludedFromSweep.add(attemptId);
+                const singleState: RunState = {
+                  ...working,
+                  leases: { [attemptId]: lease },
+                };
+                const idlePolicy: LivenessPolicy = {
+                  ...this.livenessPolicy,
+                  zeroByteStallMs: -1,
+                };
+                const idleOut = evaluateSweepTick(
+                  singleState,
+                  { [task.id]: dirtyBytes },
+                  idlePolicy,
+                  now,
+                );
+                if (idleOut.decisions.length > 0) {
+                  working = {
+                    ...working,
+                    leases: { ...working.leases, ...idleOut.state.leases },
+                    tasks: idleOut.state.tasks,
+                    members: idleOut.state.members,
+                    eventSeq: idleOut.state.eventSeq,
+                    updatedAt: now,
+                  };
+                  forcedEvents.push(...idleOut.events);
+                  mutatedWithoutSweep = true;
+                  for (const dec of idleOut.decisions) {
+                    if (dec.action === "send_l1_reminder" && dec.message) {
+                      const updatedLease = working.leases[attemptId];
+                      if (updatedLease) recordBaseline(updatedLease, sample);
+                      const member = working.members[dec.role];
+                      if (member) {
+                        memberNotes.push({
+                          ref: member.agentRef,
+                          text: dec.message,
+                          sourceAgentId: working.captainRef.agentId,
+                        });
+                      }
+                    } else if (dec.action === "escalate_l2_stalled" && dec.message) {
+                      forcedReleasedAttempts.push(attemptId);
+                      if ((lease.stallGraceCount ?? 0) >= 1) {
+                        this.stallTriage.recordGraceOutcome(attemptId, "escalated_after_ttl");
+                      }
+                      captainNotes.push({
+                        text: dec.message,
+                        dedupKey: `l2_stalled:${attemptId}`,
+                        kind: "l2_stalled",
+                        taskId: dec.taskId,
+                        attemptId,
+                        wakeRequired: true,
+                      });
+                    }
+                  }
+                }
+                continue;
+              }
+
+              if (
+                (funnel.verdict === "trigger_sidecar_monologue" ||
+                  funnel.verdict === "trigger_sidecar_loop") &&
+                dirtyBytes === 0 &&
+                triageConfig.phase2AutoGraceEnabled &&
+                routeProfile &&
+                lease.remindersSent < this.livenessPolicy.maxL1Reminders &&
+                !this.stallTriage.isInCooldown(attemptId, now)
+              ) {
+                // Early grey-zone (remindersSent < maxL1Reminders): strictly separate from
+                // Phase 2 grace gate. Only sends bounded L1 steer on overthinking_no_write
+                // and NEVER force-escalates to L2 on timeout/error/uncertain.
+                recordBaseline(lease, sample);
+                earlyGreyZoneQueue.push({ task, lease, sample });
+                excludedFromSweep.add(attemptId);
+                mutatedWithoutSweep = true;
+                continue;
+              }
+            }
+          }
+
+          const sweepInputLeases: Record<string, AttemptLease> = {};
+          for (const [id, lease] of Object.entries(working.leases)) {
+            if (!excludedFromSweep.has(id)) {
+              sweepInputLeases[id] = lease;
+            }
+          }
           const swept = evaluateSweepTick(
-            working,
+            { ...working, leases: sweepInputLeases },
             dirtyBytesByTask,
             this.livenessPolicy,
             now,
           );
-          if (swept.decisions.length === 0 && swept.events.length === 0) return;
+
+          // Separate Phase 2 deferred L2 escalations from immediate native L2 escalations.
+          const immediateDecisions: typeof swept.decisions = [];
+          const deferredAttemptIds = new Set<string>();
+          for (const decision of swept.decisions) {
+            if (decision.action === "escalate_l2_stalled") {
+              const origLease = working.leases[decision.attemptId];
+              const origTask = working.tasks[decision.taskId];
+              const sample = telemetryByAttempt.get(decision.attemptId);
+              if (
+                origLease &&
+                origTask &&
+                isZeroByteStallEligible(origTask) &&
+                sample &&
+                triageConfig.phase2AutoGraceEnabled &&
+                routeProfile &&
+                (origLease.stallGraceCount ?? 0) === 0 &&
+                origLease.triageGraceUsed !== true &&
+                !this.stallTriage.isAttemptInFlight(decision.attemptId) &&
+                !this.stallTriage.isInCooldown(decision.attemptId, now) &&
+                sample.doubleGateValid
+              ) {
+                deferredAttemptIds.add(decision.attemptId);
+                phase2GateQueue.push({ task: origTask, lease: origLease, sample });
+                continue;
+              }
+            }
+            immediateDecisions.push(decision);
+          }
+
+          // Rebuild next state preserving excluded & deferred leases untouched.
+          const nextLeases: Record<string, AttemptLease> = { ...working.leases };
+          let nextTasks = working.tasks;
+          let nextMembers = working.members;
+          let nextEventSeq = working.eventSeq;
+          const nextEvents: OrchEvent[] = [...forcedEvents];
+
+          if (deferredAttemptIds.size === 0) {
+            for (const [id, lease] of Object.entries(swept.state.leases)) {
+              nextLeases[id] = lease;
+            }
+            nextTasks = swept.state.tasks;
+            nextMembers = swept.state.members;
+            nextEventSeq = swept.state.eventSeq;
+            nextEvents.push(...swept.events);
+          } else {
+            // Re-run evaluateSweepTick without deferred leases so eventSeq/tasks/members stay exact.
+            const nonDeferredLeases: Record<string, AttemptLease> = {};
+            for (const [id, lease] of Object.entries(sweepInputLeases)) {
+              if (!deferredAttemptIds.has(id)) nonDeferredLeases[id] = lease;
+            }
+            const recomputed = evaluateSweepTick(
+              { ...working, leases: nonDeferredLeases },
+              dirtyBytesByTask,
+              this.livenessPolicy,
+              now,
+            );
+            for (const [id, lease] of Object.entries(recomputed.state.leases)) {
+              nextLeases[id] = lease;
+            }
+            nextTasks = recomputed.state.tasks;
+            nextMembers = recomputed.state.members;
+            nextEventSeq = recomputed.state.eventSeq;
+            nextEvents.push(...recomputed.events);
+          }
+
+          // Apply baseline updates (computed against old baseline prior to this tick).
+          let hasBaselineChanges = false;
+          for (const [attemptId, updatedLease] of baselineUpdates) {
+            const cur = nextLeases[attemptId];
+            if (!cur || cur.status !== "active") continue;
+            nextLeases[attemptId] = {
+              ...cur,
+              ...(resetRemindersIds.has(attemptId) ? { remindersSent: 0 } : {}),
+              lastObservedContextTokens: updatedLease.lastObservedContextTokens,
+              lastObservedTimelineSeq: updatedLease.lastObservedTimelineSeq,
+              lastObservedActivityAt: updatedLease.lastObservedActivityAt,
+            };
+            hasBaselineChanges = true;
+          }
+
+          // For L1 reminders emitted by evaluateSweepTick, also persist latest sampled baseline.
+          for (const decision of immediateDecisions) {
+            if (decision.action === "send_l1_reminder") {
+              const sample = telemetryByAttempt.get(decision.attemptId);
+              const cur = nextLeases[decision.attemptId];
+              if (cur && sample && sample.hasTelemetrySource) {
+                nextLeases[decision.attemptId] = {
+                  ...cur,
+                  lastObservedContextTokens: sample.newBaselineTokens,
+                  lastObservedTimelineSeq: sample.newBaselineSeq,
+                  lastObservedActivityAt: sample.newBaselineActivityAt ?? now,
+                };
+                hasBaselineChanges = true;
+              }
+            }
+          }
+
+          if (
+            immediateDecisions.length === 0 &&
+            nextEvents.length === 0 &&
+            !hasBaselineChanges &&
+            !mutatedWithoutSweep
+          ) {
+            return;
+          }
+
+          const finalState: RunState = {
+            ...working,
+            leases: nextLeases,
+            tasks: nextTasks,
+            members: nextMembers,
+            eventSeq: nextEventSeq,
+            updatedAt: now,
+          };
 
           let releasedSweptStalls = false;
           const releaseSweptStalls = (): void => {
             if (releasedSweptStalls) return;
             releasedSweptStalls = true;
-            for (const decision of swept.decisions) {
+            for (const attId of forcedReleasedAttempts) {
+              this.releaseLeaseTier(attId);
+              this.leaseRegistry.unbindByAttempt(runId, attId, { now });
+            }
+            for (const decision of immediateDecisions) {
               if (decision.action === "escalate_l2_stalled") {
                 // AUD-20: release tier concurrency slot on L2 stall escalation.
                 this.releaseLeaseTier(decision.attemptId);
@@ -1802,31 +2233,47 @@ export class OrchestratorEngine {
             }
           };
 
-          await this.persistAndEmit(swept.state, swept.events, {
+          await this.persistAndEmit(finalState, nextEvents, {
             onSnapshotSaved: releaseSweptStalls,
           });
           releaseSweptStalls();
 
-          for (const decision of swept.decisions) {
+          for (const decision of immediateDecisions) {
             if (decision.action === "send_l1_reminder" && decision.message) {
-              const member = swept.state.members[decision.role];
+              const member = finalState.members[decision.role];
               if (member) {
                 memberNotes.push({
                   ref: member.agentRef,
                   text: decision.message,
-                  sourceAgentId: swept.state.captainRef.agentId,
+                  sourceAgentId: finalState.captainRef.agentId,
                 });
               }
             } else if (
               decision.action === "escalate_l2_stalled" &&
               decision.message
             ) {
+              const origLease = finalState.leases[decision.attemptId];
+              const origTask = finalState.tasks[decision.taskId];
+              if ((origLease?.stallGraceCount ?? 0) >= 1) {
+                this.stallTriage.recordGraceOutcome(decision.attemptId, "escalated_after_ttl");
+              }
               captainNotes.push({
                 text: decision.message,
                 dedupKey: `l2_stalled:${decision.attemptId}`,
                 kind: "l2_stalled",
                 taskId: decision.taskId,
                 attemptId: decision.attemptId,
+                wakeRequired: true,
+                ...(origLease && origTask
+                  ? {
+                      phase1Trigger: {
+                        task: origTask,
+                        lease: origLease,
+                        dirtyBytes: dirtyBytesByTask[decision.taskId] ?? 0,
+                        sample: telemetryByAttempt.get(decision.attemptId),
+                      },
+                    }
+                  : {}),
               });
             }
           }
@@ -1848,6 +2295,30 @@ export class OrchestratorEngine {
           }
         }
       });
+      if (routeProfile) {
+        for (const early of earlyGreyZoneQueue) {
+          this.stallTriage.launchEarlyGreyZoneTriage({
+            runId,
+            task: early.task,
+            lease: early.lease,
+            sample: early.sample,
+            profile: routeProfile,
+            config: triageConfig,
+            now,
+          });
+        }
+        for (const gate of phase2GateQueue) {
+          this.stallTriage.launchPhase2Gate({
+            runId,
+            task: gate.task,
+            lease: gate.lease,
+            sample: gate.sample,
+            profile: routeProfile,
+            config: triageConfig,
+            now,
+          });
+        }
+      }
       for (const note of memberNotes) {
         await this.deps.driver
           .sendMessage(note.ref, note.text, {
@@ -1858,10 +2329,25 @@ export class OrchestratorEngine {
           .catch(() => false);
       }
       for (const note of captainNotes) {
-        await this.notifyCaptain(runId, note.text, note.dedupKey, {
+        let finalText = note.text;
+        if (note.phase1Trigger) {
+          const attachedCard = await this.stallTriage.triggerPhase1Annotation({
+            runId,
+            task: note.phase1Trigger.task,
+            lease: note.phase1Trigger.lease,
+            dirtyBytes: note.phase1Trigger.dirtyBytes,
+            sample: note.phase1Trigger.sample,
+            now,
+          });
+          if (attachedCard) {
+            finalText = this.stallTriage.mergeL2Appendix(note.text, attachedCard);
+          }
+        }
+        await this.notifyCaptain(runId, finalText, note.dedupKey, {
           kind: note.kind ?? "l2_stalled",
           taskId: note.taskId,
           ...(note.attemptId !== undefined ? { attemptId: note.attemptId } : {}),
+          ...(note.wakeRequired !== undefined ? { wakeRequired: note.wakeRequired } : {}),
         });
       }
       if (trailingEventsToDispatch.length > 0) {
@@ -2015,6 +2501,11 @@ export class OrchestratorEngine {
         taskId?: string | null;
         attemptId?: string | null;
         wakeRequired?: boolean;
+        phase1Trigger?: {
+          task: TaskContract;
+          lease: AttemptLease;
+          dirtyBytes: number;
+        };
       }> = [];
       let archiveFailedRef: AgentRef | null = null;
       let shouldAdvance = false;
@@ -2167,12 +2658,27 @@ export class OrchestratorEngine {
               if (d.action === "send_l1_reminder" && d.message) {
                 memberNotes.push({ ref: memberEntry.agentRef, text: d.message });
               } else if (d.action === "escalate_l2_stalled" && d.message) {
+                const origLease = nextState.leases[d.attemptId];
+                const origTask = nextState.tasks[d.taskId];
+                if ((origLease?.stallGraceCount ?? 0) >= 1) {
+                  this.stallTriage.recordGraceOutcome(d.attemptId, "escalated_after_ttl");
+                }
                 captainNotes.push({
                   text: d.message,
                   dedupKey: `l2_stalled:${d.attemptId}`,
                   kind: "l2_stalled",
                   taskId: d.taskId,
                   attemptId: d.attemptId,
+                  wakeRequired: true,
+                  ...(origLease && origTask
+                    ? {
+                        phase1Trigger: {
+                          task: origTask,
+                          lease: origLease,
+                          dirtyBytes: 0,
+                        },
+                      }
+                    : {}),
                 });
               }
             }
@@ -2434,7 +2940,20 @@ export class OrchestratorEngine {
           .catch(() => false);
       }
       for (const note of captainNotes) {
-        await this.notifyCaptain(runId, note.text, note.dedupKey, {
+        let finalText = note.text;
+        if (note.phase1Trigger) {
+          const attachedCard = await this.stallTriage.triggerPhase1Annotation({
+            runId,
+            task: note.phase1Trigger.task,
+            lease: note.phase1Trigger.lease,
+            dirtyBytes: note.phase1Trigger.dirtyBytes,
+            now: ev.at,
+          });
+          if (attachedCard) {
+            finalText = this.stallTriage.mergeL2Appendix(note.text, attachedCard);
+          }
+        }
+        await this.notifyCaptain(runId, finalText, note.dedupKey, {
           kind: note.kind,
           taskId: note.taskId ?? null,
           attemptId: note.attemptId ?? null,
@@ -2479,6 +2998,15 @@ export class OrchestratorEngine {
       typeof input === "object" &&
       input !== null &&
       (input as Record<string, unknown>).action === "close";
+
+    if (isClosingRun && runId && !result.isError) {
+      const closed = await this.deps.store.loadSnapshot(runId);
+      if (closed) {
+        for (const attemptId of Object.keys(closed.leases)) {
+          this.stallTriage.clearAttemptState(attemptId);
+        }
+      }
+    }
 
     if (allowPiggyback && runId && !isClosingRun && !result.isError) {
       const state = await this.deps.store.loadSnapshot(runId);

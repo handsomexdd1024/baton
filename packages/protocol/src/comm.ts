@@ -123,6 +123,28 @@ export const CaptainOutboxStatusSchema = z.enum([
 ]);
 export type CaptainOutboxStatus = z.infer<typeof CaptainOutboxStatusSchema>;
 
+export const CaptainOutboxItemKindSchema = z.enum([
+  "task_done",
+  "task_completed",
+  "review_verdict",
+  "member_verdict",
+  "plan_submitted",
+  "risk_action",
+  "merge_conflict",
+  "merge_succeeded",
+  "stalled",
+  "l2_stalled",
+  "l2_stalled_triage",
+  "blocker",
+  "question",
+  "conflict",
+  "progress",
+  "finding",
+  "cold_boot_paused",
+  "run_paused",
+]);
+export type CaptainOutboxItemKind = z.infer<typeof CaptainOutboxItemKindSchema>;
+
 export const CaptainOutboxItemSchema = z.object({
   id: z.string().min(1),
   seq: z.number().int().positive(),

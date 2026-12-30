@@ -54,6 +54,21 @@ const MCP_SERVER_KEY = "orchestrator";
 const DEFAULT_HOST_ID = "local";
 const SYSTEM_PROMPT_INJECTED_LABEL = "orchestrator.system-prompt";
 const SYSTEM_PROMPT_INJECTED_VALUE = "injected";
+export const SIDECAR_METADATA_KEY = "orchestrator.sidecar";
+export const SIDECAR_METADATA_VALUE = "stall-triage";
+export const SIDECAR_LABEL_VALUE = "stall-triage-sidecar";
+const SIDECAR_PERMISSION_DENY_MESSAGE =
+  "Stall triage sidecar is strictly read-only and has no tools.";
+
+/**
+ * Identifies ephemeral stall-triage sidecar agents using `metadata`, since
+ * `PluginHookAgent` carries `metadata` (not `labels`).
+ */
+export function isSidecarAgent(
+  agent: { readonly metadata?: Readonly<Record<string, unknown>> } | null | undefined,
+): boolean {
+  return agent?.metadata?.[SIDECAR_METADATA_KEY] === SIDECAR_METADATA_VALUE;
+}
 
 function toAgentToolResult(
   text: string,
@@ -169,6 +184,7 @@ function classifyAgentKind(
   metadata?: Readonly<Record<string, unknown>>,
 ): OrchestratorKind {
   const raw = labels["orchestrator"]?.trim().toLowerCase();
+  if (raw === SIDECAR_LABEL_VALUE || isSidecarAgent({ metadata })) return null;
   if (raw === "team-designer") return "team-designer";
   if (raw === "lead" || raw === "captain") return "captain";
   if (raw === "member") return "member";
@@ -875,6 +891,7 @@ export function registerOrchestratorHooks(
   disposers.push(
     server.addHook("agent.turn.after", async ({ agent, outcome }, context) => {
       capturing(context);
+      if (isSidecarAgent(agent)) return;
       notifyTurnWaiters(agent.id, outcome.kind);
       const runId = agentRunIndex.get(agent.id) ?? null;
       const agentRef =
@@ -949,6 +966,35 @@ export function registerOrchestratorHooks(
       "agent.permission.before",
       async ({ agent, request }, context) => {
         capturing(context);
+        if (isSidecarAgent(agent)) {
+          const agentApi = context.paseo?.agents;
+          if (
+            agentApi &&
+            typeof agentApi.ref === "function" &&
+            typeof request.id === "string" &&
+            request.id.trim().length > 0
+          ) {
+            const handle = agentApi.ref(agent.id);
+            if (handle && typeof handle.respondToPermission === "function") {
+              await handle
+                .respondToPermission({
+                  requestId: request.id,
+                  response: {
+                    behavior: "deny",
+                    message: SIDECAR_PERMISSION_DENY_MESSAGE,
+                  },
+                })
+                .catch((error) =>
+                  logHookWarning(
+                    "agent.permission.before.sidecar_deny",
+                    { agentId: agent.id, requestId: request.id },
+                    error,
+                  ),
+                );
+            }
+          }
+          return;
+        }
         const agentRef =
           activeAgents.get(agent.id) ??
           agentRefFromHookAgent(agent, defaultHostId);
@@ -1059,6 +1105,7 @@ export function registerOrchestratorHooks(
         "agent.permission_resolved",
         async ({ agent }, context) => {
           capturing(context);
+          if (isSidecarAgent(agent)) return;
           const agentRef =
             activeAgents.get(agent.id) ??
             agentRefFromHookAgent(agent, defaultHostId);
@@ -1117,6 +1164,7 @@ export function registerOrchestratorHooks(
   disposers.push(
     server.addHook("agent.close.after", async ({ agent }, context) => {
       capturing(context);
+      if (isSidecarAgent(agent)) return;
       const agentRef = removeTrackedAgent(agent);
       if (await isMemberAlreadyRetired(agent, agentRef)) {
         if (deps.logger) {
@@ -1147,6 +1195,7 @@ export function registerOrchestratorHooks(
   disposers.push(
     server.addHook("agent.archive.after", async ({ agent }, context) => {
       capturing(context);
+      if (isSidecarAgent(agent)) return;
       const agentRef = removeTrackedAgent(agent);
       if (await isMemberAlreadyRetired(agent, agentRef)) {
         if (deps.logger) {

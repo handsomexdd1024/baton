@@ -5,6 +5,7 @@ export * from "./machine/gate.js";
 export * from "./machine/routing.js";
 export * from "./machine/comm.js";
 export * from "./machine/liveness.js";
+export * from "./machine/stall-triage.js";
 export * from "./machine/naming.js";
 export * from "./prompts/i18n.js";
 export * from "./prompts/captain.js";

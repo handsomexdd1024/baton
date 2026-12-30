@@ -45,7 +45,7 @@ describe("isolation/WorktreeManager", () => {
     await cleanupTempDirs(tempDirs);
   });
 
-  it("creates integration branch idempotently and adds .orchestrator/ and .baton/* exclude rules once", async () => {
+  it("creates integration branch idempotently and adds .orchestrator/* and .baton/* exclude rules once", async () => {
     const { repo, manager } = await setup();
     const initialHead = await git.getHeadCommit(repo);
 
@@ -63,9 +63,20 @@ describe("isolation/WorktreeManager", () => {
     const excludePath = path.join(repo, ".git", "info", "exclude");
     const excludeContent = await fs.readFile(excludePath, "utf8");
     const lines = excludeContent.split(/\r?\n/).map((line) => line.trim());
-    expect(lines.filter((line) => line === ".orchestrator" || line === ".orchestrator/")).toHaveLength(1);
+    expect(lines.filter((line) => line === ".orchestrator/*")).toHaveLength(1);
+    expect(lines.filter((line) => line === "!.orchestrator/teams/")).toHaveLength(1);
+    expect(lines.filter((line) => line === ".orchestrator" || line === ".orchestrator/")).toHaveLength(0);
     expect(lines.filter((line) => line === ".baton/*")).toHaveLength(1);
     expect(lines.filter((line) => line === "!.baton/teams/")).toHaveLength(1);
+
+    // .orchestrator/runs/ is ignored while .orchestrator/teams/ stays visible in git status.
+    await fs.mkdir(path.join(repo, ".orchestrator", "runs", "run-1"), { recursive: true });
+    await fs.writeFile(path.join(repo, ".orchestrator", "runs", "run-1", "state.json"), "{}", "utf8");
+    await fs.mkdir(path.join(repo, ".orchestrator", "teams"), { recursive: true });
+    await fs.writeFile(path.join(repo, ".orchestrator", "teams", "dev.yaml"), "name: dev\n", "utf8");
+    const status = await git.getStatusPorcelain(repo);
+    expect(status.some((entry) => entry.includes(".orchestrator/runs"))).toBe(false);
+    expect(status.some((entry) => entry.includes(".orchestrator/teams"))).toBe(true);
   });
 
   it("ignores .baton/runs/* via info/exclude without .gitignore so read-only/shared-soft verification stays clean", async () => {

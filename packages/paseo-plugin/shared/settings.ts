@@ -164,6 +164,12 @@ const SHARED_TIERS: TeamTopology["tiers"] = {
     requiredCapabilities: [],
     optional: true,
   },
+  "stall-inspector": {
+    summary: "停滞成员思维链轻量侧车分诊（低成本、低/中思考、禁原生工具、仅参考输出）",
+    forbid: ["业务源码修改", "常规编码", "独立准入审查", "安全仲裁", "越权剥离租约"],
+    requiredCapabilities: [],
+    optional: true,
+  },
 };
 
 const SHARED_ANCHORS: TeamTopology["anchors"] = [

@@ -117,6 +117,7 @@ const PROTECTED_OUTBOX_KINDS: ReadonlySet<string> = new Set([
   "merge_succeeded",
   "stalled",
   "l2_stalled",
+  "l2_stalled_triage",
   "blocker",
   "question",
   "conflict",
@@ -153,13 +154,13 @@ function computeCappedQuota(
   return Math.max(1, Math.min(max, Math.max(floor, Math.ceil(ratio * n))));
 }
 
-function truncateText(text: string, maxChars: number): string {
+export function truncateText(text: string, maxChars: number): string {
   if (text.length <= maxChars) return text;
   if (maxChars <= 1) return text.slice(0, Math.max(0, maxChars));
   return `${text.slice(0, maxChars - 1)}…`;
 }
 
-function escapeXmlAttr(value: string): string {
+export function escapeXmlAttr(value: string): string {
   return value
     .replaceAll("&", "&amp;")
     .replaceAll('"', "&quot;")
@@ -167,7 +168,7 @@ function escapeXmlAttr(value: string): string {
     .replaceAll(">", "&gt;");
 }
 
-function escapeXmlText(value: string): string {
+export function escapeXmlText(value: string): string {
   return value
     .replaceAll("&", "&amp;")
     .replaceAll("<", "&lt;")

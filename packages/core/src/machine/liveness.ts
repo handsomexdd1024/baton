@@ -247,6 +247,332 @@ export function evaluateTurnFinished(
   return { state: nextState, decisions, events };
 }
 
+export const MAX_STALL_AUTO_GRACE_PER_ATTEMPT = 1;
+export const DEFAULT_EXPLORATION_BASELINE_MS = 360_000;
+export const MAX_EXPLORATION_BASELINE_MS = 480_000;
+export const DEFAULT_HEALTHY_READ_WINDOW_MS = 120_000;
+export const DEFAULT_HEALTHY_READ_MIN_CALLS = 2;
+export const DEFAULT_SILENT_DEAD_MS = 120_000;
+export const DEFAULT_MONOLOGUE_TRIAGE_MS = 180_000;
+export const DEFAULT_LOOP_WINDOW_CALLS = 8;
+export const DEFAULT_LOOP_MAX_UNIQUE_ARG_HASHES = 2;
+export const DEFAULT_LOOP_MIN_CONSECUTIVE_ERRORS = 3;
+export const DEFAULT_HARD_ZERO_OUTPUT_WALL_MS_SM = 480_000;
+export const DEFAULT_HARD_ZERO_OUTPUT_WALL_MS_LX_EXPLORE = 780_000;
+
+const READ_ONLY_TOOL_NAMES: ReadonlySet<string> = new Set([
+  "read_file",
+  "view_file",
+  "read",
+  "grep",
+  "grep_search",
+  "search",
+  "find",
+  "find_by_name",
+  "glob",
+  "list_dir",
+  "ls",
+  "codebase_search",
+  "web_search",
+  "search_web",
+  "read_resource",
+  "list_resources",
+]);
+
+export interface HardZeroOutputWallConfig {
+  hardZeroOutputWallMsSM?: number;
+  hardZeroOutputWallMsLXExplore?: number;
+}
+
+/**
+ * Exploration/synthesis tasks (architecture, research, review, or tasks still
+ * awaiting a required `member_plan`) receive a 6-8 minute grace window before
+ * `dirtyBytes > 0` is enforced.
+ */
+export function isExplorationPhaseTask(
+  task: Pick<TaskContract, "kind"> & {
+    plan?: TaskContract["plan"];
+    planApprovalRequired?: boolean;
+  },
+): boolean {
+  if (
+    task.kind === "architecture" ||
+    task.kind === "research" ||
+    task.kind === "review" ||
+    task.kind === "verification"
+  ) {
+    return true;
+  }
+  return task.planApprovalRequired === true && (task.plan ?? null) === null;
+}
+
+/**
+ * Absolute zero-output wall-clock ceiling:
+ * - S / M coding tasks: 8 min (480_000 ms) by default;
+ * - L / X coding, architecture, research, review tasks: 13 min (780_000 ms, within 12-15m window).
+ */
+export function resolveHardZeroOutputWallMs(
+  task: Pick<TaskContract, "kind" | "difficulty">,
+  config?: HardZeroOutputWallConfig,
+): number {
+  const smMs = config?.hardZeroOutputWallMsSM ?? DEFAULT_HARD_ZERO_OUTPUT_WALL_MS_SM;
+  const lxExploreMs =
+    config?.hardZeroOutputWallMsLXExplore ??
+    DEFAULT_HARD_ZERO_OUTPUT_WALL_MS_LX_EXPLORE;
+  if (
+    task.kind === "architecture" ||
+    task.kind === "research" ||
+    task.kind === "review" ||
+    task.kind === "verification" ||
+    task.difficulty === "L" ||
+    task.difficulty === "X"
+  ) {
+    return lxExploreMs;
+  }
+  return smMs;
+}
+
+export interface FunnelToolCallSample {
+  at: number;
+  toolName: string;
+  argHash: string;
+  isError: boolean;
+  isReadOnly?: boolean;
+}
+
+export interface Layer1TelemetryInput extends HardZeroOutputWallConfig {
+  now: number;
+  task: Pick<TaskContract, "kind" | "difficulty"> & {
+    plan?: TaskContract["plan"];
+    planApprovalRequired?: boolean;
+  };
+  leaseStartedAt: number;
+  dirtyBytes: number;
+  activeTurn: boolean;
+  idleDurationMs?: number;
+  idleGraceMs?: number;
+  noStreamOrUsageDeltaMs?: number;
+  monologueDurationMs?: number;
+  recentToolCalls: readonly FunnelToolCallSample[];
+  priorToolTargetKeys?: readonly string[];
+  explorationBaselineMs?: number;
+  healthyReadWindowMs?: number;
+  healthyReadMinCalls?: number;
+  silentDeadMs?: number;
+  monologueTriageMs?: number;
+  loopWindowCalls?: number;
+  loopMaxUniqueArgHashes?: number;
+  loopMinConsecutiveErrors?: number;
+}
+
+export type Layer1TelemetryVerdict =
+  | "hard_ceiling_l2"
+  | "healthy_fast_pass"
+  | "exploration_baseline_skip"
+  | "idle_l1_reminder"
+  | "silent_dead"
+  | "trigger_sidecar_monologue"
+  | "trigger_sidecar_loop"
+  | "none";
+
+export interface Layer1TelemetryDecision {
+  verdict: Layer1TelemetryVerdict;
+  reason: string;
+  resetStallCounters: boolean;
+  skipSidecar: boolean;
+  hardCeilingMs: number;
+  elapsedZeroOutputMs: number;
+  recentNewReadTargets: number;
+  tailUniqueArgHashes: number;
+  consecutiveErrors: number;
+  explorationPhase: boolean;
+}
+
+function isReadOnlySample(sample: FunnelToolCallSample): boolean {
+  if (sample.isReadOnly !== undefined) return sample.isReadOnly;
+  return READ_ONLY_TOOL_NAMES.has(sample.toolName.toLowerCase());
+}
+
+/**
+ * Layer 1 deterministic telemetry funnel (zero LLM cost):
+ * 1. If `dirtyBytes > 0`, no stall action.
+ * 2. Hard zero-output wall ceiling unconditionally forces L2 escalation.
+ * 3. `activeTurn === false` past `idleGraceMs` (default 15s) routes straight to L1.
+ * 4. `activeTurn === true` with no stream/usage delta > 120s deterministically fails as `silent_dead`.
+ * 5. Grey-zone loop check: >= 3 consecutive errors or last 8 calls have <= 2 unique argHashes.
+ * 6. Healthy fast-pass: >= 2 successful read/search calls to new targets in the last 120s resets counters.
+ * 7. Exploration phase tasks skip zero-byte stall during their first 6-8 min baseline.
+ * 8. Grey-zone monologue check: active turn monologue > 180s triggers sidecar.
+ */
+export function evaluateLayer1TelemetryFunnel(
+  input: Layer1TelemetryInput,
+): Layer1TelemetryDecision {
+  const healthyReadWindowMs =
+    input.healthyReadWindowMs ?? DEFAULT_HEALTHY_READ_WINDOW_MS;
+  const healthyReadMinCalls =
+    input.healthyReadMinCalls ?? DEFAULT_HEALTHY_READ_MIN_CALLS;
+  const idleGraceMs = input.idleGraceMs ?? 15_000;
+  const silentDeadMs = input.silentDeadMs ?? DEFAULT_SILENT_DEAD_MS;
+  const monologueTriageMs =
+    input.monologueTriageMs ?? DEFAULT_MONOLOGUE_TRIAGE_MS;
+  const loopWindowCalls = input.loopWindowCalls ?? DEFAULT_LOOP_WINDOW_CALLS;
+  const loopMaxUniqueArgHashes =
+    input.loopMaxUniqueArgHashes ?? DEFAULT_LOOP_MAX_UNIQUE_ARG_HASHES;
+  const loopMinConsecutiveErrors =
+    input.loopMinConsecutiveErrors ?? DEFAULT_LOOP_MIN_CONSECUTIVE_ERRORS;
+  const explorationBaselineMs =
+    input.explorationBaselineMs ?? DEFAULT_EXPLORATION_BASELINE_MS;
+
+  const elapsedZeroOutputMs = Math.max(0, input.now - input.leaseStartedAt);
+  const hardCeilingMs = resolveHardZeroOutputWallMs(input.task, input);
+  const explorationPhase = isExplorationPhaseTask(input.task);
+
+  const priorTargets = new Set(input.priorToolTargetKeys ?? []);
+  const windowStart = input.now - healthyReadWindowMs;
+  const newReadTargets = new Set<string>();
+  for (const call of input.recentToolCalls) {
+    if (call.at < windowStart || call.at > input.now) continue;
+    if (call.isError || !isReadOnlySample(call)) continue;
+    const key = `${call.toolName}\u0000${call.argHash}`;
+    if (!priorTargets.has(key)) {
+      newReadTargets.add(key);
+    }
+  }
+  const recentNewReadTargets = newReadTargets.size;
+
+  const tailCalls =
+    loopWindowCalls > 0 ? input.recentToolCalls.slice(-loopWindowCalls) : [];
+  const tailUniqueArgHashes = new Set(tailCalls.map((c) => c.argHash)).size;
+
+  let consecutiveErrors = 0;
+  for (let i = input.recentToolCalls.length - 1; i >= 0; i -= 1) {
+    if (input.recentToolCalls[i]?.isError) {
+      consecutiveErrors += 1;
+    } else {
+      break;
+    }
+  }
+
+  const base = {
+    hardCeilingMs,
+    elapsedZeroOutputMs,
+    recentNewReadTargets,
+    tailUniqueArgHashes,
+    consecutiveErrors,
+    explorationPhase,
+  };
+
+  if (input.dirtyBytes > 0) {
+    return {
+      ...base,
+      verdict: "none",
+      reason: "dirty_bytes_nonzero",
+      resetStallCounters: false,
+      skipSidecar: true,
+    };
+  }
+
+  if (elapsedZeroOutputMs >= hardCeilingMs) {
+    return {
+      ...base,
+      verdict: "hard_ceiling_l2",
+      reason: `zero_output_wall_ceiling_exceeded:${elapsedZeroOutputMs}>=${hardCeilingMs}`,
+      resetStallCounters: false,
+      skipSidecar: true,
+    };
+  }
+
+  if (!input.activeTurn) {
+    if ((input.idleDurationMs ?? 0) > idleGraceMs) {
+      return {
+        ...base,
+        verdict: "idle_l1_reminder",
+        reason: `idle_past_grace:${input.idleDurationMs ?? 0}>${idleGraceMs}`,
+        resetStallCounters: false,
+        skipSidecar: true,
+      };
+    }
+    return {
+      ...base,
+      verdict: "none",
+      reason: "idle_within_grace",
+      resetStallCounters: false,
+      skipSidecar: true,
+    };
+  }
+
+  if ((input.noStreamOrUsageDeltaMs ?? 0) > silentDeadMs) {
+    return {
+      ...base,
+      verdict: "silent_dead",
+      reason: `no_stream_or_usage_delta:${input.noStreamOrUsageDeltaMs ?? 0}>${silentDeadMs}`,
+      resetStallCounters: false,
+      skipSidecar: true,
+    };
+  }
+
+  if (consecutiveErrors >= loopMinConsecutiveErrors) {
+    return {
+      ...base,
+      verdict: "trigger_sidecar_loop",
+      reason: `consecutive_errors:${consecutiveErrors}>=${loopMinConsecutiveErrors}`,
+      resetStallCounters: false,
+      skipSidecar: false,
+    };
+  }
+
+  if (
+    tailCalls.length >= loopWindowCalls &&
+    tailUniqueArgHashes <= loopMaxUniqueArgHashes
+  ) {
+    return {
+      ...base,
+      verdict: "trigger_sidecar_loop",
+      reason: `low_unique_arg_hashes:${tailUniqueArgHashes}<=${loopMaxUniqueArgHashes}`,
+      resetStallCounters: false,
+      skipSidecar: false,
+    };
+  }
+
+  if (recentNewReadTargets >= healthyReadMinCalls) {
+    return {
+      ...base,
+      verdict: "healthy_fast_pass",
+      reason: `new_read_targets:${recentNewReadTargets}>=${healthyReadMinCalls}`,
+      resetStallCounters: true,
+      skipSidecar: true,
+    };
+  }
+
+  if (explorationPhase && elapsedZeroOutputMs < explorationBaselineMs) {
+    return {
+      ...base,
+      verdict: "exploration_baseline_skip",
+      reason: `exploration_phase_within_baseline:${elapsedZeroOutputMs}<${explorationBaselineMs}`,
+      resetStallCounters: false,
+      skipSidecar: true,
+    };
+  }
+
+  if ((input.monologueDurationMs ?? 0) > monologueTriageMs) {
+    return {
+      ...base,
+      verdict: "trigger_sidecar_monologue",
+      reason: `monologue_over_threshold:${input.monologueDurationMs ?? 0}>${monologueTriageMs}`,
+      resetStallCounters: false,
+      skipSidecar: false,
+    };
+  }
+
+  return {
+    ...base,
+    verdict: "none",
+    reason: "within_limits",
+    resetStallCounters: false,
+    skipSidecar: true,
+  };
+}
+
 // Sweep: zero-byte worktree write tasks past zeroByteStallMs take the L1 -> L2 ladder;
 // non-active leases (including waiting_dependency and host_offline) are never misjudged as stalled.
 export function evaluateSweepTick(
@@ -262,6 +588,13 @@ export function evaluateSweepTick(
   for (const attemptId of Object.keys(state.leases).sort()) {
     const lease = state.leases[attemptId];
     if (!lease || lease.status !== "active") continue;
+    if (
+      lease.stallGraceUntil !== null &&
+      lease.stallGraceUntil !== undefined &&
+      now < lease.stallGraceUntil
+    ) {
+      continue;
+    }
     const task = state.tasks[lease.taskId];
     if (!task || task.status === "waiting_dependency" || task.isolation !== "worktree") continue;
     if (!WRITE_TASK_KINDS.has(task.kind)) continue;

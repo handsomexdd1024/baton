@@ -319,3 +319,213 @@ export function negotiateCapabilities(
 
   return { effective, degraded };
 }
+
+export const DEFAULT_SIDECAR_TIER = "stall-inspector";
+export const SIDECAR_FALLBACK_TIERS: readonly string[] = [
+  "fast-researcher",
+  "fast-mechanical",
+  "planner-fast",
+];
+export const HIGH_COST_TIER_BLOCKLIST: ReadonlySet<string> = new Set([
+  "architect-brain",
+  "lead-escalated",
+  "security-principal",
+]);
+
+export type SidecarReasoningEffort = "low" | "medium";
+
+export interface ResolveSidecarRouteOptions {
+  maxReasoningEffort?: SidecarReasoningEffort;
+  isHostOnline?: (hostId: string) => boolean;
+  isProviderReady?: (provider: string, hostId: string) => boolean;
+  supportsReadOnlySandbox?: (
+    provider: string,
+    model: string,
+    hostId: string,
+  ) => boolean;
+}
+
+export interface SidecarRouteSkipEntry {
+  tier: string;
+  reason: string;
+  host?: string;
+}
+
+export interface ResolvedSidecarRoute {
+  tier: string;
+  host: string;
+  route: TierRouteSpec;
+  endpoint: RouteEndpoint;
+  skipped: SidecarRouteSkipEntry[];
+}
+
+function capSidecarReasoningEffort(
+  desired: RouteEndpoint["reasoningEffort"],
+  maxEffort: SidecarReasoningEffort,
+): SidecarReasoningEffort {
+  if (maxEffort === "low") return "low";
+  if (desired === "low") return "low";
+  return "medium";
+}
+
+function capSidecarEndpoint(
+  endpoint: RouteEndpoint,
+  maxEffort: SidecarReasoningEffort,
+): RouteEndpoint {
+  const capped: RouteEndpoint = {
+    ...endpoint,
+    reasoningEffort: capSidecarReasoningEffort(
+      endpoint.reasoningEffort,
+      maxEffort,
+    ),
+  };
+  if (endpoint.features !== undefined) {
+    capped.features = { ...endpoint.features };
+  }
+  return capped;
+}
+
+/**
+ * Resolves a low-cost sidecar route directly against `profile.tiers` WITHOUT
+ * consulting `topology.tiers`. Walks
+ *   `preferredTier -> fast-researcher -> fast-mechanical -> planner-fast`,
+ * skips disallowed (`ERR_HOST_TIER_DISALLOWED`), invalid, offline, or unsafe
+ * candidates, caps `reasoningEffort` at `"medium"` (or `"low"`), and never
+ * falls back to high-cost tiers.
+ */
+export function resolveSidecarRoute(
+  profile: HostRouteProfile,
+  preferredTier: string = DEFAULT_SIDECAR_TIER,
+  opts?: ResolveSidecarRouteOptions,
+): KernelResult<ResolvedSidecarRoute> {
+  const maxEffort: SidecarReasoningEffort =
+    opts?.maxReasoningEffort === "low" ? "low" : "medium";
+  const ordered: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of [preferredTier, ...SIDECAR_FALLBACK_TIERS]) {
+    const id = typeof raw === "string" ? raw.trim() : "";
+    if (id.length === 0 || seen.has(id)) continue;
+    seen.add(id);
+    ordered.push(id);
+  }
+
+  const skipped: SidecarRouteSkipEntry[] = [];
+
+  for (const tierId of ordered) {
+    if (HIGH_COST_TIER_BLOCKLIST.has(tierId)) {
+      skipped.push({
+        tier: tierId,
+        reason: "ERR_HIGH_COST_TIER_FORBIDDEN",
+      });
+      continue;
+    }
+
+    const rawRoute = profile.tiers[tierId];
+    if (rawRoute === undefined) {
+      skipped.push({
+        tier: tierId,
+        reason: ROUTE_UNRESOLVED_REASON,
+      });
+      continue;
+    }
+
+    const routeParsed = TierRouteSpecSchema.safeParse(rawRoute);
+    if (!routeParsed.success) {
+      skipped.push({
+        tier: tierId,
+        reason: "ERR_CONTRACT_VIOLATION",
+      });
+      continue;
+    }
+    const route = routeParsed.data;
+
+    const hostPolicy = profile.hosts?.[route.host];
+    if (hostPolicy !== undefined) {
+      const allowed = hostPolicy.allowedTiers;
+      if (
+        (hostPolicy.role === "worker-only" &&
+          (!allowed || allowed.length === 0)) ||
+        (allowed !== undefined && !allowed.includes(tierId))
+      ) {
+        skipped.push({
+          tier: tierId,
+          host: route.host,
+          reason: "ERR_HOST_TIER_DISALLOWED",
+        });
+        continue;
+      }
+    }
+
+    if (opts?.isHostOnline && !opts.isHostOnline(route.host)) {
+      skipped.push({
+        tier: tierId,
+        host: route.host,
+        reason: "ERR_HOST_OFFLINE",
+      });
+      continue;
+    }
+
+    if (
+      opts?.isProviderReady &&
+      !opts.isProviderReady(route.primary.provider, route.host)
+    ) {
+      skipped.push({
+        tier: tierId,
+        host: route.host,
+        reason: "ERR_PROVIDER_NOT_READY",
+      });
+      continue;
+    }
+
+    if (
+      opts?.supportsReadOnlySandbox &&
+      !opts.supportsReadOnlySandbox(
+        route.primary.provider,
+        route.primary.model,
+        route.host,
+      )
+    ) {
+      skipped.push({
+        tier: tierId,
+        host: route.host,
+        reason: "ERR_UNSAFE_PROVIDER",
+      });
+      continue;
+    }
+
+    const cappedPrimary = capSidecarEndpoint(route.primary, maxEffort);
+    const cappedFallback = route.fallback
+      .filter((rule) =>
+        opts?.supportsReadOnlySandbox
+          ? opts.supportsReadOnlySandbox(rule.provider, rule.model, route.host)
+          : true,
+      )
+      .map((rule) => ({
+        ...rule,
+        reasoningEffort: capSidecarReasoningEffort(
+          rule.reasoningEffort,
+          maxEffort,
+        ),
+        ...(rule.features !== undefined ? { features: { ...rule.features } } : {}),
+      }));
+
+    const cappedRoute: TierRouteSpec = {
+      ...route,
+      primary: cappedPrimary,
+      fallback: cappedFallback,
+    };
+
+    return ok({
+      tier: tierId,
+      host: route.host,
+      route: cappedRoute,
+      endpoint: cappedPrimary,
+      skipped,
+    });
+  }
+
+  return routeUnresolved(
+    `no safe sidecar route resolved for preferredTier="${preferredTier}"`,
+    { preferredTier, candidates: ordered, skipped },
+  );
+}

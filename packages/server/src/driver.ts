@@ -28,6 +28,7 @@ export interface ProviderCatalogEntry {
     supportsToolPolicies: boolean;
     supportsMcpServers: boolean;
     supportsAppendSystemPrompt: boolean;
+    supportsReadOnlySandbox?: boolean;
   };
 }
 
@@ -78,6 +79,41 @@ export interface SendMessageOpts {
   sourceAgentId?: string;
 }
 
+export interface AgentActivityItem {
+  seq: number;
+  at: number;
+  kind:
+    | "thinking"
+    | "assistant_message"
+    | "tool_call"
+    | "tool_result"
+    | "user_message"
+    | "error";
+  name?: string;
+  status?: string;
+  text: string;
+}
+
+export interface AgentActivitySnapshot {
+  activities: AgentActivityItem[];
+  latestSeqEnd: number | null;
+  activeTurnId: string | null;
+  contextTokens: number | null;
+  hasCompletedNonErrorToolCallInTail: boolean;
+  truncated: boolean;
+}
+
+export interface StatelessTriageRequest {
+  /** Target host ID bound to `TierRouteSpec.host` (defaults to `"local"`). */
+  hostId: string;
+  endpoint: RouteEndpoint;
+  systemPrompt: string;
+  userPayload: string;
+  outputSchema: Record<string, unknown>;
+  timeoutMs: number;
+  signal?: AbortSignal;
+}
+
 export interface HostDriver {
   readonly name: string;
   listHosts(): Promise<HostInfo[]>;
@@ -105,5 +141,24 @@ export interface HostDriver {
     agentRef: AgentRef,
     sinceMs: number,
   ): Promise<{ text: string; at: number }[]>;
+  /**
+   * Optional single-page tail activity collector used by the stall triage sidecar.
+   * Must never paginate or mutate agent state.
+   */
+  readRecentActivities?(
+    agentRef: AgentRef,
+    opts: { limit: number; maxCharsPerItem: number },
+  ): Promise<AgentActivitySnapshot | null>;
+  /**
+   * Optional sandboxed stateless triage inference runner (RFC §4.2).
+   * Returns `null` strictly for preflight safety/availability skips
+   * (e.g., unsafe provider mode, remote temp cwd unavailable, aborted before launch).
+   * Runtime failures (timeout, abort mid-run, provider errors, empty/non-idle turn)
+   * should throw an Error with a classified trigger/code so the caller can drive
+   * circuit-breaking and fallback endpoint selection.
+   */
+  runStatelessTriage?(
+    req: StatelessTriageRequest,
+  ): Promise<{ rawText: string; durationMs: number; endpointUsed: RouteEndpoint } | null>;
   subscribeEvents(listener: (ev: HostAgentEvent) => void): () => void;
 }

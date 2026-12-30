@@ -1861,15 +1861,25 @@ export async function dispatchReadyTasks(
           }
           engine.registerLeaseTier(issued.value.lease.attemptId, effectiveTierId);
           acquired = false;
-          if (ws.baselineDirty) {
-            engine.setLeaseBaselineDirty(issued.value.lease.attemptId, ws.baselineDirty);
-          }
-          reuseLeased = true;
+        if (ws.baselineDirty) {
+          engine.setLeaseBaselineDirty(issued.value.lease.attemptId, ws.baselineDirty);
+        }
+        reuseLeased = true;
         });
 
         if (!reuseLeased) {
           releaseSlot();
           continue;
+        }
+        if (
+          engine.deps.driver.getAgentContextTokens ||
+          engine.deps.driver.readRecentActivities
+        ) {
+          await engine.stallTriage.sampleAndPersistLeaseBaseline(
+            runId,
+            attemptId,
+            reuseAgentRef,
+          );
         }
 
         let sent = false;
@@ -2287,7 +2297,19 @@ export async function dispatchReadyTasks(
           await engine.deps.driver.archiveAgent(spawnedAgentRef).catch(() => undefined);
         }
         releaseSlot();
-      } else if (toArchiveSuperseded) {
+      } else {
+        if (
+          spawnedAgentRef &&
+          (engine.deps.driver.getAgentContextTokens ||
+            engine.deps.driver.readRecentActivities)
+        ) {
+          await engine.stallTriage.sampleAndPersistLeaseBaseline(
+            runId,
+            attemptId,
+            spawnedAgentRef,
+          );
+        }
+        if (toArchiveSuperseded) {
         engine.leaseRegistry.revokeByAgent(
           toArchiveSuperseded,
           "superseded_idle",
@@ -2350,6 +2372,7 @@ export async function dispatchReadyTasks(
               },
             );
           }
+        }
         }
       }
     } catch (err) {

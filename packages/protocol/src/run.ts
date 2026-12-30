@@ -43,6 +43,12 @@ export const AttemptLeaseSchema = z.object({
   startedAt: EpochMsSchema,
   lastActivityAt: EpochMsSchema,
   remindersSent: z.number().int().nonnegative().default(0),
+  triageGraceUsed: z.boolean().default(false).optional(),
+  stallGraceCount: z.number().int().nonnegative().default(0).optional(),
+  stallGraceUntil: EpochMsSchema.nullable().default(null).optional(),
+  lastObservedContextTokens: z.number().int().nonnegative().nullable().default(null).optional(),
+  lastObservedTimelineSeq: z.number().int().nonnegative().nullable().default(null).optional(),
+  lastObservedActivityAt: EpochMsSchema.nullable().default(null).optional(),
   degradedCapabilities: z.array(z.string()).default([]),
 });
 export type AttemptLease = z.infer<typeof AttemptLeaseSchema>;

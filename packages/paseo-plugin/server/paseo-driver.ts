@@ -1,13 +1,23 @@
+import { mkdtemp, rm } from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import type { OrchestratorLogger } from "@baton/core";
-import type { AgentRef, FallbackTrigger, TargetOs } from "@baton/protocol";
 import type {
+  AgentRef,
+  FallbackTrigger,
+  RouteEndpoint,
+  TargetOs,
+} from "@baton/protocol";
+import type {
+  AgentActivityItem,
+  AgentActivitySnapshot,
   HostAgentEvent,
   HostDriver,
   HostInfo,
   ProviderCatalogEntry,
   SendMessageOpts,
   SpawnAgentSpec,
+  StatelessTriageRequest,
 } from "@baton/server";
 import {
   clearLivePaseo,
@@ -17,6 +27,10 @@ import {
   type PaseoAgentUpdate,
   type PaseoApi,
 } from "./live-paseo.js";
+import {
+  buildThinkingCatalogFromSnapshot,
+  sanitizeThinkingOption,
+} from "./thinking-options.js";
 
 declare module "@baton/server" {
   interface HostInfo {
@@ -30,6 +44,20 @@ const MCP_SERVER_KEY = "orchestrator";
 const DEFAULT_POLL_INTERVAL_MS = 60_000;
 const TIMELINE_PAGE_LIMIT = 200;
 const MAX_TIMELINE_PAGES = 25;
+const MAX_ACTIVITY_PAGE_LIMIT = 40;
+const MIN_TRIAGE_TIMEOUT_MS = 1_000;
+const MAX_TRIAGE_TIMEOUT_MS = 20_000;
+const SIDECAR_LABEL_VALUE = "stall-triage-sidecar";
+const SIDECAR_METADATA_KEY = "orchestrator.sidecar";
+const SIDECAR_METADATA_VALUE = "stall-triage";
+const SIDECAR_DENY_MESSAGE =
+  "Stall triage sidecar is strictly read-only and has no tools.";
+const UNSAFE_SIDECAR_MODE_PATTERN =
+  /(unattended|bypass[\s_-]*permissions?|yolo|danger|full[\s_-]*access|auto[\s_-]*approve|skip[\s_-]*permissions?|accept[\s_-]*edits?|auto[\s_-]*edit)/i;
+const PLANNING_READONLY_MODE_PATTERN =
+  /^(plan|planning|read[-_]?only|readonly|ask[-_]?only)$/i;
+const SAFE_MODE_PATTERN =
+  /^(read[-_]?only|readonly|safe|ask|ask[-_]?only|review|inspect|supervised)$/i;
 
 export interface PaseoHostDriverOptions {
   now?: () => number;
@@ -259,11 +287,17 @@ function capabilitiesFromEntry(
         model.defaultThinkingOptionId !== undefined &&
         model.defaultThinkingOptionId !== null,
     );
+  const modes = entry.modes;
+  const supportsReadOnlySandbox =
+    Array.isArray(modes) && modes.length > 0
+      ? selectSafeSidecarModeId(modes) !== null
+      : undefined;
   return {
     supportsReasoningEffort,
     supportsToolPolicies: true,
     supportsMcpServers: true,
     supportsAppendSystemPrompt: true,
+    ...(supportsReadOnlySandbox !== undefined ? { supportsReadOnlySandbox } : {}),
   };
 }
 
@@ -511,6 +545,175 @@ export function extractQuestionAnswerText(item: unknown): string | null {
   return parts.join("; ");
 }
 
+function extractContextTokens(
+  snapshot:
+    | {
+        lastUsage?: {
+          contextWindowUsedTokens?: number;
+          inputTokens?: number;
+        };
+      }
+    | null
+    | undefined,
+): number | null {
+  const used = snapshot?.lastUsage?.contextWindowUsedTokens;
+  if (typeof used === "number" && Number.isFinite(used)) return used;
+  const input = snapshot?.lastUsage?.inputTokens;
+  if (typeof input === "number" && Number.isFinite(input)) return input;
+  return null;
+}
+
+function truncateHead(text: string, maxChars: number): string {
+  if (text.length <= maxChars) return text;
+  if (maxChars <= 1) return text.slice(0, maxChars);
+  return `${text.slice(0, maxChars - 1)}…`;
+}
+
+function truncateTail(text: string, maxChars: number): string {
+  if (text.length <= maxChars) return text;
+  if (maxChars <= 1) return text.slice(text.length - maxChars);
+  return `…${text.slice(text.length - (maxChars - 1))}`;
+}
+
+function stringifyCompact(value: unknown): string {
+  if (typeof value === "string") return value;
+  if (value === null || value === undefined) return "";
+  if (value instanceof Error) return value.message;
+  try {
+    return JSON.stringify(value) ?? "";
+  } catch {
+    return String(value);
+  }
+}
+
+function formatToolCallSummary(item: Record<string, unknown>): string {
+  const name = typeof item.name === "string" ? item.name : "tool";
+  const detail =
+    item.detail && typeof item.detail === "object"
+      ? (item.detail as Record<string, unknown>)
+      : null;
+  if (!detail) return name;
+  switch (detail.type) {
+    case "shell":
+      return `${name}: ${typeof detail.command === "string" ? detail.command : ""}`.trim();
+    case "read":
+    case "edit":
+    case "write":
+      return `${name}: ${typeof detail.filePath === "string" ? detail.filePath : ""}`.trim();
+    case "search":
+      return `${name}: ${typeof detail.query === "string" ? detail.query : ""}`.trim();
+    case "fetch":
+      return `${name}: ${typeof detail.url === "string" ? detail.url : ""}`.trim();
+    case "sub_agent":
+      return `${name}: ${typeof detail.description === "string" ? detail.description : typeof detail.subAgentType === "string" ? detail.subAgentType : ""}`.trim();
+    case "plain_text":
+      return `${name}: ${typeof detail.label === "string" ? detail.label : typeof detail.text === "string" ? detail.text : ""}`.trim();
+    case "plan":
+      return `${name}: ${typeof detail.text === "string" ? detail.text : ""}`.trim();
+    case "worktree_setup":
+      return `${name}: ${typeof detail.worktreePath === "string" ? detail.worktreePath : ""}`.trim();
+    case "unknown": {
+      const inputStr = stringifyCompact(detail.input);
+      return inputStr ? `${name}: ${inputStr}` : name;
+    }
+    default:
+      return name;
+  }
+}
+
+function formatToolResultSummary(item: Record<string, unknown>): string {
+  if (item.error !== null && item.error !== undefined) {
+    const errText = stringifyCompact(item.error).trim();
+    if (errText.length > 0) return `error: ${errText}`;
+  }
+  const detail =
+    item.detail && typeof item.detail === "object"
+      ? (item.detail as Record<string, unknown>)
+      : null;
+  if (!detail) return "";
+  switch (detail.type) {
+    case "shell": {
+      const parts: string[] = [];
+      if (typeof detail.exitCode === "number") parts.push(`exit=${detail.exitCode}`);
+      if (typeof detail.output === "string" && detail.output.trim().length > 0) {
+        parts.push(detail.output.trim());
+      }
+      return parts.join(" ");
+    }
+    case "read":
+    case "search":
+      return typeof detail.content === "string" ? detail.content.trim() : "";
+    case "fetch": {
+      const parts: string[] = [];
+      if (typeof detail.code === "number") parts.push(`http=${detail.code}`);
+      if (typeof detail.result === "string" && detail.result.trim().length > 0) {
+        parts.push(detail.result.trim());
+      }
+      return parts.join(" ");
+    }
+    case "sub_agent":
+    case "worktree_setup":
+      return typeof detail.log === "string" ? detail.log.trim() : "";
+    case "plain_text":
+      return typeof detail.text === "string" ? detail.text.trim() : "";
+    case "unknown":
+      return stringifyCompact(detail.output).trim();
+    default:
+      return "";
+  }
+}
+
+type ProviderModeLike = {
+  readonly id: string;
+  readonly label: string;
+  readonly colorTier?: string;
+  readonly isUnattended?: boolean;
+};
+
+/**
+ * Selects the lowest-privilege non-unattended read-only mode for the sidecar.
+ * Returns `null` (fail-closed) when no safe mode can be confirmed.
+ */
+export function selectSafeSidecarModeId(
+  modes: ReadonlyArray<ProviderModeLike> | undefined,
+): string | null {
+  if (!modes || modes.length === 0) return null;
+  const ranked: Array<{ id: string; rank: number; index: number }> = [];
+  for (let index = 0; index < modes.length; index += 1) {
+    const mode = modes[index];
+    if (!mode || typeof mode.id !== "string" || mode.id.trim().length === 0) {
+      continue;
+    }
+    if (mode.isUnattended === true) continue;
+    if (mode.colorTier?.toLowerCase() === "dangerous") continue;
+    if (
+      UNSAFE_SIDECAR_MODE_PATTERN.test(mode.id) ||
+      UNSAFE_SIDECAR_MODE_PATTERN.test(mode.label ?? "")
+    ) {
+      continue;
+    }
+    const tier = mode.colorTier?.toLowerCase();
+    let rank: number | null = null;
+    if (tier === "planning" || PLANNING_READONLY_MODE_PATTERN.test(mode.id)) {
+      rank = 0;
+    } else if (tier === "safe" || SAFE_MODE_PATTERN.test(mode.id)) {
+      rank = 1;
+    }
+    // Fail-closed: reject moderate and any unknown/unconfirmed permission modes.
+    if (rank === null) continue;
+    ranked.push({ id: mode.id, rank, index });
+  }
+  if (ranked.length === 0) return null;
+  ranked.sort((a, b) => a.rank - b.rank || a.index - b.index);
+  return ranked[0]!.id;
+}
+
+function isSidecarSnapshotMetadata(
+  metadata: Readonly<Record<string, unknown>> | null | undefined,
+): boolean {
+  return metadata?.[SIDECAR_METADATA_KEY] === SIDECAR_METADATA_VALUE;
+}
+
 /**
  * HostDriver backed by the Paseo plugin SDK. Captures the host-bound PaseoApi
  * through livePaseo(), addresses remote hosts by serverId/label, and degrades
@@ -531,6 +734,7 @@ export class PaseoHostDriver implements HostDriver {
   private readonly hostOnline = new Map<string, boolean>();
   private readonly hostAliases = new Map<string, string>();
   private readonly ephemeralWorkspaces = new Map<string, { hostId: string; workspaceId: string }>();
+  private readonly sidecarAgentIds = new Set<string>();
   private localApi: PaseoApi | null = null;
   private detachLive: (() => void) | null = null;
   private pollTimer: ReturnType<typeof setInterval> | null = null;
@@ -987,6 +1191,430 @@ export class PaseoHostDriver implements HostDriver {
     return "idle";
   }
 
+  async getAgentContextTokens(agentRef: AgentRef): Promise<number | null> {
+    try {
+      const target = await this.getTarget(agentRef.hostId, false);
+      if (target.api === null || !target.online) return null;
+      const handle = target.api.agents.ref(agentRef.agentId);
+      const snapshot =
+        handle.current() ??
+        (typeof handle.refresh === "function"
+          ? (await handle.refresh().catch(() => null))?.agent ?? null
+          : null);
+      return extractContextTokens(snapshot);
+    } catch (error) {
+      this.noteDegradation(`getAgentContextTokens(${errorText(error)})`);
+      return null;
+    }
+  }
+
+  async readRecentActivities(
+    agentRef: AgentRef,
+    opts: { limit: number; maxCharsPerItem: number },
+  ): Promise<AgentActivitySnapshot | null> {
+    const target = await this.getTarget(agentRef.hostId, false);
+    if (target.api === null || !target.online) {
+      this.noteDegradation("readRecentActivities:host-offline");
+      return null;
+    }
+    try {
+      const handle = target.api.agents.ref(agentRef.agentId);
+      const limit = Math.max(
+        1,
+        Math.min(Math.trunc(opts.limit), MAX_ACTIVITY_PAGE_LIMIT),
+      );
+      const maxChars = Math.max(1, Math.trunc(opts.maxCharsPerItem));
+      // Strictly single-page tail fetch (RFC §4.2): never paginate.
+      const payload = await handle.timeline.refetch({
+        direction: "tail",
+        limit,
+        projection: "projected",
+      });
+      const snapshot = payload.agent ?? handle.current() ?? null;
+      const activeTurnId = snapshot?.activeTurn?.turnId ?? null;
+      const contextTokens = extractContextTokens(snapshot);
+
+      const orderedEntries = payload.entries
+        .map((entry, index) => ({ entry, index }))
+        .sort((a, b) => a.entry.seqEnd - b.entry.seqEnd || a.index - b.index);
+
+      const activities: AgentActivityItem[] = [];
+      let latestSeqEnd: number | null = null;
+      let hasCompletedNonErrorToolCallInTail = false;
+
+      for (const { entry } of orderedEntries) {
+        if (typeof entry.seqEnd === "number" && Number.isFinite(entry.seqEnd)) {
+          latestSeqEnd =
+            latestSeqEnd === null
+              ? entry.seqEnd
+              : Math.max(latestSeqEnd, entry.seqEnd);
+        }
+        const seq = entry.seqEnd;
+        const parsedAt = Date.parse(entry.timestamp);
+        const at = Number.isFinite(parsedAt) ? parsedAt : 0;
+        const item = entry.item;
+
+        if (item.type === "reasoning") {
+          activities.push({
+            seq,
+            at,
+            kind: "thinking",
+            text: truncateTail(item.text, maxChars),
+          });
+          continue;
+        }
+        if (item.type === "assistant_message") {
+          activities.push({
+            seq,
+            at,
+            kind: "assistant_message",
+            text: truncateTail(item.text, maxChars),
+          });
+          continue;
+        }
+        if (item.type === "user_message") {
+          if (item.text.trimStart().startsWith("<orchestrator_inbox")) {
+            continue;
+          }
+          activities.push({
+            seq,
+            at,
+            kind: "user_message",
+            text: truncateHead(item.text, maxChars),
+          });
+          continue;
+        }
+        if (item.type === "error") {
+          activities.push({
+            seq,
+            at,
+            kind: "error",
+            text: truncateTail(item.message, maxChars),
+          });
+          continue;
+        }
+        if (item.type === "tool_call") {
+          const rec = item as unknown as Record<string, unknown>;
+          const status = item.status;
+          const hasError = item.error !== null && item.error !== undefined;
+          if (status === "completed" && !hasError) {
+            hasCompletedNonErrorToolCallInTail = true;
+          }
+          activities.push({
+            seq,
+            at,
+            kind: "tool_call",
+            name: item.name,
+            status,
+            text: truncateHead(formatToolCallSummary(rec), maxChars),
+          });
+          const resultText = formatToolResultSummary(rec);
+          if (
+            hasError ||
+            status === "failed" ||
+            status === "canceled" ||
+            resultText.length > 0
+          ) {
+            activities.push({
+              seq,
+              at,
+              kind: "tool_result",
+              name: item.name,
+              status,
+              text: truncateTail(resultText || status, maxChars),
+            });
+          }
+        }
+      }
+
+      return {
+        activities,
+        latestSeqEnd,
+        activeTurnId,
+        contextTokens,
+        hasCompletedNonErrorToolCallInTail,
+        truncated: payload.hasOlder === true,
+      };
+    } catch (error) {
+      this.noteDegradation(
+        `readRecentActivities:timeline-fallback(${errorText(error)})`,
+      );
+      return null;
+    }
+  }
+
+  async runStatelessTriage(
+    req: StatelessTriageRequest,
+  ): Promise<{ rawText: string; durationMs: number; endpointUsed: RouteEndpoint } | null> {
+    if (req.signal?.aborted) return null;
+    const hostId = req.hostId?.trim() || LOCAL_HOST;
+    const timeoutMs = Math.max(
+      MIN_TRIAGE_TIMEOUT_MS,
+      Math.min(Math.trunc(req.timeoutMs), MAX_TRIAGE_TIMEOUT_MS),
+    );
+    const startedAt = this.now();
+
+    let target: HostTarget;
+    try {
+      target = await this.getTarget(hostId, false);
+    } catch (error) {
+      this.noteDegradation(`runStatelessTriage:target(${errorText(error)})`);
+      return null;
+    }
+    if (target.api === null || !target.online) {
+      this.noteDegradation(`runStatelessTriage:host-offline(${hostId})`);
+      return null;
+    }
+
+    // Fail-closed for remote hosts: we cannot safely create/clean an empty temp
+    // directory on a remote filesystem, and passing a local os.tmpdir() path is invalid.
+    if (target.hostId !== LOCAL_HOST) {
+      this.warn("skipped_remote_sidecar_tmp_cwd", {
+        hostId: target.hostId,
+        provider: req.endpoint.provider,
+        model: req.endpoint.model,
+        reason: "remote host isolated temp cwd is not supported",
+      });
+      this.noteDegradation(`skipped_remote_sidecar_tmp_cwd:${target.hostId}`);
+      return null;
+    }
+
+    // Resolve safe non-unattended read-only mode & sanitize thinking option.
+    let providerModes: ProviderModeLike[] | undefined;
+    let thinkingCatalog = new Map<
+      string,
+      Map<string, { readonly thinkingOptions?: ReadonlyArray<{ readonly id: string }> }>
+    >();
+    let supportsReasoningEffort: boolean | undefined;
+    try {
+      if (typeof target.api.providers?.snapshot === "function") {
+        const snapshot = await target.api.providers.snapshot();
+        thinkingCatalog = buildThinkingCatalogFromSnapshot(snapshot.entries);
+        const entry = (snapshot.entries ?? []).find(
+          (candidate) => candidate.provider === req.endpoint.provider,
+        );
+        if (entry) {
+          providerModes = entry.modes;
+          const selectableModels = (entry.models ?? []).filter(
+            (model) => model.isSelectable !== false,
+          );
+          supportsReasoningEffort =
+            selectableModels.length === 0 ||
+            selectableModels.some(
+              (model) =>
+                (model.thinkingOptions?.length ?? 0) > 0 ||
+                (model.defaultThinkingOptionId !== undefined &&
+                  model.defaultThinkingOptionId !== null),
+            );
+        }
+      }
+      if (
+        (!providerModes || providerModes.length === 0) &&
+        typeof target.api.providers?.listModes === "function"
+      ) {
+        const modePayload = await target.api.providers.listModes(
+          req.endpoint.provider,
+        );
+        providerModes = modePayload.modes;
+      }
+    } catch (error) {
+      this.noteDegradation(
+        `runStatelessTriage:provider-probe(${errorText(error)})`,
+      );
+    }
+
+    const safeModeId = selectSafeSidecarModeId(providerModes);
+    if (safeModeId === null) {
+      this.warn("skipped_unsafe_provider", {
+        hostId: target.hostId,
+        provider: req.endpoint.provider,
+        model: req.endpoint.model,
+        reason: "no non-unattended read-only mode available",
+      });
+      this.noteDegradation(
+        `skipped_unsafe_provider:${target.hostId}/${req.endpoint.provider}`,
+      );
+      return null;
+    }
+
+    const desiredThinking = req.endpoint.reasoningEffort;
+    const sanitizedThinking = sanitizeThinkingOption({
+      thinkingCatalog,
+      provider: req.endpoint.provider,
+      model: req.endpoint.model,
+      desired: desiredThinking,
+      supportsReasoningEffort,
+    });
+    if (sanitizedThinking.cleared && desiredThinking) {
+      this.logger?.debug(
+        "paseo-driver",
+        "clear_unsupported_thinking",
+        `clearing unsupported thinking option "${desiredThinking}" for sidecar ${req.endpoint.provider}/${req.endpoint.model}`,
+      );
+    }
+
+    if (req.signal?.aborted) return null;
+
+    const endpointUsed: RouteEndpoint = {
+      ...req.endpoint,
+      modeId: safeModeId,
+      ...(sanitizedThinking.thinking
+        ? { reasoningEffort: sanitizedThinking.thinking as RouteEndpoint["reasoningEffort"] }
+        : { reasoningEffort: undefined }),
+    };
+
+    let tmpDir: string | null = null;
+    let handle: PaseoAgentHandle | null = null;
+    let reloaded = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let onAbort: (() => void) | null = null;
+
+    const reloadOnce = async (): Promise<void> => {
+      if (handle === null || reloaded) return;
+      reloaded = true;
+      await handle.reload().catch(() => undefined);
+    };
+
+    try {
+      // Sandbox contract 1: isolated empty temp directory, always removed in finally.
+      tmpDir = await mkdtemp(path.join(os.tmpdir(), "baton-stall-triage-"));
+      if (req.signal?.aborted) return null;
+
+      // Sandbox contracts 2, 3, 4:
+      // - background: true + autoArchive: true + prompt bound at create so outputSchema/autoArchive apply
+      // - mcpServers: {} + toolPolicy: unmatched:"deny" + non-unattended safe modeId
+      // - outputSchema + dual-write labels/metadata for hooks early exit
+      handle = await target.api.agents.create({
+        config: {
+          provider: `${req.endpoint.provider}/${req.endpoint.model}`,
+          modeId: safeModeId,
+          ...(sanitizedThinking.thinking
+            ? { thinkingOptionId: sanitizedThinking.thinking }
+            : {}),
+          ...(req.endpoint.features !== undefined
+            ? { options: req.endpoint.features }
+            : {}),
+          systemPrompt: req.systemPrompt,
+          mcpServers: {},
+          toolPolicy: {
+            preapproved: [],
+            unmatched: "deny",
+            denyMessage: SIDECAR_DENY_MESSAGE,
+          },
+        },
+        cwd: tmpDir,
+        prompt: req.userPayload,
+        background: true,
+        autoArchive: true,
+        outputSchema: req.outputSchema,
+        labels: {
+          orchestrator: SIDECAR_LABEL_VALUE,
+          "orchestrator.ephemeral": "true",
+        },
+        metadata: {
+          [SIDECAR_METADATA_KEY]: SIDECAR_METADATA_VALUE,
+          hostId: target.hostId,
+        },
+      });
+      this.sidecarAgentIds.add(agentKey(handle.id));
+
+      if (req.signal?.aborted) {
+        await reloadOnce();
+        throw hostError("runStatelessTriage aborted", "TIMEOUT");
+      }
+
+      const elapsed = Math.max(0, this.now() - startedAt);
+      const remainingMs = Math.max(1, timeoutMs - elapsed);
+
+      // Wait directly on the initial create prompt turn so outputSchema & autoArchive bind properly.
+      const runPromise = handle.waitForFinish(remainingMs);
+
+      const raceResult = await Promise.race([
+        runPromise.then((res) => ({ kind: "done" as const, res })),
+        new Promise<{ kind: "timeout" }>((resolve) => {
+          timer = setTimeout(() => resolve({ kind: "timeout" }), remainingMs);
+        }),
+        ...(req.signal
+          ? [
+              new Promise<{ kind: "aborted" }>((resolve) => {
+                if (req.signal!.aborted) {
+                  resolve({ kind: "aborted" });
+                  return;
+                }
+                onAbort = () => resolve({ kind: "aborted" });
+                req.signal!.addEventListener("abort", onAbort, { once: true });
+              }),
+            ]
+          : []),
+      ]);
+
+      if (raceResult.kind !== "done") {
+        await reloadOnce();
+        this.noteDegradation(`runStatelessTriage:${raceResult.kind}`);
+        throw hostError(
+          `runStatelessTriage ${raceResult.kind} after ${remainingMs}ms`,
+          "TIMEOUT",
+        );
+      }
+
+      const { res } = raceResult;
+      if (res.status !== "idle") {
+        if (res.status === "timeout" || res.status === "permission") {
+          await reloadOnce();
+        }
+        this.noteDegradation(`runStatelessTriage:status-${res.status}`);
+        const detail = res.error ? String(res.error) : `status=${res.status}`;
+        const trigger =
+          res.status === "timeout" ? "TIMEOUT" : triggerForError(detail);
+        throw hostError(`runStatelessTriage failed: ${detail}`, trigger);
+      }
+
+      const rawText = res.lastMessage ?? "";
+      if (rawText.trim().length === 0) {
+        this.noteDegradation("runStatelessTriage:empty-output");
+        throw hostError("runStatelessTriage returned empty output", "SERVER");
+      }
+
+      return {
+        rawText,
+        durationMs: Math.max(0, this.now() - startedAt),
+        endpointUsed,
+      };
+    } catch (error) {
+      await reloadOnce();
+      const message = errorText(error);
+      this.noteDegradation(`runStatelessTriage:error(${message})`);
+      const existingCode =
+        error && typeof error === "object" && "code" in error
+          ? String((error as { code: unknown }).code)
+          : undefined;
+      if (existingCode && /^(RATE_LIMIT|QUOTA|TIMEOUT|AUTH|SERVER)$/.test(existingCode)) {
+        throw error;
+      }
+      throw hostError(message, triggerForError(message));
+    } finally {
+      if (timer !== null) {
+        clearTimeout(timer);
+      }
+      if (onAbort !== null && req.signal) {
+        req.signal.removeEventListener("abort", onAbort);
+      }
+      if (handle !== null) {
+        await handle.archive().catch(() => undefined);
+        const wsId =
+          typeof handle.workspaceId === "string" && handle.workspaceId.trim().length > 0
+            ? handle.workspaceId
+            : null;
+        if (wsId && typeof target.api.workspaces?.archive === "function") {
+          await target.api.workspaces.archive(wsId, { force: true }).catch(() => undefined);
+        }
+      }
+      if (tmpDir !== null) {
+        await rm(tmpDir, { recursive: true, force: true }).catch(() => undefined);
+      }
+    }
+  }
+
   async readRecentUserMessages(agentRef: AgentRef, sinceMs: number): Promise<{ text: string; at: number }[]> {
     const target = await this.getTarget(agentRef.hostId, false);
     if (target.api === null || !target.online) {
@@ -1091,6 +1719,7 @@ export class PaseoHostDriver implements HostDriver {
     this.phases.clear();
     this.hostOnline.clear();
     this.hostAliases.clear();
+    this.sidecarAgentIds.clear();
     this.localApi = null;
   }
 
@@ -1288,6 +1917,11 @@ export class PaseoHostDriver implements HostDriver {
     const localHooksOwnEvents = fallbackHostId === LOCAL_HOST;
     if (update.kind === "remove") {
       const key = agentKey(update.agentId);
+      if (this.sidecarAgentIds.delete(key)) {
+        this.phases.delete(key);
+        this.refs.delete(key);
+        return;
+      }
       const phase = this.phases.get(key);
       const agentRef: AgentRef = this.refs.get(key) ?? {
         hostId: fallbackHostId,
@@ -1302,6 +1936,10 @@ export class PaseoHostDriver implements HostDriver {
       return;
     }
     const snapshot = update.agent;
+    if (isSidecarSnapshotMetadata(snapshot.metadata)) {
+      this.sidecarAgentIds.add(agentKey(snapshot.id));
+      return;
+    }
     const key = agentKey(snapshot.id);
     let agentRef = this.refs.get(key);
     if (agentRef === undefined) {

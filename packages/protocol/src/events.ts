@@ -238,3 +238,160 @@ export const OrchEventSchema = z.discriminatedUnion("type", [
   }),
 ]);
 export type OrchEvent = z.infer<typeof OrchEventSchema>;
+
+export const StallTriageClassificationSchema = z.enum([
+  "productive_deep_read",
+  "overthinking_no_write",
+  "looping_or_stuck",
+  "blocked_external",
+  "uncertain",
+]);
+export type StallTriageClassification = z.infer<
+  typeof StallTriageClassificationSchema
+>;
+
+export const StallTriageRecommendedActionSchema = z.enum([
+  "grace_wait",
+  "steer_write_now",
+  "amend_or_split",
+  "upgrade",
+  "reassign",
+  "unblock_or_park",
+  "escalate_or_observe",
+]);
+export type StallTriageRecommendedAction = z.infer<
+  typeof StallTriageRecommendedActionSchema
+>;
+
+export const StallTriageResultSchema = z
+  .object({
+    classification: StallTriageClassificationSchema,
+    confidence: z.number().min(0).max(1),
+    recommendedAction: StallTriageRecommendedActionSchema,
+    summary: z.string().min(1).max(240),
+    evidence: z.array(z.string().min(1).max(140)).min(1).max(4),
+    suspectedLoopPattern: z.string().max(120).nullable(),
+    suggestedPromptHint: z.string().max(160).nullable().optional(),
+  })
+  .strict();
+export type StallTriageResult = z.infer<typeof StallTriageResultSchema>;
+
+export const STALL_TRIAGE_RESULT_JSON_SCHEMA = {
+  $schema: "https://json-schema.org/draft/2020-12/schema",
+  title: "StallTriageResult",
+  type: "object",
+  additionalProperties: false,
+  required: [
+    "classification",
+    "confidence",
+    "recommendedAction",
+    "summary",
+    "evidence",
+    "suspectedLoopPattern",
+  ],
+  properties: {
+    classification: {
+      type: "string",
+      enum: [
+        "productive_deep_read",
+        "overthinking_no_write",
+        "looping_or_stuck",
+        "blocked_external",
+        "uncertain",
+      ],
+    },
+    confidence: {
+      type: "number",
+      minimum: 0,
+      maximum: 1,
+    },
+    recommendedAction: {
+      type: "string",
+      enum: [
+        "grace_wait",
+        "steer_write_now",
+        "amend_or_split",
+        "upgrade",
+        "reassign",
+        "unblock_or_park",
+        "escalate_or_observe",
+      ],
+    },
+    summary: {
+      type: "string",
+      minLength: 1,
+      maxLength: 240,
+    },
+    evidence: {
+      type: "array",
+      minItems: 1,
+      maxItems: 4,
+      items: {
+        type: "string",
+        minLength: 1,
+        maxLength: 140,
+      },
+    },
+    suspectedLoopPattern: {
+      type: ["string", "null"],
+      maxLength: 120,
+    },
+    suggestedPromptHint: {
+      type: ["string", "null"],
+      maxLength: 160,
+    },
+  },
+} as const satisfies Record<string, unknown>;
+
+export const StallTriagePhaseSchema = z.enum([
+  "phase1_annotate",
+  "phase2_gate",
+]);
+export type StallTriagePhase = z.infer<typeof StallTriagePhaseSchema>;
+
+export const StallTriageSignalSourceSchema = z.enum([
+  "usage_delta",
+  "timeline_seq_delta",
+  "none",
+]);
+export type StallTriageSignalSource = z.infer<
+  typeof StallTriageSignalSourceSchema
+>;
+
+export const StallTriageSignalSnapshotSchema = z.object({
+  dirtyBytes: z.number().int().nonnegative(),
+  silentMs: z.number().int().nonnegative(),
+  agentState: z.string().min(1),
+  activeTurnId: z.string().nullable(),
+  contextTokensDelta: z.number().int().nullable(),
+  timelineSeqDelta: z.number().int().nullable(),
+  signalSource: StallTriageSignalSourceSchema,
+  activityCount: z.number().int().nonnegative(),
+});
+export type StallTriageSignalSnapshot = z.infer<
+  typeof StallTriageSignalSnapshotSchema
+>;
+
+export const StallTriageModelUsedSchema = z.object({
+  hostId: z.string().min(1),
+  provider: z.string().min(1),
+  model: z.string().min(1),
+  reasoningEffort: z.enum(["low", "medium"]),
+  fallbackUsed: z.boolean(),
+});
+export type StallTriageModelUsed = z.infer<typeof StallTriageModelUsedSchema>;
+
+export const StallTriageReportSchema = z.object({
+  attemptId: z.string().min(1),
+  taskId: z.string().min(1),
+  role: z.string().min(1),
+  phase: StallTriagePhaseSchema,
+  signalSnapshot: StallTriageSignalSnapshotSchema,
+  modelUsed: StallTriageModelUsedSchema,
+  latencyMs: z.number().int().nonnegative(),
+  promptTokensEst: z.number().int().nonnegative(),
+  graceGranted: z.boolean(),
+  graceUntil: EpochMsSchema.nullable(),
+  result: StallTriageResultSchema,
+});
+export type StallTriageReport = z.infer<typeof StallTriageReportSchema>;

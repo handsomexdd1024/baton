@@ -312,8 +312,19 @@ export class WorktreeManager {
       const current = await fs.readFile(exclude, "utf8").catch(() => "");
       const lines = current.split(/\r?\n/).map((line) => line.trim());
       const additions: string[] = [];
-      if (!lines.includes(ORCH_DIR) && !lines.includes(`${ORCH_DIR}/`)) {
-        additions.push(`${ORCH_DIR}/`);
+      const hasFullOrchDirIgnore =
+        lines.includes(ORCH_DIR) || lines.includes(`${ORCH_DIR}/`);
+      const hasOrchWildcardIgnore =
+        hasFullOrchDirIgnore || lines.includes(`${ORCH_DIR}/*`);
+      if (!hasOrchWildcardIgnore) {
+        additions.push(`${ORCH_DIR}/*`);
+      }
+      if (
+        !hasFullOrchDirIgnore &&
+        !lines.includes(`!${ORCH_DIR}/teams/`) &&
+        !lines.includes(`!${ORCH_DIR}/teams`)
+      ) {
+        additions.push(`!${ORCH_DIR}/teams/`);
       }
       const hasFullBatonDirIgnore =
         lines.includes(BATON_DIR) || lines.includes(`${BATON_DIR}/`);
