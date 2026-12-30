@@ -16,6 +16,7 @@ import {
 } from "@baton/isolation";
 import {
   HostRouteProfileSchema,
+  teamKey,
   TeamTopologySchema,
   type HostRouteProfile,
   type TeamTopology,
@@ -97,7 +98,13 @@ async function readFileStamp(filePath: string): Promise<string | null> {
 }
 
 function indexTeams(teams: readonly TeamTopology[]): Record<string, TeamTopology> {
-  return Object.fromEntries(teams.map((team) => [team.name, team]));
+  const indexed: Record<string, TeamTopology> = {};
+  for (const team of teams) {
+    indexed[teamKey(team)] = team;
+    // Keep display-name lookup as a compatibility alias for older callers.
+    if (!(team.name in indexed)) indexed[team.name] = team;
+  }
+  return indexed;
 }
 
 /**

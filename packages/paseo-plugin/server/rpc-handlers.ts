@@ -11,6 +11,8 @@ import {
 } from "@baton/core";
 import {
   FOLLOW_SESSION_TIER,
+  teamKey,
+  validateTeamName,
   type ConfigPatchOp,
   type ConfigProposePatchInput,
   type DryRunValidation,
@@ -65,6 +67,7 @@ import {
   orchTeamsAssistRpc,
   orchTeamsAssistStatusRpc,
   orchTeamsReadRpc,
+  orchTeamsRenameRpc,
   orchTeamsSaveRpc,
   orchWakeRpc,
   orchWorkspaceTeamReadRpc,
@@ -811,7 +814,7 @@ function resolveRecipeTargetHosts(
     const candidateHosts = new Set<string>();
     const targetTeams =
       teamName && teams
-        ? teams.filter((t) => t.name === teamName)
+        ? teams.filter((t) => teamKey(t) === teamName || t.name === teamName)
         : (teams ?? []);
     const tierKeys = new Set<string>([
       "fast-coder",
@@ -1423,11 +1426,15 @@ export function registerOrchestratorRpcHandlers(
     );
     const workspaceTeam =
       workspaceConfig &&
-      (!requestedTeamName || requestedTeamName === workspaceConfig.topology.name)
+      (!requestedTeamName ||
+        requestedTeamName === teamKey(workspaceConfig.topology) ||
+        requestedTeamName === workspaceConfig.topology.name)
         ? workspaceConfig
         : null;
     const selectedTeam = requestedTeamName
-      ? teamsRead.teams.find((t) => t.name === requestedTeamName)
+      ? teamsRead.teams.find(
+          (t) => teamKey(t) === requestedTeamName || t.name === requestedTeamName,
+        )
       : teamsRead.teams[0];
     const desiredTier =
       workspaceTeam &&
@@ -1497,7 +1504,9 @@ export function registerOrchestratorRpcHandlers(
     const providerSpec = `${launch.provider}/${launch.model}`;
     const teamName = workspaceTeam
       ? workspaceTeam.topology.name
-      : requestedTeamName || selectedTeam?.name;
+      : selectedTeam
+        ? teamKey(selectedTeam)
+        : requestedTeamName;
     const defaultTeam = selectedTeam ?? teamsRead.teams[0];
     const mode =
       input.mode ??
@@ -1924,6 +1933,61 @@ export function registerOrchestratorRpcHandlers(
       persistTeams(input.teams, input.revision),
     );
     return { teams: saved.teams, saved: true, revision: saved.revision };
+  });
+
+  server.handle(orchTeamsRenameRpc, async (input, context) => {
+    capturing(context);
+    return withConfigWriteLock(async () => {
+      const current = await readTeams();
+      if (current.source === "defaults") {
+        throw rpcError(
+          "ERR_PERMISSION_DENIED",
+          "Built-in default team templates are read-only and cannot be renamed.",
+        );
+      }
+      const validation = validateTeamName(input.name);
+      if (!validation.ok) {
+        throw rpcError("ERR_CONTRACT_VIOLATION", validation.message);
+      }
+      const nextName = validation.name;
+      const target = current.teams.find(
+        (team) => teamKey(team) === input.teamId || team.name === input.teamId,
+      );
+      if (!target) {
+        throw rpcError(
+          "ERR_NOT_FOUND",
+          `Team template "${input.teamId}" was not found.`,
+        );
+      }
+      if (nextName === target.name) {
+        return {
+          teams: current.teams,
+          revision: current.revision ?? configRevision(current.teams),
+          renamed: false,
+        };
+      }
+      const conflict = current.teams.some(
+        (team) =>
+          team !== target &&
+          (team.name === nextName || teamKey(team) === nextName),
+      );
+      if (conflict) {
+        throw rpcError(
+          "ERR_CONFLICT",
+          `Team template name "${nextName}" already exists.`,
+        );
+      }
+      const stableKey = teamKey(target);
+      const nextTeams = current.teams.map((team) =>
+        team === target ? { ...team, id: stableKey, name: nextName } : team,
+      );
+      const saved = await persistTeams(nextTeams, input.revision);
+      return {
+        teams: saved.teams,
+        revision: saved.revision,
+        renamed: true,
+      };
+    });
   });
 
   const loadAuthoritativeCatalog = async (

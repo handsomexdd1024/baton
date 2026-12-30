@@ -47,7 +47,7 @@ import {
 import { ActivityView } from "../command-center/ActivityView.js";
 import { formatOrchEvent } from "../hooks/useOrchestratorState.js";
 import type { ActivitySeverity, ActivityTimelineItem } from "../../shared/ui-contracts.js";
-import type { HumanGate, OrchEvent, RunMode } from "../../shared/contracts.js";
+import { teamKey, type HumanGate, type OrchEvent, type RunMode } from "../../shared/contracts.js";
 
 type FilterId = "all" | "active" | "paused" | "review" | "closed";
 
@@ -291,11 +291,17 @@ export function RunsScreen({ theme, layout, params, navigation }: PluginScreenPr
   ] as const;
 
   const teams = teamsQuery.data?.teams ?? DEFAULT_LOGICAL_TEAMS;
+  const teamMatches = (team: (typeof teams)[number], name: string) =>
+    teamKey(team) === name || team.name === name;
   const effectiveTeamName =
-    captainTeamName && teams.some((team) => team.name === captainTeamName)
+    captainTeamName && teams.some((team) => teamMatches(team, captainTeamName))
       ? captainTeamName
-      : teams[0]?.name ?? null;
-  const selectedTeam = teams.find((team) => team.name === effectiveTeamName);
+      : teams[0]
+        ? teamKey(teams[0]) || null
+        : null;
+  const selectedTeam = teams.find(
+    (team) => effectiveTeamName !== null && teamMatches(team, effectiveTeamName),
+  );
   const effectiveMode = captainModeOverride ?? selectedTeam?.defaultMode ?? "contract";
   const effectiveGate = captainGateOverride ?? selectedTeam?.defaultGate ?? "brief-confirm";
   const captainInput = (): CaptainCreateInput => ({
@@ -579,13 +585,13 @@ export function RunsScreen({ theme, layout, params, navigation }: PluginScreenPr
             <Text style={small}>{t("runs.teamLabel")}</Text>
             {teams.map((team) => (
               <TierChip
-                key={team.name}
+                key={teamKey(team)}
                 theme={theme}
                 layout={layout}
                 label={team.name}
-                selected={team.name === effectiveTeamName}
+                selected={teamKey(team) === effectiveTeamName}
                 onPress={() => {
-                  setCaptainTeamName(team.name);
+                  setCaptainTeamName(teamKey(team));
                   setCaptainModeOverride(null);
                   setCaptainGateOverride(null);
                 }}

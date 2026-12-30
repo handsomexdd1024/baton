@@ -66,6 +66,66 @@ export type TargetOs = z.infer<typeof TargetOsSchema>;
 
 export const FOLLOW_SESSION_TIER = "follow-session" as const;
 
+export const TEAM_NAME_MAX_LENGTH = 64;
+const TEAM_NAME_PATTERN = /^[\p{L}\p{N}\p{M}][\p{L}\p{N}\p{M} _.-]*$/u;
+const RESERVED_TEAM_NAMES = new Set([
+  "__proto__",
+  "constructor",
+  "prototype",
+  "null",
+  "undefined",
+]);
+
+export type TeamNameValidationError =
+  | "ERR_TEAM_NAME_EMPTY"
+  | "ERR_TEAM_NAME_TOO_LONG"
+  | "ERR_TEAM_NAME_INVALID_CHARS"
+  | "ERR_TEAM_NAME_RESERVED";
+
+export type TeamNameValidationResult =
+  | { ok: true; name: string }
+  | { ok: false; code: TeamNameValidationError; message: string };
+
+/**
+ * Validate and normalize a user-facing team template display name. The
+ * returned `name` is trimmed; callers persist the trimmed value. Kept as an
+ * explicit helper (instead of tightening TeamTopologySchema globally) so
+ * existing templates/tests remain backward compatible.
+ */
+export function validateTeamName(raw: string): TeamNameValidationResult {
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) {
+    return {
+      ok: false,
+      code: "ERR_TEAM_NAME_EMPTY",
+      message: "Team template name cannot be empty.",
+    };
+  }
+  if (Array.from(trimmed).length > TEAM_NAME_MAX_LENGTH) {
+    return {
+      ok: false,
+      code: "ERR_TEAM_NAME_TOO_LONG",
+      message: `Team template name must be at most ${TEAM_NAME_MAX_LENGTH} characters.`,
+    };
+  }
+  if (RESERVED_TEAM_NAMES.has(trimmed.toLowerCase())) {
+    return {
+      ok: false,
+      code: "ERR_TEAM_NAME_RESERVED",
+      message: `Team template name "${trimmed}" is reserved.`,
+    };
+  }
+  if (!TEAM_NAME_PATTERN.test(trimmed)) {
+    return {
+      ok: false,
+      code: "ERR_TEAM_NAME_INVALID_CHARS",
+      message:
+        "Team template name may contain letters, numbers, spaces, hyphens, underscores and dots, and must start with a letter or number.",
+    };
+  }
+  return { ok: true, name: trimmed };
+}
+
 export const CapabilityTierSchema = z.object({
   id: z.string().min(1),
   summary: z.string().min(1),
@@ -98,6 +158,10 @@ export type DynamicRoleTemplate = z.infer<typeof DynamicRoleTemplateSchema>;
 
 export const TeamTopologySchema = z.object({
   version: z.literal(1),
+  // Stable lookup key for references (runs, workspace bindings, composer
+  // presets). Optional for backward compatibility: when absent, `name` is
+  // the key. Renaming assigns the previous key here before changing `name`.
+  id: z.string().min(1).optional(),
   name: z.string().min(1),
   description: z.string().default(""),
   defaultMode: RunModeSchema.default("contract"),
@@ -111,6 +175,12 @@ export const TeamTopologySchema = z.object({
   dynamicRoles: z.array(DynamicRoleTemplateSchema).default([]),
 });
 export type TeamTopology = z.infer<typeof TeamTopologySchema>;
+
+/** Stable lookup key for a team template; `name` is its display name. */
+export function teamKey(team: Pick<TeamTopology, "id" | "name">): string {
+  const id = team.id?.trim();
+  return id && id.length > 0 ? id : team.name;
+}
 
 export const WorkspaceTeamProfileSchema = z.object({
   agentProfileId: z.string().optional(),

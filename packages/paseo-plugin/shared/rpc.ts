@@ -410,6 +410,23 @@ export const orchTeamsSaveRpc = defineRpc({
   output: OrchTeamsSaveOutputSchema,
 });
 
+export const OrchTeamsRenameInputSchema = z.object({
+  teamId: z.string().min(1),
+  name: z.string(),
+  revision: z.string().min(1).nullable().optional(),
+});
+
+export const OrchTeamsRenameOutputSchema = z.object({
+  teams: z.array(TeamTopologySchema),
+  revision: z.string().min(1),
+  renamed: z.boolean(),
+});
+export const orchTeamsRenameRpc = defineRpc({
+  name: "orch.teams.rename",
+  input: OrchTeamsRenameInputSchema,
+  output: OrchTeamsRenameOutputSchema,
+});
+
 // orch.teams.assist / orch.teams.assist.status (async job-based Team & Route customization)
 
 export const OrchTeamsAssistTurnStatusSchema = z.enum([
@@ -701,6 +718,7 @@ export const ORCH_RPCS = {
   "orch.approval.resolve": orchApprovalResolveRpc,
   "orch.teams.read": orchTeamsReadRpc,
   "orch.teams.save": orchTeamsSaveRpc,
+  "orch.teams.rename": orchTeamsRenameRpc,
   "orch.teams.assist": orchTeamsAssistRpc,
   "orch.teams.assist.status": orchTeamsAssistStatusRpc,
   "orch.teams.assist.apply": orchTeamsAssistApplyRpc,

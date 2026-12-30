@@ -6,13 +6,14 @@ import {
   useWorkspace,
 } from "@getpaseo/plugin/client";
 import type { PluginWorkspaceSnapshot } from "@getpaseo/plugin";
-import type {
-  MergeQueueEntry,
-  OrchEvent,
-  RunState,
-  TaskContract,
-  TeamTopology,
-  WorkspaceTeamConfig,
+import {
+  teamKey,
+  type MergeQueueEntry,
+  type OrchEvent,
+  type RunState,
+  type TaskContract,
+  type TeamTopology,
+  type WorkspaceTeamConfig,
 } from "../../shared/contracts.js";
 import {
   orchApprovalResolveRpc,
@@ -566,13 +567,21 @@ function buildTeamSummary(topology: TeamTopology): LogicalTeamSummary {
     if (!roleIds.includes(dynamic.pattern)) roleIds.push(dynamic.pattern);
   }
   return {
-    id: topology.name,
+    id: teamKey(topology),
     name: topology.name,
     description: topology.description,
     defaultMode: toSelectableEscalatorMode(topology.defaultMode),
     defaultGate: topology.defaultGate,
     roleIds,
   };
+}
+
+function findTopologyByName(
+  topologies: ReadonlyArray<TeamTopology>,
+  name: string | undefined,
+): TeamTopology | undefined {
+  if (!name) return undefined;
+  return topologies.find((team) => teamKey(team) === name || team.name === name);
 }
 
 function buildProfileSummary(profile: CatalogProfile): HostAgentProfileSummary {
@@ -684,7 +693,7 @@ function buildWorkspaceBindingDraft(
     roleBindings.captain = profileId;
   }
   return {
-    logicalTeamId: config.baseTemplate || config.topology.name,
+    logicalTeamId: config.baseTemplate || teamKey(config.topology),
     defaultMode: toSelectableEscalatorMode(config.topology.defaultMode),
     roleBindings,
     revision,
@@ -704,8 +713,8 @@ function buildConfigFromSelection(
   };
   return {
     version: 1,
-    id: existing?.id ?? `${baseTopology.name}-workspace`,
-    baseTemplate: existing?.baseTemplate ?? baseTopology.name,
+    id: existing?.id ?? `${teamKey(baseTopology)}-workspace`,
+    baseTemplate: existing?.baseTemplate ?? teamKey(baseTopology),
     profile: profile
       ? {
           agentProfileId: profile.id,
@@ -895,7 +904,7 @@ export function buildMemberGroups(
 ): MemberGroups {
   if (!run) return { active: [], retired: [] };
   const resolvedTopology =
-    run.teamTopology ?? rawTopologies.find((t) => t.name === run.teamName);
+    run.teamTopology ?? findTopologyByName(rawTopologies, run.teamName);
 
   const fallbackByRole = new Map<string, string>();
   for (const evt of events) {
@@ -1675,7 +1684,7 @@ export function useOrchestratorState({
   const captainSummary = useMemo<CaptainCardSummary | null>(() => {
     if (!activeRun) return null;
     const resolvedTopology =
-      runState?.teamTopology ?? rawTopologies.find((t) => t.name === runState?.teamName);
+      runState?.teamTopology ?? findTopologyByName(rawTopologies, runState?.teamName);
     const captainRef = runState?.captainRef;
     const hostId = captainRef?.hostId || "local";
     const hostEntry = (catalogQuery.data?.hosts ?? []).find(
@@ -1821,9 +1830,7 @@ export function useOrchestratorState({
       const preferredTeamName =
         existing?.baseTemplate ?? workspaceTeam?.logicalTeamId ?? activeRun?.teamName;
       const baseTopology =
-        (preferredTeamName
-          ? rawTopologies.find((t) => t.name === preferredTeamName)
-          : undefined) ?? rawTopologies[0];
+        findTopologyByName(rawTopologies, preferredTeamName) ?? rawTopologies[0];
       if (!baseTopology) {
         throw new Error("No team topology available to bind.");
       }
@@ -1926,7 +1933,7 @@ export function useOrchestratorState({
         if (upgradeTier) {
           const topology =
             runState.teamTopology ??
-            rawTopologies.find((t) => t.name === runState.teamName);
+            findTopologyByName(rawTopologies, runState.teamName);
           const currentTier = runState.members[task.role]?.tier;
           const dyn = topology?.dynamicRoles.find((d) =>
             d.pattern.endsWith("*")

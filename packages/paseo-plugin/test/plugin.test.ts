@@ -104,6 +104,7 @@ import {
   orchTeamsAssistRpc,
   orchTeamsAssistStatusRpc,
   orchTeamsReadRpc,
+  orchTeamsRenameRpc,
   orchTeamsSaveRpc,
   orchWakeRpc,
   orchWorkspaceTeamReadRpc,
@@ -384,12 +385,12 @@ describe("Paseo plugin bridge, hooks, RPCs, manifest & boundary audits", () => {
     // 2 settings documents
     expect([...mock.settings.keys()].sort()).toEqual(["host-routes", "logical-teams"]);
 
-    // Actual registry in shared/rpc.ts has 22 RPCs (incl. workspace-team.read/save, orch.note.read, orch.captain.create, orch.teams.assist.status, orch.teams.assist.apply, orch.logs.list & orch.logs.clear) + 1 subscription
+    // Actual registry in shared/rpc.ts has 23 RPCs (incl. orch.teams.rename, workspace-team.read/save, orch.note.read, orch.captain.create, orch.teams.assist.status, orch.teams.assist.apply, orch.logs.list & orch.logs.clear) + 1 subscription
     const expectedHandlers = [
       ...Object.keys(ORCH_RPCS),
       ...Object.keys(ORCH_SUBSCRIPTIONS),
     ].sort();
-    expect(Object.keys(ORCH_RPCS)).toHaveLength(22);
+    expect(Object.keys(ORCH_RPCS)).toHaveLength(23);
     expect(Object.keys(ORCH_SUBSCRIPTIONS)).toHaveLength(1);
     expect([...mock.handlers.keys()].sort()).toEqual(expectedHandlers);
     for (const name of [...Object.keys(ORCH_RPCS), ...Object.keys(ORCH_SUBSCRIPTIONS)]) {
@@ -419,6 +420,96 @@ describe("Paseo plugin bridge, hooks, RPCs, manifest & boundary audits", () => {
     cleanup();
     expect(mock.disposed.some((d) => d.startsWith("hook:"))).toBe(true);
     await new Promise((r) => setTimeout(r, 20));
+  });
+
+  it("orch.teams.rename blocks built-in defaults, validates names, and persists stable keys", async () => {
+    const repoRoot = await createTempRepo("dpo-v3-team-rename-");
+    tempDirs.push(repoRoot);
+    process.env.ORCH_REPO_ROOT = repoRoot;
+    process.env.ORCH_CONFIG_DIR = path.join(repoRoot, ".dpo-test-config");
+    process.env.ORCH_LOG_DIR = path.join(repoRoot, ".dpo-test-logs");
+    const mock = createMockServerContext();
+    const cleanup = contributeServer(mock.server as never);
+    try {
+      const call = (name: string, input: unknown) =>
+        Promise.resolve().then(() =>
+          mock.handlers.get(name)!({ ...(input as object) }, { paseo: mock.paseo }),
+        );
+      const read = (await call(orchTeamsReadRpc.name, {})) as {
+        teams: Array<{ name: string; id?: string }>;
+        revision: string | null;
+        source: string;
+      };
+      expect(read.source).toBe("defaults");
+      const originalKey = read.teams[0]!.name;
+      const otherName = read.teams[1]!.name;
+      await expect(
+        call(orchTeamsRenameRpc.name, { teamId: originalKey, name: "Renamed Team" }),
+      ).rejects.toMatchObject({ code: "ERR_PERMISSION_DENIED" });
+
+      const saved = (await call(orchTeamsSaveRpc.name, { teams: read.teams })) as {
+        revision: string;
+      };
+      for (const invalidName of ["   ", "a".repeat(65), "bad/name", "__proto__"]) {
+        await expect(
+          call(orchTeamsRenameRpc.name, {
+            teamId: originalKey,
+            name: invalidName,
+            revision: saved.revision,
+          }),
+        ).rejects.toMatchObject({ code: "ERR_CONTRACT_VIOLATION" });
+      }
+      await expect(
+        call(orchTeamsRenameRpc.name, {
+          teamId: originalKey,
+          name: otherName,
+          revision: saved.revision,
+        }),
+      ).rejects.toMatchObject({ code: "ERR_CONFLICT" });
+      await expect(
+        call(orchTeamsRenameRpc.name, {
+          teamId: originalKey,
+          name: "Stale Revision",
+          revision: "stale-revision",
+        }),
+      ).rejects.toMatchObject({ code: "ERR_CONFLICT" });
+
+      const renamed = (await call(orchTeamsRenameRpc.name, {
+        teamId: originalKey,
+        name: "  Renamed Team  ",
+        revision: saved.revision,
+      })) as {
+        teams: Array<{ name: string; id?: string }>;
+        revision: string;
+        renamed: boolean;
+      };
+      expect(renamed.renamed).toBe(true);
+      expect(renamed.teams[0]!.name).toBe("Renamed Team");
+      expect(renamed.teams[0]!.id).toBe(originalKey);
+
+      const noop = (await call(orchTeamsRenameRpc.name, {
+        teamId: originalKey,
+        name: "Renamed Team",
+        revision: renamed.revision,
+      })) as { renamed: boolean };
+      expect(noop.renamed).toBe(false);
+
+      const reread = (await call(orchTeamsReadRpc.name, {})) as {
+        teams: Array<{ name: string; id?: string }>;
+      };
+      expect(reread.teams[0]!.name).toBe("Renamed Team");
+      expect(reread.teams[0]!.id).toBe(originalKey);
+      const persisted = JSON.parse(
+        await fs.readFile(
+          path.join(repoRoot, ".dpo-test-config", "logical-teams.json"),
+          "utf8",
+        ),
+      ) as Array<{ name: string; id?: string }>;
+      expect(persisted[0]!.name).toBe("Renamed Team");
+      expect(persisted[0]!.id).toBe(originalKey);
+    } finally {
+      cleanup();
+    }
   });
 
   it("verifies hooks: Prefix Cache invariance, turn_finished/provider_error, member.attention, close, archive warnings", async () => {

@@ -29,6 +29,7 @@ import { messages } from "../i18n.js";
 import {
   FOLLOW_SESSION_TIER,
   HostRouteProfileSchema,
+  teamKey,
   TeamTopologySchema,
   type AnchorRoleSpec,
   type AssistRecipeId,
@@ -1631,13 +1632,16 @@ export function TeamsScreen({ theme, layout, navigation }: PluginScreenProps) {
   const addTeamQuick = () => {
     let idx = teams.length + 1;
     let name = `team-${idx}`;
-    while (teams.some((item) => item.name === name)) {
+    while (
+      teams.some((item) => item.name === name || teamKey(item) === name)
+    ) {
       idx += 1;
       name = `team-${idx}`;
     }
     const template = team ?? DEFAULT_LOGICAL_TEAMS[0];
     if (!template) return;
     const next: TeamTopology = { ...template, name, description: t("teams.clonedDesc", { name: template.name }) };
+    if (next.id !== undefined) delete next.id;
     const newTeamId = nextStableId("team");
     teamIdsRef.current = [...teamIdsRef.current, newTeamId];
     anchorIdsRef.current[newTeamId] = next.anchors.map(() => nextStableId("anchor"));
@@ -3320,7 +3324,13 @@ export function TeamsScreen({ theme, layout, navigation }: PluginScreenProps) {
                                 label={t("teams.fieldTeamName")}
                                 value={team.name}
                                 inRow
-                                onChange={(value) => patchTeam((current) => ({ ...current, name: value }))}
+                                onChange={(value) =>
+                                  patchTeam((current) => ({
+                                    ...current,
+                                    id: current.id ?? current.name,
+                                    name: value,
+                                  }))
+                                }
                               />
                               <DraftNumericInput
                                 theme={theme}

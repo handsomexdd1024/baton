@@ -54,6 +54,23 @@ const en = {
     teamsLoadingDesc:
       "Showing built-in default templates until the saved teams finish loading.",
     defaultTemplates: "Built-in default templates",
+    renameHint: "Double-click to rename",
+    renameReadOnlyHint: "Built-in default templates are read-only",
+    renameInputLabel: "Team template name",
+    renamePlaceholder: "Team template name",
+    renameEmpty: "Team template name cannot be empty.",
+    renameTooLong: "Team template name must be at most {{max}} characters.",
+    renameInvalidChars:
+      "Team template name may contain letters, numbers, spaces, hyphens, underscores and dots, and must start with a letter or number.",
+    renameReserved: "That team template name is reserved.",
+    renameConflict: "A team template named “{{name}}” already exists.",
+    renameReadOnly:
+      "Built-in default team templates are read-only and cannot be renamed.",
+    renameRevisionConflict:
+      "Team templates changed elsewhere. Reload and try again.",
+    renameNotFound: "This team template no longer exists.",
+    renameFailed:
+      "Could not rename the team template. Keep the current name and try again.",
   },
   cmd: {
     startCaptain: "Baton: New Captain Session",
@@ -1168,6 +1185,20 @@ const zh = {
     teamsLoading: "正在加载团队模板…",
     teamsLoadingDesc: "保存的团队列表加载完成前，先展示内置默认模板。",
     defaultTemplates: "内置默认模板",
+    renameHint: "双击重命名",
+    renameReadOnlyHint: "内置默认模板为只读",
+    renameInputLabel: "团队模板名称",
+    renamePlaceholder: "团队模板名称",
+    renameEmpty: "团队模板名称不能为空。",
+    renameTooLong: "团队模板名称最多 {{max}} 个字符。",
+    renameInvalidChars:
+      "团队模板名称可包含字母、数字、空格、连字符、下划线和点，且必须以字母或数字开头。",
+    renameReserved: "该团队模板名称为保留名称。",
+    renameConflict: "已存在名为「{{name}}」的团队模板。",
+    renameReadOnly: "内置默认团队模板为只读，无法重命名。",
+    renameRevisionConflict: "团队模板已在其他位置变更，请重新加载后重试。",
+    renameNotFound: "该团队模板已不存在。",
+    renameFailed: "团队模板重命名失败，请保留当前名称后重试。",
   },
   cmd: {
     startCaptain: "Baton：一键新建 Captain 会话",

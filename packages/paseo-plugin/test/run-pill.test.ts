@@ -165,7 +165,12 @@ vi.mock("@tanstack/react-query", () => ({
   useQueryClient: () => ({ invalidateQueries: mockInvalidateQueries }),
 }));
 
-import { orchRunDetailRpc, orchRunsListRpc, orchTeamsReadRpc } from "../shared/rpc.js";
+import {
+  orchRunDetailRpc,
+  orchRunsListRpc,
+  orchTeamsReadRpc,
+  orchTeamsRenameRpc,
+} from "../shared/rpc.js";
 import { QUERY_SCOPE, runsListKey } from "../client/query-keys.js";
 import { tKey } from "../client/i18n.js";
 import contributeClient, { ORCHESTRATOR_PANEL_ID } from "../index.client.js";
@@ -951,6 +956,254 @@ describe("RunPill & CaptainToggle a11y, i18n, and navigation (M2-Slice-A)", () =
     } finally {
       mockStandbyRemoteData = undefined;
       clearStandbyCaptainCache();
+    }
+  });
+
+  it("CaptainToggle supports inline rename via double-click, Enter submit, and keeps stable metadata keys", async () => {
+    mockLocale = "en";
+    mockTranslateRaw = true;
+    try {
+      const setMetadata = vi.fn();
+      mockComposerState = {
+        context: "new",
+        agent: {
+          metadata: {
+            [CAPTAIN_METADATA_KEY]: true,
+            [TEAM_METADATA_KEY]: "default-dev",
+          },
+        },
+        setMetadata,
+      };
+      const original = makeTopology();
+      mockTeamsData = {
+        teams: [original, { ...makeTopology(), name: "other-team" }],
+        revision: "rev-1",
+        source: "settings",
+      };
+      const rpcCalls: Array<{ name: string; input: unknown }> = [];
+      mockUseRpc.mockImplementation((def) => async (input: unknown) => {
+        rpcCalls.push({ name: def.name, input });
+        if (def.name === orchTeamsRenameRpc.name) {
+          return {
+            teams: [
+              { ...original, id: "default-dev", name: "alpha-renamed" },
+              { ...makeTopology(), name: "other-team" },
+            ],
+            revision: "rev-2",
+            renamed: true,
+          };
+        }
+        if (def.name === orchTeamsReadRpc.name) return mockTeamsData;
+        return {};
+      });
+      mockInvalidateQueries.mockClear();
+
+      let tree = renderStateful(() =>
+        CaptainToggle({ theme: darkTheme, layout: { compact: true } } as never),
+      );
+      const label = findByTestId(tree, "captain-team-default-dev-label")[0]!;
+      expect(label.props.selectable).toBe(false);
+      const stopPropagation = vi.fn();
+      (label.props.onDoubleClick as (event: { stopPropagation: () => void }) => void)({
+        stopPropagation,
+      });
+      expect(stopPropagation).toHaveBeenCalledTimes(1);
+      expect(setMetadata).not.toHaveBeenCalled();
+
+      tree = renderStateful(() =>
+        CaptainToggle({ theme: darkTheme, layout: { compact: true } } as never),
+      );
+      let input = findByTestId(tree, "captain-team-rename-input")[0]!;
+      expect(input.props.value).toBe("default-dev");
+      expect(input.props.autoFocus).toBe(true);
+      expect(input.props.selectTextOnFocus).toBe(true);
+
+      (input.props.onChangeText as (value: string) => void)("alpha-renamed");
+      tree = renderStateful(() =>
+        CaptainToggle({ theme: darkTheme, layout: { compact: true } } as never),
+      );
+      input = findByTestId(tree, "captain-team-rename-input")[0]!;
+      (input.props.onKeyPress as (event: unknown) => void)({
+        nativeEvent: { key: "Enter", isComposing: true },
+      });
+      await Promise.resolve();
+      expect(rpcCalls.filter((call) => call.name === orchTeamsRenameRpc.name)).toHaveLength(0);
+
+      (input.props.onKeyPress as (event: unknown) => void)({
+        nativeEvent: { key: "Enter", isComposing: false },
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+      tree = renderStateful(() =>
+        CaptainToggle({ theme: darkTheme, layout: { compact: true } } as never),
+      );
+      expect(rpcCalls.filter((call) => call.name === orchTeamsRenameRpc.name)).toEqual([
+        {
+          name: orchTeamsRenameRpc.name,
+          input: { teamId: "default-dev", name: "alpha-renamed", revision: "rev-1" },
+        },
+      ]);
+      expect(mockInvalidateQueries).toHaveBeenCalledTimes(1);
+      expect(findByTestId(tree, "captain-team-rename-input")).toHaveLength(0);
+      const renamedRow = findByTestId(tree, "captain-team-alpha-renamed")[0]!;
+      (renamedRow.props.onPress as () => void)();
+      expect(setMetadata).toHaveBeenCalledWith(
+        expect.objectContaining({ [TEAM_METADATA_KEY]: "default-dev" }),
+      );
+    } finally {
+      mockTranslateRaw = false;
+    }
+  });
+
+  it("CaptainToggle rename handles Escape, blur commit/no-op, and validation errors without dropping input", async () => {
+    mockLocale = "en";
+    mockTranslateRaw = true;
+    try {
+      mockComposerState = {
+        context: "new",
+        agent: {
+          metadata: {
+            [CAPTAIN_METADATA_KEY]: true,
+            [TEAM_METADATA_KEY]: "default-dev",
+          },
+        },
+        setMetadata: vi.fn(),
+      };
+      const original = makeTopology();
+      const other = { ...makeTopology(), name: "other-team" };
+      mockTeamsData = {
+        teams: [original, other],
+        revision: "rev-1",
+        source: "settings",
+      };
+      const rpcCalls: Array<{ name: string; input: unknown }> = [];
+      let renameError: unknown = null;
+      mockUseRpc.mockImplementation((def) => async (input: unknown) => {
+        rpcCalls.push({ name: def.name, input });
+        if (def.name === orchTeamsRenameRpc.name) {
+          if (renameError) throw renameError;
+          return {
+            teams: [original, { ...other, name: "trimmed-name" }],
+            revision: "rev-2",
+            renamed: true,
+          };
+        }
+        if (def.name === orchTeamsReadRpc.name) return mockTeamsData;
+        return {};
+      });
+      const render = () =>
+        renderStateful(() =>
+          CaptainToggle({ theme: darkTheme, layout: { compact: true } } as never),
+        );
+      clearHooks();
+      let tree = render();
+
+      (findByTestId(tree, "captain-team-default-dev-label")[0]!.props
+        .onDoubleClick as (event: unknown) => void)({ stopPropagation: vi.fn() });
+      tree = render();
+      let input = findByTestId(tree, "captain-team-rename-input")[0]!;
+      (input.props.onBlur as () => void)();
+      await Promise.resolve();
+      tree = render();
+      expect(findByTestId(tree, "captain-team-rename-input")).toHaveLength(0);
+      expect(rpcCalls).toEqual([]);
+
+      (findByTestId(tree, "captain-team-default-dev-label")[0]!.props
+        .onDoubleClick as (event: unknown) => void)({ stopPropagation: vi.fn() });
+      tree = render();
+      input = findByTestId(tree, "captain-team-rename-input")[0]!;
+      (input.props.onChangeText as (value: string) => void)("changed");
+      tree = render();
+      input = findByTestId(tree, "captain-team-rename-input")[0]!;
+      (input.props.onKeyPress as (event: unknown) => void)({ nativeEvent: { key: "Escape" } });
+      tree = render();
+      expect(findByTestId(tree, "captain-team-rename-input")).toHaveLength(0);
+      (input.props.onBlur as () => void)();
+      await Promise.resolve();
+      expect(rpcCalls).toEqual([]);
+
+      (findByTestId(tree, "captain-team-default-dev-label")[0]!.props
+        .onDoubleClick as (event: unknown) => void)({ stopPropagation: vi.fn() });
+      tree = render();
+      input = findByTestId(tree, "captain-team-rename-input")[0]!;
+      (input.props.onChangeText as (value: string) => void)("   ");
+      tree = render();
+      input = findByTestId(tree, "captain-team-rename-input")[0]!;
+      (input.props.onKeyPress as (event: unknown) => void)({ nativeEvent: { key: "Enter" } });
+      tree = render();
+      expect(collectText(tree)).toContain("composer.renameEmpty");
+      expect(findByTestId(tree, "captain-team-rename-input")[0]!.props.value).toBe("   ");
+      expect(rpcCalls).toEqual([]);
+
+      (findByTestId(tree, "captain-team-rename-input")[0]!.props
+        .onChangeText as (value: string) => void)("other-team");
+      tree = render();
+      input = findByTestId(tree, "captain-team-rename-input")[0]!;
+      (input.props.onKeyPress as (event: unknown) => void)({ nativeEvent: { key: "Enter" } });
+      tree = render();
+      expect(collectText(tree)).toContain("composer.renameConflict");
+      expect(findByTestId(tree, "captain-team-rename-input")[0]!.props.value).toBe("other-team");
+      expect(rpcCalls).toEqual([]);
+
+      renameError = { code: "ERR_CONFLICT", message: "Teams revision conflict: expected a" };
+      (findByTestId(tree, "captain-team-rename-input")[0]!.props
+        .onChangeText as (value: string) => void)("trimmed-name");
+      tree = render();
+      input = findByTestId(tree, "captain-team-rename-input")[0]!;
+      (input.props.onKeyPress as (event: unknown) => void)({ nativeEvent: { key: "Enter" } });
+      await Promise.resolve();
+      await Promise.resolve();
+      tree = render();
+      expect(collectText(tree)).toContain("composer.renameRevisionConflict");
+      expect(findByTestId(tree, "captain-team-rename-input")[0]!.props.value).toBe("trimmed-name");
+      expect(rpcCalls.filter((call) => call.name === orchTeamsRenameRpc.name)).toHaveLength(1);
+
+      renameError = null;
+      (findByTestId(tree, "captain-team-rename-input")[0]!.props
+        .onChangeText as (value: string) => void)("  trimmed-name  ");
+      tree = render();
+      input = findByTestId(tree, "captain-team-rename-input")[0]!;
+      (input.props.onBlur as () => void)();
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(rpcCalls.filter((call) => call.name === orchTeamsRenameRpc.name).at(-1)).toEqual({
+        name: orchTeamsRenameRpc.name,
+        input: { name: "trimmed-name", teamId: "default-dev", revision: "rev-1" },
+      });
+    } finally {
+      mockTranslateRaw = false;
+    }
+  });
+
+  it("CaptainToggle blocks renaming built-in default templates", () => {
+    mockLocale = "en";
+    mockTranslateRaw = true;
+    try {
+      mockTeamsData = {
+        teams: [makeTopology()],
+        revision: "rev-1",
+        source: "defaults",
+      };
+      const rpcCalls: Array<{ name: string; input: unknown }> = [];
+      mockUseRpc.mockImplementation((def) => async (input: unknown) => {
+        rpcCalls.push({ name: def.name, input });
+        if (def.name === orchTeamsReadRpc.name) return mockTeamsData;
+        return {};
+      });
+      clearHooks();
+      let tree = renderStateful(() =>
+        CaptainToggle({ theme: darkTheme, layout: { compact: true } } as unknown as never),
+      );
+      const label = findByTestId(tree, "captain-team-default-dev-label")[0]!;
+      (label.props.onDoubleClick as (event: unknown) => void)({ stopPropagation: vi.fn() });
+      tree = renderStateful(() =>
+        CaptainToggle({ theme: darkTheme, layout: { compact: true } } as unknown as never),
+      );
+      expect(findByTestId(tree, "captain-team-rename-input")).toHaveLength(0);
+      expect(collectText(tree)).toContain("composer.renameReadOnly");
+      expect(rpcCalls.filter((call) => call.name === orchTeamsRenameRpc.name)).toHaveLength(0);
+    } finally {
+      mockTranslateRaw = false;
     }
   });
 });
