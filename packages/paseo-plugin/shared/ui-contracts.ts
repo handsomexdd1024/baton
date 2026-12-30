@@ -2,12 +2,16 @@ import type { PluginTheme } from "@getpaseo/plugin";
 import type {
   ApprovalKind,
   HumanGate,
+  MemberState,
   MergeQueueStatus,
+  ReviewVerdict,
   RunMode,
   RunStatus,
   TaskIsolation,
   TaskKind,
   TaskStatus,
+  TransportMode,
+  VerificationEvidence,
 } from "./contracts.js";
 
 /**
@@ -18,7 +22,7 @@ import type {
  * React Native, DOM, Node, or server imports.
  */
 
-export type OrchestratorTabId = "tasks" | "deliver" | "activity";
+export type OrchestratorTabId = "tasks" | "members" | "deliver" | "activity";
 
 /** L1 delegation hides/disables Deliver tab; L2/L3 enable Deliver. */
 export type SelectableEscalatorMode = "delegation" | "team" | "contract";
@@ -39,6 +43,7 @@ export type NextActionKind =
   | "resolve_stalled_or_fail"
   | "resolve_merge_conflict"
   | "ready_to_deliver"
+  | "local_done"
   | "run_paused";
 
 export type NextActionTone =
@@ -186,6 +191,8 @@ export interface TaskCardItem {
   readonly after: ReadonlyArray<string>;
   readonly verifyCommands: ReadonlyArray<string>;
   readonly verificationPassed: boolean | null;
+  readonly verificationEvidence?: VerificationEvidence | null;
+  readonly reviewVerdict?: ReviewVerdict | null;
   readonly stalled: boolean;
   readonly verdict?: "pass" | "needs_revision" | "reject" | null;
   readonly planStatus: "none" | "pending" | "approved" | "rejected";
@@ -225,6 +232,55 @@ export interface ActivityTimelineItem {
   readonly details?: Readonly<Record<string, unknown>>;
 }
 
+export interface MemberTaskBrief {
+  readonly id: string;
+  readonly title: string;
+  readonly status: TaskStatus;
+  readonly kind: TaskKind;
+  readonly stalled: boolean;
+}
+
+export interface MemberCardItem {
+  readonly role: string;
+  readonly tier: string;
+  readonly tierSummary: string;
+  readonly roleInstructionsHeadline: string;
+  readonly state: MemberState;
+  readonly provider?: string;
+  readonly model?: string;
+  readonly reasoningEffort?: string;
+  readonly hostId: string;
+  readonly hostLabel: string;
+  readonly hostOnline?: boolean;
+  readonly transportMode: TransportMode;
+  readonly agentId: string;
+  readonly degradedCapabilities: ReadonlyArray<string>;
+  readonly lastFallbackNote?: string;
+  readonly activeTasks: ReadonlyArray<MemberTaskBrief>;
+  readonly pendingTasks: ReadonlyArray<MemberTaskBrief>;
+  readonly completedTaskCount: number;
+  readonly lastSeenAt: number;
+  readonly hasOpenTasks: boolean;
+  readonly isRetired: boolean;
+  /** False when topology defines no higher upgrade tier for this member. */
+  readonly canUpgrade?: boolean;
+}
+
+export interface MemberGroups {
+  readonly active: ReadonlyArray<MemberCardItem>;
+  readonly retired: ReadonlyArray<MemberCardItem>;
+}
+
+export interface CaptainCardSummary {
+  readonly agentId: string;
+  readonly hostId: string;
+  readonly hostLabel: string;
+  readonly tier: string;
+  readonly provider?: string;
+  readonly model?: string;
+  readonly wakePaused: boolean;
+}
+
 export interface DeliverErrorState {
   readonly code: string;
   readonly message: string;
@@ -232,7 +288,7 @@ export interface DeliverErrorState {
 }
 
 export interface OrchestratorActionError {
-  readonly scope: "wizard" | "header" | "tasks" | "deliver" | "activity";
+  readonly scope: "wizard" | "header" | "tasks" | "members" | "deliver" | "activity";
   readonly code: string;
   readonly message: string;
   readonly hint?: string;
@@ -258,11 +314,15 @@ export interface OrchestratorPanelViewModel {
   readonly nextAction: NextActionDescriptor;
 
   readonly activeTab: OrchestratorTabId;
+  readonly showDeliverTab?: boolean;
+  readonly captainSummary?: CaptainCardSummary | null;
   readonly badges: {
     readonly tasksAttentionCount: number;
+    readonly membersAttentionCount?: number;
     readonly deliverReadyCount: number;
     readonly unreadErrorCount: number;
   };
+  readonly memberGroups?: MemberGroups;
   readonly taskGroups: {
     readonly attention: ReadonlyArray<TaskCardItem>;
     readonly active: ReadonlyArray<TaskCardItem>;
@@ -288,7 +348,31 @@ export interface OrchestratorPanelViewModel {
 export type DeriveNextActionInput = Pick<
   OrchestratorPanelViewModel,
   "activeRun" | "availableTeams" | "workspaceTeam" | "taskGroups" | "deliverState"
->;
+> & {
+  readonly showDeliverTab?: boolean;
+  readonly changedFileCount?: number;
+  readonly currentGitBranch?: string;
+};
+
+/** Header: CompactTeamHeader.tsx */
+export interface CompactTeamHeaderProps {
+  readonly theme: PluginTheme;
+  readonly layout: { readonly compact: boolean };
+  readonly activeRun: RunSnapshotSummary;
+  readonly workspaceTeam: WorkspaceBindingDraft | null;
+  readonly availableTeams: ReadonlyArray<LogicalTeamSummary>;
+  readonly availableProfiles: ReadonlyArray<HostAgentProfileSummary>;
+  readonly occConflictDetected: boolean;
+  readonly saving?: boolean;
+  readonly controlBusy?: boolean;
+  readonly onRebindRoleProfile: (roleId: string, profileId: string) => void | Promise<void>;
+  readonly onReloadWorkspaceTeam: () => void | Promise<void>;
+  readonly onOpenCaptain?: () => void;
+  readonly onPauseRun?: (reason?: string) => void | Promise<void>;
+  readonly onResumeRun?: (reason?: string) => void | Promise<void>;
+  readonly onCloseRun?: (reason?: string) => void | Promise<void>;
+  readonly onResumeCaptainWake?: (reason?: string) => void | Promise<void>;
+}
 
 /** Slice A: TasksView.tsx */
 export interface TasksViewProps {
@@ -301,7 +385,14 @@ export interface TasksViewProps {
   readonly recentClosedRuns: ReadonlyArray<ClosedRunDigest>;
   readonly pendingApprovals?: ReadonlyArray<PendingApprovalSummary>;
   readonly pendingTaskId?: string | null;
+  readonly focusedRole?: string | null;
+  readonly focusedTaskId?: string | null;
   readonly actionError?: OrchestratorActionError | null;
+  readonly onDismissActionError?: () => void;
+  readonly onOpenClosedRun?: (runId: string) => void;
+  readonly onFocusMember?: (role: string) => void;
+  readonly onClearFocusedRole?: () => void;
+  readonly onClearFocusedTask?: () => void;
   readonly onApproveTaskPlan: (
     taskId: string,
     approved: boolean,
@@ -320,12 +411,33 @@ export interface TasksViewProps {
   readonly onInspectActivityForTask: (taskId: string) => void;
 }
 
+/** Slice M: MembersView.tsx */
+export interface MembersViewProps {
+  readonly theme: PluginTheme;
+  readonly compact: boolean;
+  readonly locale: UiLocale;
+  readonly runId: string;
+  readonly captain?: CaptainCardSummary | null;
+  readonly groups: MemberGroups;
+  readonly focusedRole?: string | null;
+  readonly pendingRole?: string | null;
+  readonly actionError?: OrchestratorActionError | null;
+  readonly onDismissActionError?: () => void;
+  readonly onClearFocusedRole?: () => void;
+  readonly onOpenSession?: (agentId: string, hostId: string) => void;
+  readonly onJumpToTask?: (taskId: string) => void;
+  readonly onFilterTasksByRole?: (role: string) => void;
+  readonly onUpgradeMember?: (role: string, sampleTaskId: string) => Promise<void>;
+  readonly onResumeCaptainWake?: () => void | Promise<void>;
+}
+
 /** Slice B: DeliverView.tsx */
 export interface DeliverViewProps {
   readonly theme: PluginTheme;
   readonly compact: boolean;
   readonly locale: UiLocale;
   readonly runId: string;
+  readonly runStatus?: RunStatus;
   readonly workspaceDirty: boolean;
   readonly state: OrchestratorPanelViewModel["deliverState"];
   readonly pendingItemId?: string | null;
@@ -555,16 +667,20 @@ export function deriveNextAction(
     };
   }
 
-  // Priority 7: All tasks done/cancelled, run is active, no queued/merging items,
-  // and integration branch is ahead of target
+  // Priority 7: All tasks done/cancelled, run is active, no queued/merging items
   const allTasksDone =
     allTasks.length > 0 &&
     allTasks.every((t) => t.status === "done" || t.status === "cancelled");
   const hasInFlightMergeItems = deliverState.queueItems.some(
     (item) => item.status === "queued" || item.status === "merging",
   );
+  const deliverVisible =
+    typeof vm.showDeliverTab === "boolean"
+      ? vm.showDeliverTab
+      : !deliverState.hiddenInL1;
   if (
     activeRun.status === "active" &&
+    deliverVisible &&
     !deliverState.hiddenInL1 &&
     allTasksDone &&
     !hasInFlightMergeItems &&
@@ -588,6 +704,24 @@ export function deriveNextAction(
           runId: activeRun.runId,
           targetBranch: deliverState.targetBranch,
         },
+      },
+    };
+  }
+
+  // Priority 7b (Carbon W3-F8): L1/L2 in-place completion summary when Deliver tab is hidden
+  if (activeRun.status === "active" && !deliverVisible && allTasksDone) {
+    const doneCount = allTasks.filter((t) => t.status === "done").length;
+    const files = vm.changedFileCount ?? 0;
+    const branch = vm.currentGitBranch || deliverState.targetBranch;
+    return {
+      kind: "local_done",
+      tone: "success",
+      titleKey: "banner.localDoneTitle",
+      subtitleKey: "banner.localDoneSubtitle",
+      messageVars: {
+        done: doneCount,
+        files,
+        branch,
       },
     };
   }

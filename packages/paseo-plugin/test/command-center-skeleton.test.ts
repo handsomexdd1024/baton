@@ -125,9 +125,14 @@ vi.mock("react-native", () => ({
   ActivityIndicator: "ActivityIndicator",
 }));
 
-vi.mock("@getpaseo/plugin/client/ui", () => ({
-  ScrollView: "HostScrollView",
-}));
+vi.mock("@getpaseo/plugin/client/ui", () => {
+  const Modal = Object.assign("Modal", { Content: "ModalContent" });
+  return {
+    ScrollView: "HostScrollView",
+    Modal,
+    Icon: "Icon",
+  };
+});
 
 vi.mock("@getpaseo/plugin/client", () => ({
   defineTranslations: (def: unknown) => ({
@@ -154,6 +159,7 @@ import { DeliverView } from "../client/command-center/DeliverView.js";
 import { LaunchWizardCard } from "../client/command-center/LaunchWizardCard.js";
 import { NextActionBanner } from "../client/command-center/NextActionBanner.js";
 import { OrchestratorPanel } from "../client/command-center/OrchestratorPanel.js";
+import { MembersView } from "../client/command-center/MembersView.js";
 import { TasksView } from "../client/command-center/TasksView.js";
 
 type ElementNode = {
@@ -607,7 +613,7 @@ describe("deriveNextAction (8-level strict priority)", () => {
         },
       }),
     );
-    expect(hiddenInL1.kind).toBe("none");
+    expect(hiddenInL1.kind).toBe("local_done");
   });
 
   it("8) returns none for healthy in-progress runs or zero-task runs", () => {
@@ -1034,15 +1040,16 @@ describe("M2 command-center skeleton component contracts", () => {
     expect(collectElements(emptyTree, (el) => el.type === LaunchWizardCard)).toHaveLength(1);
     expect(findByTestId(emptyTree, "orch-tab-bar")).toHaveLength(0);
 
-    // 2) Active L3 run switches across all 3 tabs
+    // 2) Active L3 run switches across all 4 tabs (including MembersView)
     for (const [tab, expectedComponent] of [
       ["tasks", TasksView],
+      ["members", MembersView],
       ["deliver", DeliverView],
       ["activity", ActivityView],
     ] as const) {
       mockOrchestratorState = {
         ...baseState,
-        vm: makeViewModel({ activeTab: tab }),
+        vm: makeViewModel({ activeTab: tab, showDeliverTab: true }),
       };
       const tree = renderStateful(() => OrchestratorPanel(panelProps));
       const tabBar = findByTestId(tree, "orch-tab-bar")[0]!;
@@ -1052,16 +1059,28 @@ describe("M2 command-center skeleton component contracts", () => {
       expect(activeTabEl.props["aria-selected"]).toBe(true);
       expect(collectElements(tree, (el) => el.type === expectedComponent)).toHaveLength(1);
       const deliverTab = findByTestId(tree, "orch-tab-deliver")[0]!;
-      expect(deliverTab.props.disabled).toBe(false);
       expect(deliverTab.props["aria-selected"]).toBe(tab === "deliver");
     }
 
-    // 3) Active L1 delegation run disables Deliver tab and redirects effective tab to Tasks
+    // 2b) Narrow screen (<420px / compact) hides tab icons and keeps compact single-number badges
+    mockOrchestratorState = {
+      ...baseState,
+      vm: makeViewModel({ activeTab: "tasks", showDeliverTab: true }),
+    };
+    const narrowTree = renderStateful(() => OrchestratorPanel(panelProps));
+    const narrowTasksTab = findByTestId(narrowTree, "orch-tab-tasks")[0]!;
+    const narrowTasksTexts = collectElements(narrowTasksTab, (el) => el.type === "Text").map(
+      (el) => String(el.props.children ?? ""),
+    );
+    expect(narrowTasksTexts).not.toContain("☐");
+
+    // 3) Active L1 delegation run hides Deliver tab (3 tabs only) and redirects effective tab to Tasks
     mockOrchestratorState = {
       ...baseState,
       vm: makeViewModel({
         activeRun: makeRun({ mode: "delegation" }),
         activeTab: "deliver",
+        showDeliverTab: false,
         deliverState: {
           hiddenInL1: true,
           integrationBranch: null,
@@ -1073,10 +1092,23 @@ describe("M2 command-center skeleton component contracts", () => {
       }),
     };
     const l1Tree = renderStateful(() => OrchestratorPanel(panelProps));
-    const l1DeliverTab = findByTestId(l1Tree, "orch-tab-deliver")[0]!;
-    expect(l1DeliverTab.props.disabled).toBe(true);
-    expect(l1DeliverTab.props.accessibilityState).toMatchObject({ disabled: true });
+    expect(findByTestId(l1Tree, "orch-tab-deliver")).toHaveLength(0);
+    expect(findByTestId(l1Tree, "orch-tab-tasks")).toHaveLength(1);
+    expect(findByTestId(l1Tree, "orch-tab-members")).toHaveLength(1);
+    expect(findByTestId(l1Tree, "orch-tab-activity")).toHaveLength(1);
     expect(collectElements(l1Tree, (el) => el.type === TasksView)).toHaveLength(1);
+
+    // 3b) Bidirectional Tasks <-> Members linkage
+    const linkSetActiveTab = vi.fn();
+    mockOrchestratorState = {
+      ...baseState,
+      setActiveTab: linkSetActiveTab,
+      vm: makeViewModel({ activeTab: "tasks", showDeliverTab: true }),
+    };
+    const linkTasksTree = renderStateful(() => OrchestratorPanel(panelProps));
+    const tasksEl = collectElements(linkTasksTree, (el) => el.type === TasksView)[0]!;
+    (tasksEl.props.onFocusMember as (role: string) => void)("lead-engineer");
+    expect(linkSetActiveTab).toHaveBeenCalledWith("members");
 
     // 4) Header-scoped actionError renders dismissible alert banner with hint and invokes clearActionError
     const clearActionError = vi.fn();
@@ -1766,9 +1798,17 @@ describe("M2 command-center skeleton component contracts", () => {
       onPrimaryAction: vi.fn(),
     };
 
-    const expandedTree = renderStateful(() => NextActionBanner(props));
+    const onPrimaryAction = vi.fn();
+    const expandedTree = renderStateful(() =>
+      NextActionBanner({ ...props, onPrimaryAction }),
+    );
     const preview = findByTestId(expandedTree, "orch-brief-preview")[0]!;
     expect(preview).toBeDefined();
+    const selectableTexts = collectElements(
+      preview,
+      (el) => el.type === "Text" && el.props.selectable === true,
+    );
+    expect(selectableTexts.length).toBeGreaterThanOrEqual(2);
     const texts = collectElements(preview, (el) => el.type === "Text").map((el) =>
       String(el.props.children ?? ""),
     );
@@ -1777,16 +1817,21 @@ describe("M2 command-center skeleton component contracts", () => {
     expect(texts.some((s) => s.includes("All unit tests pass"))).toBe(true);
     expect(texts.some((s) => s.includes("Cache invalidation spike"))).toBe(true);
 
-    const openCapBtn = findByTestId(expandedTree, "orch-brief-open-captain-btn")[0]!;
-    (openCapBtn.props.onPress as () => void)();
-    expect(onOpenCaptain).toHaveBeenCalledTimes(1);
+    // Duplicate orch-brief-open-captain-btn is hidden when primary CTA already targets Captain
+    expect(findByTestId(expandedTree, "orch-brief-open-captain-btn")).toHaveLength(0);
+    const primaryCta = findByTestId(expandedTree, "orch-next-action-primary-cta")[0]!;
+    expect(primaryCta).toBeDefined();
+    (primaryCta.props.onPress as () => void)();
+    expect(onPrimaryAction).toHaveBeenCalledTimes(1);
 
     // Toggle collapse
     const toggle = findByTestId(expandedTree, "orch-brief-preview-toggle")[0]!;
     expect(toggle.props.accessibilityState).toEqual({ expanded: true });
     (toggle.props.onPress as () => void)();
 
-    const collapsedTree = renderStateful(() => NextActionBanner(props));
+    const collapsedTree = renderStateful(() =>
+      NextActionBanner({ ...props, onPrimaryAction }),
+    );
     const collapsedToggle = findByTestId(collapsedTree, "orch-brief-preview-toggle")[0]!;
     expect(collapsedToggle.props.accessibilityState).toEqual({ expanded: false });
     expect(findByTestId(collapsedTree, "orch-brief-open-captain-btn")).toHaveLength(0);
@@ -2081,5 +2126,200 @@ describe("M2 command-center skeleton component contracts", () => {
     } finally {
       runtime.dispose();
     }
+  });
+
+  it("Wave 3B: CompactTeamHeader lifecycle controls (Pause/Resume/Resume wake/Close ConfirmModal) and LaunchWizardCard closed run click", async () => {
+    clearHooks();
+    const onPauseRun = vi.fn(async () => undefined);
+    const onResumeRun = vi.fn(async () => undefined);
+    const onCloseRun = vi.fn(async () => undefined);
+    const onResumeCaptainWake = vi.fn(async () => undefined);
+    const activeHeaderTree = renderStateful(() =>
+      CompactTeamHeader({
+        theme,
+        layout: compactLayout,
+        activeRun: makeRun({ mode: "contract", status: "active", captainWakePaused: true }),
+        workspaceTeam: null,
+        availableTeams: [],
+        availableProfiles: [],
+        occConflictDetected: false,
+        saving: false,
+        onRebindRoleProfile: vi.fn(async () => undefined),
+        onReloadWorkspaceTeam: vi.fn(async () => undefined),
+        onPauseRun,
+        onResumeRun,
+        onCloseRun,
+        onResumeCaptainWake,
+      }),
+    );
+
+    const headerTexts = collectElements(activeHeaderTree, (el) => el.type === "Text").map((el) =>
+      String(el.props.children ?? ""),
+    );
+    expect(headerTexts.some((t) => t.includes("contract"))).toBe(false);
+
+    const pauseBtn = findByTestId(activeHeaderTree, "orch-header-pause-btn")[0]!;
+    expect((pauseBtn.props.style as { minHeight?: number }).minHeight).toBeGreaterThanOrEqual(44);
+    (pauseBtn.props.onPress as () => void)();
+    expect(onPauseRun).toHaveBeenCalledTimes(1);
+
+    const wakeBtn = findByTestId(activeHeaderTree, "orch-header-resume-wake-btn")[0]!;
+    expect((wakeBtn.props.style as { minHeight?: number }).minHeight).toBeGreaterThanOrEqual(44);
+    (wakeBtn.props.onPress as () => void)();
+    expect(onResumeCaptainWake).toHaveBeenCalledTimes(1);
+
+    // Close opens ConfirmModal instead of closing immediately
+    const closeBtn = findByTestId(activeHeaderTree, "orch-header-close-btn")[0]!;
+    (closeBtn.props.onPress as () => void)();
+    expect(onCloseRun).not.toHaveBeenCalled();
+
+    const confirmTree = renderStateful(() =>
+      CompactTeamHeader({
+        theme,
+        layout: compactLayout,
+        activeRun: makeRun({ mode: "contract", status: "active", captainWakePaused: true }),
+        workspaceTeam: null,
+        availableTeams: [],
+        availableProfiles: [],
+        occConflictDetected: false,
+        saving: false,
+        onRebindRoleProfile: vi.fn(async () => undefined),
+        onReloadWorkspaceTeam: vi.fn(async () => undefined),
+        onPauseRun,
+        onResumeRun,
+        onCloseRun,
+        onResumeCaptainWake,
+      }),
+    );
+    const confirmModal = findByTestId(confirmTree, "orch-header-close-confirm-modal")[0]!;
+    expect(confirmModal).toBeDefined();
+    await (confirmModal.props.onConfirm as () => Promise<void>)();
+    expect(onCloseRun).toHaveBeenCalledTimes(1);
+
+    // Paused run shows Resume instead of Pause
+    clearHooks();
+    const pausedTree = renderStateful(() =>
+      CompactTeamHeader({
+        theme,
+        layout: compactLayout,
+        activeRun: makeRun({ status: "paused" }),
+        workspaceTeam: null,
+        availableTeams: [],
+        availableProfiles: [],
+        occConflictDetected: false,
+        saving: false,
+        onRebindRoleProfile: vi.fn(async () => undefined),
+        onReloadWorkspaceTeam: vi.fn(async () => undefined),
+        onPauseRun,
+        onResumeRun,
+      }),
+    );
+    expect(findByTestId(pausedTree, "orch-header-resume-btn")).toHaveLength(1);
+    expect(findByTestId(pausedTree, "orch-header-pause-btn")).toHaveLength(0);
+
+    // LaunchWizardCard recent closed run is clickable and localizes digest.mode
+    clearHooks();
+    const onOpenClosedRun = vi.fn();
+    const wizardProps = {
+      theme,
+      layout: compactLayout,
+      teams: [],
+      recentClosedRuns: [
+        {
+          runId: "run-closed-1",
+          teamName: "alpha",
+          mode: "contract" as const,
+          gate: "brief-confirm" as const,
+          completedTasks: 4,
+          totalTasks: 4,
+          closedAt: 1000,
+        },
+      ],
+      launching: false,
+      onLaunch: vi.fn(async () => undefined),
+      onOpenClosedRun,
+    };
+    const wizardInitial = renderStateful(() => LaunchWizardCard(wizardProps));
+    (findByTestId(wizardInitial, "orch-wizard-recent-runs-toggle")[0]!.props.onPress as () => void)();
+    const wizardTree = renderStateful(() => LaunchWizardCard(wizardProps));
+    const closedCard = findByTestId(wizardTree, "orch-wizard-recent-run-run-closed-1")[0]!;
+    expect(closedCard.props.accessibilityRole).toBe("button");
+    (closedCard.props.onPress as () => void)();
+    expect(onOpenClosedRun).toHaveBeenCalledWith("run-closed-1");
+    const closedTexts = collectElements(closedCard, (el) => el.type === "Text").map((el) =>
+      String(el.props.children ?? ""),
+    );
+    expect(closedTexts.join(" ")).not.toContain("contract");
+
+    // NextActionBanner calm strip uses accessibilityRole="summary"
+    clearHooks();
+    const calmDescriptor = deriveNextAction(makeBaseInput({ activeRun: makeRun({ status: "active" }) }));
+    const calmBanner = renderStateful(() =>
+      NextActionBanner({
+        theme,
+        layout: compactLayout,
+        descriptor: calmDescriptor,
+        locale: "zh",
+      }),
+    );
+    expect(findByTestId(calmBanner, "orch-next-action-banner")[0]!.props.accessibilityRole).toBe(
+      "summary",
+    );
+  });
+
+  it("W3-F8: derives local_done summary for L1/L2 when Deliver tab is hidden and all tasks finished", () => {
+    clearHooks();
+    const doneTask = makeTask({ id: "t-done-1", status: "done", group: "completed" });
+    const localDoneInput = makeBaseInput({
+      activeRun: makeRun({
+        status: "active",
+        mode: "delegation",
+        taskCount: 1,
+        completedTaskCount: 1,
+      }),
+      showDeliverTab: false,
+      changedFileCount: 3,
+      currentGitBranch: "feat/local-done",
+      taskGroups: {
+        attention: [],
+        active: [],
+        waiting: [],
+        queued: [],
+        completed: [doneTask],
+      },
+      deliverState: {
+        hiddenInL1: true,
+        integrationBranch: null,
+        targetBranch: "main",
+        aheadCommits: 0,
+        queueItems: [],
+        lastDeliverError: null,
+      },
+    });
+    const descriptor = deriveNextAction(localDoneInput);
+    expect(descriptor.kind).toBe("local_done");
+    expect(descriptor.tone).toBe("success");
+    expect(descriptor.messageVars).toEqual({
+      done: 1,
+      files: 3,
+      branch: "feat/local-done",
+    });
+
+    const banner = renderStateful(() =>
+      NextActionBanner({
+        theme,
+        layout: compactLayout,
+        descriptor,
+        locale: "zh",
+      }),
+    );
+    expect(findByTestId(banner, "orch-next-action-banner")[0]!.props.accessibilityRole).toBe(
+      "summary",
+    );
+    const bannerTexts = collectElements(banner, (el) => el.type === "Text").map((el) =>
+      String(el.props.children ?? ""),
+    );
+    expect(bannerTexts.join(" ")).toContain("feat/local-done");
+    expect(bannerTexts.join(" ")).toContain("3");
   });
 });

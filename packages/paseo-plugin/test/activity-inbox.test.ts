@@ -394,7 +394,7 @@ describe("ActivityView", () => {
 
     // First expand: transitions to loading state and invokes onReadNote on microtask.
     const itemEl = findByTestId(initial, "orch-activity-item-note-spec")[0]!;
-    expect(itemEl.props.accessibilityRole).toBe("tab");
+    expect(itemEl.props.accessibilityRole).toBe("button");
     (itemEl.props.onPress as () => void)();
     await flushMicrotasks();
 
@@ -1815,5 +1815,130 @@ describe("v1.1 keepalive inbox parsing, folding & UI", () => {
     const plainPluginItem = plainTransformed?.items?.[0] as TimelinePluginInboxItem | undefined;
     expect(plainPluginItem?.data.overflow).toBeUndefined();
     expect(inboxRenderDataSchema.safeParse(plainPluginItem?.data).success).toBe(true);
+  });
+
+  it("Wave 3B: ActivityView localizes category/severity in zh with selectable details; InboxCard localizes overflow and ensures WCAG AA >= 4.5:1", async () => {
+    const { WCAG_AA_TEXT_RATIO, contrastRatio } = await import("../client/ui-kit.js");
+    const assertContrast = (node: unknown, bg: string) => {
+      if (Array.isArray(node)) {
+        for (const c of node) assertContrast(c, bg);
+        return;
+      }
+      if (!node || typeof node !== "object" || !("type" in node) || !("props" in node)) return;
+      const el = node as { type: unknown; props: Record<string, unknown> };
+      const rawStyle = typeof el.props.style === "function" ? el.props.style({ pressed: false }) : el.props.style;
+      const style = Array.isArray(rawStyle)
+        ? Object.assign({}, ...rawStyle.filter((x): x is Record<string, unknown> => typeof x === "object" && x !== null))
+        : (typeof rawStyle === "object" && rawStyle !== null ? (rawStyle as Record<string, unknown>) : {});
+      const nextBg = typeof style.backgroundColor === "string" ? style.backgroundColor : bg;
+      if (el.type === "Text" && typeof style.color === "string") {
+        const ratio = contrastRatio(style.color, nextBg);
+        expect(
+          ratio,
+          `Text "${collectText(el)}" color ${style.color} on ${nextBg} ratio ${ratio.toFixed(2)} < ${WCAG_AA_TEXT_RATIO}`,
+        ).toBeGreaterThanOrEqual(WCAG_AA_TEXT_RATIO);
+      }
+      assertContrast(el.props.children, nextBg);
+    };
+    const assertNoNestedBtn = (node: unknown, insideBtn: boolean) => {
+      if (Array.isArray(node)) {
+        for (const c of node) assertNoNestedBtn(c, insideBtn);
+        return;
+      }
+      if (!node || typeof node !== "object" || !("type" in node) || !("props" in node)) return;
+      const el = node as { props: Record<string, unknown> };
+      const isBtn = el.props.accessibilityRole === "button";
+      expect(isBtn && insideBtn, `Nested button at ${String(el.props.testID)}`).toBe(false);
+      assertNoNestedBtn(el.props.children, insideBtn || isBtn);
+    };
+
+    activeLocale = "zh";
+    try {
+      clearHooks();
+      const items: ActivityTimelineItem[] = [
+        {
+          id: "act-ev-1",
+          category: "event",
+          severity: "warn",
+          title: "Retry triggered",
+          body: "Attempt failed, scheduling retry",
+          timestamp: 1000,
+          details: { attempt: 1, reason: "timeout" },
+        },
+        {
+          id: "act-rep-1",
+          category: "comm",
+          severity: "error",
+          title: "Blocker reported",
+          body: "Missing dependency",
+          timestamp: 2000,
+        },
+      ];
+      const actInitial = renderStateful(() =>
+        ActivityView({
+          theme: darkTheme,
+          compact: true,
+          locale: "zh",
+          runId: "run-1",
+          items,
+          filter: "all",
+          onChangeFilter: vi.fn(),
+        }),
+      );
+      assertNoNestedBtn(actInitial, false);
+      const actText = collectText(actInitial);
+      expect(actText).toContain("事件");
+      expect(actText).toContain("沟通");
+      expect(actText).toContain("警告");
+      expect(actText).toContain("错误");
+
+      (findByTestId(actInitial, "orch-activity-item-act-ev-1")[0]!.props.onPress as () => void)();
+      const actExpanded = renderStateful(() =>
+        ActivityView({
+          theme: darkTheme,
+          compact: true,
+          locale: "zh",
+          runId: "run-1",
+          items,
+          filter: "all",
+          onChangeFilter: vi.fn(),
+        }),
+      );
+      const detailsBox = findByTestId(actExpanded, "orch-activity-item-details-act-ev-1")[0]!;
+      const selectableJson = collectElements(
+        detailsBox,
+        (el) => el.type === "Text" && el.props.selectable === true,
+      );
+      expect(selectableJson.length).toBeGreaterThanOrEqual(1);
+
+      // InboxCard zh overflow & dual-theme contrast across surface0/1/2
+      const inboxData = parseOrchestratorInbox(
+        `<orchestrator_inbox run_id="run-1" batch_id="b-zh-1" timestamp="2026-12-30T10:00:00Z">
+          <member_report role="lead-engineer" kind="progress">Working on Wave 3B</member_report>
+          <inbox_overflow remaining="4" hint="Wait for next wake" />
+        </orchestrator_inbox>`,
+      );
+      for (const theme of [darkTheme, lightTheme]) {
+        clearHooks();
+        const collapsed = renderStateful(() =>
+          InboxCard(makeInboxCardProps(inboxData, { theme })),
+        );
+        assertNoNestedBtn(collapsed, false);
+        assertContrast(collapsed, theme.colors.surface0);
+
+        (findByTestId(collapsed, "orch-inbox-card-b-zh-1")[0]!.props.onPress as () => void)();
+        const expanded = renderStateful(() =>
+          InboxCard(makeInboxCardProps(inboxData, { theme })),
+        );
+        assertNoNestedBtn(expanded, false);
+        assertContrast(expanded, theme.colors.surface0);
+
+        const ovfText = collectText(findByTestId(expanded, "orch-inbox-overflow")[0]!);
+        expect(ovfText).toContain("+4 条排队中");
+        expect(ovfText).not.toContain("queued");
+      }
+    } finally {
+      activeLocale = "en";
+    }
   });
 });

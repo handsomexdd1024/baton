@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { ActivityIndicator, Pressable, Text, View, type ViewStyle } from "react-native";
+import { ActivityIndicator, Pressable, Text, View, type LayoutChangeEvent, type ViewStyle } from "react-native";
 import { useRpc, useTranslation, type PluginScreenProps } from "@getpaseo/plugin/client";
 import {
   ActionButton,
@@ -19,6 +19,11 @@ import {
   type UiTheme,
 } from "../ui-kit.js";
 import { DraftNumericInput } from "../components/DraftNumericInput.js";
+import { ConfirmModal } from "../components/ConfirmModal.js";
+import {
+  MasterDetailSplit,
+  MASTER_DETAIL_BREAKPOINT,
+} from "../components/MasterDetailSplit.js";
 import { catalogKey, routesKey, teamsKey } from "../query-keys.js";
 import { messages } from "../i18n.js";
 import {
@@ -169,7 +174,7 @@ export function CsvField({
         placeholderTextColor={theme.colors.foregroundMuted}
         selectionColor={theme.colors.accent}
         style={{
-          minHeight: 40,
+          minHeight: layout.compact ? 44 : 38,
           borderRadius: 8,
           borderWidth: 1,
           borderColor: theme.colors.border,
@@ -242,7 +247,7 @@ export function Field({
         multiline={multiline}
         numberOfLines={multiline ? 3 : 1}
         style={{
-          minHeight: multiline ? 88 : 40,
+          minHeight: multiline ? 88 : (layout.compact ? 44 : 38),
           borderRadius: 8,
           borderWidth: 1,
           borderColor: theme.colors.border,
@@ -411,6 +416,8 @@ export function TileChoice<T extends string>({
           const selected = value === opt.value;
           const tileStyle: ViewStyle = layout.compact
             ? {
+                minHeight: 44,
+                justifyContent: "center",
                 paddingHorizontal: 10,
                 paddingVertical: 8,
                 borderRadius: 8,
@@ -581,6 +588,8 @@ export function AccordionCard({
         accessibilityState={{ expanded }}
         onPress={onToggle}
         style={({ pressed }) => ({
+          minHeight: layout.compact ? 44 : undefined,
+          justifyContent: "center",
           paddingHorizontal: layout.compact ? 12 : 14,
           paddingVertical: layout.compact ? 10 : 12,
           gap: 6,
@@ -662,7 +671,17 @@ export function TeamsScreen({ theme, layout, navigation }: PluginScreenProps) {
   const [expandedDynamic, setExpandedDynamic] = useState<number | null>(null);
   const [expandedRoute, setExpandedRoute] = useState<string | null>(null);
   const [expandedHost, setExpandedHost] = useState<string | null>(null);
-  const [assistOpen, setAssistOpen] = useState(() => !layout.compact);
+  const [containerWidth, setContainerWidth] = useState(0);
+  const [orchestratorTierOpen, setOrchestratorTierOpen] = useState(false);
+  const [policyEditorOpen, setPolicyEditorOpen] = useState(false);
+  const [confirmAction, setConfirmAction] = useState<
+    | { kind: "remove_team"; name: string }
+    | { kind: "reset_teams" }
+    | { kind: "remove_route"; tier: string }
+    | { kind: "reset_routes" }
+    | null
+  >(null);
+  const [assistOpen, setAssistOpen] = useState(false);
   const [assistInput, setAssistInput] = useState("");
   const [assistAgentId, setAssistAgentId] = useState<string | null>(null);
   const [assistWorkspaceId, setAssistWorkspaceId] = useState<string | null>(null);
@@ -1186,8 +1205,10 @@ export function TeamsScreen({ theme, layout, navigation }: PluginScreenProps) {
     else if (host && !host.online) issues.push(t("teams.issueHostOffline", { host: host.label }));
     if (route.maxConcurrency <= 0) issues.push(t("teams.issueMaxConcurrency"));
     if (route.fallback.some((fallback) => fallback.on.length === 0)) issues.push(t("teams.issueFallbackOnEmpty"));
-    check(route.primary, "primary");
-    route.fallback.forEach((fallback, index) => check(fallback, `fallback ${index + 1}`));
+    check(route.primary, t("teams.endpointPrimary"));
+    route.fallback.forEach((fallback, index) =>
+      check(fallback, t("teams.endpointFallback", { index: index + 1 })),
+    );
     return issues;
   };
 
@@ -1574,33 +1595,14 @@ export function TeamsScreen({ theme, layout, navigation }: PluginScreenProps) {
     return t("mode.contract");
   };
 
-  const modeDescription = (mode: (typeof RUN_MODES)[number]): string => {
-    if (mode === "none") return t("modeDesc.none");
-    if (mode === "delegation") return t("modeDesc.delegation");
-    if (mode === "team") return t("modeDesc.team");
-    return t("modeDesc.contract");
-  };
-
   const gateLabel = (gate: (typeof GATES)[number]): string => {
     if (gate === "auto") return t("gate.auto");
     if (gate === "brief-confirm") return t("gate.briefConfirm");
     return t("gate.riskGate");
   };
 
-  const gateDescription = (gate: (typeof GATES)[number]): string => {
-    if (gate === "auto") return t("gateDesc.auto");
-    if (gate === "brief-confirm") return t("gateDesc.briefConfirm");
-    return t("gateDesc.riskGate");
-  };
-
   const mergeStrategyLabel = (strategy: MergeStrategy): string => {
     return strategy === "rebase" ? t("teams.mergeRebase") : t("teams.mergeMerge");
-  };
-
-  const mergeStrategyDescription = (strategy: MergeStrategy): string => {
-    return strategy === "rebase"
-      ? t("teams.mergeRebaseDesc")
-      : t("teams.mergeMergeDesc");
   };
 
   const modeOptions: ChoiceOption<(typeof RUN_MODES)[number]>[] = RUN_MODES.map((m) => ({
@@ -1630,6 +1632,138 @@ export function TeamsScreen({ theme, layout, navigation }: PluginScreenProps) {
     })),
   ];
 
+  useEffect(() => {
+    if (assistJobRunning || assistSubmitting) {
+      setAssistOpen(true);
+    }
+  }, [assistJobRunning, assistSubmitting]);
+
+  const isWide = !layout.compact && containerWidth >= MASTER_DETAIL_BREAKPOINT;
+
+  const handleRootLayout = (event: LayoutChangeEvent) => {
+    const nextWidth = event.nativeEvent.layout.width;
+    if (Number.isFinite(nextWidth) && Math.abs(nextWidth - containerWidth) >= 1) {
+      setContainerWidth(nextWidth);
+    }
+  };
+
+  const renderMasterRow = ({
+    key,
+    title,
+    subtitle,
+    selected,
+    badges,
+    onPress,
+    testID,
+  }: {
+    key: string;
+    title: string;
+    subtitle?: string;
+    selected: boolean;
+    badges?: Array<{ label: string; tone?: BadgeTone }>;
+    onPress: () => void;
+    testID?: string;
+  }) => (
+    <Pressable
+      key={key}
+      testID={testID}
+      accessibilityRole="button"
+      accessibilityLabel={title}
+      accessibilityState={{ selected }}
+      onPress={onPress}
+      style={({ pressed }) => ({
+        gap: 4,
+        minHeight: 44,
+        paddingVertical: 8,
+        paddingHorizontal: 10,
+        borderRadius: 8,
+        borderWidth: 1,
+        borderColor: selected ? theme.colors.accent : theme.colors.border,
+        borderLeftWidth: selected ? 3 : 1,
+        borderLeftColor: selected ? theme.colors.accent : theme.colors.border,
+        backgroundColor: selected
+          ? theme.colors.surface2
+          : pressed
+            ? theme.colors.surface2
+            : theme.colors.surface0,
+      })}
+    >
+      <Text
+        numberOfLines={1}
+        style={{
+          color: resolveReadableTextOnSurface(
+            theme.colors.foreground,
+            selected ? theme.colors.surface2 : theme.colors.surface0,
+          ),
+          fontSize: fs(theme, "sm"),
+          fontWeight: selected ? "700" : "600",
+        }}
+      >
+        {title}
+      </Text>
+      {subtitle ? (
+        <Text
+          numberOfLines={1}
+          style={{
+            color: resolveReadableTextOnSurface(
+              theme.colors.foregroundMuted,
+              selected ? theme.colors.surface2 : theme.colors.surface0,
+            ),
+            fontSize: fs(theme, "sm"),
+          }}
+        >
+          {subtitle}
+        </Text>
+      ) : null}
+      {badges && badges.length > 0 ? (
+        <View style={chipRow}>
+          {badges.slice(0, 2).map((badge, idx) => (
+            <StatusBadge
+              key={`${badge.label}-${idx}`}
+              theme={theme}
+              layout={layout}
+              label={badge.label}
+              tone={badge.tone ?? "neutral"}
+            />
+          ))}
+        </View>
+      ) : null}
+    </Pressable>
+  );
+
+  const effectiveExpandedTier =
+    expandedTier && team && Object.prototype.hasOwnProperty.call(team.tiers, expandedTier)
+      ? expandedTier
+      : isWide && tierKeys.length > 0
+        ? tierKeys[0]!
+        : null;
+  const effectiveExpandedAnchor =
+    expandedAnchor !== null && team && expandedAnchor >= 0 && expandedAnchor < team.anchors.length
+      ? expandedAnchor
+      : isWide && team && team.anchors.length > 0
+        ? 0
+        : null;
+  const effectiveExpandedDynamic =
+    expandedDynamic !== null && team && expandedDynamic >= 0 && expandedDynamic < team.dynamicRoles.length
+      ? expandedDynamic
+      : isWide && team && team.dynamicRoles.length > 0
+        ? 0
+        : null;
+  const effectiveExpandedRoute =
+    expandedRoute && routeEntries.some(([k]) => k === expandedRoute)
+      ? expandedRoute
+      : isWide && routeEntries.length > 0
+        ? routeEntries[0]![0]
+        : null;
+
+  const boundTierCount = tierKeys.filter((k) => Boolean(profile?.tiers[k])).length;
+  const currentOrchestratorTierHint =
+    team?.orchestratorTier === FOLLOW_SESSION_TIER
+      ? t("teams.followSession")
+      : team
+        ? `${team.orchestratorTier} · ${tierModelHint(team.orchestratorTier, profile, hostLabels, team.tiers[team.orchestratorTier]?.optional)}`
+        : "";
+
   const roleTierOptions: ChoiceOption<string>[] = tierKeys.map((key) => ({
     value: key,
     label: key,
@@ -1637,6 +1771,7 @@ export function TeamsScreen({ theme, layout, navigation }: PluginScreenProps) {
   }));
 
   return (
+    <View style={{ flex: 1, minWidth: 0, backgroundColor: theme.colors.surface0 }} onLayout={handleRootLayout}>
     <ScrollView
       style={{ flex: 1, backgroundColor: theme.colors.surface0 }}
       contentContainerStyle={{
@@ -1705,160 +1840,73 @@ export function TeamsScreen({ theme, layout, navigation }: PluginScreenProps) {
             </Text>
           )}
           <ActionButton theme={theme} layout={layout} label={t("teams.reload")} variant="ghost" onPress={reloadAll} />
-        </View>
-      </View>
-
-      {/* Browser-Style Top Tab Strip: [ team-1 ] [ team-2 ] [ + ] | [ 主机路由 ] */}
-      <View
-        role="tablist"
-        accessibilityRole="tablist"
-        style={{
-          borderBottomWidth: 1,
-          borderBottomColor: theme.colors.border,
-          paddingBottom: 2,
-        }}
-        testID="teams-screen-tabs"
-      >
-        <ScrollView
-          horizontal
-          showsHorizontalScrollIndicator={false}
-          contentContainerStyle={{ flexDirection: "row", alignItems: "flex-end", gap: 4 }}
-        >
-          {teams.map((item, index) => {
-            const active = topTab === "teams" && index === teamPosition;
-            return (
-              <Pressable
-                key={teamIds[index] ?? `team-slot-${index}`}
-                accessibilityRole="tab"
-                accessibilityState={{ selected: active, disabled: false }}
-                aria-selected={active}
-                onPress={() => {
-                  setTopTab("teams");
-                  setTeamIndex(index);
-                  setExpandedTier(null);
-                  setExpandedAnchor(null);
-                  setExpandedDynamic(null);
-                }}
-                style={({ pressed }) => ({
-                  paddingHorizontal: 14,
-                  paddingVertical: 9,
-                  borderTopLeftRadius: 9,
-                  borderTopRightRadius: 9,
-                  borderWidth: 1,
-                  borderBottomWidth: active ? 2 : 1,
-                  borderColor: active ? theme.colors.accent : theme.colors.border,
-                  borderBottomColor: active ? theme.colors.accent : theme.colors.border,
-                  backgroundColor: active
-                    ? theme.colors.surface2
-                    : pressed
-                      ? theme.colors.surface2
-                      : theme.colors.surface1,
-                })}
-              >
-                <Text
-                  numberOfLines={1}
-                  style={{
-                    color: active ? theme.colors.foreground : theme.colors.foregroundMuted,
-                    fontSize: fs(theme, "sm"),
-                    fontWeight: active ? "700" : "500",
-                  }}
-                >
-                  {item.name || t("teams.teamFallbackName", { index: index + 1 })}
-                </Text>
-              </Pressable>
-            );
-          })}
-
-          {/* Browser '+' New Team Tab */}
           <Pressable
+            testID="teams-assist-toggle-btn"
             accessibilityRole="button"
-            accessibilityLabel={t("teams.newTeam")}
-            onPress={addTeamQuick}
-            testID="teams-tab-add"
+            accessibilityLabel={t("teams.aiDrawerToggle")}
+            accessibilityState={{ expanded: assistOpen }}
+            onPress={() => setAssistOpen((v) => !v)}
             style={({ pressed }) => ({
+              flexDirection: "row",
+              alignItems: "center",
+              justifyContent: "center",
+              gap: 6,
+              minHeight: layout.compact ? 44 : 38,
               paddingHorizontal: 12,
-              paddingVertical: 9,
-              borderTopLeftRadius: 9,
-              borderTopRightRadius: 9,
+              paddingVertical: 6,
+              borderRadius: 8,
               borderWidth: 1,
-              borderColor: theme.colors.border,
-              backgroundColor: pressed ? theme.colors.surface2 : theme.colors.surface1,
-            })}
-          >
-            <Text
-              style={{
-                color: resolveReadableTextOnSurface(theme.colors.accent, theme.colors.surface1),
-                fontSize: fs(theme, "base"),
-                fontWeight: "700",
-                lineHeight: 17,
-              }}
-            >
-              +
-            </Text>
-          </Pressable>
-
-          {/* Subtle Divider */}
-          <View
-            style={{
-              width: 1,
-              height: 22,
-              backgroundColor: theme.colors.border,
-              marginHorizontal: 6,
-              alignSelf: "center",
-            }}
-          />
-
-          {/* Host Routes Tab */}
-          <Pressable
-            accessibilityRole="tab"
-            accessibilityState={{ selected: topTab === "routes", disabled: false }}
-            aria-selected={topTab === "routes"}
-            onPress={() => setTopTab("routes")}
-            testID="teams-tab-routes"
-            style={({ pressed }) => ({
-              paddingHorizontal: 14,
-              paddingVertical: 9,
-              borderTopLeftRadius: 9,
-              borderTopRightRadius: 9,
-              borderWidth: 1,
-              borderBottomWidth: topTab === "routes" ? 2 : 1,
-              borderColor: topTab === "routes" ? theme.colors.accent : theme.colors.border,
-              borderBottomColor: topTab === "routes" ? theme.colors.accent : theme.colors.border,
-              backgroundColor:
-                topTab === "routes"
-                  ? theme.colors.surface2
-                  : pressed
-                    ? theme.colors.surface2
-                    : theme.colors.surface1,
+              borderColor: assistOpen ? theme.colors.accent : theme.colors.border,
+              backgroundColor: assistOpen ? theme.colors.accent : theme.colors.surface1,
+              opacity: pressed ? 0.8 : 1,
             })}
           >
             <Text
               numberOfLines={1}
               style={{
-                color: topTab === "routes" ? theme.colors.foreground : theme.colors.foregroundMuted,
+                color: assistOpen
+                  ? resolveSolidButtonForeground(theme.colors.accent, theme.colors.accentForeground)
+                  : resolveReadableTextOnSurface(theme.colors.foreground, theme.colors.surface1),
                 fontSize: fs(theme, "sm"),
-                fontWeight: topTab === "routes" ? "700" : "500",
+                fontWeight: "600",
               }}
             >
-              {`${t("teams.tab.routes")} (${routeEntries.length})`}
+              {t("teams.aiDrawerToggle")}
             </Text>
           </Pressable>
-        </ScrollView>
+        </View>
       </View>
 
-      {/* Inline AI Chat Bar for conversational Team & Route customization */}
-      <AccordionCard
-        theme={theme}
-        layout={layout}
-        title={t("assist.title")}
-        subtitle={t("assist.subtitle")}
-        badges={assistBadges.length > 0 ? assistBadges : undefined}
-        expanded={assistOpen}
-        onToggle={() => setAssistOpen((v) => !v)}
-        expandLabel={t("teams.expand")}
-        collapseLabel={t("teams.collapse")}
-        testID="teams-assist-card"
-      >
+      {/* Global AI Team Designer Drawer (default collapsed; auto-opens while job running) */}
+      {assistOpen ? (
+        <SectionCard
+          theme={theme}
+          layout={layout}
+          title={t("teams.aiDrawerTitle")}
+          subtitle={t("assist.subtitle")}
+          headerRight={
+            <View style={chipRow}>
+              {assistBadges.map((badge, index) => (
+                <StatusBadge
+                  key={`${badge.label}-${index}`}
+                  theme={theme}
+                  layout={layout}
+                  label={badge.label}
+                  tone={badge.tone ?? "neutral"}
+                />
+              ))}
+              <ActionButton
+                theme={theme}
+                layout={layout}
+                label={t("teams.aiDrawerClose")}
+                variant="ghost"
+                testID="teams-assist-close-btn"
+                onPress={() => setAssistOpen(false)}
+              />
+            </View>
+          }
+          testID="teams-assist-card"
+        >
         <View
           testID="teams-assist-workspace-slot"
           style={{ minHeight: layout.compact ? 64 : 62, gap: 6, justifyContent: "flex-start" }}
@@ -1886,7 +1934,7 @@ export function TeamsScreen({ theme, layout, navigation }: PluginScreenProps) {
               <View
                 testID="teams-assist-workspace-placeholder"
                 style={{
-                  minHeight: layout.compact ? 36 : 38,
+                  minHeight: layout.compact ? 44 : 38,
                   borderRadius: 9,
                   borderWidth: 1,
                   borderColor: theme.colors.border,
@@ -1994,7 +2042,7 @@ export function TeamsScreen({ theme, layout, navigation }: PluginScreenProps) {
                     alignItems: "center",
                     justifyContent: "center",
                     gap: layout.compact ? 4 : 6,
-                    minHeight: layout.compact ? 36 : 40,
+                    minHeight: layout.compact ? 44 : 38,
                     paddingHorizontal: layout.compact ? 10 : 14,
                     paddingVertical: layout.compact ? 6 : 8,
                     borderRadius: 8,
@@ -2045,7 +2093,152 @@ export function TeamsScreen({ theme, layout, navigation }: PluginScreenProps) {
             ) : null}
           </View>
         </View>
-      </AccordionCard>
+        </SectionCard>
+      ) : null}
+
+      {/* Browser-Style Top Tab Strip: [ team-1 ] [ team-2 ] [ + ] | [ 主机路由 ] */}
+      <View
+        role="tablist"
+        accessibilityRole="tablist"
+        style={{
+          borderBottomWidth: 1,
+          borderBottomColor: theme.colors.border,
+          paddingBottom: 2,
+        }}
+        testID="teams-screen-tabs"
+      >
+        <ScrollView
+          horizontal
+          showsHorizontalScrollIndicator={false}
+          contentContainerStyle={{ flexDirection: "row", alignItems: "flex-end", gap: 4 }}
+        >
+          {teams.map((item, index) => {
+            const active = topTab === "teams" && index === teamPosition;
+            return (
+              <Pressable
+                key={teamIds[index] ?? `team-slot-${index}`}
+                accessibilityRole="tab"
+                accessibilityState={{ selected: active, disabled: false }}
+                aria-selected={active}
+                onPress={() => {
+                  setTopTab("teams");
+                  setTeamIndex(index);
+                  setExpandedTier(null);
+                  setExpandedAnchor(null);
+                  setExpandedDynamic(null);
+                }}
+                style={({ pressed }) => ({
+                  minHeight: layout.compact ? 44 : undefined,
+                  justifyContent: "center",
+                  paddingHorizontal: 14,
+                  paddingVertical: 9,
+                  borderTopLeftRadius: 9,
+                  borderTopRightRadius: 9,
+                  borderWidth: 1,
+                  borderBottomWidth: active ? 2 : 1,
+                  borderColor: active ? theme.colors.accent : theme.colors.border,
+                  borderBottomColor: active ? theme.colors.accent : theme.colors.border,
+                  backgroundColor: active
+                    ? theme.colors.surface2
+                    : pressed
+                      ? theme.colors.surface2
+                      : theme.colors.surface1,
+                })}
+              >
+                <Text
+                  numberOfLines={1}
+                  style={{
+                    color: active ? theme.colors.foreground : theme.colors.foregroundMuted,
+                    fontSize: fs(theme, "sm"),
+                    fontWeight: active ? "700" : "500",
+                  }}
+                >
+                  {item.name || t("teams.teamFallbackName", { index: index + 1 })}
+                </Text>
+              </Pressable>
+            );
+          })}
+
+          {/* Browser '+' New Team Tab */}
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={t("teams.newTeam")}
+            onPress={addTeamQuick}
+            testID="teams-tab-add"
+            style={({ pressed }) => ({
+              minHeight: layout.compact ? 44 : undefined,
+              justifyContent: "center",
+              paddingHorizontal: 12,
+              paddingVertical: 9,
+              borderTopLeftRadius: 9,
+              borderTopRightRadius: 9,
+              borderWidth: 1,
+              borderColor: theme.colors.border,
+              backgroundColor: pressed ? theme.colors.surface2 : theme.colors.surface1,
+            })}
+          >
+            <Text
+              style={{
+                color: resolveReadableTextOnSurface(theme.colors.accent, theme.colors.surface1),
+                fontSize: fs(theme, "base"),
+                fontWeight: "700",
+                lineHeight: 17,
+              }}
+            >
+              +
+            </Text>
+          </Pressable>
+
+          {/* Subtle Divider */}
+          <View
+            style={{
+              width: 1,
+              height: 22,
+              backgroundColor: theme.colors.border,
+              marginHorizontal: 6,
+              alignSelf: "center",
+            }}
+          />
+
+          {/* Host Routes Tab */}
+          <Pressable
+            accessibilityRole="tab"
+            accessibilityState={{ selected: topTab === "routes", disabled: false }}
+            aria-selected={topTab === "routes"}
+            onPress={() => setTopTab("routes")}
+            testID="teams-tab-routes"
+            style={({ pressed }) => ({
+              minHeight: layout.compact ? 44 : undefined,
+              justifyContent: "center",
+              paddingHorizontal: 14,
+              paddingVertical: 9,
+              borderTopLeftRadius: 9,
+              borderTopRightRadius: 9,
+              borderWidth: 1,
+              borderBottomWidth: topTab === "routes" ? 2 : 1,
+              borderColor: topTab === "routes" ? theme.colors.accent : theme.colors.border,
+              borderBottomColor: topTab === "routes" ? theme.colors.accent : theme.colors.border,
+              backgroundColor:
+                topTab === "routes"
+                  ? theme.colors.surface2
+                  : pressed
+                    ? theme.colors.surface2
+                    : theme.colors.surface1,
+            })}
+          >
+            <Text
+              numberOfLines={1}
+              style={{
+                color: topTab === "routes" ? theme.colors.foreground : theme.colors.foregroundMuted,
+                fontSize: fs(theme, "sm"),
+                fontWeight: topTab === "routes" ? "700" : "500",
+              }}
+            >
+              {`${t("teams.tab.routes")} (${routeEntries.length})`}
+            </Text>
+          </Pressable>
+        </ScrollView>
+      </View>
 
       {feedback ? (
         feedback.ok ? (
@@ -2102,144 +2295,426 @@ export function TeamsScreen({ theme, layout, navigation }: PluginScreenProps) {
                     testID="teams-sub-tabs"
                   />
 
-                  {/* Sub-tab 1: Overview */}
-                  {teamSubTab === "overview" ? (
-                    <SectionCard
-                      theme={theme}
-                      layout={layout}
-                      title={team.name}
-                      subtitle={t("teams.overviewSubtitle")}
-                      headerRight={
-                        teams.length > 1 ? (
+                  {/* Sub-tab 1: Compact Overview Profile Card (<= 240px) + Danger Zone */}
+                  {teamSubTab === "overview" ? (() => {
+                    const teamMissingRequiredRoutes = profile
+                      ? Object.entries(team.tiers)
+                          .filter(([key, spec]) => !spec.optional && !profile.tiers[key])
+                          .map(([key]) => key)
+                      : [];
+                    return (
+                    <View style={{ gap: 12 }}>
+                      <View
+                        testID="teams-overview-card"
+                        style={{
+                          backgroundColor: theme.colors.surface1,
+                          borderColor: theme.colors.border,
+                          borderWidth: 1,
+                          borderRadius: 12,
+                          padding: layout.compact ? 12 : 12,
+                          gap: 8,
+                        }}
+                      >
+                        {/* Row 1: Identity summary + max concurrency + policy editor toggle */}
+                        <View
+                          style={{
+                            flexDirection: "row",
+                            alignItems: "flex-start",
+                            justifyContent: "space-between",
+                            gap: 8,
+                          }}
+                        >
+                          <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+                            <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
+                              <Text
+                                numberOfLines={1}
+                                style={{
+                                  color: resolveReadableTextOnSurface(theme.colors.foreground, theme.colors.surface1),
+                                  fontSize: fs(theme, "base"),
+                                  fontWeight: "700",
+                                }}
+                              >
+                                {team.name || t("teams.teamFallbackName", { index: teamPosition + 1 })}
+                              </Text>
+                              <StatusBadge
+                                theme={theme}
+                                layout={layout}
+                                label={`${t("teams.fieldMaxActiveMembers")}: ${team.maxActiveMembers}`}
+                                tone="neutral"
+                              />
+                            </View>
+                            {team.description ? (
+                              <Text
+                                numberOfLines={1}
+                                style={{
+                                  color: resolveReadableTextOnSurface(theme.colors.foregroundMuted, theme.colors.surface1),
+                                  fontSize: fs(theme, "sm"),
+                                }}
+                              >
+                                {team.description}
+                              </Text>
+                            ) : null}
+                          </View>
+                          <Pressable
+                            testID="teams-edit-policy-toggle"
+                            accessibilityRole="button"
+                            accessibilityLabel={
+                              policyEditorOpen
+                                ? t("teams.editPolicyHide")
+                                : t("teams.editPolicyToggle")
+                            }
+                            accessibilityState={{ expanded: policyEditorOpen }}
+                            onPress={() => setPolicyEditorOpen((v) => !v)}
+                            style={({ pressed }) => ({
+                              minHeight: layout.compact ? 44 : 32,
+                              paddingHorizontal: 10,
+                              borderRadius: 8,
+                              borderWidth: 1,
+                              borderColor: theme.colors.border,
+                              backgroundColor: theme.colors.surface2,
+                              justifyContent: "center",
+                              flexShrink: 0,
+                              opacity: pressed ? 0.78 : 1,
+                            })}
+                          >
+                            <Text
+                              numberOfLines={1}
+                              style={{
+                                color: resolveReadableTextOnSurface(theme.colors.accent, theme.colors.surface2),
+                                fontSize: fs(theme, "sm"),
+                                fontWeight: "600",
+                              }}
+                            >
+                              {policyEditorOpen
+                                ? t("teams.editPolicyHide")
+                                : t("teams.editPolicyToggle")}
+                            </Text>
+                          </Pressable>
+                        </View>
+
+                        {/* Row 2: Default collaboration policy badges */}
+                        <View style={chipRow}>
+                          <StatusBadge
+                            theme={theme}
+                            layout={layout}
+                            label={`${t("teams.fieldDefaultMode")}: ${modeLabel(team.defaultMode)}`}
+                            tone="info"
+                          />
+                          <StatusBadge
+                            theme={theme}
+                            layout={layout}
+                            label={`${t("teams.fieldDefaultGate")}: ${gateLabel(team.defaultGate)}`}
+                            tone="neutral"
+                          />
+                          <StatusBadge
+                            theme={theme}
+                            layout={layout}
+                            label={`${t("teams.fieldMergeStrategy")}: ${mergeStrategyLabel(team.mergeStrategy)}`}
+                            tone="neutral"
+                          />
+                        </View>
+
+                        {/* Row 3: Clickable topology health counters (scoped to current team.tiers) */}
+                        <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
+                          <Pressable
+                            testID="teams-health-tiers-btn"
+                            accessibilityRole="button"
+                            accessibilityLabel={t("teams.healthTiers", { bound: boundTierCount, total: tierKeys.length })}
+                            onPress={() => setTeamSubTab("tiers")}
+                            style={({ pressed }) => ({
+                              minHeight: layout.compact ? 44 : 32,
+                              paddingHorizontal: 10,
+                              borderRadius: 8,
+                              borderWidth: 1,
+                              borderColor: theme.colors.border,
+                              backgroundColor: theme.colors.surface2,
+                              justifyContent: "center",
+                              opacity: pressed ? 0.78 : 1,
+                            })}
+                          >
+                            <Text
+                              numberOfLines={1}
+                              style={{
+                                color: resolveReadableTextOnSurface(theme.colors.accent, theme.colors.surface2),
+                                fontSize: fs(theme, "sm"),
+                                fontWeight: "600",
+                              }}
+                            >
+                              {t("teams.healthTiers", { bound: boundTierCount, total: tierKeys.length })}
+                            </Text>
+                          </Pressable>
+                          <Pressable
+                            testID="teams-health-anchors-btn"
+                            accessibilityRole="button"
+                            accessibilityLabel={t("teams.healthAnchors", { count: team.anchors.length })}
+                            onPress={() => setTeamSubTab("anchors")}
+                            style={({ pressed }) => ({
+                              minHeight: layout.compact ? 44 : 32,
+                              paddingHorizontal: 10,
+                              borderRadius: 8,
+                              borderWidth: 1,
+                              borderColor: theme.colors.border,
+                              backgroundColor: theme.colors.surface2,
+                              justifyContent: "center",
+                              opacity: pressed ? 0.78 : 1,
+                            })}
+                          >
+                            <Text
+                              numberOfLines={1}
+                              style={{
+                                color: resolveReadableTextOnSurface(theme.colors.foreground, theme.colors.surface2),
+                                fontSize: fs(theme, "sm"),
+                                fontWeight: "600",
+                              }}
+                            >
+                              {t("teams.healthAnchors", { count: team.anchors.length })}
+                            </Text>
+                          </Pressable>
+                          <Pressable
+                            testID="teams-health-dynamic-btn"
+                            accessibilityRole="button"
+                            accessibilityLabel={t("teams.healthDynamic", { count: team.dynamicRoles.length })}
+                            onPress={() => setTeamSubTab("dynamic")}
+                            style={({ pressed }) => ({
+                              minHeight: layout.compact ? 44 : 32,
+                              paddingHorizontal: 10,
+                              borderRadius: 8,
+                              borderWidth: 1,
+                              borderColor: theme.colors.border,
+                              backgroundColor: theme.colors.surface2,
+                              justifyContent: "center",
+                              opacity: pressed ? 0.78 : 1,
+                            })}
+                          >
+                            <Text
+                              numberOfLines={1}
+                              style={{
+                                color: resolveReadableTextOnSurface(theme.colors.foreground, theme.colors.surface2),
+                                fontSize: fs(theme, "sm"),
+                                fontWeight: "600",
+                              }}
+                            >
+                              {t("teams.healthDynamic", { count: team.dynamicRoles.length })}
+                            </Text>
+                          </Pressable>
+                          {teamMissingRequiredRoutes.length > 0 ? (
+                            <StatusBadge
+                              theme={theme}
+                              layout={layout}
+                              label={t("teams.healthMissingRoutes", { count: teamMissingRequiredRoutes.length })}
+                              tone="warning"
+                            />
+                          ) : (
+                            <StatusBadge
+                              theme={theme}
+                              layout={layout}
+                              label={t("teams.healthAllBound")}
+                              tone="success"
+                            />
+                          )}
+                        </View>
+
+                        {/* Row 4: Single-row Orchestrator Tier summary + default-collapsed tier picker */}
+                        <View
+                          style={{
+                            flexDirection: "row",
+                            alignItems: "center",
+                            justifyContent: "space-between",
+                            gap: 8,
+                            paddingTop: 6,
+                            borderTopWidth: 1,
+                            borderTopColor: theme.colors.border,
+                          }}
+                        >
+                          <Text
+                            numberOfLines={1}
+                            style={{
+                              flex: 1,
+                              minWidth: 0,
+                              color: resolveReadableTextOnSurface(theme.colors.foregroundMuted, theme.colors.surface1),
+                              fontSize: fs(theme, "sm"),
+                            }}
+                          >
+                            {t("teams.healthCaptainModel", { model: currentOrchestratorTierHint })}
+                          </Text>
+                          <Pressable
+                            testID="teams-orchestrator-tier-toggle"
+                            accessibilityRole="button"
+                            accessibilityLabel={
+                              orchestratorTierOpen
+                                ? t("teams.orchestratorTierHide")
+                                : t("teams.orchestratorTierToggle")
+                            }
+                            accessibilityState={{ expanded: orchestratorTierOpen }}
+                            onPress={() => setOrchestratorTierOpen((v) => !v)}
+                            style={({ pressed }) => ({
+                              minHeight: layout.compact ? 44 : 32,
+                              paddingHorizontal: 10,
+                              borderRadius: 8,
+                              borderWidth: 1,
+                              borderColor: theme.colors.border,
+                              backgroundColor: theme.colors.surface2,
+                              justifyContent: "center",
+                              flexShrink: 0,
+                              opacity: pressed ? 0.78 : 1,
+                            })}
+                          >
+                            <Text
+                              numberOfLines={1}
+                              style={{
+                                color: resolveReadableTextOnSurface(theme.colors.accent, theme.colors.surface2),
+                                fontSize: fs(theme, "sm"),
+                                fontWeight: "600",
+                              }}
+                            >
+                              {orchestratorTierOpen
+                                ? t("teams.orchestratorTierHide")
+                                : t("teams.orchestratorTierToggle")}
+                            </Text>
+                          </Pressable>
+                        </View>
+
+                        {policyEditorOpen ? (
+                          <View testID="teams-edit-policy-panel" style={{ gap: 10, paddingTop: 6, borderTopWidth: 1, borderTopColor: theme.colors.border }}>
+                            <FieldPair layout={layout}>
+                              <Field
+                                theme={theme}
+                                layout={layout}
+                                label={t("teams.fieldTeamName")}
+                                value={team.name}
+                                inRow
+                                onChange={(value) => patchTeam((current) => ({ ...current, name: value }))}
+                              />
+                              <DraftNumericInput
+                                theme={theme}
+                                layout={layout}
+                                label={t("teams.fieldMaxActiveMembers")}
+                                value={team.maxActiveMembers}
+                                min={1}
+                                allowEmpty={false}
+                                inRow
+                                onChange={(value) => {
+                                  if (value === undefined) return;
+                                  patchTeam((current) => ({
+                                    ...current,
+                                    maxActiveMembers: value,
+                                  }));
+                                }}
+                              />
+                            </FieldPair>
+                            <Field
+                              theme={theme}
+                              layout={layout}
+                              label={t("teams.fieldDescription")}
+                              value={team.description}
+                              onChange={(value) => patchTeam((current) => ({ ...current, description: value }))}
+                            />
+                            <FieldPair layout={layout}>
+                              <SegmentedChoice
+                                theme={theme}
+                                layout={layout}
+                                label={t("teams.fieldDefaultMode")}
+                                options={modeOptions}
+                                value={team.defaultMode}
+                                inRow
+                                onChange={(value) => patchTeam((current) => ({ ...current, defaultMode: value }))}
+                              />
+                              <SegmentedChoice
+                                theme={theme}
+                                layout={layout}
+                                label={t("teams.fieldDefaultGate")}
+                                options={gateOptions}
+                                value={team.defaultGate}
+                                inRow
+                                onChange={(value) => patchTeam((current) => ({ ...current, defaultGate: value }))}
+                              />
+                            </FieldPair>
+                            <SegmentedChoice
+                              theme={theme}
+                              layout={layout}
+                              label={t("teams.fieldMergeStrategy")}
+                              options={mergeStrategyOptions}
+                              value={team.mergeStrategy}
+                              onChange={(value) => patchTeam((current) => ({ ...current, mergeStrategy: value }))}
+                            />
+                          </View>
+                        ) : null}
+
+                        {orchestratorTierOpen ? (
+                          <View testID="teams-orchestrator-tier-picker" style={{ gap: 10, paddingTop: 6, borderTopWidth: 1, borderTopColor: theme.colors.border }}>
+                            <TileChoice
+                              theme={theme}
+                              layout={layout}
+                              label={t("teams.fieldOrchestratorTier")}
+                              options={orchestratorTierOptions}
+                              value={team.orchestratorTier}
+                              onChange={(value) => patchTeam((current) => ({ ...current, orchestratorTier: value }))}
+                            />
+                          </View>
+                        ) : null}
+                      </View>
+
+                      {/* Dedicated Danger Zone */}
+                      <SectionCard
+                        theme={theme}
+                        layout={layout}
+                        title={t("teams.dangerZoneTitle")}
+                        subtitle={t("teams.dangerZoneSubtitle")}
+                        testID="teams-danger-zone"
+                      >
+                        <View style={chipRow}>
+                          {teams.length > 1 ? (
+                            <ActionButton
+                              theme={theme}
+                              layout={layout}
+                              label={t("teams.removeTeam")}
+                              variant="danger"
+                              testID="teams-remove-team-btn"
+                              onPress={() => setConfirmAction({ kind: "remove_team", name: team.name })}
+                            />
+                          ) : null}
                           <ActionButton
                             theme={theme}
                             layout={layout}
-                            label={t("teams.removeTeam")}
-                            variant="danger"
-                            onPress={removeTeam}
+                            label={t("teams.resetDefaults")}
+                            variant="ghost"
+                            testID="teams-reset-defaults-btn"
+                            onPress={() => setConfirmAction({ kind: "reset_teams" })}
                           />
-                        ) : undefined
-                      }
-                    >
-                      <FieldPair layout={layout}>
-                        <Field
-                          theme={theme}
-                          layout={layout}
-                          label={t("teams.fieldTeamName")}
-                          value={team.name}
-                          inRow
-                          onChange={(value) => patchTeam((current) => ({ ...current, name: value }))}
-                        />
-                        <DraftNumericInput
-                          theme={theme}
-                          layout={layout}
-                          label={t("teams.fieldMaxActiveMembers")}
-                          value={team.maxActiveMembers}
-                          min={1}
-                          allowEmpty={false}
-                          inRow
-                          onChange={(value) => {
-                            if (value === undefined) return;
-                            patchTeam((current) => ({
-                              ...current,
-                              maxActiveMembers: value,
-                            }));
-                          }}
-                        />
-                      </FieldPair>
-                      <Field
-                        theme={theme}
-                        layout={layout}
-                        label={t("teams.fieldDescription")}
-                        value={team.description}
-                        multiline
-                        onChange={(value) => patchTeam((current) => ({ ...current, description: value }))}
-                      />
-                      {/* Balanced 2-column row on wide screens, stacked on phone */}
-                      <FieldPair layout={layout}>
-                        <View style={layout.compact ? { gap: 4 } : { flex: 1, minWidth: 0, gap: 4 }}>
-                          <SegmentedChoice
-                            theme={theme}
-                            layout={layout}
-                            label={t("teams.fieldDefaultMode")}
-                            options={modeOptions}
-                            value={team.defaultMode}
-                            onChange={(value) => patchTeam((current) => ({ ...current, defaultMode: value }))}
-                          />
-                          <Text style={textSmall}>{modeDescription(team.defaultMode)}</Text>
                         </View>
-                        <View style={layout.compact ? { gap: 4 } : { flex: 1, minWidth: 0, gap: 4 }}>
-                          <SegmentedChoice
-                            theme={theme}
-                            layout={layout}
-                            label={t("teams.fieldDefaultGate")}
-                            options={gateOptions}
-                            value={team.defaultGate}
-                            onChange={(value) => patchTeam((current) => ({ ...current, defaultGate: value }))}
-                          />
-                          <Text style={textSmall}>{gateDescription(team.defaultGate)}</Text>
-                        </View>
-                      </FieldPair>
-                      <View style={{ gap: 4 }}>
-                        <SegmentedChoice
-                          theme={theme}
-                          layout={layout}
-                          label={t("teams.fieldMergeStrategy")}
-                          options={mergeStrategyOptions}
-                          value={team.mergeStrategy}
-                          onChange={(value) => patchTeam((current) => ({ ...current, mergeStrategy: value }))}
-                        />
-                        <Text style={textSmall}>{mergeStrategyDescription(team.mergeStrategy)}</Text>
-                        <Text style={textSmall}>{t("teams.mergeStrategyDefaultHint")}</Text>
-                      </View>
-                      <TileChoice
-                        theme={theme}
-                        layout={layout}
-                        label={t("teams.fieldOrchestratorTier")}
-                        options={orchestratorTierOptions}
-                        value={team.orchestratorTier}
-                        onChange={(value) => patchTeam((current) => ({ ...current, orchestratorTier: value }))}
-                      />
-                    </SectionCard>
-                  ) : null}
+                      </SectionCard>
+                    </View>
+                    );
+                  })() : null}
 
                   {/* Sub-tab 2: Capability Tiers */}
-                  {teamSubTab === "tiers" ? (
-                    <View style={{ gap: 10 }}>
-                      {Object.entries(team.tiers).map(([key, tier]) => {
-                        const used =
-                          team.orchestratorTier === key ||
-                          team.anchors.some((anchor) => anchor.tier === key) ||
-                          team.dynamicRoles.some((role) => role.tier === key || role.upgradeTiers.includes(key));
-                        const modelHint = tierModelHint(key, profile, hostLabels, tier.optional);
-                        const badges: Array<{ label: string; tone?: BadgeTone }> = [
-                          { label: modelHint, tone: profile?.tiers[key] ? "accent" : "neutral" },
-                        ];
-                        if (tier.optional) badges.push({ label: t("teams.tierOptionalBadge"), tone: "info" });
-                        if (used) {
-                          const hasBoundRoute = Boolean(profile?.tiers[key]);
-                          badges.push({
-                            label: hasBoundRoute ? t("teams.inUse") : t("teams.referencedByTeam"),
-                            tone: hasBoundRoute ? "success" : "neutral",
-                          });
-                        }
-                        if (tier.forbid.length > 0) badges.push({ label: t("teams.tierForbidCount", { count: tier.forbid.length }), tone: "warning" });
-                        if (tier.requiredCapabilities.length > 0) {
-                          badges.push({ label: tier.requiredCapabilities.join(" · "), tone: "neutral" });
-                        }
-                        return (
-                          <AccordionCard
-                            key={key}
-                            theme={theme}
-                            layout={layout}
-                            title={key}
-                            subtitle={tier.summary || t("teams.tierSummaryPlaceholder")}
-                            badges={badges}
-                            expanded={expandedTier === key}
-                            onToggle={() => setExpandedTier(expandedTier === key ? null : key)}
-                            expandLabel={t("teams.expand")}
-                            collapseLabel={t("teams.collapse")}
-                          >
+                  {teamSubTab === "tiers" ? (() => {
+                    const tierEntries = Object.entries(team.tiers);
+                    const tierMeta = ([key, tier]: [string, TeamTopology["tiers"][string]]) => {
+                      const used =
+                        team.orchestratorTier === key ||
+                        team.anchors.some((anchor) => anchor.tier === key) ||
+                        team.dynamicRoles.some((role) => role.tier === key || role.upgradeTiers.includes(key));
+                      const modelHint = tierModelHint(key, profile, hostLabels, tier.optional);
+                      const badges: Array<{ label: string; tone?: BadgeTone }> = [
+                        { label: modelHint, tone: profile?.tiers[key] ? "accent" : "neutral" },
+                      ];
+                      if (tier.optional) badges.push({ label: t("teams.tierOptionalBadge"), tone: "info" });
+                      if (used) {
+                        const hasBoundRoute = Boolean(profile?.tiers[key]);
+                        badges.push({
+                          label: hasBoundRoute ? t("teams.inUse") : t("teams.referencedByTeam"),
+                          tone: hasBoundRoute ? "success" : "neutral",
+                        });
+                      }
+                      if (tier.forbid.length > 0) badges.push({ label: t("teams.tierForbidCount", { count: tier.forbid.length }), tone: "warning" });
+                      if (tier.requiredCapabilities.length > 0) {
+                        badges.push({ label: tier.requiredCapabilities.join(" · "), tone: "neutral" });
+                      }
+                      return { used, modelHint, badges };
+                    };
+                    const renderTierForm = (key: string, tier: TeamTopology["tiers"][string], used: boolean) => (
+                      <>
                             <Field
                               theme={theme}
                               layout={layout}
@@ -2355,7 +2830,7 @@ export function TeamsScreen({ theme, layout, navigation }: PluginScreenProps) {
                                   ) : null}
                                   {hostProviders.length > 0 ? (
                                     <View style={{ gap: 4 }}>
-                                      <Text style={textSmall}>Provider</Text>
+                                      <Text style={textSmall}>{t("teams.providerLabel")}</Text>
                                       <View style={chipRow}>
                                         {hostProviders.map((prov) => (
                                         <TierChip
@@ -2406,7 +2881,7 @@ export function TeamsScreen({ theme, layout, navigation }: PluginScreenProps) {
                                             placeholderTextColor={theme.colors.foregroundMuted}
                                             selectionColor={theme.colors.accent}
                                             style={{
-                                              minHeight: 34,
+                                              minHeight: layout.compact ? 44 : 38,
                                               borderRadius: 8,
                                               borderWidth: 1,
                                               borderColor: theme.colors.border,
@@ -2486,10 +2961,9 @@ export function TeamsScreen({ theme, layout, navigation }: PluginScreenProps) {
                               />
                               {used ? <Text style={textSmall}>{t("teams.tierInUseHint")}</Text> : null}
                             </View>
-                          </AccordionCard>
-                        );
-                      })}
-
+                      </>
+                    );
+                    const addTierBlock = (
                       <SectionCard theme={theme} layout={layout} title={t("teams.addTierCardTitle")}>
                         <Field
                           theme={theme}
@@ -2501,38 +2975,125 @@ export function TeamsScreen({ theme, layout, navigation }: PluginScreenProps) {
                         />
                         <ActionButton theme={theme} layout={layout} label={t("teams.addTierBtn")} variant="secondary" onPress={addTier} />
                       </SectionCard>
-                    </View>
-                  ) : null}
+                    );
+                    const selectedTierEntry = effectiveExpandedTier
+                      ? tierEntries.find(([k]) => k === effectiveExpandedTier)
+                      : undefined;
+                    return (
+                      <MasterDetailSplit
+                        theme={theme}
+                        layout={layout}
+                        initialWidth={containerWidth}
+                        width={containerWidth}
+                        testID="teams-tiers-split"
+                        master={
+                          <View style={{ gap: 6 }}>
+                            {tierEntries.length === 0 ? (
+                              <Text style={textSmall}>{t("teams.masterListEmpty")}</Text>
+                            ) : (
+                              tierEntries.map(([key, tier]) => {
+                                const meta = tierMeta([key, tier]);
+                                return renderMasterRow({
+                                  key,
+                                  testID: `tier-master-${key}`,
+                                  title: key,
+                                  subtitle: meta.modelHint,
+                                  selected: effectiveExpandedTier === key,
+                                  badges: meta.badges.slice(1, 3),
+                                  onPress: () => setExpandedTier(key),
+                                });
+                              })
+                            )}
+                            <View style={{ paddingTop: 6, gap: 6, borderTopWidth: 1, borderTopColor: theme.colors.border }}>
+                              <Field
+                                theme={theme}
+                                layout={layout}
+                                label={t("teams.newTierIdLabel")}
+                                value={newTier}
+                                onChange={setNewTier}
+                                placeholder={t("teams.newTierIdPlaceholder")}
+                              />
+                              <ActionButton theme={theme} layout={layout} label={t("teams.addTierBtn")} variant="secondary" onPress={addTier} />
+                            </View>
+                          </View>
+                        }
+                        detail={
+                          selectedTierEntry ? (() => {
+                            const [key, tier] = selectedTierEntry;
+                            const meta = tierMeta(selectedTierEntry);
+                            return (
+                              <SectionCard
+                                theme={theme}
+                                layout={layout}
+                                title={key}
+                                subtitle={tier.summary || t("teams.tierSummaryPlaceholder")}
+                                testID={`tier-detail-${key}`}
+                              >
+                                <View style={chipRow}>
+                                  {meta.badges.map((badge, idx) => (
+                                    <StatusBadge
+                                      key={`${badge.label}-${idx}`}
+                                      theme={theme}
+                                      layout={layout}
+                                      label={badge.label}
+                                      tone={badge.tone ?? "neutral"}
+                                    />
+                                  ))}
+                                </View>
+                                {renderTierForm(key, tier, meta.used)}
+                              </SectionCard>
+                            );
+                          })() : (
+                            <SectionCard theme={theme} layout={layout}>
+                              <Text style={textSmall}>{t("teams.masterSelectPrompt")}</Text>
+                            </SectionCard>
+                          )
+                        }
+                        fallback={
+                          <View style={{ gap: 10 }}>
+                            {tierEntries.map(([key, tier]) => {
+                              const meta = tierMeta([key, tier]);
+                              return (
+                                <AccordionCard
+                                  key={key}
+                                  theme={theme}
+                                  layout={layout}
+                                  title={key}
+                                  subtitle={tier.summary || t("teams.tierSummaryPlaceholder")}
+                                  badges={meta.badges}
+                                  expanded={expandedTier === key}
+                                  onToggle={() => setExpandedTier(expandedTier === key ? null : key)}
+                                  expandLabel={t("teams.expand")}
+                                  collapseLabel={t("teams.collapse")}
+                                >
+                                  {renderTierForm(key, tier, meta.used)}
+                                </AccordionCard>
+                              );
+                            })}
+                            {addTierBlock}
+                          </View>
+                        }
+                      />
+                    );
+                  })() : null}
 
                   {/* Sub-tab 3: Fixed Anchors */}
-                  {teamSubTab === "anchors" ? (
-                    <View style={{ gap: 10 }}>
-                      {team.anchors.map((anchor, index) => (
-                        <AccordionCard
-                          key={anchorStableIds[index] ?? `anchor-slot-${index}`}
-                          theme={theme}
-                          layout={layout}
-                          testID={`anchor-card-${anchor.role}`}
-                          title={anchor.role || t("teams.anchorFallbackName", { index: index + 1 })}
-                          subtitle={anchor.instructions ? anchor.instructions.split("\n")[0] : t("teams.noInstructions")}
-                          badges={[
-                            {
-                              label: formatTierWithModel(
-                                anchor.tier,
-                                profile,
-                                hostLabels,
-                                team.tiers[anchor.tier]?.optional,
-                              ),
-                              tone: "accent",
-                            },
-                            ...buildRolePolicyBadges(anchor.isolation, anchor.toolPolicy),
-                            ...(anchor.singleton ? [{ label: "singleton", tone: "info" as BadgeTone }] : []),
-                          ]}
-                          expanded={expandedAnchor === index}
-                          onToggle={() => setExpandedAnchor(expandedAnchor === index ? null : index)}
-                          expandLabel={t("teams.expand")}
-                          collapseLabel={t("teams.collapse")}
-                        >
+                  {teamSubTab === "anchors" ? (() => {
+                    const anchorBadges = (anchor: AnchorRoleSpec): Array<{ label: string; tone?: BadgeTone }> => [
+                      {
+                        label: formatTierWithModel(
+                          anchor.tier,
+                          profile,
+                          hostLabels,
+                          team.tiers[anchor.tier]?.optional,
+                        ),
+                        tone: "accent",
+                      },
+                      ...buildRolePolicyBadges(anchor.isolation, anchor.toolPolicy),
+                      ...(anchor.singleton ? [{ label: t("teams.singletonBadge"), tone: "info" as BadgeTone }] : []),
+                    ];
+                    const renderAnchorForm = (anchor: AnchorRoleSpec, index: number) => (
+                      <>
                           <FieldPair layout={layout}>
                             <Field
                               theme={theme}
@@ -2600,44 +3161,110 @@ export function TeamsScreen({ theme, layout, navigation }: PluginScreenProps) {
                               setExpandedAnchor(null);
                             }}
                           />
-                        </AccordionCard>
-                      ))}
-                      <ActionButton theme={theme} layout={layout} label={t("teams.addAnchorBtn")} variant="secondary" onPress={addAnchor} />
-                    </View>
-                  ) : null}
+                      </>
+                    );
+                    const selectedAnchor =
+                      effectiveExpandedAnchor !== null ? team.anchors[effectiveExpandedAnchor] : undefined;
+                    return (
+                      <MasterDetailSplit
+                        theme={theme}
+                        layout={layout}
+                        initialWidth={containerWidth}
+                        width={containerWidth}
+                        testID="teams-anchors-split"
+                        master={
+                          <View style={{ gap: 6 }}>
+                            {team.anchors.length === 0 ? (
+                              <Text style={textSmall}>{t("teams.masterListEmpty")}</Text>
+                            ) : (
+                              team.anchors.map((anchor, index) =>
+                                renderMasterRow({
+                                  key: anchorStableIds[index] ?? `anchor-slot-${index}`,
+                                  testID: `anchor-master-${anchor.role}`,
+                                  title: anchor.role || t("teams.anchorFallbackName", { index: index + 1 }),
+                                  subtitle: formatTierWithModel(anchor.tier, profile, hostLabels, team.tiers[anchor.tier]?.optional),
+                                  selected: effectiveExpandedAnchor === index,
+                                  badges: anchorBadges(anchor).slice(1, 3),
+                                  onPress: () => setExpandedAnchor(index),
+                                }),
+                              )
+                            )}
+                            <View style={{ paddingTop: 6, borderTopWidth: 1, borderTopColor: theme.colors.border }}>
+                              <ActionButton theme={theme} layout={layout} label={t("teams.addAnchorBtn")} variant="secondary" onPress={addAnchor} />
+                            </View>
+                          </View>
+                        }
+                        detail={
+                          selectedAnchor && effectiveExpandedAnchor !== null ? (
+                            <SectionCard
+                              theme={theme}
+                              layout={layout}
+                              testID={`anchor-card-${selectedAnchor.role}`}
+                              title={selectedAnchor.role || t("teams.anchorFallbackName", { index: effectiveExpandedAnchor + 1 })}
+                              subtitle={selectedAnchor.instructions ? selectedAnchor.instructions.split("\n")[0] : t("teams.noInstructions")}
+                            >
+                              <View style={chipRow}>
+                                {anchorBadges(selectedAnchor).map((badge, idx) => (
+                                  <StatusBadge
+                                    key={`${badge.label}-${idx}`}
+                                    theme={theme}
+                                    layout={layout}
+                                    label={badge.label}
+                                    tone={badge.tone ?? "neutral"}
+                                  />
+                                ))}
+                              </View>
+                              {renderAnchorForm(selectedAnchor, effectiveExpandedAnchor)}
+                            </SectionCard>
+                          ) : (
+                            <SectionCard theme={theme} layout={layout}>
+                              <Text style={textSmall}>{t("teams.masterSelectPrompt")}</Text>
+                            </SectionCard>
+                          )
+                        }
+                        fallback={
+                          <View style={{ gap: 10 }}>
+                            {team.anchors.map((anchor, index) => (
+                              <AccordionCard
+                                key={anchorStableIds[index] ?? `anchor-slot-${index}`}
+                                theme={theme}
+                                layout={layout}
+                                testID={`anchor-card-${anchor.role}`}
+                                title={anchor.role || t("teams.anchorFallbackName", { index: index + 1 })}
+                                subtitle={anchor.instructions ? anchor.instructions.split("\n")[0] : t("teams.noInstructions")}
+                                badges={anchorBadges(anchor)}
+                                expanded={expandedAnchor === index}
+                                onToggle={() => setExpandedAnchor(expandedAnchor === index ? null : index)}
+                                expandLabel={t("teams.expand")}
+                                collapseLabel={t("teams.collapse")}
+                              >
+                                {renderAnchorForm(anchor, index)}
+                              </AccordionCard>
+                            ))}
+                            <ActionButton theme={theme} layout={layout} label={t("teams.addAnchorBtn")} variant="secondary" onPress={addAnchor} />
+                          </View>
+                        }
+                      />
+                    );
+                  })() : null}
 
                   {/* Sub-tab 4: Dynamic Role Templates */}
-                  {teamSubTab === "dynamic" ? (
-                    <View style={{ gap: 10 }}>
-                      <Text testID="teams-dynamic-pattern-hint" style={textSmall}>
-                        {t("teams.dynamicPatternHint")}
-                      </Text>
-                      {team.dynamicRoles.map((role, index) => (
-                        <AccordionCard
-                          key={dynamicStableIds[index] ?? `dynamic-slot-${index}`}
-                          theme={theme}
-                          layout={layout}
-                          testID={`dynamic-card-${role.pattern}`}
-                          title={role.pattern || t("teams.dynamicFallbackName", { index: index + 1 })}
-                          subtitle={role.instructions ? role.instructions.split("\n")[0] : t("teams.noInstructions")}
-                          badges={[
-                            {
-                              label: formatTierWithModel(
-                                role.tier,
-                                profile,
-                                hostLabels,
-                                team.tiers[role.tier]?.optional,
-                              ),
-                              tone: "accent",
-                            },
-                            { label: `max ${role.maxInstances}`, tone: "info" },
-                            ...buildRolePolicyBadges(role.isolation, role.toolPolicy),
-                          ]}
-                          expanded={expandedDynamic === index}
-                          onToggle={() => setExpandedDynamic(expandedDynamic === index ? null : index)}
-                          expandLabel={t("teams.expand")}
-                          collapseLabel={t("teams.collapse")}
-                        >
+                  {teamSubTab === "dynamic" ? (() => {
+                    const dynamicBadges = (role: DynamicRoleTemplate): Array<{ label: string; tone?: BadgeTone }> => [
+                      {
+                        label: formatTierWithModel(
+                          role.tier,
+                          profile,
+                          hostLabels,
+                          team.tiers[role.tier]?.optional,
+                        ),
+                        tone: "accent",
+                      },
+                      { label: t("teams.maxInstancesBadge", { count: role.maxInstances }), tone: "info" },
+                      ...buildRolePolicyBadges(role.isolation, role.toolPolicy),
+                    ];
+                    const renderDynamicForm = (role: DynamicRoleTemplate, index: number) => (
+                      <>
                           <FieldPair layout={layout}>
                             <Field
                               theme={theme}
@@ -2718,28 +3345,113 @@ export function TeamsScreen({ theme, layout, navigation }: PluginScreenProps) {
                               setExpandedDynamic(null);
                             }}
                           />
-                        </AccordionCard>
-                      ))}
-                      <ActionButton theme={theme} layout={layout} label={t("teams.addDynamicBtn")} variant="secondary" onPress={addDynamic} />
-                    </View>
-                  ) : null}
+                      </>
+                    );
+                    const selectedDynamic =
+                      effectiveExpandedDynamic !== null ? team.dynamicRoles[effectiveExpandedDynamic] : undefined;
+                    return (
+                      <View style={{ gap: 10 }}>
+                        <Text testID="teams-dynamic-pattern-hint" style={textSmall}>
+                          {t("teams.dynamicPatternHint")}
+                        </Text>
+                        <MasterDetailSplit
+                          theme={theme}
+                          layout={layout}
+                          initialWidth={containerWidth}
+                          width={containerWidth}
+                          testID="teams-dynamic-split"
+                          master={
+                            <View style={{ gap: 6 }}>
+                              {team.dynamicRoles.length === 0 ? (
+                                <Text style={textSmall}>{t("teams.masterListEmpty")}</Text>
+                              ) : (
+                                team.dynamicRoles.map((role, index) =>
+                                  renderMasterRow({
+                                    key: dynamicStableIds[index] ?? `dynamic-slot-${index}`,
+                                    testID: `dynamic-master-${role.pattern}`,
+                                    title: role.pattern || t("teams.dynamicFallbackName", { index: index + 1 }),
+                                    subtitle: formatTierWithModel(role.tier, profile, hostLabels, team.tiers[role.tier]?.optional),
+                                    selected: effectiveExpandedDynamic === index,
+                                    badges: dynamicBadges(role).slice(1, 3),
+                                    onPress: () => setExpandedDynamic(index),
+                                  }),
+                                )
+                              )}
+                              <View style={{ paddingTop: 6, borderTopWidth: 1, borderTopColor: theme.colors.border }}>
+                                <ActionButton theme={theme} layout={layout} label={t("teams.addDynamicBtn")} variant="secondary" onPress={addDynamic} />
+                              </View>
+                            </View>
+                          }
+                          detail={
+                            selectedDynamic && effectiveExpandedDynamic !== null ? (
+                              <SectionCard
+                                theme={theme}
+                                layout={layout}
+                                testID={`dynamic-card-${selectedDynamic.pattern}`}
+                                title={selectedDynamic.pattern || t("teams.dynamicFallbackName", { index: effectiveExpandedDynamic + 1 })}
+                                subtitle={selectedDynamic.instructions ? selectedDynamic.instructions.split("\n")[0] : t("teams.noInstructions")}
+                              >
+                                <View style={chipRow}>
+                                  {dynamicBadges(selectedDynamic).map((badge, idx) => (
+                                    <StatusBadge
+                                      key={`${badge.label}-${idx}`}
+                                      theme={theme}
+                                      layout={layout}
+                                      label={badge.label}
+                                      tone={badge.tone ?? "neutral"}
+                                    />
+                                  ))}
+                                </View>
+                                {renderDynamicForm(selectedDynamic, effectiveExpandedDynamic)}
+                              </SectionCard>
+                            ) : (
+                              <SectionCard theme={theme} layout={layout}>
+                                <Text style={textSmall}>{t("teams.masterSelectPrompt")}</Text>
+                              </SectionCard>
+                            )
+                          }
+                          fallback={
+                            <View style={{ gap: 10 }}>
+                              {team.dynamicRoles.map((role, index) => (
+                                <AccordionCard
+                                  key={dynamicStableIds[index] ?? `dynamic-slot-${index}`}
+                                  theme={theme}
+                                  layout={layout}
+                                  testID={`dynamic-card-${role.pattern}`}
+                                  title={role.pattern || t("teams.dynamicFallbackName", { index: index + 1 })}
+                                  subtitle={role.instructions ? role.instructions.split("\n")[0] : t("teams.noInstructions")}
+                                  badges={dynamicBadges(role)}
+                                  expanded={expandedDynamic === index}
+                                  onToggle={() => setExpandedDynamic(expandedDynamic === index ? null : index)}
+                                  expandLabel={t("teams.expand")}
+                                  collapseLabel={t("teams.collapse")}
+                                >
+                                  {renderDynamicForm(role, index)}
+                                </AccordionCard>
+                              ))}
+                              <ActionButton theme={theme} layout={layout} label={t("teams.addDynamicBtn")} variant="secondary" onPress={addDynamic} />
+                            </View>
+                          }
+                        />
+                      </View>
+                    );
+                  })() : null}
                 </>
               ) : null}
 
-              {/* Subtle Reset Link (auto-save handles persistence automatically) */}
-              <View style={[chipRow, { paddingTop: 4 }]}>
-                <ActionButton
-                  theme={theme}
-                  layout={layout}
-                  label={t("teams.resetDefaults")}
-                  variant="ghost"
-                    onPress={() => {
-                      resetStableIds(DEFAULT_LOGICAL_TEAMS);
-                      setTeamsDraft(DEFAULT_LOGICAL_TEAMS);
-                      setTeamIndex(0);
-                    }}
-                />
-              </View>
+              {/* Subtle Reset Link (only when not on Overview which has the Danger Zone) */}
+              {teamSubTab !== "overview" ? (
+                <View style={[chipRow, { paddingTop: 4 }]}>
+                  <ActionButton
+                    theme={theme}
+                    layout={layout}
+                    label={t("teams.resetDefaults")}
+                    variant="ghost"
+                    testID="teams-reset-defaults-btn"
+                    onPress={() => setConfirmAction({ kind: "reset_teams" })}
+                  />
+                </View>
+              ) : null}
             </>
           ) : null}
         </View>
@@ -3030,49 +3742,42 @@ export function TeamsScreen({ theme, layout, navigation }: PluginScreenProps) {
               ) : null}
 
               {/* Section 2: Tier -> Host / Provider / Model Bindings */}
-              {routeEntries.map(([key, route]) => {
-                const issues = problems(key, route);
-                const statusTone: BadgeTone = !catalog ? "warning" : issues.length ? "danger" : "success";
-                const statusLabel = !catalog ? t("teams.waitingCatalog") : issues.length ? t("teams.routeIssues", { count: issues.length }) : t("teams.routeValid");
-                const hostLabel = hostLabels.get(route.host) ?? route.host;
-                const primaryLabel =
-                  route.primary.provider && route.primary.model
-                    ? `${route.primary.provider} · ${route.primary.model}`
-                    : t("teams.noPrimaryModel");
-                const hostProviders = catalog?.providers.filter((p) => p.hostId === route.host) ?? [];
-                const activeProvider = hostProviders.find((p) => p.provider === route.primary.provider);
-                const modelQuery = modelSearch.trim().toLowerCase();
-                const matchingModels = activeProvider
-                  ? modelQuery
-                    ? activeProvider.models.filter((m) =>
-                        `${m.id} ${m.label ?? ""}`.toLowerCase().includes(modelQuery),
-                      )
-                    : activeProvider.models
-                  : [];
-                const visibleModels = modelQuery
-                  ? matchingModels.slice(0, 32)
-                  : matchingModels.slice(0, 16);
-
-                return (
-                  <AccordionCard
-                    key={key}
-                    theme={theme}
-                    layout={layout}
-                    title={key}
-                    subtitle={`${hostLabel} · ${primaryLabel}`}
-                    badges={[
-                      { label: statusLabel, tone: statusTone },
-                      { label: t("teams.routeConcurrencyBadge", { count: route.maxConcurrency }), tone: "neutral" },
-                      { label: route.transportMode, tone: "neutral" },
-                      ...(route.fallback.length > 0
-                        ? [{ label: `fallback ${route.fallback.length}`, tone: "info" as BadgeTone }]
-                        : []),
-                    ]}
-                    expanded={expandedRoute === key}
-                    onToggle={() => setExpandedRoute(expandedRoute === key ? null : key)}
-                    expandLabel={t("teams.expand")}
-                    collapseLabel={t("teams.collapse")}
-                  >
+              {(() => {
+                const routeMeta = (key: string, route: TierRouteSpec) => {
+                  const issues = problems(key, route);
+                  const statusTone: BadgeTone = !catalog ? "warning" : issues.length ? "danger" : "success";
+                  const statusLabel = !catalog ? t("teams.waitingCatalog") : issues.length ? t("teams.routeIssues", { count: issues.length }) : t("teams.routeValid");
+                  const hostLabel = hostLabels.get(route.host) ?? route.host;
+                  const primaryLabel =
+                    route.primary.provider && route.primary.model
+                      ? `${route.primary.provider} · ${route.primary.model}`
+                      : t("teams.noPrimaryModel");
+                  const badges: Array<{ label: string; tone?: BadgeTone }> = [
+                    { label: statusLabel, tone: statusTone },
+                    { label: t("teams.routeConcurrencyBadge", { count: route.maxConcurrency }), tone: "neutral" },
+                    { label: route.transportMode, tone: "neutral" },
+                    ...(route.fallback.length > 0
+                      ? [{ label: t("teams.fallbackCountBadge", { count: route.fallback.length }), tone: "info" as BadgeTone }]
+                      : []),
+                  ];
+                  return { issues, statusTone, statusLabel, hostLabel, primaryLabel, badges };
+                };
+                const renderRouteForm = (key: string, route: TierRouteSpec, issues: string[]) => {
+                  const hostProviders = catalog?.providers.filter((p) => p.hostId === route.host) ?? [];
+                  const activeProvider = hostProviders.find((p) => p.provider === route.primary.provider);
+                  const modelQuery = modelSearch.trim().toLowerCase();
+                  const matchingModels = activeProvider
+                    ? modelQuery
+                      ? activeProvider.models.filter((m) =>
+                          `${m.id} ${m.label ?? ""}`.toLowerCase().includes(modelQuery),
+                        )
+                      : activeProvider.models
+                    : [];
+                  const visibleModels = modelQuery
+                    ? matchingModels.slice(0, 32)
+                    : matchingModels.slice(0, 16);
+                  return (
+                  <>
                     {issues.length > 0 ? (
                       <Text style={{ color: resolveReadableTextOnSurface(theme.colors.statusDanger, theme.colors.surface2), fontSize: fs(theme, "sm") }}>
                         {issues.join(" · ")}
@@ -3168,7 +3873,7 @@ export function TeamsScreen({ theme, layout, navigation }: PluginScreenProps) {
                               placeholderTextColor={theme.colors.foregroundMuted}
                               selectionColor={theme.colors.accent}
                               style={{
-                                minHeight: 34,
+                                minHeight: layout.compact ? 44 : 38,
                                 borderRadius: 8,
                                 borderWidth: 1,
                                 borderColor: theme.colors.border,
@@ -3303,7 +4008,9 @@ export function TeamsScreen({ theme, layout, navigation }: PluginScreenProps) {
                         }}
                       >
                         <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center" }}>
-                          <Text style={[textSmall, { fontWeight: "700" }]}>Fallback #{index + 1}</Text>
+                          <Text style={[textSmall, { fontWeight: "700" }]}>
+                            {t("teams.fallbackTitle", { index: index + 1 })}
+                          </Text>
                           <ActionButton
                             theme={theme}
                             layout={layout}
@@ -3336,7 +4043,7 @@ export function TeamsScreen({ theme, layout, navigation }: PluginScreenProps) {
                           <Field
                             theme={theme}
                             layout={layout}
-                            label="Fallback Provider"
+                            label={t("teams.fieldFallbackProvider")}
                             value={fallback.provider}
                             inRow
                             onChange={(value) =>
@@ -3351,7 +4058,7 @@ export function TeamsScreen({ theme, layout, navigation }: PluginScreenProps) {
                           <Field
                             theme={theme}
                             layout={layout}
-                            label="Fallback Model"
+                            label={t("teams.fieldFallbackModel")}
                             value={fallback.model}
                             inRow
                             onChange={(value) =>
@@ -3385,35 +4092,138 @@ export function TeamsScreen({ theme, layout, navigation }: PluginScreenProps) {
                         layout={layout}
                         label={t("teams.removeRouteBtn")}
                         variant="danger"
-                        onPress={() => {
-                          setRoutesDraft((previous) =>
-                            previous ? { ...previous, tiers: without(previous.tiers, key) } : previous,
-                          );
-                          setExpandedRoute(null);
-                        }}
+                        testID={`route-remove-btn-${key}`}
+                        onPress={() => setConfirmAction({ kind: "remove_route", tier: key })}
                       />
                     </View>
-                  </AccordionCard>
+                  </>
+                  );
+                };
+                const addRouteBlock = (
+                  <SectionCard theme={theme} layout={layout} title={t("teams.addRouteCardTitle")}>
+                    <Field
+                      theme={theme}
+                      layout={layout}
+                      label={t("teams.routeTierIdLabel")}
+                      value={newRoute}
+                      onChange={setNewRoute}
+                      placeholder={t("teams.newTierIdPlaceholder")}
+                    />
+                    <ActionButton
+                      theme={theme}
+                      layout={layout}
+                      label={t("teams.addRouteTierBtn")}
+                      variant="secondary"
+                      onPress={() => addRouteTier()}
+                    />
+                  </SectionCard>
                 );
-              })}
-
-              <SectionCard theme={theme} layout={layout} title={t("teams.addRouteCardTitle")}>
-                <Field
-                  theme={theme}
-                  layout={layout}
-                  label={t("teams.routeTierIdLabel")}
-                  value={newRoute}
-                  onChange={setNewRoute}
-                  placeholder={t("teams.newTierIdPlaceholder")}
-                />
-                <ActionButton
-                  theme={theme}
-                  layout={layout}
-                  label={t("teams.addRouteTierBtn")}
-                  variant="secondary"
-                  onPress={() => addRouteTier()}
-                />
-              </SectionCard>
+                const selectedRouteEntry = effectiveExpandedRoute
+                  ? routeEntries.find(([k]) => k === effectiveExpandedRoute)
+                  : undefined;
+                return (
+                  <MasterDetailSplit
+                    theme={theme}
+                    layout={layout}
+                    initialWidth={containerWidth}
+                    width={containerWidth}
+                    testID="teams-routes-split"
+                    master={
+                      <View style={{ gap: 6 }}>
+                        {routeEntries.length === 0 ? (
+                          <Text style={textSmall}>{t("teams.masterListEmpty")}</Text>
+                        ) : (
+                          routeEntries.map(([key, route]) => {
+                            const meta = routeMeta(key, route);
+                            return renderMasterRow({
+                              key,
+                              testID: `route-master-${key}`,
+                              title: key,
+                              subtitle: `${meta.hostLabel} · ${meta.primaryLabel}`,
+                              selected: effectiveExpandedRoute === key,
+                              badges: [{ label: meta.statusLabel, tone: meta.statusTone }],
+                              onPress: () => setExpandedRoute(key),
+                            });
+                          })
+                        )}
+                        <View style={{ paddingTop: 6, gap: 6, borderTopWidth: 1, borderTopColor: theme.colors.border }}>
+                          <Field
+                            theme={theme}
+                            layout={layout}
+                            label={t("teams.routeTierIdLabel")}
+                            value={newRoute}
+                            onChange={setNewRoute}
+                            placeholder={t("teams.newTierIdPlaceholder")}
+                          />
+                          <ActionButton
+                            theme={theme}
+                            layout={layout}
+                            label={t("teams.addRouteTierBtn")}
+                            variant="secondary"
+                            onPress={() => addRouteTier()}
+                          />
+                        </View>
+                      </View>
+                    }
+                    detail={
+                      selectedRouteEntry ? (() => {
+                        const [key, route] = selectedRouteEntry;
+                        const meta = routeMeta(key, route);
+                        return (
+                          <SectionCard
+                            theme={theme}
+                            layout={layout}
+                            title={key}
+                            subtitle={`${meta.hostLabel} · ${meta.primaryLabel}`}
+                            testID={`route-detail-${key}`}
+                          >
+                            <View style={chipRow}>
+                              {meta.badges.map((badge, idx) => (
+                                <StatusBadge
+                                  key={`${badge.label}-${idx}`}
+                                  theme={theme}
+                                  layout={layout}
+                                  label={badge.label}
+                                  tone={badge.tone ?? "neutral"}
+                                />
+                              ))}
+                            </View>
+                            {renderRouteForm(key, route, meta.issues)}
+                          </SectionCard>
+                        );
+                      })() : (
+                        <SectionCard theme={theme} layout={layout}>
+                          <Text style={textSmall}>{t("teams.masterSelectPrompt")}</Text>
+                        </SectionCard>
+                      )
+                    }
+                    fallback={
+                      <View style={{ gap: 10 }}>
+                        {routeEntries.map(([key, route]) => {
+                          const meta = routeMeta(key, route);
+                          return (
+                            <AccordionCard
+                              key={key}
+                              theme={theme}
+                              layout={layout}
+                              title={key}
+                              subtitle={`${meta.hostLabel} · ${meta.primaryLabel}`}
+                              badges={meta.badges}
+                              expanded={expandedRoute === key}
+                              onToggle={() => setExpandedRoute(expandedRoute === key ? null : key)}
+                              expandLabel={t("teams.expand")}
+                              collapseLabel={t("teams.collapse")}
+                            >
+                              {renderRouteForm(key, route, meta.issues)}
+                            </AccordionCard>
+                          );
+                        })}
+                        {addRouteBlock}
+                      </View>
+                    }
+                  />
+                );
+              })()}
 
               <View style={[chipRow, { paddingTop: 4 }]}>
                 <ActionButton
@@ -3421,9 +4231,8 @@ export function TeamsScreen({ theme, layout, navigation }: PluginScreenProps) {
                   layout={layout}
                   label={t("teams.resetDefaults")}
                   variant="ghost"
-                  onPress={() => {
-                    setRoutesDraft(buildDefaultRoutesProfile());
-                  }}
+                  testID="routes-reset-defaults-btn"
+                  onPress={() => setConfirmAction({ kind: "reset_routes" })}
                 />
               </View>
             </>
@@ -3431,6 +4240,62 @@ export function TeamsScreen({ theme, layout, navigation }: PluginScreenProps) {
         </View>
       ) : null}
     </ScrollView>
+
+    {confirmAction ? (
+      <ConfirmModal
+        theme={theme}
+        layout={layout}
+        open
+        tone="danger"
+        title={
+          confirmAction.kind === "remove_team"
+            ? t("teams.confirmRemoveTeamTitle")
+            : confirmAction.kind === "reset_teams"
+              ? t("teams.confirmResetTeamsTitle")
+              : confirmAction.kind === "remove_route"
+                ? t("teams.confirmRemoveRouteTitle")
+                : t("teams.confirmResetRoutesTitle")
+        }
+        message={
+          confirmAction.kind === "remove_team"
+            ? t("teams.confirmRemoveTeamMessage", { name: confirmAction.name })
+            : confirmAction.kind === "reset_teams"
+              ? t("teams.confirmResetTeamsMessage")
+              : confirmAction.kind === "remove_route"
+                ? t("teams.confirmRemoveRouteMessage", { tier: confirmAction.tier })
+                : t("teams.confirmResetRoutesMessage")
+        }
+        confirmLabel={
+          confirmAction.kind === "remove_team"
+            ? t("teams.confirmRemoveTeamBtn")
+            : confirmAction.kind === "reset_teams"
+              ? t("teams.confirmResetTeamsBtn")
+              : confirmAction.kind === "remove_route"
+                ? t("teams.confirmRemoveRouteBtn")
+                : t("teams.confirmResetRoutesBtn")
+        }
+        cancelLabel={t("common.cancel")}
+        onCancel={() => setConfirmAction(null)}
+        onConfirm={() => {
+          if (confirmAction.kind === "remove_team") {
+            removeTeam();
+          } else if (confirmAction.kind === "reset_teams") {
+            resetStableIds(DEFAULT_LOGICAL_TEAMS);
+            setTeamsDraft(DEFAULT_LOGICAL_TEAMS);
+            setTeamIndex(0);
+          } else if (confirmAction.kind === "remove_route") {
+            setRoutesDraft((previous) =>
+              previous ? { ...previous, tiers: without(previous.tiers, confirmAction.tier) } : previous,
+            );
+            setExpandedRoute(null);
+          } else {
+            setRoutesDraft(buildDefaultRoutesProfile());
+          }
+          setConfirmAction(null);
+        }}
+      />
+    ) : null}
+    </View>
   );
 }
 

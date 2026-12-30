@@ -262,7 +262,9 @@ export function formatMemberModel(
     provider && model
       ? `${provider}/${model}`
       : provider || model || tKey(locale, "memberState.unrecorded");
-  return member.reasoningEffort ? `${base} · effort ${member.reasoningEffort}` : base;
+  return member.reasoningEffort
+    ? `${base}${tKey(locale, "memberState.effortSuffix", { effort: member.reasoningEffort })}`
+    : base;
 }
 
 export interface MemberStateNodeProps extends UiKitBaseProps {
@@ -355,10 +357,11 @@ export function TierChip({ theme, layout, label, selected = false, tone, onPress
   const color = tone && tone !== "neutral" ? toneColor(theme, tone) : undefined;
   const readableTone = color ? resolveReadableTextOnSurface(color, theme.colors.surface2) : undefined;
   const selectedFg = resolveSolidButtonForeground(theme.colors.accent, theme.colors.accentForeground);
+  const minHeight = onPress ? (compact ? 44 : 32) : compact ? 28 : 32;
   const base: ViewStyle = {
     alignSelf: "flex-start", backgroundColor: selected ? theme.colors.accent : theme.colors.surface2,
     borderColor: selected ? theme.colors.accent : readableTone ?? theme.colors.border, borderWidth: 1, borderRadius: 8,
-    paddingHorizontal: compact ? 8 : 10, paddingVertical: compact ? 4 : 6, minHeight: compact ? 28 : 32, justifyContent: "center",
+    paddingHorizontal: compact ? 8 : 10, paddingVertical: compact ? 4 : 6, minHeight, justifyContent: "center",
   };
   const text = <Text style={{ color: selected ? selectedFg : readableTone ?? theme.colors.foreground, fontSize: font(theme, "sm", 12), fontWeight: "600" }}>{label}</Text>;
   if (!onPress) return <View testID={testID} style={[base, style]}>{text}</View>;
@@ -428,7 +431,7 @@ export function ActionButton({
   const { bg, border, fg } = buttonPalette(theme, variant);
   const base: ViewStyle = {
     flexDirection: "row", alignItems: "center", justifyContent: "center", gap: compact ? 4 : 6,
-    minHeight: compact ? 36 : 40, paddingHorizontal: compact ? 10 : 14, paddingVertical: compact ? 6 : 8,
+    minHeight: compact ? 44 : 38, paddingHorizontal: compact ? 10 : 14, paddingVertical: compact ? 6 : 8,
     borderRadius: 8, borderWidth: 1, backgroundColor: bg, borderColor: border,
     alignSelf: fullWidth ? "stretch" : "flex-start",
   };
@@ -506,7 +509,7 @@ export function TabBar<Id extends string>({ theme, layout, tabs, activeId, onCha
         {tabs.map((item) => {
           const active = item.id === activeId;
           return (
-            <Pressable key={item.id} testID={testID ? `${testID}-${item.id}` : undefined} accessibilityRole="tab" accessibilityState={{ selected: active, disabled: Boolean(item.disabled) }} aria-selected={active} disabled={Boolean(item.disabled)} onPress={() => onChange(item.id)} style={{ paddingHorizontal: compact ? 8 : 12, paddingVertical: compact ? 8 : 10, borderBottomWidth: 2, borderBottomColor: active ? activeTabText : "transparent", flexDirection: "row", alignItems: "center", gap: compact ? 4 : 6, opacity: item.disabled ? 0.5 : 1 }}>
+            <Pressable key={item.id} testID={testID ? `${testID}-${item.id}` : undefined} accessibilityRole="tab" accessibilityState={{ selected: active, disabled: Boolean(item.disabled) }} aria-selected={active} disabled={Boolean(item.disabled)} onPress={() => onChange(item.id)} style={{ minHeight: compact ? 44 : 38, justifyContent: "center", paddingHorizontal: compact ? 8 : 12, paddingVertical: compact ? 8 : 10, borderBottomWidth: 2, borderBottomColor: active ? activeTabText : "transparent", flexDirection: "row", alignItems: "center", gap: compact ? 4 : 6, opacity: item.disabled ? 0.5 : 1 }}>
               <Text style={{ color: active ? activeTabText : theme.colors.foregroundMuted, fontSize: font(theme, "base", 14), fontWeight: active ? "700" : "500" }}>{item.label}</Text>
               {item.badge !== undefined && item.badge !== "" ? (
                 <View style={{ backgroundColor: theme.colors.surface2, borderColor: theme.colors.border, borderWidth: 1, borderRadius: 999, paddingHorizontal: 5, paddingVertical: 1 }}>

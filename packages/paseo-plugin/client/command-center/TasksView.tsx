@@ -9,6 +9,9 @@ import type {
   TaskCardItem,
   TasksViewProps,
 } from "../../shared/ui-contracts.js";
+
+type ReviewVerdict = NonNullable<TaskCardItem["reviewVerdict"]>;
+import { ConfirmModal } from "../components/ConfirmModal.js";
 import { messages, tKey } from "../i18n.js";
 import { resolveReadableTextOnSurface } from "../ui-kit.js";
 
@@ -42,15 +45,34 @@ function taskStatusColor(
   return theme.colors.foregroundMuted;
 }
 
-function taskStatusText(task: TaskCardItem, locale: TasksViewProps["locale"]): string {
-  if (task.status === "waiting_dependency") {
+function localizedTaskStatus(
+  status: TaskCardItem["status"],
+  locale: TasksViewProps["locale"],
+): string {
+  if (status === "waiting_dependency") {
     return tKey(locale, "taskStatus.waitingDependency");
   }
-  if (task.stalled) return `${task.status} (stalled)`;
-  if (task.verificationPassed === false) return `${task.status} (verify failed)`;
-  if (task.verdict === "needs_revision") return `${task.status} (needs revision)`;
-  if (task.planStatus === "pending") return `${task.status} (plan)`;
-  return task.status;
+  return tKey(locale, `taskStatus.${status}`);
+}
+
+function taskStatusText(task: TaskCardItem, locale: TasksViewProps["locale"]): string {
+  const base = localizedTaskStatus(task.status, locale);
+  if (task.status === "waiting_dependency") {
+    return base;
+  }
+  if (task.stalled) {
+    return `${base}${tKey(locale, "taskStatus.stalledSuffix")}`;
+  }
+  if (task.verificationPassed === false) {
+    return `${base} (${tKey(locale, "tasks.verifyFailedBadge")})`;
+  }
+  if (task.verdict === "needs_revision") {
+    return `${base} (${tKey(locale, "tasks.verifyNeedsRevisionBadge")})`;
+  }
+  if (task.planStatus === "pending") {
+    return `${base} (${tKey(locale, "approvalKind.plan")})`;
+  }
+  return base;
 }
 
 function needsRecoveryActions(task: TaskCardItem): boolean {
@@ -98,17 +120,100 @@ function toInlineError(error: unknown): OrchestratorActionError {
   };
 }
 
+function findingSeverityLabel(
+  severity: ReviewVerdict["findings"][number]["severity"],
+  locale: TasksViewProps["locale"],
+): string {
+  if (severity === "blocker") return tKey(locale, "tasks.severityBlocker");
+  if (severity === "high") return tKey(locale, "tasks.severityHigh");
+  if (severity === "medium") return tKey(locale, "tasks.severityMedium");
+  return tKey(locale, "tasks.severityLow");
+}
+
+function findingSeverityColor(
+  theme: TasksViewProps["theme"],
+  severity: ReviewVerdict["findings"][number]["severity"],
+): string {
+  if (severity === "blocker" || severity === "high") return theme.colors.statusDanger;
+  if (severity === "medium") return theme.colors.statusWarning;
+  return theme.colors.foregroundMuted;
+}
+
+function verdictLabel(
+  verdict: ReviewVerdict["verdict"],
+  locale: TasksViewProps["locale"],
+): string {
+  if (verdict === "pass") return tKey(locale, "tasks.verifyVerdictPass");
+  if (verdict === "reject") return tKey(locale, "tasks.verifyVerdictReject");
+  return tKey(locale, "tasks.verifyNeedsRevisionBadge");
+}
+
+function verdictColor(
+  theme: TasksViewProps["theme"],
+  verdict: ReviewVerdict["verdict"],
+): string {
+  if (verdict === "pass") return theme.colors.statusSuccess;
+  if (verdict === "reject") return theme.colors.statusDanger;
+  return theme.colors.statusWarning;
+}
+
+function verifySummaryInfo(
+  task: TaskCardItem,
+  locale: TasksViewProps["locale"],
+): { readonly label: string; readonly count: number; readonly hasFailure: boolean } {
+  const evidence = task.verificationEvidence ?? null;
+  const verdict = task.reviewVerdict ?? null;
+
+  if (evidence?.kind === "git-diff" && evidence.commandsRun.length > 0) {
+    const total = evidence.commandsRun.length;
+    const passed = evidence.commandsRun.filter((cmd) => cmd.passed).length;
+    const failed = total - passed;
+    const hasOos = evidence.outOfScopeViolations.length > 0;
+    return {
+      label:
+        failed > 0
+          ? tKey(locale, "tasks.verifySummaryFailed", { passed, total, failed })
+          : tKey(locale, "tasks.verifySummaryCounts", { passed, total }),
+      count: total,
+      hasFailure: failed > 0 || hasOos,
+    };
+  }
+
+  if (evidence?.kind === "artifact-bundle" && evidence.assertions.length > 0) {
+    const total = evidence.assertions.length;
+    const passed = evidence.assertions.filter((a) => a.passed).length;
+    const failed = total - passed;
+    return {
+      label:
+        failed > 0
+          ? tKey(locale, "tasks.verifySummaryFailed", { passed, total, failed })
+          : tKey(locale, "tasks.verifySummaryCounts", { passed, total }),
+      count: total,
+      hasFailure: failed > 0,
+    };
+  }
+
+  if (verdict && task.verifyCommands.length === 0) {
+    const count = verdict.findings.length;
+    return {
+      label: tKey(locale, "tasks.verifyFindingsTitle", { count }),
+      count,
+      hasFailure: verdict.verdict !== "pass",
+    };
+  }
+
+  const count = task.verifyCommands.length;
+  return {
+    label: tKey(locale, "tasks.verifySummary", { count }),
+    count,
+    hasFailure:
+      evidence?.allPassed === false ||
+      (verdict !== null && verdict.verdict !== "pass"),
+  };
+}
+
 /**
- * M2 unified Command Center Tasks tab (`TasksView`).
- *
- * Implements:
- * - Grouped task lists (`attention`, `active`, `queued`, `completed`)
- * - Default-collapsed `completed` group, `verifyCommands` details, and `recentClosedRuns`
- * - Inline task plan approval and pending risk/plan approval cards inside ScrollView
- * - Retry / upgrade tier / cancel actions with local double-tap guard (`pendingTaskId`)
- * - Inline error display with optional `hint` and `nextSteps`
- * - Jump-to-Activity linkage (`onInspectActivityForTask`)
- * - Full theme token support (light/dark) and `compact` single-column stacking (>=44px touch targets)
+ * Unified Command Center Tasks tab (`TasksView`).
  */
 export function TasksView({
   theme,
@@ -118,7 +223,14 @@ export function TasksView({
   recentClosedRuns,
   pendingApprovals = [],
   pendingTaskId = null,
+  focusedRole = null,
+  focusedTaskId = null,
   actionError = null,
+  onDismissActionError,
+  onOpenClosedRun,
+  onFocusMember,
+  onClearFocusedRole,
+  onClearFocusedTask,
   onApproveTaskPlan,
   onResolveApproval,
   onRetryOrUpgradeTask,
@@ -131,6 +243,13 @@ export function TasksView({
   const [expandedVerifyIds, setExpandedVerifyIds] = useState<
     Readonly<Record<string, boolean>>
   >({});
+  const [expandedCommandOutputKeys, setExpandedCommandOutputKeys] = useState<
+    Readonly<Record<string, boolean>>
+  >({});
+  const [expandedPathsIds, setExpandedPathsIds] = useState<
+    Readonly<Record<string, boolean>>
+  >({});
+  const [cancelTargetTask, setCancelTargetTask] = useState<TaskCardItem | null>(null);
   const [localPendingTaskIds, setLocalPendingTaskIds] = useState<
     Readonly<Record<string, true>>
   >({});
@@ -142,23 +261,49 @@ export function TasksView({
   const pendingTaskIdsRef = useRef<Set<string>>(new Set());
   const pendingApprovalIdsRef = useRef<Set<string>>(new Set());
 
+  const layout = { compact, platform: "web" as const };
   const fontSm = theme.fontSize?.sm ?? 12;
   const fontBase = theme.fontSize?.base ?? 14;
+  const fontCode = theme.fontSize?.code ?? fontSm;
+  const accentOnSurface1 = resolveReadableTextOnSurface(theme.colors.accent, theme.colors.surface1);
   const accentOnSurface2 = resolveReadableTextOnSurface(theme.colors.accent, theme.colors.surface2);
+  const dangerOnSurface0 = resolveReadableTextOnSurface(theme.colors.statusDanger, theme.colors.surface0);
+  const dangerOnSurface1 = resolveReadableTextOnSurface(theme.colors.statusDanger, theme.colors.surface1);
   const dangerOnSurface2 = resolveReadableTextOnSurface(theme.colors.statusDanger, theme.colors.surface2);
+  const successOnSurface0 = resolveReadableTextOnSurface(theme.colors.statusSuccess, theme.colors.surface0);
+  const successOnSurface1 = resolveReadableTextOnSurface(theme.colors.statusSuccess, theme.colors.surface1);
   const successOnSurface2 = resolveReadableTextOnSurface(theme.colors.statusSuccess, theme.colors.surface2);
   const warningOnSurface1 = resolveReadableTextOnSurface(theme.colors.statusWarning, theme.colors.surface1);
   const warningOnSurface0 = resolveReadableTextOnSurface(theme.colors.statusWarning, theme.colors.surface0);
+  const mutedOnSurface0 = resolveReadableTextOnSurface(theme.colors.foregroundMuted, theme.colors.surface0);
+  const mutedOnSurface1 = resolveReadableTextOnSurface(theme.colors.foregroundMuted, theme.colors.surface1);
+  const mutedOnSurface2 = resolveReadableTextOnSurface(theme.colors.foregroundMuted, theme.colors.surface2);
+  const fgOnSurface0 = resolveReadableTextOnSurface(theme.colors.foreground, theme.colors.surface0);
+  const fgOnSurface1 = resolveReadableTextOnSurface(theme.colors.foreground, theme.colors.surface1);
+  const fgOnSurface2 = resolveReadableTextOnSurface(theme.colors.foreground, theme.colors.surface2);
 
-  const waitingTasks = groups.waiting ?? [];
+  const matchesFilter = (task: TaskCardItem): boolean => {
+    if (focusedTaskId && task.id !== focusedTaskId) return false;
+    if (focusedRole && task.role !== focusedRole) return false;
+    return true;
+  };
+
+  const attentionTasks = groups.attention.filter(matchesFilter);
+  const activeTasks = groups.active.filter(matchesFilter);
+  const waitingTasks = (groups.waiting ?? []).filter(matchesFilter);
+  const queuedTasks = groups.queued.filter(matchesFilter);
+  const completedTasks = groups.completed.filter(matchesFilter);
+
   const totalTasks =
-    groups.attention.length +
-    groups.active.length +
+    attentionTasks.length +
+    activeTasks.length +
     waitingTasks.length +
-    groups.queued.length +
-    groups.completed.length;
+    queuedTasks.length +
+    completedTasks.length;
 
   const effectiveError = actionError ?? localError;
+  const canDismissError =
+    Boolean(localError) || (Boolean(actionError) && Boolean(onDismissActionError));
 
   const isTaskBusy = (taskId: string): boolean =>
     pendingTaskId === taskId ||
@@ -231,6 +376,14 @@ export function TasksView({
     setExpandedVerifyIds((prev) => ({ ...prev, [taskId]: !prev[taskId] }));
   };
 
+  const toggleCommandOutput = (cmdKey: string, currentlyOpen: boolean): void => {
+    setExpandedCommandOutputKeys((prev) => ({ ...prev, [cmdKey]: !currentlyOpen }));
+  };
+
+  const togglePaths = (taskId: string): void => {
+    setExpandedPathsIds((prev) => ({ ...prev, [taskId]: !prev[taskId] }));
+  };
+
   const buttonStyle = (borderColor: string, disabled: boolean) => ({
     minHeight: 44,
     justifyContent: "center" as const,
@@ -247,6 +400,532 @@ export function TasksView({
     ...(compact ? { alignSelf: "stretch" as const } : {}),
   });
 
+  const renderVerificationDetails = (task: TaskCardItem) => {
+    const evidence = task.verificationEvidence ?? null;
+    const verdict = task.reviewVerdict ?? null;
+
+    if (!evidence && !verdict) {
+      return (
+        <View style={{ gap: 4 }}>
+          {task.verifyCommands.map((cmd, idx) => (
+            <Text
+              key={`${task.id}-cmd-${idx}`}
+              selectable
+              style={{
+                color: fgOnSurface0,
+                fontSize: fontCode,
+              }}
+            >
+              {`$ ${cmd}`}
+            </Text>
+          ))}
+        </View>
+      );
+    }
+
+    const pathsOpen = expandedPathsIds[task.id] === true;
+
+    return (
+      <View style={{ gap: 8 }}>
+        {evidence?.kind === "git-diff" ? (
+          <>
+            {evidence.outOfScopeViolations.length > 0 ? (
+              <View
+                testID={`orch-task-verify-oos-${task.id}`}
+                accessibilityRole="alert"
+                style={{
+                  padding: 8,
+                  borderRadius: 6,
+                  borderWidth: 1,
+                  borderColor: theme.colors.statusDanger,
+                  backgroundColor: theme.colors.surface2,
+                  gap: 4,
+                }}
+              >
+                <Text
+                  style={{
+                    color: dangerOnSurface2,
+                    fontSize: fontSm,
+                    fontWeight: "700",
+                  }}
+                >
+                  {tKey(locale, "tasks.verifyOutOfScopeTitle", {
+                    count: evidence.outOfScopeViolations.length,
+                  })}
+                </Text>
+                {evidence.outOfScopeViolations.map((filePath, idx) => (
+                  <Text
+                    key={`${task.id}-oos-${idx}`}
+                    selectable
+                    style={{
+                      color: dangerOnSurface2,
+                      fontSize: fontCode,
+                    }}
+                  >
+                    {filePath}
+                  </Text>
+                ))}
+              </View>
+            ) : null}
+
+            {evidence.commandsRun.length > 0 ? (
+              <View style={{ gap: 6 }}>
+                {evidence.commandsRun.map((cmd, idx) => {
+                  const cmdKey = `${task.id}:cmd:${idx}`;
+                  const hasOutput =
+                    cmd.stderrTail.trim().length > 0 ||
+                    cmd.stdoutTail.trim().length > 0;
+                  const failed = !cmd.passed || cmd.timedOut;
+                  const cmdOpen =
+                    cmdKey in expandedCommandOutputKeys
+                      ? expandedCommandOutputKeys[cmdKey] === true
+                      : failed;
+                  const cmdColor = cmd.passed
+                    ? successOnSurface1
+                    : dangerOnSurface1;
+                  const statusBadge = cmd.timedOut
+                    ? tKey(locale, "tasks.verifyTimedOutBadge")
+                    : cmd.passed
+                      ? tKey(locale, "tasks.verifyPassedBadge")
+                      : tKey(locale, "tasks.verifyFailedBadge");
+
+                  return (
+                    <View
+                      key={cmdKey}
+                      testID={`orch-task-verify-cmd-${task.id}-${idx}`}
+                      style={{
+                        borderWidth: 1,
+                        borderColor: cmd.passed
+                          ? theme.colors.border
+                          : theme.colors.statusDanger,
+                        borderRadius: 6,
+                        padding: 8,
+                        backgroundColor: theme.colors.surface1,
+                        gap: 4,
+                      }}
+                    >
+                      <View
+                        style={{
+                          flexDirection: "row",
+                          flexWrap: "wrap",
+                          alignItems: "center",
+                          justifyContent: "space-between",
+                          gap: 6,
+                        }}
+                      >
+                        <Text
+                          selectable
+                          style={{
+                            flexShrink: 1,
+                            color: fgOnSurface1,
+                            fontSize: fontCode,
+                            fontWeight: "600",
+                          }}
+                        >
+                          {`$ ${cmd.command}`}
+                        </Text>
+                        <View
+                          style={{
+                            flexDirection: "row",
+                            flexWrap: "wrap",
+                            alignItems: "center",
+                            gap: 4,
+                          }}
+                        >
+                          <Text
+                            style={{
+                              color: cmdColor,
+                              fontSize: fontSm,
+                              fontWeight: "700",
+                            }}
+                          >
+                            {statusBadge}
+                          </Text>
+                          <Text
+                            style={{
+                              color: mutedOnSurface1,
+                              fontSize: fontSm,
+                            }}
+                          >
+                            {tKey(locale, "tasks.verifyExitCode", {
+                              code: cmd.exitCode,
+                            })}
+                          </Text>
+                          <Text
+                            style={{
+                              color: mutedOnSurface1,
+                              fontSize: fontSm,
+                            }}
+                          >
+                            {tKey(locale, "tasks.verifyDurationMs", {
+                              ms: cmd.durationMs,
+                            })}
+                          </Text>
+                        </View>
+                      </View>
+
+                      {hasOutput ? (
+                        <Pressable
+                          testID={`orch-task-verify-cmd-toggle-${task.id}-${idx}`}
+                          accessibilityRole="button"
+                          accessibilityLabel={`${cmdOpen ? tKey(locale, "common.collapse") : tKey(locale, "common.expand")}: ${cmd.command}`}
+                          accessibilityState={{ expanded: cmdOpen }}
+                          onPress={() => toggleCommandOutput(cmdKey, cmdOpen)}
+                          style={{
+                            minHeight: 44,
+                            justifyContent: "center",
+                            paddingHorizontal: 6,
+                          }}
+                        >
+                          <Text
+                            style={{
+                              color: accentOnSurface1,
+                              fontSize: fontSm,
+                              fontWeight: "600",
+                            }}
+                          >
+                            {cmdOpen
+                              ? `▾ ${tKey(locale, "common.collapse")}`
+                              : `▸ ${tKey(locale, "common.expand")}`}
+                          </Text>
+                        </Pressable>
+                      ) : null}
+
+                      {hasOutput && cmdOpen ? (
+                        <View style={{ gap: 6 }}>
+                          {cmd.stderrTail.trim().length > 0 ? (
+                            <View style={{ gap: 2 }}>
+                              <Text
+                                style={{
+                                  color: dangerOnSurface1,
+                                  fontSize: fontSm,
+                                  fontWeight: "600",
+                                }}
+                              >
+                                {tKey(locale, "tasks.verifyStderrLabel")}
+                              </Text>
+                              <ScrollView
+                                style={{ maxHeight: 180 }}
+                                keyboardShouldPersistTaps="handled"
+                                nestedScrollEnabled
+                              >
+                                <Text
+                                  testID={`orch-task-verify-stderr-${task.id}-${idx}`}
+                                  selectable
+                                  style={{
+                                    color: fgOnSurface0,
+                                    fontSize: fontCode,
+                                    backgroundColor: theme.colors.surface0,
+                                    padding: 6,
+                                    borderRadius: 4,
+                                  }}
+                                >
+                                  {cmd.stderrTail}
+                                </Text>
+                              </ScrollView>
+                            </View>
+                          ) : null}
+                          {cmd.stdoutTail.trim().length > 0 ? (
+                            <View style={{ gap: 2 }}>
+                              <Text
+                                style={{
+                                  color: mutedOnSurface1,
+                                  fontSize: fontSm,
+                                  fontWeight: "600",
+                                }}
+                              >
+                                {tKey(locale, "tasks.verifyStdoutLabel")}
+                              </Text>
+                              <ScrollView
+                                style={{ maxHeight: 180 }}
+                                keyboardShouldPersistTaps="handled"
+                                nestedScrollEnabled
+                              >
+                                <Text
+                                  testID={`orch-task-verify-stdout-${task.id}-${idx}`}
+                                  selectable
+                                  style={{
+                                    color: fgOnSurface0,
+                                    fontSize: fontCode,
+                                    backgroundColor: theme.colors.surface0,
+                                    padding: 6,
+                                    borderRadius: 4,
+                                  }}
+                                >
+                                  {cmd.stdoutTail}
+                                </Text>
+                              </ScrollView>
+                            </View>
+                          ) : null}
+                        </View>
+                      ) : null}
+                    </View>
+                  );
+                })}
+              </View>
+            ) : task.verifyCommands.length > 0 ? (
+              <View style={{ gap: 4 }}>
+                {task.verifyCommands.map((cmd, idx) => (
+                  <Text
+                    key={`${task.id}-fallback-cmd-${idx}`}
+                    selectable
+                    style={{ color: fgOnSurface0, fontSize: fontCode }}
+                  >
+                    {`$ ${cmd}`}
+                  </Text>
+                ))}
+              </View>
+            ) : null}
+
+            {evidence.actualChangedPaths.length > 0 ? (
+              <View style={{ gap: 4 }}>
+                <Pressable
+                  testID={`orch-task-verify-paths-toggle-${task.id}`}
+                  accessibilityRole="button"
+                  accessibilityLabel={tKey(locale, "tasks.verifyChangedPathsTitle", {
+                    count: evidence.actualChangedPaths.length,
+                  })}
+                  accessibilityState={{ expanded: pathsOpen }}
+                  onPress={() => togglePaths(task.id)}
+                  style={{
+                    minHeight: 44,
+                    justifyContent: "center",
+                    paddingHorizontal: 8,
+                    borderRadius: 6,
+                    borderWidth: 1,
+                    borderColor: theme.colors.border,
+                    backgroundColor: theme.colors.surface1,
+                  }}
+                >
+                  <Text
+                    style={{
+                      color: mutedOnSurface1,
+                      fontSize: fontSm,
+                      fontWeight: "600",
+                    }}
+                  >
+                    {`${pathsOpen ? "▾" : "▸"} ${tKey(locale, "tasks.verifyChangedPathsTitle", {
+                      count: evidence.actualChangedPaths.length,
+                    })}`}
+                  </Text>
+                </Pressable>
+                {pathsOpen ? (
+                  <View style={{ paddingHorizontal: 8, gap: 2 }}>
+                    {evidence.actualChangedPaths.map((p, idx) => (
+                      <Text
+                        key={`${task.id}-path-${idx}`}
+                        selectable
+                        style={{ color: fgOnSurface0, fontSize: fontCode }}
+                      >
+                        {p}
+                      </Text>
+                    ))}
+                  </View>
+                ) : null}
+              </View>
+            ) : null}
+          </>
+        ) : null}
+
+        {evidence?.kind === "artifact-bundle" ? (
+          <View testID={`orch-task-verify-artifacts-${task.id}`} style={{ gap: 6 }}>
+            {evidence.assertions.length > 0 ? (
+              <View style={{ gap: 4 }}>
+                <Text
+                  style={{
+                    color: fgOnSurface0,
+                    fontSize: fontSm,
+                    fontWeight: "700",
+                  }}
+                >
+                  {tKey(locale, "tasks.verifyAssertionsTitle", {
+                    passed: evidence.assertions.filter((a) => a.passed).length,
+                    total: evidence.assertions.length,
+                  })}
+                </Text>
+                {evidence.assertions.map((assertion, idx) => (
+                  <View
+                    key={`${task.id}-assert-${idx}`}
+                    style={{
+                      padding: 6,
+                      borderRadius: 6,
+                      borderWidth: 1,
+                      borderColor: assertion.passed
+                        ? theme.colors.border
+                        : theme.colors.statusDanger,
+                      backgroundColor: theme.colors.surface1,
+                      gap: 2,
+                    }}
+                  >
+                    <Text
+                      selectable
+                      style={{
+                        color: assertion.passed ? successOnSurface1 : dangerOnSurface1,
+                        fontSize: fontSm,
+                        fontWeight: "600",
+                      }}
+                    >
+                      {`${assertion.passed ? "✓" : "✗"} ${assertion.name}`}
+                    </Text>
+                    {assertion.detail ? (
+                      <Text
+                        selectable
+                        style={{ color: mutedOnSurface1, fontSize: fontSm }}
+                      >
+                        {assertion.detail}
+                      </Text>
+                    ) : null}
+                  </View>
+                ))}
+              </View>
+            ) : null}
+
+            {evidence.artifacts.length > 0 ? (
+              <View style={{ gap: 2 }}>
+                <Text
+                  style={{
+                    color: fgOnSurface0,
+                    fontSize: fontSm,
+                    fontWeight: "700",
+                  }}
+                >
+                  {tKey(locale, "tasks.verifyArtifactsTitle", {
+                    count: evidence.artifacts.length,
+                  })}
+                </Text>
+                {evidence.artifacts.map((art, idx) => (
+                  <Text
+                    key={`${task.id}-art-${idx}`}
+                    selectable
+                    style={{ color: mutedOnSurface0, fontSize: fontCode }}
+                  >
+                    {`${art.path} (${art.bytes} B · ${art.mimeType})`}
+                  </Text>
+                ))}
+              </View>
+            ) : null}
+          </View>
+        ) : null}
+
+        {verdict ? (
+          <View
+            testID={`orch-task-verify-verdict-${task.id}`}
+            style={{
+              padding: 8,
+              borderRadius: 6,
+              borderWidth: 1,
+              borderColor: verdictColor(theme, verdict.verdict),
+              backgroundColor: theme.colors.surface1,
+              gap: 6,
+            }}
+          >
+            <View
+              style={{
+                flexDirection: "row",
+                flexWrap: "wrap",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: 6,
+              }}
+            >
+              <Text
+                style={{
+                  color: resolveReadableTextOnSurface(
+                    verdictColor(theme, verdict.verdict),
+                    theme.colors.surface1,
+                  ),
+                  fontSize: fontSm,
+                  fontWeight: "700",
+                }}
+              >
+                {verdictLabel(verdict.verdict, locale)}
+              </Text>
+              <Text style={{ color: mutedOnSurface1, fontSize: fontSm }}>
+                {tKey(locale, "tasks.verifyVerdictBy", { role: verdict.reviewerRole })}
+              </Text>
+            </View>
+            <Text selectable style={{ color: fgOnSurface1, fontSize: fontSm }}>
+              {verdict.summary}
+            </Text>
+            {verdict.findings.length > 0 ? (
+              <View style={{ gap: 4 }}>
+                <Text
+                  style={{
+                    color: fgOnSurface1,
+                    fontSize: fontSm,
+                    fontWeight: "600",
+                  }}
+                >
+                  {tKey(locale, "tasks.verifyFindingsTitle", {
+                    count: verdict.findings.length,
+                  })}
+                </Text>
+                {verdict.findings.map((finding, idx) => {
+                  const sevColor = resolveReadableTextOnSurface(
+                    findingSeverityColor(theme, finding.severity),
+                    theme.colors.surface2,
+                  );
+                  const location = finding.file
+                    ? finding.line
+                      ? `${finding.file}:${finding.line}`
+                      : finding.file
+                    : null;
+                  return (
+                    <View
+                      key={finding.id || `${task.id}-finding-${idx}`}
+                      testID={`orch-task-finding-${task.id}-${idx}`}
+                      style={{
+                        padding: 6,
+                        borderRadius: 6,
+                        borderWidth: 1,
+                        borderColor: sevColor,
+                        backgroundColor: theme.colors.surface2,
+                        gap: 2,
+                      }}
+                    >
+                      <View
+                        style={{
+                          flexDirection: "row",
+                          flexWrap: "wrap",
+                          alignItems: "center",
+                          gap: 6,
+                        }}
+                      >
+                        <Text
+                          style={{
+                            color: sevColor,
+                            fontSize: fontSm,
+                            fontWeight: "700",
+                          }}
+                        >
+                          {findingSeverityLabel(finding.severity, locale)}
+                        </Text>
+                        {location ? (
+                          <Text
+                            selectable
+                            style={{ color: fgOnSurface2, fontSize: fontCode }}
+                          >
+                            {location}
+                          </Text>
+                        ) : null}
+                      </View>
+                      <Text selectable style={{ color: fgOnSurface2, fontSize: fontSm }}>
+                        {finding.problem}
+                      </Text>
+                      <Text selectable style={{ color: mutedOnSurface2, fontSize: fontSm }}>
+                        {finding.requiredFix}
+                      </Text>
+                    </View>
+                  );
+                })}
+              </View>
+            ) : null}
+          </View>
+        ) : null}
+      </View>
+    );
+  };
+
   const renderCard = (task: TaskCardItem) => {
     const busy = isTaskBusy(task.id);
     const planBusy = busy || hasBusyApprovalForTask(task.id);
@@ -256,23 +935,55 @@ export function TasksView({
     const statusColor = taskStatusColor(theme, task);
     const statusTextColor = resolveReadableTextOnSurface(statusColor, theme.colors.surface2);
     const verifyOpen = expandedVerifyIds[task.id] === true;
+    const showVerifySection =
+      task.verifyCommands.length > 0 ||
+      task.verificationEvidence != null ||
+      task.reviewVerdict != null;
+    const verifyInfo = verifySummaryInfo(task, locale);
+    const verifyToggleA11y = verifyOpen
+      ? tKey(locale, "tasks.verifyCollapseA11y", {
+          title: task.title,
+          count: verifyInfo.count,
+        })
+      : tKey(locale, "tasks.verifyExpandA11y", {
+          title: task.title,
+          count: verifyInfo.count,
+        });
+
     const detailBits: string[] = [];
-    if (task.after.length > 0) detailBits.push(`after: ${task.after.join(", ")}`);
-    if (task.failureStreak > 0) detailBits.push(`streak: ${task.failureStreak}`);
+    if (task.after.length > 0) {
+      detailBits.push(
+        tKey(locale, "tasks.detailAfter", { deps: task.after.join(", ") }),
+      );
+    }
+    if (task.failureStreak > 0) {
+      detailBits.push(
+        tKey(locale, "tasks.detailStreak", { count: task.failureStreak }),
+      );
+    }
     if (task.repairRound > 0 || task.maxRepairRounds > 0) {
-      detailBits.push(`repair: ${task.repairRound}/${task.maxRepairRounds}`);
+      detailBits.push(
+        tKey(locale, "tasks.detailRepair", {
+          round: task.repairRound,
+          max: task.maxRepairRounds,
+        }),
+      );
     }
 
     return (
       <View
         key={task.id}
         testID={`orch-task-card-${task.id}`}
-        accessibilityRole="button"
+        accessibilityRole="summary"
         accessibilityLabel={task.title}
         style={{
-          borderWidth: 1,
+          borderWidth: focusedTaskId === task.id ? 2 : 1,
           borderColor:
-            task.group === "attention" ? statusColor : theme.colors.border,
+            focusedTaskId === task.id
+              ? theme.colors.accent
+              : task.group === "attention"
+                ? statusColor
+                : theme.colors.border,
           backgroundColor: theme.colors.surface1,
           borderRadius: 8,
           padding: compact ? 10 : 12,
@@ -280,7 +991,7 @@ export function TasksView({
           opacity: busy ? 0.72 : 1,
         }}
       >
-        {/* Header: title + status pill */}
+        {/* Header: title + clickable role badge + status pill */}
         <View
           style={{
             flexDirection: compact ? "column" : "row",
@@ -292,25 +1003,63 @@ export function TasksView({
           <View
             style={{
               ...(compact ? { alignSelf: "stretch" as const } : { flex: 1, minWidth: 0 }),
-              gap: 2,
+              gap: 4,
             }}
           >
             <Text
+              selectable
               style={{
-                color: theme.colors.foreground,
+                color: fgOnSurface1,
                 fontSize: fontBase,
                 fontWeight: "600",
               }}
             >
               {task.title}
             </Text>
-            <Text style={{ color: theme.colors.foregroundMuted, fontSize: fontSm }}>
-              {tKey(locale, "tasks.metaLine", {
-                role: task.role,
-                kind: task.kind,
-                isolation: task.isolation,
-              })}
-            </Text>
+            <View
+              style={{
+                flexDirection: "row",
+                flexWrap: "wrap",
+                alignItems: "center",
+                gap: 6,
+              }}
+            >
+              {onFocusMember ? (
+                <Pressable
+                  testID={`orch-task-role-${task.id}`}
+                  accessibilityRole="button"
+                  accessibilityLabel={`${tKey(locale, "tasks.focusMemberBtn")}: ${task.role}`}
+                  onPress={() => onFocusMember(task.role)}
+                  style={{
+                    minHeight: compact ? 44 : 28,
+                    paddingHorizontal: 8,
+                    paddingVertical: 2,
+                    borderRadius: 6,
+                    borderWidth: 1,
+                    borderColor: theme.colors.border,
+                    backgroundColor: theme.colors.surface2,
+                    justifyContent: "center",
+                  }}
+                >
+                  <Text
+                    style={{
+                      color: accentOnSurface2,
+                      fontSize: fontSm,
+                      fontWeight: "600",
+                    }}
+                  >
+                    {task.role}
+                  </Text>
+                </Pressable>
+              ) : null}
+              <Text style={{ color: mutedOnSurface1, fontSize: fontSm }}>
+                {tKey(locale, "tasks.metaLine", {
+                  role: task.role,
+                  kind: task.kind,
+                  isolation: task.isolation,
+                })}
+              </Text>
+            </View>
           </View>
           <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
             {busy ? (
@@ -342,20 +1091,20 @@ export function TasksView({
         {task.status === "waiting_dependency" ? (
           <Text
             testID={`orch-task-waiting-hint-${task.id}`}
-            style={{ color: theme.colors.foregroundMuted, fontSize: fontSm }}
+            style={{ color: mutedOnSurface1, fontSize: fontSm }}
           >
             {tKey(locale, "taskStatus.waitingDependencyHint")}
           </Text>
         ) : null}
 
         {task.summary ? (
-          <Text style={{ color: theme.colors.foreground, fontSize: fontSm }}>
+          <Text selectable style={{ color: fgOnSurface1, fontSize: fontSm }}>
             {task.summary}
           </Text>
         ) : null}
 
         {detailBits.length > 0 ? (
-          <Text style={{ color: theme.colors.foregroundMuted, fontSize: fontSm }}>
+          <Text style={{ color: mutedOnSurface1, fontSize: fontSm }}>
             {detailBits.join(" · ")}
           </Text>
         ) : null}
@@ -380,7 +1129,7 @@ export function TasksView({
                 nestedScrollEnabled
                 contentContainerStyle={{ gap: 4 }}
               >
-                <Text style={{ color: theme.colors.foreground, fontSize: fontSm }}>
+                <Text selectable style={{ color: fgOnSurface2, fontSize: fontSm }}>
                   {task.planText}
                 </Text>
               </ScrollView>
@@ -441,17 +1190,13 @@ export function TasksView({
           </View>
         ) : null}
 
-        {/* Default-collapsed verifyCommands detail toggle */}
-        {task.verifyCommands.length > 0 ? (
+        {/* Relaxed verification / review detail toggle */}
+        {showVerifySection ? (
           <View style={{ gap: 4 }}>
             <Pressable
               testID={`orch-task-verify-toggle-${task.id}`}
               accessibilityRole="button"
-              accessibilityLabel={
-                verifyOpen
-                  ? tKey(locale, "common.collapse")
-                  : tKey(locale, "common.expand")
-              }
+              accessibilityLabel={verifyToggleA11y}
               accessibilityState={{ expanded: verifyOpen }}
               onPress={() => toggleVerify(task.id)}
               style={{
@@ -460,18 +1205,20 @@ export function TasksView({
                 paddingHorizontal: 8,
                 borderRadius: 6,
                 borderWidth: 1,
-                borderColor: theme.colors.border,
+                borderColor: verifyInfo.hasFailure
+                  ? theme.colors.statusDanger
+                  : theme.colors.border,
                 backgroundColor: theme.colors.surface0,
               }}
             >
               <Text
                 style={{
-                  color: theme.colors.foregroundMuted,
+                  color: verifyInfo.hasFailure ? dangerOnSurface0 : mutedOnSurface0,
                   fontSize: fontSm,
                   fontWeight: "600",
                 }}
               >
-                {`${verifyOpen ? "▾" : "▸"} verify (${task.verifyCommands.length})`}
+                {`${verifyOpen ? "▾" : "▸"} ${verifyInfo.label}`}
               </Text>
             </Pressable>
             {verifyOpen ? (
@@ -483,26 +1230,16 @@ export function TasksView({
                   borderWidth: 1,
                   borderColor: theme.colors.border,
                   backgroundColor: theme.colors.surface0,
-                  gap: 4,
+                  gap: 6,
                 }}
               >
-                {task.verifyCommands.map((cmd, idx) => (
-                  <Text
-                    key={`${task.id}-cmd-${idx}`}
-                    style={{
-                      color: theme.colors.foreground,
-                      fontSize: theme.fontSize?.code ?? fontSm,
-                    }}
-                  >
-                    {`$ ${cmd}`}
-                  </Text>
-                ))}
+                {renderVerificationDetails(task)}
               </View>
             ) : null}
           </View>
         ) : null}
 
-        {/* Action row: recovery tasks show full controls; healthy tasks use compact 2-column secondary row */}
+        {/* Action row */}
         <View
           style={{
             flexDirection: useCompactPairRow ? "row" : compact ? "column" : "row",
@@ -524,7 +1261,7 @@ export function TasksView({
             >
               <Text
                 style={{
-                  color: theme.colors.foreground,
+                  color: fgOnSurface2,
                   fontSize: fontSm,
                   fontWeight: "600",
                 }}
@@ -547,7 +1284,7 @@ export function TasksView({
             >
               <Text
                 style={{
-                  color: theme.colors.foreground,
+                  color: fgOnSurface2,
                   fontSize: fontSm,
                   fontWeight: "600",
                 }}
@@ -563,9 +1300,7 @@ export function TasksView({
               accessibilityLabel={tKey(locale, "tasks.cancelBtn")}
               accessibilityState={{ disabled: busy, busy }}
               disabled={busy}
-              onPress={() => {
-                void runTaskAction(task.id, () => onCancelTask(task.id));
-              }}
+              onPress={() => setCancelTargetTask(task)}
               style={{
                 ...buttonStyle(
                   useCompactPairRow ? theme.colors.border : theme.colors.statusDanger,
@@ -578,9 +1313,7 @@ export function TasksView({
             >
               <Text
                 style={{
-                  color: useCompactPairRow
-                    ? theme.colors.foregroundMuted
-                    : dangerOnSurface2,
+                  color: useCompactPairRow ? mutedOnSurface2 : dangerOnSurface2,
                   fontSize: fontSm,
                   fontWeight: "600",
                 }}
@@ -648,15 +1381,15 @@ export function TasksView({
               fontWeight: "700",
             }}
           >
-            {approval.kind}
+            {tKey(locale, `approvalKind.${approval.kind}`)}
           </Text>
           {approval.role ? (
-            <Text style={{ color: theme.colors.foregroundMuted, fontSize: fontSm }}>
+            <Text style={{ color: mutedOnSurface1, fontSize: fontSm }}>
               {approval.role}
             </Text>
           ) : null}
           {approval.taskId ? (
-            <Text style={{ color: theme.colors.foregroundMuted, fontSize: fontSm }}>
+            <Text style={{ color: mutedOnSurface1, fontSize: fontSm }}>
               {approval.taskId}
             </Text>
           ) : null}
@@ -670,8 +1403,9 @@ export function TasksView({
           nestedScrollEnabled
         >
           <Text
+            selectable
             style={{
-              color: theme.colors.foreground,
+              color: fgOnSurface1,
               fontSize: fontBase,
               fontWeight: "600",
             }}
@@ -752,7 +1486,7 @@ export function TasksView({
         >
           <Text
             style={{
-              color: theme.colors.foregroundMuted,
+              color: mutedOnSurface1,
               fontSize: fontBase,
               fontWeight: "700",
             }}
@@ -761,45 +1495,87 @@ export function TasksView({
           </Text>
         </Pressable>
         {recentRunsOpen
-          ? runs.map((digest) => (
-              <View
-                key={digest.runId}
-                testID={`orch-recent-run-${digest.runId}`}
-                style={{
-                  borderWidth: 1,
-                  borderColor: theme.colors.border,
-                  backgroundColor: theme.colors.surface1,
-                  borderRadius: 8,
-                  padding: compact ? 8 : 10,
-                  gap: 2,
-                }}
-              >
-                <Text
-                  style={{
-                    color: theme.colors.foreground,
-                    fontSize: fontBase,
-                    fontWeight: "600",
-                  }}
+          ? runs.map((digest) => {
+              const name = digest.displayName || digest.teamName;
+              const modeLabel = tKey(locale, `mode.${digest.mode}`);
+              const gateKey =
+                digest.gate === "brief-confirm"
+                  ? "gate.briefConfirm"
+                  : digest.gate === "risk-gate"
+                    ? "gate.riskGate"
+                    : "gate.auto";
+              const gateLabel = tKey(locale, gateKey);
+              const cardContent = (
+                <>
+                  <Text
+                    style={{
+                      color: fgOnSurface1,
+                      fontSize: fontBase,
+                      fontWeight: "600",
+                    }}
+                  >
+                    {`${name} · ${modeLabel}`}
+                  </Text>
+                  <Text
+                    style={{
+                      color: mutedOnSurface1,
+                      fontSize: fontSm,
+                    }}
+                  >
+                    {`${digest.runId} · ${gateLabel} · ${digest.completedTasks}/${digest.totalTasks}`}
+                  </Text>
+                </>
+              );
+
+              if (!onOpenClosedRun) {
+                return (
+                  <View
+                    key={digest.runId}
+                    testID={`orch-recent-run-${digest.runId}`}
+                    style={{
+                      borderWidth: 1,
+                      borderColor: theme.colors.border,
+                      backgroundColor: theme.colors.surface1,
+                      borderRadius: 8,
+                      padding: compact ? 8 : 10,
+                      gap: 2,
+                    }}
+                  >
+                    {cardContent}
+                  </View>
+                );
+              }
+
+              return (
+                <Pressable
+                  key={digest.runId}
+                  testID={`orch-recent-run-${digest.runId}`}
+                  accessibilityRole="button"
+                  accessibilityLabel={tKey(locale, "tasks.openClosedRunA11y", { name })}
+                  onPress={() => onOpenClosedRun(digest.runId)}
+                  style={({ pressed }) => ({
+                    minHeight: 44,
+                    borderWidth: 1,
+                    borderColor: theme.colors.border,
+                    backgroundColor: theme.colors.surface1,
+                    borderRadius: 8,
+                    padding: compact ? 8 : 10,
+                    gap: 2,
+                    justifyContent: "center",
+                    opacity: pressed ? 0.8 : 1,
+                  })}
                 >
-                  {`${digest.displayName || digest.teamName} · ${digest.mode}`}
-                </Text>
-                <Text
-                  style={{
-                    color: theme.colors.foregroundMuted,
-                    fontSize: fontSm,
-                  }}
-                >
-                  {`${digest.runId} · ${digest.gate} · ${digest.completedTasks}/${digest.totalTasks}`}
-                </Text>
-              </View>
-            ))
+                  {cardContent}
+                </Pressable>
+              );
+            })
           : null}
       </View>
     );
   };
 
   const completedLabel = tKey(locale, "tasks.groupCompleted", {
-    count: groups.completed.length,
+    count: completedTasks.length,
   });
 
   const renderErrorBanner = () =>
@@ -817,6 +1593,7 @@ export function TasksView({
         }}
       >
         <Text
+          selectable
           style={{
             color: dangerOnSurface2,
             fontSize: fontSm,
@@ -826,7 +1603,7 @@ export function TasksView({
           {effectiveError.message}
         </Text>
         {effectiveError.hint ? (
-          <Text style={{ color: theme.colors.foregroundMuted, fontSize: fontSm }}>
+          <Text selectable style={{ color: mutedOnSurface2, fontSize: fontSm }}>
             {effectiveError.hint}
           </Text>
         ) : null}
@@ -835,19 +1612,23 @@ export function TasksView({
             {effectiveError.nextSteps.map((step, idx) => (
               <Text
                 key={`err-step-${idx}`}
-                style={{ color: theme.colors.foregroundMuted, fontSize: fontSm }}
+                selectable
+                style={{ color: mutedOnSurface2, fontSize: fontSm }}
               >
                 {`- ${step}`}
               </Text>
             ))}
           </View>
         ) : null}
-        {!actionError && localError ? (
+        {canDismissError ? (
           <Pressable
             testID="orch-tasks-error-dismiss"
             accessibilityRole="button"
             accessibilityLabel={tKey(locale, "common.dismiss")}
-            onPress={() => setLocalError(null)}
+            onPress={() => {
+              setLocalError(null);
+              onDismissActionError?.();
+            }}
             style={{
               minHeight: 44,
               alignSelf: compact ? "stretch" : "flex-end",
@@ -862,7 +1643,7 @@ export function TasksView({
           >
             <Text
               style={{
-                color: theme.colors.foreground,
+                color: fgOnSurface1,
                 fontSize: fontSm,
                 fontWeight: "600",
               }}
@@ -874,25 +1655,155 @@ export function TasksView({
       </View>
     ) : null;
 
+  const renderCancelConfirmModal = () =>
+    cancelTargetTask ? (
+      <ConfirmModal
+        theme={theme}
+        layout={layout}
+        open={true}
+        title={tKey(locale, "tasks.cancelConfirmTitle")}
+        message={tKey(locale, "tasks.cancelConfirmMessage", {
+          title: cancelTargetTask.title,
+        })}
+        detailLines={[cancelTargetTask.id, `${cancelTargetTask.role} · ${localizedTaskStatus(cancelTargetTask.status, locale)}`]}
+        confirmLabel={tKey(locale, "tasks.cancelConfirmBtn")}
+        cancelLabel={tKey(locale, "common.cancel")}
+        tone="danger"
+        busy={isTaskBusy(cancelTargetTask.id)}
+        testID="orch-task-cancel-confirm-modal"
+        confirmTestID="orch-task-cancel-confirm-btn"
+        cancelTestID="orch-task-cancel-cancel-btn"
+        onCancel={() => setCancelTargetTask(null)}
+        onConfirm={async () => {
+          const target = cancelTargetTask;
+          setCancelTargetTask(null);
+          await runTaskAction(target.id, () => onCancelTask(target.id));
+        }}
+      />
+    ) : null;
+
+  const renderFocusedRoleBanner = () =>
+    focusedTaskId ? (
+      <View
+        testID="orch-tasks-focused-task-banner"
+        style={{
+          flexDirection: "row",
+          flexWrap: "wrap",
+          alignItems: "center",
+          justifyContent: "space-between",
+          gap: 8,
+          paddingHorizontal: 10,
+          paddingVertical: 6,
+          borderRadius: 8,
+          borderWidth: 1,
+          borderColor: theme.colors.accent,
+          backgroundColor: theme.colors.surface2,
+        }}
+      >
+        <Text
+          style={{
+            color: accentOnSurface2,
+            fontSize: fontSm,
+            fontWeight: "600",
+          }}
+        >
+          {tKey(locale, "tasks.focusedTaskBanner", { task: focusedTaskId })}
+        </Text>
+        {onClearFocusedTask ? (
+          <Pressable
+            testID="orch-tasks-clear-task-focus-btn"
+            accessibilityRole="button"
+            accessibilityLabel={tKey(locale, "tasks.clearTaskFocus")}
+            onPress={onClearFocusedTask}
+            style={{
+              minHeight: 44,
+              paddingHorizontal: 10,
+              borderRadius: 8,
+              borderWidth: 1,
+              borderColor: theme.colors.border,
+              backgroundColor: theme.colors.surface1,
+              justifyContent: "center",
+              alignItems: "center",
+            }}
+          >
+            <Text style={{ color: fgOnSurface1, fontSize: fontSm, fontWeight: "600" }}>
+              {tKey(locale, "tasks.clearTaskFocus")}
+            </Text>
+          </Pressable>
+        ) : null}
+      </View>
+    ) : focusedRole ? (
+      <View
+        testID="orch-tasks-focused-role-banner"
+        style={{
+          flexDirection: "row",
+          flexWrap: "wrap",
+          alignItems: "center",
+          justifyContent: "space-between",
+          gap: 8,
+          paddingHorizontal: 10,
+          paddingVertical: 6,
+          borderRadius: 8,
+          borderWidth: 1,
+          borderColor: theme.colors.accent,
+          backgroundColor: theme.colors.surface2,
+        }}
+      >
+        <Text
+          style={{
+            color: accentOnSurface2,
+            fontSize: fontSm,
+            fontWeight: "600",
+          }}
+        >
+          {tKey(locale, "tasks.focusedRoleBanner", { role: focusedRole })}
+        </Text>
+        {onClearFocusedRole ? (
+          <Pressable
+            testID="orch-tasks-clear-role-focus-btn"
+            accessibilityRole="button"
+            accessibilityLabel={tKey(locale, "tasks.clearRoleFocus")}
+            onPress={onClearFocusedRole}
+            style={{
+              minHeight: 44,
+              paddingHorizontal: 10,
+              borderRadius: 8,
+              borderWidth: 1,
+              borderColor: theme.colors.border,
+              backgroundColor: theme.colors.surface1,
+              justifyContent: "center",
+              alignItems: "center",
+            }}
+          >
+            <Text style={{ color: fgOnSurface1, fontSize: fontSm, fontWeight: "600" }}>
+              {tKey(locale, "tasks.clearRoleFocus")}
+            </Text>
+          </Pressable>
+        ) : null}
+      </View>
+    ) : null;
+
   if (totalTasks === 0 && pendingApprovals.length === 0) {
     return (
       <View testID="orch-tasks-view" style={{ padding: compact ? 12 : 16, gap: 10 }}>
         {renderErrorBanner()}
+        {renderFocusedRoleBanner()}
         <View style={{ gap: 6 }}>
           <Text
             style={{
-              color: theme.colors.foreground,
+              color: fgOnSurface0,
               fontSize: fontBase,
               fontWeight: "700",
             }}
           >
             {tKey(locale, "tasks.emptyTitle")}
           </Text>
-          <Text style={{ color: theme.colors.foregroundMuted, fontSize: fontSm }}>
+          <Text style={{ color: mutedOnSurface0, fontSize: fontSm }}>
             {tKey(locale, "tasks.emptyDesc")}
           </Text>
         </View>
         {renderRecentClosedRuns(recentClosedRuns)}
+        {renderCancelConfirmModal()}
       </View>
     );
   }
@@ -900,6 +1811,7 @@ export function TasksView({
   return (
     <View testID="orch-tasks-view" style={{ gap: compact ? 8 : 10 }}>
       {renderErrorBanner()}
+      {renderFocusedRoleBanner()}
 
       {pendingApprovals.length > 0 ? (
         <View style={{ gap: 6 }}>
@@ -918,35 +1830,35 @@ export function TasksView({
         </View>
       ) : null}
 
-      {groups.attention.length > 0 ? (
+      {attentionTasks.length > 0 ? (
         <View testID="orch-tasks-group-attention" style={{ gap: 6 }}>
           <Text
             style={{
-              color: theme.colors.foreground,
+              color: fgOnSurface0,
               fontSize: fontBase,
               fontWeight: "700",
             }}
           >
             {tKey(locale, "tasks.groupAttention", {
-              count: groups.attention.length,
+              count: attentionTasks.length,
             })}
           </Text>
-          {groups.attention.map(renderCard)}
+          {attentionTasks.map(renderCard)}
         </View>
       ) : null}
 
-      {groups.active.length > 0 ? (
+      {activeTasks.length > 0 ? (
         <View testID="orch-tasks-group-active" style={{ gap: 6 }}>
           <Text
             style={{
-              color: theme.colors.foreground,
+              color: fgOnSurface0,
               fontSize: fontBase,
               fontWeight: "700",
             }}
           >
-            {tKey(locale, "tasks.groupActive", { count: groups.active.length })}
+            {tKey(locale, "tasks.groupActive", { count: activeTasks.length })}
           </Text>
-          {groups.active.map(renderCard)}
+          {activeTasks.map(renderCard)}
         </View>
       ) : null}
 
@@ -954,7 +1866,7 @@ export function TasksView({
         <View testID="orch-tasks-group-waiting" style={{ gap: 6 }}>
           <Text
             style={{
-              color: theme.colors.foreground,
+              color: fgOnSurface0,
               fontSize: fontBase,
               fontWeight: "700",
             }}
@@ -965,22 +1877,22 @@ export function TasksView({
         </View>
       ) : null}
 
-      {groups.queued.length > 0 ? (
+      {queuedTasks.length > 0 ? (
         <View testID="orch-tasks-group-queued" style={{ gap: 6 }}>
           <Text
             style={{
-              color: theme.colors.foreground,
+              color: fgOnSurface0,
               fontSize: fontBase,
               fontWeight: "700",
             }}
           >
-            {tKey(locale, "tasks.groupQueued", { count: groups.queued.length })}
+            {tKey(locale, "tasks.groupQueued", { count: queuedTasks.length })}
           </Text>
-          {groups.queued.map(renderCard)}
+          {queuedTasks.map(renderCard)}
         </View>
       ) : null}
 
-      {groups.completed.length > 0 ? (
+      {completedTasks.length > 0 ? (
         <View testID="orch-tasks-group-completed" style={{ gap: 6 }}>
           <Pressable
             testID="orch-tasks-completed-toggle"
@@ -1000,7 +1912,7 @@ export function TasksView({
           >
             <Text
               style={{
-                color: theme.colors.foregroundMuted,
+                color: mutedOnSurface1,
                 fontSize: fontBase,
                 fontWeight: "700",
               }}
@@ -1008,11 +1920,12 @@ export function TasksView({
               {`${completedOpen ? "▾" : "▸"} ${completedLabel}`}
             </Text>
           </Pressable>
-          {completedOpen ? groups.completed.map(renderCard) : null}
+          {completedOpen ? completedTasks.map(renderCard) : null}
         </View>
       ) : null}
 
       {renderRecentClosedRuns(recentClosedRuns)}
+      {renderCancelConfirmModal()}
     </View>
   );
 }

@@ -1,10 +1,10 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useMutation, useQuery } from "@tanstack/react-query";
-import { Pressable, Text, View, type ViewStyle } from "react-native";
+import { Pressable, Text, View, type LayoutChangeEvent, type ViewStyle } from "react-native";
 import { ScrollView } from "@getpaseo/plugin/client/ui";
 import { useRpc, useTranslation, type PluginScreenProps } from "@getpaseo/plugin/client";
 import type { z } from "zod";
-import { messages, resolveUiLocale } from "../i18n.js";
+import { messages, resolveUiLocale, type I18nKey } from "../i18n.js";
 import {
   ActionButton,
   EmptyState,
@@ -20,6 +20,7 @@ import {
   type UiLayout,
   type UiTheme,
 } from "../ui-kit.js";
+import { ConfirmModal } from "../components/ConfirmModal.js";
 import {
   orchCaptainCreateRpc,
   orchCatalogRpc,
@@ -120,13 +121,42 @@ function matchesFilter(run: RunSummary, filter: FilterId): boolean {
   return run.status === "draft" || run.status === "awaiting_brief" || run.pendingApprovalCount > 0;
 }
 
-function taskSummary(detail: RunDetailView, emptyLabel: string): string {
+const TASK_STATUS_ORDER = [
+  "doing",
+  "waiting_dependency",
+  "todo",
+  "pending",
+  "escalated",
+  "done",
+  "failed",
+  "cancelled",
+] as const;
+
+const TASK_STATUS_KEY: Record<(typeof TASK_STATUS_ORDER)[number], I18nKey> = {
+  doing: "taskStatus.doing",
+  waiting_dependency: "taskStatus.waiting_dependency",
+  todo: "taskStatus.todo",
+  pending: "taskStatus.pending",
+  escalated: "taskStatus.escalated",
+  done: "taskStatus.done",
+  failed: "taskStatus.failed",
+  cancelled: "taskStatus.cancelled",
+};
+
+function taskSummary(
+  detail: RunDetailView,
+  emptyLabel: string,
+  t: (key: I18nKey) => string,
+): string {
   const counts: Record<string, number> = {};
   for (const task of Object.values(detail.tasks)) {
     counts[task.status] = (counts[task.status] ?? 0) + 1;
   }
-  const order = ["doing", "waiting_dependency", "todo", "pending", "escalated", "done", "failed", "cancelled"];
-  return order.filter((status) => counts[status]).map((status) => `${status} ${counts[status]}`).join(" · ") || emptyLabel;
+  return (
+    TASK_STATUS_ORDER.filter((status) => counts[status])
+      .map((status) => `${t(TASK_STATUS_KEY[status])} ${counts[status]}`)
+      .join(" · ") || emptyLabel
+  );
 }
 
 function waitingTaskCountOf(detail: RunDetailView): number {
@@ -173,7 +203,31 @@ export function RunsScreen({ theme, layout, params, navigation }: PluginScreenPr
   const [captainModeOverride, setCaptainModeOverride] = useState<RunMode | null>(null);
   const [captainGateOverride, setCaptainGateOverride] = useState<HumanGate | null>(null);
   const [newCaptainOpen, setNewCaptainOpen] = useState(false);
-  const [feedback, setFeedback] = useState<Feedback | null>(null);
+  const [feedback, setFeedback] = useState<Feedback | null>(() =>
+    params.gcFeedback
+      ? { ok: params.gcOk !== "false", text: params.gcFeedback }
+      : null,
+  );
+  const [confirmAction, setConfirmAction] = useState<
+    | { kind: "close"; run: RunSummary }
+    | { kind: "gc_global" }
+    | { kind: "gc_run"; run: RunSummary }
+    | null
+  >(null);
+  const scrollRef = useRef<{ scrollTo?: (opts: { y: number; animated?: boolean }) => void } | null>(null);
+  const detailOffsetYRef = useRef<number | null>(null);
+  const pendingScrollToDetailRef = useRef(false);
+  const consumedGcFeedbackRef = useRef<string | null>(
+    params.gcFeedback ? `${params.gcOk ?? ""}:${params.gcFeedback}` : null,
+  );
+
+  useEffect(() => {
+    if (!params.gcFeedback) return;
+    const token = `${params.gcOk ?? ""}:${params.gcFeedback}`;
+    if (consumedGcFeedbackRef.current === token) return;
+    consumedGcFeedbackRef.current = token;
+    setFeedback({ ok: params.gcOk !== "false", text: params.gcFeedback });
+  }, [params.gcFeedback, params.gcOk]);
   const readRuns = useRpc(orchRunsListRpc);
   const readDetail = useRpc(orchRunDetailRpc);
   const readLogs = useRpc(orchLogsListRpc);
@@ -310,12 +364,31 @@ export function RunsScreen({ theme, layout, params, navigation }: PluginScreenPr
     if (selectedRunId) void detailQuery.refetch();
   };
   const selectRun = (runId: string): void => {
+    if (selectedRunId === runId) {
+      pendingScrollToDetailRef.current = false;
+      setSelectedRunId(null);
+      return;
+    }
     setSelectedRunId(runId);
     setDetailTab("feed");
     setFeedFilter("all");
     setLogsFilter("all");
     setFocusedTaskId(null);
     setFeedback(null);
+    if (detailOffsetYRef.current !== null && typeof scrollRef.current?.scrollTo === "function") {
+      pendingScrollToDetailRef.current = false;
+      scrollRef.current.scrollTo({ y: Math.max(0, detailOffsetYRef.current - 12), animated: true });
+    } else {
+      pendingScrollToDetailRef.current = true;
+    }
+  };
+  const handleDetailLayout = (event: LayoutChangeEvent): void => {
+    const nextY = event.nativeEvent.layout.y;
+    detailOffsetYRef.current = nextY;
+    if (pendingScrollToDetailRef.current && typeof scrollRef.current?.scrollTo === "function") {
+      pendingScrollToDetailRef.current = false;
+      scrollRef.current.scrollTo({ y: Math.max(0, nextY - 12), animated: true });
+    }
   };
   const handleReadNote = async (key: string): Promise<string | null> => {
     if (!selectedRunId) return null;
@@ -418,6 +491,7 @@ export function RunsScreen({ theme, layout, params, navigation }: PluginScreenPr
     <>
       {live.subscriber}
       <ScrollView
+        ref={scrollRef as never}
         style={{ flex: 1, backgroundColor: theme.colors.surface0 }}
         contentContainerStyle={{ padding: compact ? 12 : 20, gap: compact ? 12 : 16 }}
         keyboardShouldPersistTaps="handled"
@@ -462,10 +536,11 @@ export function RunsScreen({ theme, layout, params, navigation }: PluginScreenPr
           <ActionButton
             theme={theme}
             layout={layout}
-            label="Worktree GC"
+            label={t("runs.worktreeGcBtn")}
             variant="secondary"
             disabled={controlRun.isPending}
-            onPress={() => controlRun.mutate({ action: "gc" })}
+            testID="runs-global-gc-btn"
+            onPress={() => setConfirmAction({ kind: "gc_global" })}
           />
         </View>
       </View>
@@ -571,7 +646,44 @@ export function RunsScreen({ theme, layout, params, navigation }: PluginScreenPr
 
       {feedback ? (
         feedback.ok ? (
-          <Text style={{ color: resolveReadableTextOnSurface(theme.colors.statusSuccess, theme.colors.surface0), fontSize: theme.fontSize?.sm ?? 12 }}>{feedback.text}</Text>
+          <View
+            testID="runs-feedback-banner"
+            style={{
+              flexDirection: "row",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 8,
+              paddingHorizontal: 12,
+              paddingVertical: 8,
+              borderRadius: 8,
+              borderWidth: 1,
+              borderColor: theme.colors.statusSuccess,
+              backgroundColor: theme.colors.surface1,
+            }}
+          >
+            <Text
+              selectable
+              style={{
+                flex: 1,
+                minWidth: 0,
+                color: resolveReadableTextOnSurface(
+                  theme.colors.statusSuccess,
+                  theme.colors.surface1,
+                ),
+                fontSize: theme.fontSize?.sm ?? 12,
+              }}
+            >
+              {feedback.text}
+            </Text>
+            <ActionButton
+              theme={theme}
+              layout={layout}
+              label={t("common.dismiss")}
+              variant="ghost"
+              testID="runs-feedback-dismiss"
+              onPress={() => setFeedback(null)}
+            />
+          </View>
         ) : (
           <ErrorBanner theme={theme} layout={layout} message={feedback.text} onDismiss={() => setFeedback(null)} />
         )
@@ -599,11 +711,24 @@ export function RunsScreen({ theme, layout, params, navigation }: PluginScreenPr
         />
       ) : null}
 
-      {visibleRuns.map((run) => (
-        <SectionCard key={run.runId} theme={theme} layout={layout} testID={`run-card-${run.runId}`}>
+      {visibleRuns.map((run) => {
+        const isSelected = selectedRunId === run.runId;
+        return (
+        <SectionCard
+          key={run.runId}
+          theme={theme}
+          layout={layout}
+          testID={`run-card-${run.runId}`}
+          style={
+            isSelected
+              ? { borderColor: theme.colors.accent, borderWidth: 2 }
+              : undefined
+          }
+        >
           <Pressable
             accessibilityRole="button"
             accessibilityLabel={t("runs.viewDetail", { runId: run.runId })}
+            accessibilityState={{ selected: isSelected }}
             onPress={() => selectRun(run.runId)}
             style={{ gap: 4 }}
           >
@@ -618,7 +743,18 @@ export function RunsScreen({ theme, layout, params, navigation }: PluginScreenPr
                     : run.runId}
                 </Text>
               </View>
-              <StatusBadge theme={theme} layout={layout} label={t(STATUS_KEY[run.status])} tone={statusTone(run.status)} />
+              <View style={chipRow}>
+                {isSelected ? (
+                  <StatusBadge
+                    theme={theme}
+                    layout={layout}
+                    label={t("runs.selectedBadge")}
+                    tone="accent"
+                    testID={`run-selected-badge-${run.runId}`}
+                  />
+                ) : null}
+                <StatusBadge theme={theme} layout={layout} label={t(STATUS_KEY[run.status])} tone={statusTone(run.status)} />
+              </View>
             </View>
             <Text style={small}>{run.repoRoot}</Text>
           </Pressable>
@@ -704,31 +840,36 @@ export function RunsScreen({ theme, layout, params, navigation }: PluginScreenPr
                 label={t("common.close")}
                 variant="danger"
                 disabled={controlRun.isPending}
-                onPress={() => controlRun.mutate({ action: "close", runId: run.runId, reason: "closed from Runs screen" })}
+                testID={`run-close-btn-${run.runId}`}
+                onPress={() => setConfirmAction({ kind: "close", run })}
               />
             ) : null}
             {run.status === "closed" ? (
               <ActionButton
                 theme={theme}
                 layout={layout}
-                label="Worktree GC"
+                label={t("runs.worktreeGcBtn")}
                 variant="ghost"
                 disabled={controlRun.isPending}
-                onPress={() => controlRun.mutate({ action: "gc", runId: run.runId })}
+                testID={`run-gc-btn-${run.runId}`}
+                onPress={() => setConfirmAction({ kind: "gc_run", run })}
               />
             ) : null}
             <ActionButton
               theme={theme}
               layout={layout}
-              label={t("runs.detail")}
-              variant="secondary"
+              label={isSelected ? t("runs.collapsed") : t("runs.detail")}
+              variant={isSelected ? "primary" : "secondary"}
+              testID={`run-detail-btn-${run.runId}`}
               onPress={() => selectRun(run.runId)}
             />
           </View>
         </SectionCard>
-      ))}
+        );
+      })}
 
       {selectedRunId ? (
+        <View onLayout={handleDetailLayout}>
         <SectionCard
           theme={theme}
           layout={layout}
@@ -830,9 +971,9 @@ export function RunsScreen({ theme, layout, params, navigation }: PluginScreenPr
                     {waitingTaskCountOf(detail) > 0 ? <StatusBadge theme={theme} layout={layout} label={t("tasks.groupWaiting", { count: waitingTaskCountOf(detail) })} tone="info" /> : null}
                     {detail.status === "paused" ? <StatusBadge theme={theme} layout={layout} label={t("runs.pausedResumeDetailBadge")} tone="warning" /> : null}
                   </View>
-                  <KeyValueRow theme={theme} layout={layout} label={t("runs.labelTasks")} value={taskSummary(detail, t("runs.noTasks"))} />
+                  <KeyValueRow theme={theme} layout={layout} label={t("runs.labelTasks")} value={taskSummary(detail, t("runs.noTasks"), t)} />
                   <KeyValueRow theme={theme} layout={layout} label={t("runs.labelLeases")} value={t("runs.leasesValue", { total: Object.keys(detail.leases).length, stalled: stalledLeaseCount(detail) })} />
-                  <KeyValueRow theme={theme} layout={layout} label="MergeQueue" value={t("runs.mergeQueueValue", { count: detail.mergeQueue.length })} />
+                  <KeyValueRow theme={theme} layout={layout} label={t("runs.labelMergeQueue")} value={t("runs.mergeQueueValue", { count: detail.mergeQueue.length })} />
                   <KeyValueRow theme={theme} layout={layout} label={t("runs.labelPendingApprovals")} value={t("runs.pendingApprovalsValue", { count: pendingApprovalCount(detail) })} />
                   <KeyValueRow theme={theme} layout={layout} label={t("runs.labelUpdatedAt")} value={formatTime(detail.updatedAt)} />
                   <View style={chipRow}>
@@ -857,8 +998,70 @@ export function RunsScreen({ theme, layout, params, navigation }: PluginScreenPr
             </>
           ) : null}
         </SectionCard>
+        </View>
       ) : null}
       </ScrollView>
+
+      {confirmAction ? (
+        <ConfirmModal
+          theme={theme}
+          layout={layout}
+          open
+          tone={confirmAction.kind === "close" ? "danger" : "warning"}
+          busy={controlRun.isPending}
+          title={
+            confirmAction.kind === "close"
+              ? t("runsScreen.confirmCloseTitle")
+              : t("runsScreen.gcConfirmTitle")
+          }
+          message={
+            confirmAction.kind === "close"
+              ? t("runsScreen.confirmCloseMessage")
+              : t("runsScreen.gcConfirmMessage")
+          }
+          detailLines={
+            confirmAction.kind === "close"
+              ? [
+                  `${confirmAction.run.displayName || confirmAction.run.teamName} (${confirmAction.run.runId})`,
+                  `${t("runs.labelMembers")}: ${t("runs.membersValue", { active: confirmAction.run.activeMemberCount, pending: confirmAction.run.pendingApprovalCount })}`,
+                ]
+              : confirmAction.kind === "gc_run"
+                ? [
+                    `${confirmAction.run.displayName || confirmAction.run.teamName} (${confirmAction.run.runId})`,
+                  ]
+                : undefined
+          }
+          confirmLabel={
+            confirmAction.kind === "close"
+              ? t("runs.closeConfirmBtn")
+              : t("runs.gcConfirmBtn")
+          }
+          cancelLabel={t("common.cancel")}
+          onCancel={() => {
+            if (!controlRun.isPending) setConfirmAction(null);
+          }}
+          onConfirm={async () => {
+            if (controlRun.isPending) return;
+            const target = confirmAction;
+            setConfirmAction(null);
+            try {
+              if (target.kind === "close") {
+                await controlRun.mutateAsync({
+                  action: "close",
+                  runId: target.run.runId,
+                  reason: "closed from Runs screen",
+                });
+              } else if (target.kind === "gc_run") {
+                await controlRun.mutateAsync({ action: "gc", runId: target.run.runId });
+              } else {
+                await controlRun.mutateAsync({ action: "gc" });
+              }
+            } catch {
+              // Error already surfaced via controlRun.onError feedback state.
+            }
+          }}
+        />
+      ) : null}
     </>
   );
 }

@@ -9,6 +9,7 @@ import {
 } from "@getpaseo/plugin/client";
 import { Action, Icon, Modal } from "@getpaseo/plugin/client/ui";
 import { messages } from "../i18n.js";
+import { resolveReadableTextOnSurface } from "../ui-kit.js";
 import { teamsKey } from "../query-keys.js";
 import { orchTeamsReadRpc } from "../../shared/rpc.js";
 import { DEFAULT_LOGICAL_TEAMS } from "../../shared/settings.js";
@@ -115,7 +116,14 @@ function ChoiceRow({
         ) : null}
       </View>
       {selected ? (
-        <Icon name="Check" size={16} color={theme.colors.accent} />
+        <Icon
+          name="Check"
+          size={16}
+          color={resolveReadableTextOnSurface(
+            theme.colors.accent,
+            selected ? theme.colors.surface2 : theme.colors.surface1,
+          )}
+        />
       ) : null}
     </Pressable>
   );
@@ -243,7 +251,10 @@ export function CaptainTeamSelect({ theme }: PluginComposerItemProps) {
             >
               <Text
                 style={{
-                  color: theme.colors.statusDanger,
+                  color: resolveReadableTextOnSurface(
+                    theme.colors.statusDanger,
+                    theme.colors.surface1,
+                  ),
                   fontSize: fontSize?.base ?? 14,
                   fontWeight: "600",
                 }}

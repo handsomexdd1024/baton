@@ -1,32 +1,38 @@
-import { useRef } from "react";
+import { useRef, useState } from "react";
 import { ActivityIndicator, Pressable, Text, View } from "react-native";
+import { useQueryClient } from "@tanstack/react-query";
 import {
   useTranslation,
   type PluginWorkspacePanelProps,
 } from "@getpaseo/plugin/client";
 import { ScrollView } from "@getpaseo/plugin/client/ui";
 import type {
+  CaptainCardSummary,
   OrchestratorPanelParams,
   OrchestratorTabId,
 } from "../../shared/ui-contracts.js";
 import { toSelectableEscalatorMode } from "../../shared/ui-contracts.js";
-import { TEAMS_SCREEN_ID } from "../chrome/SidebarEntry.js";
+import { RUNS_SCREEN_ID, TEAMS_SCREEN_ID } from "../chrome/SidebarEntry.js";
 import { useOrchestratorState } from "../hooks/useOrchestratorState.js";
 import { messages } from "../i18n.js";
+import { catalogKey, resolveServerId, type CatalogHostLike } from "../query-keys.js";
 import { resolveReadableTextOnSurface } from "../ui-kit.js";
 import { ActivityView } from "./ActivityView.js";
 import { CompactTeamHeader } from "./CompactTeamHeader.js";
 import { DeliverView } from "./DeliverView.js";
 import { LaunchWizardCard } from "./LaunchWizardCard.js";
+import { MembersView } from "./MembersView.js";
 import { NextActionBanner } from "./NextActionBanner.js";
 import { TasksView } from "./TasksView.js";
 
+const NARROW_TAB_BREAKPOINT = 420;
+
 /**
- * Unified 5-in-1 Orchestrator Command Center panel.
+ * Unified Orchestrator Command Center panel.
  *
  * - Empty state (no active Run): renders `LaunchWizardCard`
- * - Active run state: renders `CompactTeamHeader` + `NextActionBanner` + 3-Tab router
- *   (`Tasks` / `Deliver` / `Activity`)
+ * - Active run state: renders `CompactTeamHeader` + `NextActionBanner` +
+ *   dynamic Tab bar (`Tasks` / `Members` / [`Deliver`] / `Activity`)
  */
 export function OrchestratorPanel({
   theme,
@@ -38,9 +44,14 @@ export function OrchestratorPanel({
   navigation,
 }: PluginWorkspacePanelProps<OrchestratorPanelParams>) {
   const { t } = useTranslation(messages);
+  const queryClient = useQueryClient();
   const compact = layout.compact;
 
   const activeRunCaptainIdRef = useRef<string | null>(null);
+  const [containerWidth, setContainerWidth] = useState<number | null>(null);
+  const [focusedTaskRole, setFocusedTaskRole] = useState<string | null>(null);
+  const [focusedTaskId, setFocusedTaskId] = useState<string | null>(null);
+  const [highlightedMemberRole, setHighlightedMemberRole] = useState<string | null>(null);
 
   const handleOpenCaptain = () => {
     const captainAgentId = activeRunCaptainIdRef.current;
@@ -62,40 +73,102 @@ export function OrchestratorPanel({
     openScreen({ screenId: TEAMS_SCREEN_ID });
   };
 
+  const handleOpenClosedRun = (runId: string) => {
+    openScreen({ screenId: RUNS_SCREEN_ID, params: { runId } });
+  };
+
+  const readCachedHosts = (): readonly CatalogHostLike[] => {
+    if (typeof queryClient?.getQueryData !== "function") return [];
+    const data = queryClient.getQueryData(catalogKey()) as
+      | { hosts?: readonly CatalogHostLike[] }
+      | undefined;
+    return Array.isArray(data?.hosts) ? data.hosts : [];
+  };
+
+  const handleOpenSession = (agentId: string, hostId: string) => {
+    if (!navigation) return;
+    const serverId = resolveServerId(hostId, readCachedHosts());
+    navigation.openAgent({
+      agentId,
+      ...(serverId ? { serverId } : {}),
+    });
+  };
+
+  const findTaskRole = (taskId: string): string | null => {
+    const allTasks = [
+      ...vm.taskGroups.attention,
+      ...vm.taskGroups.active,
+      ...(vm.taskGroups.waiting ?? []),
+      ...vm.taskGroups.queued,
+      ...vm.taskGroups.completed,
+    ];
+    return allTasks.find((task) => task.id === taskId)?.role ?? null;
+  };
+
+  const showDeliverTab = vm.showDeliverTab ?? !vm.deliverState.hiddenInL1;
+  const isNarrowTabBar =
+    compact || (containerWidth !== null && containerWidth < NARROW_TAB_BREAKPOINT);
+
   const tabs: ReadonlyArray<{
     readonly id: OrchestratorTabId;
+    readonly icon: string;
     readonly label: string;
     readonly testID: string;
     readonly badge: number;
-    readonly disabled: boolean;
   }> = [
     {
       id: "tasks",
+      icon: "☐",
       label: t("header.tabTasks"),
       testID: "orch-tab-tasks",
       badge: vm.badges.tasksAttentionCount,
-      disabled: false,
     },
     {
-      id: "deliver",
-      label: t("header.tabDeliver"),
-      testID: "orch-tab-deliver",
-      badge: vm.badges.deliverReadyCount,
-      disabled: vm.deliverState.hiddenInL1,
+      id: "members",
+      icon: "◎",
+      label: t("header.tabMembers"),
+      testID: "orch-tab-members",
+      badge: vm.badges.membersAttentionCount ?? 0,
     },
+    ...(showDeliverTab
+      ? [
+          {
+            id: "deliver" as const,
+            icon: "⇅",
+            label: t("header.tabDeliver"),
+            testID: "orch-tab-deliver",
+            badge: vm.badges.deliverReadyCount,
+          },
+        ]
+      : []),
     {
       id: "activity",
+      icon: "≡",
       label: t("header.tabActivity"),
       testID: "orch-tab-activity",
       badge: vm.badges.unreadErrorCount,
-      disabled: false,
     },
   ];
 
   const effectiveTab: OrchestratorTabId =
-    vm.activeTab === "deliver" && vm.deliverState.hiddenInL1 ? "tasks" : vm.activeTab;
+    vm.activeTab === "deliver" && !showDeliverTab ? "tasks" : vm.activeTab;
+
+  const captainSummary: CaptainCardSummary | null =
+    vm.captainSummary ??
+    (vm.activeRun
+      ? {
+          agentId: vm.activeRun.captainAgentId,
+          hostId: "local",
+          hostLabel: "local",
+          tier: "captain",
+          wakePaused: vm.activeRun.captainWakePaused,
+        }
+      : null);
+
   const tabAccentText = resolveReadableTextOnSurface(theme.colors.accent, theme.colors.surface0);
   const tabBadgeAccentText = resolveReadableTextOnSurface(theme.colors.accent, theme.colors.surface2);
+  const tabMutedText = resolveReadableTextOnSurface(theme.colors.foregroundMuted, theme.colors.surface0);
+  const tabBadgeMutedText = resolveReadableTextOnSurface(theme.colors.foregroundMuted, theme.colors.surface2);
   const dangerOnSurface2 = resolveReadableTextOnSurface(theme.colors.statusDanger, theme.colors.surface2);
 
   return (
@@ -103,6 +176,12 @@ export function OrchestratorPanel({
       testID="orch-panel-root"
       accessibilityRole="summary"
       accessibilityLabel={t("header.panelLabel")}
+      onLayout={(event) => {
+        const nextWidth = event?.nativeEvent?.layout?.width;
+        if (typeof nextWidth === "number" && Number.isFinite(nextWidth) && nextWidth > 0) {
+          setContainerWidth(nextWidth);
+        }
+      }}
       style={{
         flex: 1,
         backgroundColor: theme.colors.surface0,
@@ -158,6 +237,7 @@ export function OrchestratorPanel({
                 : undefined
             }
             onOpenGlobalTeams={handleOpenGlobalTeams}
+            onOpenClosedRun={handleOpenClosedRun}
           />
         ) : (
           <>
@@ -170,9 +250,14 @@ export function OrchestratorPanel({
               availableProfiles={vm.availableProfiles}
               occConflictDetected={vm.occConflictDetected}
               saving={state.savingBinding}
+              controlBusy={state.controlBusy}
               onRebindRoleProfile={state.rebindRoleProfile}
               onReloadWorkspaceTeam={state.reloadWorkspaceTeam}
               onOpenCaptain={navigation ? handleOpenCaptain : undefined}
+              onPauseRun={state.pauseRun}
+              onResumeRun={state.resumeRun}
+              onCloseRun={state.closeRun}
+              onResumeCaptainWake={state.resumeCaptainWake}
             />
 
             <NextActionBanner
@@ -215,6 +300,7 @@ export function OrchestratorPanel({
               >
                 <View style={{ flex: 1, gap: 4 }}>
                   <Text
+                    selectable
                     style={{
                       color: dangerOnSurface2,
                       fontSize: theme.fontSize?.base ?? 14,
@@ -225,6 +311,7 @@ export function OrchestratorPanel({
                   </Text>
                   {state.actionError.hint ? (
                     <Text
+                      selectable
                       style={{
                         color: theme.colors.foregroundMuted,
                         fontSize: theme.fontSize?.sm ?? 12,
@@ -264,7 +351,7 @@ export function OrchestratorPanel({
               </View>
             ) : null}
 
-            {/* 3-Tab segmented bar */}
+            {/* Dynamic 3- or 4-Tab segmented bar */}
             <View
               testID="orch-tab-bar"
               role="tablist"
@@ -274,7 +361,7 @@ export function OrchestratorPanel({
                 alignItems: "center",
                 borderBottomWidth: 1,
                 borderBottomColor: theme.colors.border,
-                gap: compact ? 4 : 8,
+                gap: isNarrowTabBar ? 2 : 8,
               }}
             >
               {tabs.map((tab) => {
@@ -284,41 +371,43 @@ export function OrchestratorPanel({
                     key={tab.id}
                     testID={tab.testID}
                     accessibilityRole="tab"
-                    accessibilityLabel={
-                      tab.disabled
-                        ? `${tab.label} — ${t("header.tabDeliverDisabledHint")}`
-                        : tab.label
-                    }
-                    accessibilityState={{ selected, disabled: tab.disabled }}
+                    accessibilityLabel={tab.label}
+                    accessibilityState={{ selected, disabled: false }}
                     aria-selected={selected}
-                    disabled={tab.disabled}
                     onPress={() => state.setActiveTab(tab.id)}
                     style={{
                       flex: 1,
+                      minWidth: 0,
                       minHeight: 44,
                       flexDirection: "row",
                       alignItems: "center",
                       justifyContent: "center",
-                      gap: 6,
+                      paddingHorizontal: isNarrowTabBar ? 4 : 8,
+                      gap: isNarrowTabBar ? 4 : 6,
                       borderBottomWidth: 2,
                       borderBottomColor: selected ? tabAccentText : "transparent",
-                      opacity: tab.disabled ? 0.45 : 1,
                     }}
                   >
                     <Text
                       numberOfLines={1}
                       style={{
-                        color: selected ? tabAccentText : theme.colors.foregroundMuted,
-                        fontSize: theme.fontSize?.base ?? 14,
+                        color: selected ? tabAccentText : tabMutedText,
+                        fontSize: isNarrowTabBar
+                          ? (theme.fontSize?.sm ?? 12)
+                          : (theme.fontSize?.base ?? 14),
                         fontWeight: selected ? "700" : "500",
+                        flexShrink: 1,
                       }}
                     >
-                      {tab.label}
+                      {isNarrowTabBar ? tab.label : `${tab.icon} ${tab.label}`}
                     </Text>
                     {tab.badge > 0 ? (
                       <View
+                        testID={`${tab.testID}-badge`}
                         style={{
-                          paddingHorizontal: 6,
+                          minWidth: 18,
+                          alignItems: "center",
+                          paddingHorizontal: isNarrowTabBar ? 4 : 6,
                           paddingVertical: 1,
                           borderRadius: 999,
                           backgroundColor: theme.colors.surface2,
@@ -327,8 +416,9 @@ export function OrchestratorPanel({
                         }}
                       >
                         <Text
+                          numberOfLines={1}
                           style={{
-                            color: selected ? tabBadgeAccentText : theme.colors.foregroundMuted,
+                            color: selected ? tabBadgeAccentText : tabBadgeMutedText,
                             fontSize: theme.fontSize?.sm ?? 12,
                             fontWeight: "600",
                           }}
@@ -353,12 +443,51 @@ export function OrchestratorPanel({
                 recentClosedRuns={vm.recentClosedRuns}
                 pendingApprovals={vm.activeRun.pendingApprovals}
                 pendingTaskId={state.pendingTaskId}
+                focusedRole={focusedTaskRole}
+                focusedTaskId={focusedTaskId}
                 actionError={state.actionError?.scope === "tasks" ? state.actionError : null}
+                onDismissActionError={state.clearActionError}
+                onOpenClosedRun={handleOpenClosedRun}
+                onFocusMember={(role) => {
+                  setHighlightedMemberRole(role);
+                  state.setActiveTab("members");
+                }}
+                onClearFocusedRole={() => setFocusedTaskRole(null)}
+                onClearFocusedTask={() => setFocusedTaskId(null)}
                 onApproveTaskPlan={state.approveTaskPlan}
                 onResolveApproval={state.resolvePendingApproval}
                 onRetryOrUpgradeTask={state.retryOrUpgradeTask}
                 onCancelTask={state.cancelTask}
                 onInspectActivityForTask={state.inspectActivityForTask}
+              />
+            ) : effectiveTab === "members" ? (
+              <MembersView
+                theme={theme}
+                compact={compact}
+                locale={vm.locale}
+                runId={vm.activeRun.runId}
+                captain={captainSummary}
+                groups={vm.memberGroups ?? { active: [], retired: [] }}
+                focusedRole={highlightedMemberRole}
+                pendingRole={null}
+                actionError={state.actionError?.scope === "members" ? state.actionError : null}
+                onDismissActionError={state.clearActionError}
+                onClearFocusedRole={() => setHighlightedMemberRole(null)}
+                onOpenSession={navigation ? handleOpenSession : undefined}
+                onJumpToTask={(taskId) => {
+                  setFocusedTaskRole(null);
+                  setFocusedTaskId(taskId);
+                  state.setActiveTab("tasks");
+                }}
+                onFilterTasksByRole={(role) => {
+                  setFocusedTaskId(null);
+                  setFocusedTaskRole(role);
+                  state.setActiveTab("tasks");
+                }}
+                onUpgradeMember={async (_role, sampleTaskId) => {
+                  await state.retryOrUpgradeTask(sampleTaskId, true, "members");
+                }}
+                onResumeCaptainWake={state.resumeCaptainWake}
               />
             ) : effectiveTab === "deliver" ? (
               <DeliverView
@@ -366,6 +495,7 @@ export function OrchestratorPanel({
                 compact={compact}
                 locale={vm.locale}
                 runId={vm.activeRun.runId}
+                runStatus={vm.activeRun.status}
                 workspaceDirty={vm.workspaceDirty}
                 state={vm.deliverState}
                 pendingItemId={state.pendingMergeItemId}

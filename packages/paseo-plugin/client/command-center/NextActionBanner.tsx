@@ -51,38 +51,54 @@ export function NextActionBanner({
     : null;
   const accent = toneBorder(theme, descriptor.tone);
 
-  // Collapsed narrow progress strip when running smoothly.
-  if (descriptor.kind === "none") {
+  // Collapsed narrow progress strip when running smoothly, or calm L1/L2 local completion summary.
+  if (descriptor.kind === "none" || descriptor.kind === "local_done") {
+    const isLocalDone = descriptor.kind === "local_done";
+    const statusTextColor = isLocalDone
+      ? resolveReadableTextOnSurface(theme.colors.statusSuccess, theme.colors.surface1)
+      : resolveReadableTextOnSurface(theme.colors.foregroundMuted, theme.colors.surface1);
     return (
       <View
         testID="orch-next-action-banner"
-        accessibilityRole="alert"
+        accessibilityRole="summary"
         accessibilityLabel={title}
         style={{
           flexDirection: "row",
           alignItems: "center",
           justifyContent: "space-between",
           paddingHorizontal: compact ? 10 : 12,
-          paddingVertical: 6,
+          paddingVertical: isLocalDone ? 8 : 6,
           borderRadius: 8,
           borderWidth: 1,
-          borderColor: theme.colors.border,
+          borderColor: isLocalDone ? theme.colors.statusSuccess : theme.colors.border,
           backgroundColor: theme.colors.surface1,
           gap: 8,
         }}
       >
         <View style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: theme.colors.statusSuccess }} />
-        <Text
-          numberOfLines={1}
-          style={{
-            flex: 1,
-            color: theme.colors.foregroundMuted,
-            fontSize: theme.fontSize?.sm ?? 12,
-            fontWeight: "500",
-          }}
-        >
-          {title}
-        </Text>
+        <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+          <Text
+            numberOfLines={isLocalDone ? 2 : 1}
+            style={{
+              color: statusTextColor,
+              fontSize: theme.fontSize?.sm ?? 12,
+              fontWeight: isLocalDone ? "600" : "500",
+            }}
+          >
+            {title}
+          </Text>
+          {isLocalDone && subtitle ? (
+            <Text
+              numberOfLines={2}
+              style={{
+                color: resolveReadableTextOnSurface(theme.colors.foregroundMuted, theme.colors.surface1),
+                fontSize: theme.fontSize?.sm ?? 12,
+              }}
+            >
+              {subtitle}
+            </Text>
+          ) : null}
+        </View>
       </View>
     );
   }
@@ -253,6 +269,7 @@ export function NextActionBanner({
                     {tKey(locale, "banner.briefGoalLabel")}
                   </Text>
                   <Text
+                    selectable
                     style={{
                       color: theme.colors.foreground,
                       fontSize: fontSm,
@@ -278,6 +295,7 @@ export function NextActionBanner({
                   {brief.acceptance.map((item, idx) => (
                     <Text
                       key={`accept-${idx}`}
+                      selectable
                       style={{
                         color: theme.colors.foreground,
                         fontSize: fontSm,
@@ -304,6 +322,7 @@ export function NextActionBanner({
                   {brief.risks.map((risk, idx) => (
                     <Text
                       key={`risk-${idx}`}
+                      selectable
                       style={{
                         color: theme.colors.foreground,
                         fontSize: fontSm,
@@ -318,6 +337,7 @@ export function NextActionBanner({
 
               {brief.estimatedRoles && brief.estimatedRoles.length > 0 ? (
                 <Text
+                  selectable
                   style={{
                     color: theme.colors.foregroundMuted,
                     fontSize: fontSm,
@@ -327,7 +347,7 @@ export function NextActionBanner({
                 </Text>
               ) : null}
 
-              {onOpenCaptain ? (
+              {onOpenCaptain && !(cta?.action.type === "kickoff_run" && onPrimaryAction) ? (
                 <Pressable
                   testID="orch-brief-open-captain-btn"
                   accessibilityRole="button"

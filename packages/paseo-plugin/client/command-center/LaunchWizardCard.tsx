@@ -38,6 +38,7 @@ export interface LaunchWizardCardProps {
   }) => void | Promise<unknown>;
   readonly onOpenStandbyCaptain?: (agentId: string) => void;
   readonly onOpenGlobalTeams?: () => void;
+  readonly onOpenClosedRun?: (runId: string) => void;
 }
 
 export function LaunchWizardCard({
@@ -53,6 +54,7 @@ export function LaunchWizardCard({
   onLaunch,
   onOpenStandbyCaptain,
   onOpenGlobalTeams,
+  onOpenClosedRun,
 }: LaunchWizardCardProps) {
   const { t } = useTranslation(messages);
   const compact = layout.compact;
@@ -138,15 +140,50 @@ export function LaunchWizardCard({
           </Text>
         </Pressable>
         {recentRunsOpen
-          ? recentClosedRuns.slice(0, 3).map((digest) => (
-              <Text
-                key={digest.runId}
-                numberOfLines={1}
-                style={{ color: theme.colors.foregroundMuted, fontSize: theme.fontSize?.sm ?? 12 }}
-              >
-                {`${digest.displayName || digest.teamName} · ${digest.mode} · ${digest.completedTasks}/${digest.totalTasks}`}
-              </Text>
-            ))
+          ? recentClosedRuns.slice(0, 3).map((digest) => {
+              const name = digest.displayName || digest.teamName;
+              const modeLabel = t(`mode.${digest.mode}` as "mode.contract");
+              const line = `${name} · ${modeLabel} · ${digest.completedTasks}/${digest.totalTasks}`;
+              if (!onOpenClosedRun) {
+                return (
+                  <Text
+                    key={digest.runId}
+                    testID={`orch-wizard-recent-run-${digest.runId}`}
+                    numberOfLines={1}
+                    style={{ color: theme.colors.foregroundMuted, fontSize: theme.fontSize?.sm ?? 12 }}
+                  >
+                    {line}
+                  </Text>
+                );
+              }
+              return (
+                <Pressable
+                  key={digest.runId}
+                  testID={`orch-wizard-recent-run-${digest.runId}`}
+                  accessibilityRole="button"
+                  accessibilityLabel={t("tasks.openClosedRunA11y", { name })}
+                  onPress={() => onOpenClosedRun(digest.runId)}
+                  style={({ pressed }) => ({
+                    minHeight: 44,
+                    paddingHorizontal: 10,
+                    paddingVertical: 8,
+                    borderRadius: 8,
+                    borderWidth: 1,
+                    borderColor: theme.colors.border,
+                    backgroundColor: theme.colors.surface2,
+                    justifyContent: "center",
+                    opacity: pressed ? 0.8 : 1,
+                  })}
+                >
+                  <Text
+                    numberOfLines={1}
+                    style={{ color: theme.colors.foreground, fontSize: theme.fontSize?.sm ?? 12 }}
+                  >
+                    {line}
+                  </Text>
+                </Pressable>
+              );
+            })
           : null}
       </View>
     ) : null;

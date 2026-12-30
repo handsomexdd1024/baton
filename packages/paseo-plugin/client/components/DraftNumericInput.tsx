@@ -110,7 +110,7 @@ export function DraftNumericInput({
         selectionColor={theme.colors.accent}
         keyboardType="numeric"
         style={{
-          minHeight: 38,
+          minHeight: layout.compact ? 44 : 38,
           borderRadius: 8,
           borderWidth: 1,
           borderColor: theme.colors.border,

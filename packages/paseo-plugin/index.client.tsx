@@ -20,7 +20,7 @@ import {
 } from "./client/chrome/SidebarEntry.js";
 import { OrchestratorPanel } from "./client/command-center/OrchestratorPanel.js";
 import { setOrchestratorPaseoApi } from "./client/hooks/useOrchestratorState.js";
-import { messages } from "./client/i18n.js";
+import { messages, resolveUiLocale, tKey } from "./client/i18n.js";
 import { InboxCard } from "./client/inbox/InboxCard.js";
 import {
   ORCH_INBOX_KIND,
@@ -48,7 +48,7 @@ export const ORCHESTRATOR_PANEL_ID = "orchestrator";
 export const HEADER_TOGGLE_BUTTON_ID = "toggle-orchestrator";
 
 const orchestratorPanelParamsSchema = z.object({
-  tab: z.enum(["tasks", "deliver", "activity"]).optional(),
+  tab: z.enum(["tasks", "members", "deliver", "activity"]).optional(),
   taskId: z.string().optional(),
   runId: z.string().optional(),
 });
@@ -88,7 +88,11 @@ export default function contribute(client: PluginClientContext) {
 
   const openOrchestratorPanel = (
     workspaceId: string,
-    params?: { tab?: "tasks" | "deliver" | "activity"; taskId?: string; runId?: string },
+    params?: {
+      tab?: "tasks" | "members" | "deliver" | "activity";
+      taskId?: string;
+      runId?: string;
+    },
   ): void => {
     if (typeof client.workspaceLayout === "function") {
       try {
@@ -412,15 +416,53 @@ export default function contribute(client: PluginClientContext) {
       keywords: ["orchestrator", "gc", "worktree", "cleanup"],
       context: "global",
       onSelect: async (context) => {
+        const feedbackHost = context as unknown as {
+          toast?: {
+            show?: (message: string, options?: { variant?: string }) => void;
+            error?: (message: string) => void;
+          };
+          notify?: (message: string, options?: { variant?: string }) => void;
+        };
+        const reportFeedback = (message: string, ok: boolean): void => {
+          if (ok && typeof feedbackHost.toast?.show === "function") {
+            feedbackHost.toast.show(message, { variant: "success" });
+            return;
+          }
+          if (!ok && typeof feedbackHost.toast?.error === "function") {
+            feedbackHost.toast.error(message);
+            return;
+          }
+          if (!ok && typeof feedbackHost.toast?.show === "function") {
+            feedbackHost.toast.show(message, { variant: "error" });
+            return;
+          }
+          if (typeof feedbackHost.notify === "function") {
+            feedbackHost.notify(message, { variant: ok ? "success" : "error" });
+            return;
+          }
+          if (typeof context.openScreen === "function") {
+            context.openScreen({
+              screenId: RUNS_SCREEN_ID,
+              params: { gcFeedback: message, gcOk: ok ? "true" : "false" },
+            });
+          }
+        };
+
+        const locale = resolveUiLocale(client.i18n?.locale);
         try {
           const result = await context.rpc(orchRunControlRpc, { action: "gc" });
           if (result.action === "gc") {
-            const summary = `removed ${result.removedPaths.length} worktrees, ${result.removedBranches.length} branches`;
-            console.info(`[orchestrator] gc-worktrees complete: ${summary}`);
+            const summary = tKey(locale, "runs.gcDone", {
+              paths: result.removedPaths.length,
+              branches: result.removedBranches.length,
+            });
+            reportFeedback(summary, true);
           }
         } catch (error) {
+          const errMsg = error instanceof Error ? error.message : String(error);
+          const summary = tKey(locale, "runs.gcCommandFailed", { error: errMsg });
           console.error("[orchestrator] gc-worktrees command failed:", error);
-          context.openScreen({ screenId: RUNS_SCREEN_ID });
+          reportFeedback(summary, false);
         }
       },
     }),

@@ -6,6 +6,7 @@ import {
 } from "@getpaseo/plugin/client";
 import type { InboxBatchSummary } from "../../shared/ui-contracts.js";
 import { messages } from "../i18n.js";
+import { resolveReadableTextOnSurface } from "../ui-kit.js";
 import type {
   InboxEntryData,
   InboxRenderData,
@@ -468,6 +469,46 @@ export function InboxCard({
   const singleRoleColor = isSingleSource
     ? roleBadgeColor(batchSummary.singleSourceRole!, theme)
     : theme.colors.accent;
+  const singleRoleOnSurface2 = resolveReadableTextOnSurface(
+    singleRoleColor,
+    theme.colors.surface2,
+  );
+  const accentOnSurface0 = resolveReadableTextOnSurface(
+    theme.colors.accent,
+    theme.colors.surface0,
+  );
+  const accentOnSurface1 = resolveReadableTextOnSurface(
+    theme.colors.accent,
+    theme.colors.surface1,
+  );
+  const warningOnSurface0 = resolveReadableTextOnSurface(
+    theme.colors.statusWarning,
+    theme.colors.surface0,
+  );
+  const mutedOnSurface0 = resolveReadableTextOnSurface(
+    theme.colors.foregroundMuted,
+    theme.colors.surface0,
+  );
+  const mutedOnSurface1 = resolveReadableTextOnSurface(
+    theme.colors.foregroundMuted,
+    theme.colors.surface1,
+  );
+  const mutedOnSurface2 = resolveReadableTextOnSurface(
+    theme.colors.foregroundMuted,
+    theme.colors.surface2,
+  );
+  const fgOnSurface0 = resolveReadableTextOnSurface(
+    theme.colors.foreground,
+    theme.colors.surface0,
+  );
+  const fgOnSurface1 = resolveReadableTextOnSurface(
+    theme.colors.foreground,
+    theme.colors.surface1,
+  );
+  const fgOnSurface2 = resolveReadableTextOnSurface(
+    theme.colors.foreground,
+    theme.colors.surface2,
+  );
   const cardA11yLabel = isSingleSource
     ? `${t("inbox.singleSourceBadge", { role: batchSummary.singleSourceRole! })}: ${batchSummary.singleSourceHeadline ?? primaryText}`
     : `${t("inbox.title")}: ${primaryText}`;
@@ -579,7 +620,7 @@ export function InboxCard({
           <View style={styles.keepaliveMain}>
             <Text
               style={{
-                color: theme.colors.foregroundMuted,
+                color: mutedOnSurface0,
                 fontSize: fontSizeSm,
               }}
             >
@@ -589,7 +630,7 @@ export function InboxCard({
               testID="orch-inbox-keepalive-bar"
               numberOfLines={1}
               style={{
-                color: theme.colors.foregroundMuted,
+                color: mutedOnSurface0,
                 fontSize: fontSizeSm,
                 fontWeight: "500",
               }}
@@ -606,7 +647,7 @@ export function InboxCard({
               >
                 <Text
                   style={{
-                    color: theme.colors.foregroundMuted,
+                    color: mutedOnSurface2,
                     fontSize: fontSizeSm,
                   }}
                 >
@@ -621,7 +662,7 @@ export function InboxCard({
                 testID="orch-inbox-keepalive-summary"
                 numberOfLines={1}
                 style={{
-                  color: theme.colors.foregroundMuted,
+                  color: mutedOnSurface0,
                   fontSize: fontSizeSm,
                   flexShrink: 1,
                 }}
@@ -634,7 +675,7 @@ export function InboxCard({
             <Text
               testID="orch-inbox-keepalive-time"
               style={{
-                color: theme.colors.foregroundMuted,
+                color: mutedOnSurface0,
                 fontSize: fontSizeSm,
               }}
             >
@@ -642,7 +683,7 @@ export function InboxCard({
             </Text>
             <Text
               style={{
-                color: theme.colors.foregroundMuted,
+                color: mutedOnSurface0,
                 fontSize: fontSizeSm,
               }}
             >
@@ -664,7 +705,7 @@ export function InboxCard({
           >
             <Text
               style={{
-                color: theme.colors.foregroundMuted,
+                color: mutedOnSurface1,
                 fontSize: fontSizeSm,
               }}
             >
@@ -702,7 +743,7 @@ export function InboxCard({
                   <View style={styles.keepaliveEntryRow}>
                     <Text
                       style={{
-                        color: theme.colors.foregroundMuted,
+                        color: mutedOnSurface0,
                         fontSize: fontSizeSm,
                       }}
                     >
@@ -717,7 +758,7 @@ export function InboxCard({
                       >
                         <Text
                           style={{
-                            color: theme.colors.foregroundMuted,
+                            color: mutedOnSurface2,
                             fontSize: fontSizeSm,
                           }}
                         >
@@ -731,7 +772,7 @@ export function InboxCard({
                   {entryMetaParts.length > 0 ? (
                     <Text
                       style={{
-                        color: theme.colors.foregroundMuted,
+                        color: mutedOnSurface0,
                         fontSize: fontSizeSm,
                       }}
                     >
@@ -741,7 +782,7 @@ export function InboxCard({
                   {entry.summary.length > 0 ? (
                     <Text
                       style={{
-                        color: theme.colors.foreground,
+                        color: fgOnSurface0,
                         fontSize: fontSizeSm,
                       }}
                     >
@@ -833,7 +874,7 @@ export function InboxCard({
               >
                 <Text
                   style={{
-                    color: theme.colors.foregroundMuted,
+                    color: mutedOnSurface0,
                     fontSize: fontSizeSm,
                   }}
                 >
@@ -845,7 +886,7 @@ export function InboxCard({
         ) : null}
         <Text
           numberOfLines={4}
-          style={{ color: theme.colors.foreground, fontSize: fontSizeBase }}
+          style={{ color: fgOnSurface2, fontSize: fontSizeBase }}
         >
           {entry.text}
         </Text>
@@ -861,7 +902,7 @@ export function InboxCard({
               >
                 <Text
                   style={{
-                    color: theme.colors.accent,
+                    color: accentOnSurface0,
                     fontSize: fontSizeSm,
                   }}
                 >
@@ -883,7 +924,7 @@ export function InboxCard({
     <View key={key} style={styles.section}>
       <Text
         style={{
-          color: theme.colors.foreground,
+          color: fgOnSurface1,
           fontSize: fontSizeLg,
           fontWeight: "600",
         }}
@@ -946,7 +987,7 @@ export function InboxCard({
               >
                 <Text
                   style={{
-                    color: singleRoleColor,
+                    color: singleRoleOnSurface2,
                     fontSize: fontSizeSm,
                     fontWeight: "700",
                   }}
@@ -969,7 +1010,7 @@ export function InboxCard({
               >
                 <Text
                   style={{
-                    color: theme.colors.foregroundMuted,
+                    color: mutedOnSurface2,
                     fontSize: fontSizeSm,
                     fontWeight: "600",
                   }}
@@ -982,7 +1023,7 @@ export function InboxCard({
             <Text
               numberOfLines={1}
               style={{
-                color: theme.colors.foreground,
+                color: fgOnSurface1,
                 fontSize: fontSizeBase,
                 fontWeight: "600",
               }}
@@ -995,7 +1036,7 @@ export function InboxCard({
                 testID="orch-inbox-single-headline"
                 numberOfLines={1}
                 style={{
-                  color: theme.colors.foregroundMuted,
+                  color: mutedOnSurface1,
                   fontSize: fontSizeSm,
                   flexShrink: 1,
                 }}
@@ -1006,36 +1047,42 @@ export function InboxCard({
 
             {!isSingleSource && !data.parseFailed && categoryChips.length > 0 ? (
               <View style={styles.badgeRow}>
-                {categoryChips.map((chip) => (
-                  <View
-                    key={chip.key}
-                    testID={`orch-inbox-count-${chip.key}`}
-                    style={[
-                      styles.badge,
-                      {
-                        borderColor: chip.color,
-                        backgroundColor: theme.colors.surface0,
-                      },
-                    ]}
-                  >
-                    <Text
-                      style={{
-                        color: chip.color,
-                        fontSize: fontSizeSm,
-                        fontWeight: "600",
-                      }}
+                {categoryChips.map((chip) => {
+                  const chipFg = resolveReadableTextOnSurface(
+                    chip.color,
+                    theme.colors.surface0,
+                  );
+                  return (
+                    <View
+                      key={chip.key}
+                      testID={`orch-inbox-count-${chip.key}`}
+                      style={[
+                        styles.badge,
+                        {
+                          borderColor: chip.color,
+                          backgroundColor: theme.colors.surface0,
+                        },
+                      ]}
                     >
-                      {chip.label}
-                    </Text>
-                  </View>
-                ))}
+                      <Text
+                        style={{
+                          color: chipFg,
+                          fontSize: fontSizeSm,
+                          fontWeight: "600",
+                        }}
+                      >
+                        {chip.label}
+                      </Text>
+                    </View>
+                  );
+                })}
               </View>
             ) : null}
 
             {!data.parseFailed && !data.complete ? (
               <Text
                 style={{
-                  color: theme.colors.foregroundMuted,
+                  color: mutedOnSurface1,
                   fontSize: fontSizeSm,
                 }}
               >
@@ -1045,7 +1092,7 @@ export function InboxCard({
             {!data.parseFailed && data.complete ? (
               <Text
                 style={{
-                  color: theme.colors.foregroundMuted,
+                  color: mutedOnSurface1,
                   fontSize: fontSizeSm,
                 }}
               >
@@ -1065,7 +1112,7 @@ export function InboxCard({
               >
                 <Text
                   style={{
-                    color: theme.colors.statusWarning,
+                    color: warningOnSurface0,
                     fontSize: fontSizeSm,
                     fontWeight: "600",
                   }}
@@ -1079,7 +1126,7 @@ export function InboxCard({
             {runId ? (
               <Text
                 style={{
-                  color: theme.colors.foregroundMuted,
+                  color: mutedOnSurface1,
                   fontSize: fontSizeSm,
                 }}
               >
@@ -1088,7 +1135,7 @@ export function InboxCard({
             ) : null}
             <Text
               style={{
-                color: theme.colors.foregroundMuted,
+                color: mutedOnSurface1,
                 fontSize: fontSizeSm,
               }}
             >
@@ -1096,30 +1143,37 @@ export function InboxCard({
             </Text>
             {badges.length > 0 ? (
               <View style={styles.badgeRow}>
-                {badges.map((badge) => (
-                  <View
-                    key={badge}
-                    style={[
-                      styles.badge,
-                      { borderColor: badgeToneColor(badge, theme) },
-                    ]}
-                  >
-                    <Text
-                      accessibilityLabel={`${t("inbox.attention")} ${badge}`}
-                      style={{
-                        color: badgeToneColor(badge, theme),
-                        fontSize: fontSizeSm,
-                      }}
+                {badges.map((badge) => {
+                  const toneColor = badgeToneColor(badge, theme);
+                  const toneText = resolveReadableTextOnSurface(
+                    toneColor,
+                    theme.colors.surface1,
+                  );
+                  return (
+                    <View
+                      key={badge}
+                      style={[
+                        styles.badge,
+                        { borderColor: toneColor },
+                      ]}
                     >
-                      {`${t("inbox.attention")} · ${badge}`}
-                    </Text>
-                  </View>
-                ))}
+                      <Text
+                        accessibilityLabel={`${t("inbox.attention")} ${badge}`}
+                        style={{
+                          color: toneText,
+                          fontSize: fontSizeSm,
+                        }}
+                      >
+                        {`${t("inbox.attention")} · ${badge}`}
+                      </Text>
+                    </View>
+                  );
+                })}
               </View>
             ) : null}
             <Text
               style={{
-                color: theme.colors.accent,
+                color: accentOnSurface1,
                 fontSize: fontSizeSm,
               }}
             >
@@ -1142,7 +1196,7 @@ export function InboxCard({
           {data.parseFailed ? (
             <Text
               style={{
-                color: theme.colors.foregroundMuted,
+                color: mutedOnSurface1,
                 fontSize: fontSizeBase,
               }}
             >
@@ -1153,7 +1207,7 @@ export function InboxCard({
               {!hasEntries && data.complete ? (
                 <Text
                   style={{
-                    color: theme.colors.foregroundMuted,
+                    color: mutedOnSurface1,
                     fontSize: fontSizeBase,
                   }}
                 >
@@ -1192,17 +1246,17 @@ export function InboxCard({
                 >
                   <Text
                     style={{
-                      color: theme.colors.statusWarning,
+                      color: warningOnSurface0,
                       fontSize: fontSizeSm,
                       fontWeight: "600",
                     }}
                   >
-                    {`+${data.overflow.remaining} queued`}
+                    {t("inbox.overflowQueued", { count: data.overflow.remaining })}
                   </Text>
                   {data.overflow.hint.trim().length > 0 ? (
                     <Text
                       style={{
-                        color: theme.colors.foregroundMuted,
+                        color: mutedOnSurface0,
                         fontSize: fontSizeSm,
                       }}
                     >
@@ -1214,7 +1268,7 @@ export function InboxCard({
               {data.hasDirective ? (
                 <Text
                   style={{
-                    color: theme.colors.foregroundMuted,
+                    color: mutedOnSurface1,
                     fontSize: fontSizeSm,
                   }}
                 >
@@ -1243,7 +1297,7 @@ export function InboxCard({
                 >
                   <Text
                     style={{
-                      color: theme.colors.accent,
+                      color: accentOnSurface0,
                       fontSize: fontSizeBase,
                     }}
                   >
@@ -1271,7 +1325,7 @@ export function InboxCard({
                 >
                   <Text
                     style={{
-                      color: theme.colors.accent,
+                      color: accentOnSurface0,
                       fontSize: fontSizeBase,
                     }}
                   >
@@ -1284,7 +1338,7 @@ export function InboxCard({
           {!hasInboxNavigator() ? (
             <Text
               style={{
-                color: theme.colors.foregroundMuted,
+                color: mutedOnSurface1,
                 fontSize: fontSizeSm,
               }}
             >

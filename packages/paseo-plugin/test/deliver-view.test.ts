@@ -346,7 +346,7 @@ describe("DeliverView (M2-Slice-B)", () => {
 
       for (const status of ["conflict", "failed", "smoke_failed"] as const) {
         const card = findByTestId(tree, `orch-merge-item-m-${status}`)[0]!;
-        expect(card.props.accessibilityRole).toBe("button");
+        expect(card.props.accessibilityRole).toBe("summary");
         expect(resolveStyle(card).borderColor).toBe(theme.colors.statusDanger);
         expect(findByTestId(tree, `orch-merge-retry-m-${status}`)).toHaveLength(1);
         expect(findByTestId(tree, `orch-merge-resolve-m-${status}`)).toHaveLength(1);
@@ -663,5 +663,92 @@ describe("DeliverView (M2-Slice-B)", () => {
     expect(findByTestId(queue, "orch-deliver-submit-btn")).toHaveLength(0);
     expect(findByTestId(queue, "orch-deliver-dirty-warning")).toHaveLength(0);
     expect(findByTestId(queue, "orch-deliver-error-banner")).toHaveLength(0);
+  });
+
+  it("Wave 3B: enforces all 4 pre-flight blockers, localizes 7 queue statuses in zh, and has no nested buttons", () => {
+    const allSevenStatuses = [
+      "queued",
+      "merging",
+      "merged",
+      "conflict",
+      "smoke_failed",
+      "failed",
+      "aborted",
+    ] as const;
+
+    const blockedTree = renderStateful(() =>
+      DeliverView(
+        makeProps({
+          locale: "zh",
+          runStatus: "paused",
+          workspaceDirty: true,
+          state: {
+            hiddenInL1: false,
+            integrationBranch: "orch/run-1/main",
+            targetBranch: "main",
+            aheadCommits: 0,
+            queueItems: allSevenStatuses.map((status, idx) =>
+              makeItem({ id: `q-${idx}`, taskTitle: `Task ${idx}`, status }),
+            ),
+            lastDeliverError: null,
+          },
+        }),
+      ),
+    );
+
+    const submitBtn = findByTestId(blockedTree, "orch-deliver-submit-btn")[0]!;
+    expect(submitBtn.props.disabled).toBe(true);
+    expect(submitBtn.props.accessibilityState).toMatchObject({ disabled: true });
+    expect(findByTestId(blockedTree, "orch-deliver-dirty-warning")).toHaveLength(1);
+
+    const blockersBox = findByTestId(blockedTree, "orch-deliver-blockers")[0]!;
+    const blockerText = collectText(blockersBox);
+    // All 4 blockers present
+    expect(blockerText).toContain(tKey("zh", "runs.statusPaused"));
+    expect(blockerText).toContain("5"); // queued, merging, conflict, smoke_failed, failed
+    expect(blockerText).toContain(tKey("zh", "deliver.blockerDirtyWorkspace"));
+    expect(blockerText).toContain("main");
+
+    // All 7 merge statuses localized in zh without leaking raw English enum keys
+    const queueText = collectText(findByTestId(blockedTree, "orch-deliver-queue")[0]!);
+    for (const status of allSevenStatuses) {
+      expect(queueText).toContain(tKey("zh", `mergeStatus.${status}`));
+      expect(queueText).not.toMatch(new RegExp(`\\b${status}\\b`));
+    }
+
+    // No nested accessibilityRole="button"
+    const walkNested = (node: unknown, insideBtn: boolean) => {
+      if (Array.isArray(node)) {
+        for (const c of node) walkNested(c, insideBtn);
+        return;
+      }
+      if (!node || typeof node !== "object" || !("type" in node) || !("props" in node)) return;
+      const el = node as { props: Record<string, unknown> };
+      const isBtn = el.props.accessibilityRole === "button";
+      expect(isBtn && insideBtn, `Nested button at ${String(el.props.testID)}`).toBe(false);
+      walkNested(el.props.children, insideBtn || isBtn);
+    };
+    walkNested(blockedTree, false);
+
+    // Ready state enables submit button and hides blockers box
+    const readyTree = renderStateful(() =>
+      DeliverView(
+        makeProps({
+          locale: "zh",
+          runStatus: "active",
+          workspaceDirty: false,
+          state: {
+            hiddenInL1: false,
+            integrationBranch: "orch/run-1/main",
+            targetBranch: "main",
+            aheadCommits: 2,
+            queueItems: [makeItem({ id: "q-ok", status: "merged" })],
+            lastDeliverError: null,
+          },
+        }),
+      ),
+    );
+    expect(findByTestId(readyTree, "orch-deliver-submit-btn")[0]!.props.disabled).toBe(false);
+    expect(findByTestId(readyTree, "orch-deliver-blockers")).toHaveLength(0);
   });
 });

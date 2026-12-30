@@ -2,32 +2,15 @@ import { useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import { useTranslation } from "@getpaseo/plugin/client";
 import { ScrollView } from "@getpaseo/plugin/client/ui";
-import type {
-  HostAgentProfileSummary,
-  LogicalTeamSummary,
-  RunSnapshotSummary,
-  WorkspaceBindingDraft,
-} from "../../shared/ui-contracts.js";
+import type { CompactTeamHeaderProps } from "../../shared/ui-contracts.js";
+import { ConfirmModal } from "../components/ConfirmModal.js";
 import { messages } from "../i18n.js";
 import {
   resolveReadableTextOnSurface,
-  type UiLayout,
-  type UiTheme,
+  resolveSolidButtonForeground,
 } from "../ui-kit.js";
 
-export interface CompactTeamHeaderProps {
-  readonly theme: UiTheme;
-  readonly layout: UiLayout;
-  readonly activeRun: RunSnapshotSummary;
-  readonly workspaceTeam: WorkspaceBindingDraft | null;
-  readonly availableTeams: ReadonlyArray<LogicalTeamSummary>;
-  readonly availableProfiles: ReadonlyArray<HostAgentProfileSummary>;
-  readonly occConflictDetected: boolean;
-  readonly saving?: boolean;
-  readonly onRebindRoleProfile: (roleId: string, profileId: string) => void | Promise<void>;
-  readonly onReloadWorkspaceTeam: () => void | Promise<void>;
-  readonly onOpenCaptain?: () => void;
-}
+export type { CompactTeamHeaderProps };
 
 export function CompactTeamHeader({
   theme,
@@ -38,19 +21,30 @@ export function CompactTeamHeader({
   availableProfiles,
   occConflictDetected,
   saving = false,
+  controlBusy = false,
   onRebindRoleProfile,
   onReloadWorkspaceTeam,
   onOpenCaptain,
+  onPauseRun,
+  onResumeRun,
+  onCloseRun,
+  onResumeCaptainWake,
 }: CompactTeamHeaderProps) {
   const { t } = useTranslation(messages);
   const compact = layout.compact;
   const [drawerOpen, setDrawerOpen] = useState(false);
+  const [closeConfirmOpen, setCloseConfirmOpen] = useState(false);
 
   const captainProfileId = workspaceTeam?.roleBindings.captain;
   const boundCaptainProfile = availableProfiles.find((p) => p.id === captainProfileId);
   const accentOnSurface2 = resolveReadableTextOnSurface(theme.colors.accent, theme.colors.surface2);
   const dangerOnSurface2 = resolveReadableTextOnSurface(theme.colors.statusDanger, theme.colors.surface2);
   const dangerOnSurface1 = resolveReadableTextOnSurface(theme.colors.statusDanger, theme.colors.surface1);
+  const warningSolidFg = resolveSolidButtonForeground(
+    theme.colors.statusWarning,
+    theme.colors.accentForeground,
+  );
+  const modeLabel = t(`mode.${activeRun.mode}` as "mode.contract");
   void availableTeams;
 
   return (
@@ -84,7 +78,7 @@ export function CompactTeamHeader({
               fontWeight: "700",
             }}
           >
-            {`${activeRun.displayName || activeRun.teamName} · ${activeRun.mode}`}
+            {`${activeRun.displayName || activeRun.teamName} · ${modeLabel}`}
           </Text>
           <Text
             numberOfLines={1}
@@ -122,6 +116,120 @@ export function CompactTeamHeader({
             flexWrap: "wrap",
           }}
         >
+          {activeRun.captainWakePaused && onResumeCaptainWake ? (
+            <Pressable
+              testID="orch-header-resume-wake-btn"
+              accessibilityRole="button"
+              accessibilityLabel={t("header.resumeWakeBtn")}
+              accessibilityState={{ disabled: controlBusy, busy: controlBusy }}
+              disabled={controlBusy}
+              onPress={() => {
+                void onResumeCaptainWake();
+              }}
+              style={{
+                minHeight: compact ? 44 : 36,
+                paddingHorizontal: 10,
+                paddingVertical: 6,
+                borderRadius: 8,
+                borderWidth: 1,
+                borderColor: theme.colors.statusWarning,
+                backgroundColor: theme.colors.statusWarning,
+                alignItems: "center",
+                justifyContent: "center",
+                opacity: controlBusy ? 0.5 : 1,
+              }}
+            >
+              <Text style={{ color: warningSolidFg, fontSize: theme.fontSize?.sm ?? 12, fontWeight: "700" }}>
+                {t("header.resumeWakeBtn")}
+              </Text>
+            </Pressable>
+          ) : null}
+
+          {activeRun.status === "active" && onPauseRun ? (
+            <Pressable
+              testID="orch-header-pause-btn"
+              accessibilityRole="button"
+              accessibilityLabel={t("header.pauseRunBtn")}
+              accessibilityState={{ disabled: controlBusy, busy: controlBusy }}
+              disabled={controlBusy}
+              onPress={() => {
+                void onPauseRun();
+              }}
+              style={{
+                minHeight: compact ? 44 : 36,
+                paddingHorizontal: 10,
+                paddingVertical: 6,
+                borderRadius: 8,
+                borderWidth: 1,
+                borderColor: theme.colors.border,
+                backgroundColor: theme.colors.surface2,
+                alignItems: "center",
+                justifyContent: "center",
+                opacity: controlBusy ? 0.5 : 1,
+              }}
+            >
+              <Text style={{ color: theme.colors.foreground, fontSize: theme.fontSize?.sm ?? 12, fontWeight: "600" }}>
+                {t("header.pauseRunBtn")}
+              </Text>
+            </Pressable>
+          ) : null}
+
+          {activeRun.status === "paused" && onResumeRun ? (
+            <Pressable
+              testID="orch-header-resume-btn"
+              accessibilityRole="button"
+              accessibilityLabel={t("header.resumeRunBtn")}
+              accessibilityState={{ disabled: controlBusy, busy: controlBusy }}
+              disabled={controlBusy}
+              onPress={() => {
+                void onResumeRun();
+              }}
+              style={{
+                minHeight: compact ? 44 : 36,
+                paddingHorizontal: 10,
+                paddingVertical: 6,
+                borderRadius: 8,
+                borderWidth: 1,
+                borderColor: theme.colors.accent,
+                backgroundColor: theme.colors.surface2,
+                alignItems: "center",
+                justifyContent: "center",
+                opacity: controlBusy ? 0.5 : 1,
+              }}
+            >
+              <Text style={{ color: accentOnSurface2, fontSize: theme.fontSize?.sm ?? 12, fontWeight: "600" }}>
+                {t("header.resumeRunBtn")}
+              </Text>
+            </Pressable>
+          ) : null}
+
+          {activeRun.status !== "closed" && onCloseRun ? (
+            <Pressable
+              testID="orch-header-close-btn"
+              accessibilityRole="button"
+              accessibilityLabel={t("header.closeRunBtn")}
+              accessibilityState={{ disabled: controlBusy, busy: controlBusy }}
+              disabled={controlBusy}
+              onPress={() => setCloseConfirmOpen(true)}
+              style={{
+                minHeight: compact ? 44 : 36,
+                paddingHorizontal: 10,
+                paddingVertical: 6,
+                borderRadius: 8,
+                borderWidth: 1,
+                borderColor: theme.colors.statusDanger,
+                backgroundColor: theme.colors.surface2,
+                alignItems: "center",
+                justifyContent: "center",
+                opacity: controlBusy ? 0.5 : 1,
+              }}
+            >
+              <Text style={{ color: dangerOnSurface2, fontSize: theme.fontSize?.sm ?? 12, fontWeight: "600" }}>
+                {t("header.closeRunBtn")}
+              </Text>
+            </Pressable>
+          ) : null}
+
           {onOpenCaptain ? (
             <Pressable
               testID="orch-header-open-captain-btn"
@@ -355,6 +463,43 @@ export function CompactTeamHeader({
             </View>
           )}
         </ScrollView>
+      ) : null}
+
+      {onCloseRun && closeConfirmOpen ? (
+        <ConfirmModal
+          theme={theme}
+          layout={{
+            compact: layout.compact,
+            platform:
+              (layout as { platform?: "ios" | "android" | "web" }).platform ??
+              "web",
+          }}
+          open={true}
+          title={t("header.closeRunConfirmTitle")}
+          message={t("header.closeRunConfirmMessage")}
+          detailLines={[
+            `${activeRun.displayName || activeRun.teamName} (${activeRun.runId})`,
+            t("header.memberSummary", {
+              active: activeRun.activeMemberCount,
+              total: activeRun.memberCount,
+            }),
+          ]}
+          confirmLabel={t("header.closeRunConfirmBtn")}
+          cancelLabel={t("common.cancel")}
+          tone="danger"
+          busy={controlBusy}
+          testID="orch-header-close-confirm-modal"
+          confirmTestID="orch-header-close-confirm-btn"
+          cancelTestID="orch-header-close-cancel-btn"
+          onCancel={() => setCloseConfirmOpen(false)}
+          onConfirm={async () => {
+            try {
+              await onCloseRun();
+            } finally {
+              setCloseConfirmOpen(false);
+            }
+          }}
+        />
       ) : null}
     </View>
   );

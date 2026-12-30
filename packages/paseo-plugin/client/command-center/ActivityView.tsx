@@ -431,7 +431,7 @@ export function ActivityView({
               >
                 <Pressable
                   testID={`orch-activity-item-${item.id}`}
-                  accessibilityRole="tab"
+                  accessibilityRole="button"
                   accessibilityLabel={item.title}
                   accessibilityState={{ expanded }}
                   onPress={() => handleToggleItem(item)}
@@ -477,7 +477,7 @@ export function ActivityView({
                             fontWeight: "600",
                           }}
                         >
-                          {item.category}
+                          {tKey(locale, `activityCategory.${item.category}`)}
                         </Text>
                       </View>
                       {showSeverityBadge ? (
@@ -498,7 +498,7 @@ export function ActivityView({
                               fontWeight: "600",
                             }}
                           >
-                            {item.severity}
+                            {tKey(locale, `activitySeverity.${item.severity}`)}
                           </Text>
                         </View>
                       ) : null}
@@ -629,6 +629,7 @@ export function ActivityView({
                       ) : (
                         <Text
                           testID={`orch-activity-note-body-${item.id}`}
+                          selectable
                           style={{ color: theme.colors.foreground, fontSize: fontSm }}
                         >
                           {cachedBody !== undefined
@@ -645,7 +646,7 @@ export function ActivityView({
                         gap: 6,
                       }}
                     >
-                      <Text style={{ color: theme.colors.foreground, fontSize: fontSm }}>
+                      <Text selectable style={{ color: theme.colors.foreground, fontSize: fontSm }}>
                         {item.body}
                       </Text>
                       {hasDetails ? (
@@ -660,6 +661,7 @@ export function ActivityView({
                           }}
                         >
                           <Text
+                            selectable
                             style={{
                               color: theme.colors.foregroundMuted,
                               fontSize: fontSm,

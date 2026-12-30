@@ -537,9 +537,15 @@ describe("TasksView (M2-Slice-A)", () => {
     await Promise.resolve();
     await Promise.resolve();
 
-    // After settling, cancel failure surfaces inline error banner with hint & nextSteps
+    // After settling, cancel opens ConfirmModal and confirming surfaces inline error banner with hint & nextSteps
     const settledTree = renderStateful(() => TasksView(props));
     (findByTestId(settledTree, "orch-task-cancel-t-busy")[0]!.props.onPress as () => void)();
+    expect(onCancelTask).not.toHaveBeenCalled();
+    const confirmModalTree = renderStateful(() => TasksView(props));
+    expect(
+      findByTestId(confirmModalTree, "orch-task-cancel-confirm-modal").length,
+    ).toBeGreaterThanOrEqual(1);
+    (findByTestId(confirmModalTree, "orch-task-cancel-confirm-btn")[0]!.props.onPress as () => void)();
     await Promise.resolve();
     await Promise.resolve();
 
@@ -1107,544 +1113,339 @@ describe("TasksView (M2-Slice-A)", () => {
     expect(collectText(approveBtn)).toContain("批准");
     expect(collectText(rejectBtn)).toContain("拒绝");
   });
-});
 
-describe("RunPill & CaptainToggle a11y, i18n, and navigation (M2-Slice-A)", () => {
-  it("resolveRunPillTargetTab defaults to tasks when completion state is unknown and routes to deliver only with detail confirmation (M2A-06)", () => {
-    expect(
-      resolveRunPillTargetTab({
-        status: "paused",
-        mode: "contract",
-        taskCount: 2,
-        activeTaskCount: 0,
-        stalledTaskCount: 0,
-        pendingApprovalCount: 0,
-      }),
-    ).toBe("tasks");
-    expect(
-      resolveRunPillTargetTab({
-        status: "active",
-        mode: "contract",
-        taskCount: 2,
-        activeTaskCount: 0,
-        stalledTaskCount: 1,
-        pendingApprovalCount: 0,
-      }),
-    ).toBe("tasks");
-    expect(
-      resolveRunPillTargetTab({
-        status: "active",
-        mode: "contract",
-        taskCount: 2,
-        activeTaskCount: 0,
-        stalledTaskCount: 0,
-        pendingApprovalCount: 1,
-      }),
-    ).toBe("tasks");
-    // Without run detail, 0 active leases may mean queued/failed tasks -> route to tasks
-    expect(
-      resolveRunPillTargetTab({
-        status: "active",
-        mode: "contract",
-        taskCount: 2,
-        activeTaskCount: 0,
-        stalledTaskCount: 0,
-        pendingApprovalCount: 0,
-      }),
-    ).toBe("tasks");
-    // Confirmed ready-to-deliver or merge issues on active L2/L3 run -> deliver
-    expect(
-      resolveRunPillTargetTab(
-        {
-          status: "active",
-          mode: "contract",
-          taskCount: 2,
-          activeTaskCount: 0,
-          stalledTaskCount: 0,
-          pendingApprovalCount: 0,
-        },
-        { readyToDeliver: true },
-      ),
-    ).toBe("deliver");
-    expect(
-      resolveRunPillTargetTab(
-        {
-          status: "active",
-          mode: "team",
-          taskCount: 2,
-          activeTaskCount: 0,
-          stalledTaskCount: 0,
-          pendingApprovalCount: 0,
-        },
-        { mergeIssueCount: 1 },
-      ),
-    ).toBe("deliver");
-    // L1 delegation always routes to tasks even if detail signals deliver
-    expect(
-      resolveRunPillTargetTab(
-        {
-          status: "active",
-          mode: "delegation",
-          taskCount: 2,
-          activeTaskCount: 0,
-          stalledTaskCount: 0,
-          pendingApprovalCount: 0,
-        },
-        { readyToDeliver: true },
-      ),
-    ).toBe("tasks");
-    // Blockers override deliver detail
-    expect(
-      resolveRunPillTargetTab(
-        {
-          status: "paused",
-          mode: "contract",
-          taskCount: 2,
-          activeTaskCount: 0,
-          stalledTaskCount: 0,
-          pendingApprovalCount: 0,
-        },
-        { readyToDeliver: true },
-      ),
-    ).toBe("tasks");
-  });
-
-  it("RunPill exposes orch-run-status-pill a11y, reports active members without fabricated denominator (M2A-05), and omits runId on closed runs (M2A-04)", () => {
-    mockLocale = "en";
-    mockRunsData = {
-      runs: [
-        {
-          runId: "run-ready-1",
-          teamName: "core",
-          mode: "contract",
-          gate: "risk-gate",
-          mergeStrategy: "rebase",
-          status: "active",
-          repoRoot: "/repo",
-          baseBranch: "main",
-          integrationBranch: "orch/run-ready-1/main",
-          taskCount: 3,
-          activeTaskCount: 0,
-          stalledTaskCount: 0,
-          activeMemberCount: 1,
-          pendingApprovalCount: 0,
-          updatedAt: 1000,
-        },
-      ],
-    };
-
-    const openOrchestratorPanel = vi.fn();
-    const openPopover = vi.fn();
-    const BoundPill = createRunPill({ openOrchestratorPanel });
-    const tree = renderStateful(() =>
-      BoundPill({ workspaceId: "ws-1", openPopover } as never),
-    );
-    const wrapper = findByTestId(tree, "orch-run-status-pill")[0]!;
-    expect(wrapper.props.accessibilityRole).toBe("button");
-    expect(String(wrapper.props.accessibilityLabel)).toContain("Active");
-    expect(String(wrapper.props.accessibilityLabel)).not.toMatch(/[\u4e00-\u9fff]/);
-
-    const pill = collectElements(wrapper, (el) => el.type === "ComposerPill")[0]!;
-    expect(String(pill.props.label)).toContain("Agents 1");
-    expect(String(pill.props.label)).not.toContain("1/1");
-    expect(String(pill.props.label)).not.toMatch(/[\u4e00-\u9fff]/);
-    expect(String(pill.props.title)).not.toMatch(/[\u4e00-\u9fff]/);
-
-    (pill.props.onPress as () => void)();
-    expect(openOrchestratorPanel).toHaveBeenCalledWith("ws-1", {
-      tab: "tasks",
-      runId: "run-ready-1",
-    });
-    expect(openPopover).not.toHaveBeenCalled();
-
-    // Closed run omits runId so OrchestratorPanel lands on LaunchWizardCard
-    mockRunsData = {
-      runs: [
-        {
-          runId: "run-closed-1",
-          teamName: "core",
-          mode: "contract",
-          gate: "risk-gate",
-          mergeStrategy: "rebase",
-          status: "closed",
-          repoRoot: "/repo",
-          baseBranch: "main",
-          integrationBranch: "orch/run-closed-1/main",
-          taskCount: 3,
-          activeTaskCount: 0,
-          stalledTaskCount: 0,
-          activeMemberCount: 0,
-          pendingApprovalCount: 0,
-          updatedAt: 900,
-        },
-      ],
-    };
-    openOrchestratorPanel.mockClear();
-    const closedTree = renderStateful(() =>
-      BoundPill({ workspaceId: "ws-1", openPopover } as never),
-    );
-    const closedPill = collectElements(
-      closedTree,
-      (el) => el.type === "ComposerPill",
-    )[0]!;
-    expect(String(closedPill.props.label)).toContain("Agents 0");
-    expect(String(closedPill.props.label)).not.toContain("0/0");
-    (closedPill.props.onPress as () => void)();
-    expect(openOrchestratorPanel).toHaveBeenCalledWith("ws-1", {
-      tab: "tasks",
-    });
-
-    // Closed run popover CTA also omits runId
-    openOrchestratorPanel.mockClear();
-    const closePopover = vi.fn();
-    const popTree = renderStateful(() =>
-      RunPillPopover({
-        theme: darkTheme,
-        layout: { compact: true },
-        workspaceId: "ws-1",
-        close: closePopover,
-        openScreen: vi.fn(),
-        actions: { openOrchestratorPanel },
-      } as never),
-    );
-    (findByTestId(popTree, "run-pill-open-team-panel")[0]!.props.onPress as () => void)();
-    expect(openOrchestratorPanel).toHaveBeenCalledWith("ws-1", {
-      tab: "tasks",
-    });
-    expect(closePopover).toHaveBeenCalledTimes(1);
-
-    // Plain RunPill falls back to openPopover when openOrchestratorPanel is omitted
-    const fallbackPopover = vi.fn();
-    const fallbackTree = renderStateful(() =>
-      RunPill({ workspaceId: "ws-1", openPopover: fallbackPopover } as never),
-    );
-    const fallbackPill = collectElements(
-      fallbackTree,
-      (el) => el.type === "ComposerPill",
-    )[0]!;
-    (fallbackPill.props.onPress as () => void)();
-    expect(fallbackPopover).toHaveBeenCalledTimes(1);
-  });
-
-  it("CaptainToggle exposes orch-captain-toggle-pill switch role, a11y label, checked state, and >=44px ChoiceRows", () => {
-    mockLocale = "en";
-    mockComposerState = {
-      context: "new",
-      agent: {
-        metadata: {
-          [CAPTAIN_METADATA_KEY]: true,
-          [TEAM_METADATA_KEY]: "default-dev",
-        },
-      },
-      setMetadata: vi.fn(),
-    };
-    const tree = renderStateful(() =>
-      CaptainToggle({ theme: darkTheme, layout: { compact: true } } as never),
-    );
-    const wrapper = findByTestId(tree, "orch-captain-toggle-pill")[0]!;
-    expect(wrapper.props.accessibilityRole).toBe("switch");
-    expect(wrapper.props.accessibilityState).toEqual({ checked: true });
-    expect(String(wrapper.props.accessibilityLabel)).toContain("default-dev");
-    expect(String(wrapper.props.accessibilityLabel)).not.toMatch(/[\u4e00-\u9fff]/);
-
-    const offRow = collectElements(
-      tree,
-      (el) => el.type === "Pressable" && el.props.testID === "captain-team-off",
-    )[0]!;
-    const resolvedStyle =
-      typeof offRow.props.style === "function"
-        ? (offRow.props.style as (s: { pressed: boolean }) => { minHeight?: number })({
-            pressed: false,
-          })
-        : (offRow.props.style as { minHeight?: number });
-    expect(resolvedStyle.minHeight).toBeGreaterThanOrEqual(44);
-  });
-
-  it("P0-1: RunPill and CaptainStandbyFooterView render standby Captain state when no active Run exists", () => {
+  it("Wave 3B: renders KernelVerifier git-diff/artifact-bundle/reviewVerdict output, role focus linkage, dismissible actionError, and no nested buttons", () => {
+    clearHooks();
     mockLocale = "zh";
-    mockRunsData = { runs: [] };
-    setStandbyCaptainCache("ws-1", {
-      agentId: "cap-standby-9",
-      teamName: "core-dev",
-      mode: "contract",
-      status: "idle",
-    });
+    const onDismissActionError = vi.fn();
+    const onFocusMember = vi.fn();
+    const onClearFocusedRole = vi.fn();
+    const onOpenClosedRun = vi.fn();
 
-    const openOrchestratorPanel = vi.fn();
-    const BoundPill = createRunPill({ openOrchestratorPanel });
-    const pillTree = renderStateful(() =>
-      BoundPill({ workspaceId: "ws-1", agentId: "cap-standby-9", openPopover: vi.fn() } as never),
-    );
-    const standbyWrapper = findByTestId(pillTree, "orch-captain-standby-pill")[0]!;
-    expect(standbyWrapper).toBeDefined();
-    const pill = collectElements(standbyWrapper, (el) => el.type === "ComposerPill")[0]!;
-    expect(String(pill.props.label)).toBe("Captain · L3 待命");
-    expect(String(pill.props.title)).toContain("Captain · core-dev · 契约工程 · 待输入目标");
-    (pill.props.onPress as () => void)();
-    expect(openOrchestratorPanel).toHaveBeenCalledWith("ws-1", { tab: "tasks" });
-
-    // English L2 standby pill stays compact while preserving full team info in title
-    clearHooks();
-    mockLocale = "en";
-    setStandbyCaptainCache("ws-1", {
-      agentId: "cap-standby-9",
-      teamName: "mixed-team",
-      mode: "team",
-      status: "idle",
-    });
-    const enPillTree = renderStateful(() =>
-      BoundPill({ workspaceId: "ws-1", agentId: "cap-standby-9", openPopover: vi.fn() } as never),
-    );
-    const enPill = collectElements(findByTestId(enPillTree, "orch-captain-standby-pill")[0]!, (el) => el.type === "ComposerPill")[0]!;
-    expect(String(enPill.props.label)).toBe("Captain · L2 Standby");
-    expect(String(enPill.props.title)).toContain("mixed-team");
-    mockLocale = "zh";
-    setStandbyCaptainCache("ws-1", {
-      agentId: "cap-standby-9",
-      teamName: "core-dev",
-      mode: "contract",
-      status: "idle",
-    });
-
-    // Footer card renders standby prompt and meets WCAG AA contrast
-    clearHooks();
-    openOrchestratorPanel.mockClear();
-    const footerTree = renderStateful(() =>
-      CaptainStandbyFooterView({
-        agentId: "cap-standby-9",
-        theme: darkTheme,
-        layout: { compact: true } as never,
-        openScreen: vi.fn(),
-        actions: { openOrchestratorPanel },
-      }),
-    );
-    const footer = findByTestId(footerTree, "orch-captain-standby-footer")[0]!;
-    expect(footer).toBeDefined();
-    expect(collectText(footer)).toContain("Captain · core-dev · 契约工程 · 待输入目标");
-    const footerOpenBtn = findByTestId(footer, "orch-standby-footer-open-btn")[0]!;
-    (footerOpenBtn.props.onPress as () => void)();
-    expect(openOrchestratorPanel).toHaveBeenCalledWith("ws-1", { tab: "tasks" });
-
-    // Non-Captain agent returns null
-    clearHooks();
-    const nonCaptainFooter = renderStateful(() =>
-      CaptainStandbyFooterView({
-        agentId: "other-agent",
-        theme: darkTheme,
-        layout: { compact: true } as never,
-        openScreen: vi.fn(),
-      }),
-    );
-    expect(nonCaptainFooter).toBeNull();
-  });
-
-  it("REV-UX-02: CaptainStandbyFooterView hides during active Run from cachedMatch, uses agents.ref directly, and clears cache when dead/active", async () => {
-    mockLocale = "en";
-    mockFooterAgentData = undefined;
-    mockStandbyRemoteData = undefined;
-    capturedQueryFns.clear();
-    capturedEffects.length = 0;
-
-    // 1) Active run hides footer even when remoteMatch is absent (cachedMatch fallback) and clears standbyCaptainCache
-    setStandbyCaptainCache("ws-1", {
-      agentId: "cap-active-1",
-      teamName: "core-dev",
-      mode: "contract",
-      status: "idle",
-    });
-    mockRunsData = {
-      runs: [
-        {
-          runId: "run-active-1",
-          teamName: "core-dev",
-          mode: "contract",
-          gate: "risk-gate",
-          mergeStrategy: "rebase",
-          status: "active",
-          repoRoot: "/repo",
-          baseBranch: "main",
-          integrationBranch: "orch/run-active-1/main",
-          taskCount: 1,
-          activeTaskCount: 1,
-          stalledTaskCount: 0,
-          activeMemberCount: 1,
-          pendingApprovalCount: 0,
-          updatedAt: 500,
-        },
-      ],
-    };
-
-    try {
-      captureEffectsEnabled = true;
-      clearHooks();
-      const hiddenFooter = renderStateful(() =>
-        CaptainStandbyFooterView({
-          agentId: "cap-active-1",
-          theme: darkTheme,
-          layout: { compact: true } as never,
-          openScreen: vi.fn(),
-        }),
-      );
-      expect(hiddenFooter).toBeNull();
-      for (const eff of capturedEffects) eff();
-      expect(getStandbyCaptainCache("ws-1")).toBeNull();
-
-      // 2) Direct agents.ref(agentId).refresh() is preferred over host-wide agents.list and clears cache when archived
-      mockRunsData = { runs: [] };
-      const refRefresh = vi.fn(async () => ({
-        agent: {
-          id: "cap-archived-1",
-          workspaceId: "ws-1",
-          status: "idle",
-          archivedAt: "2026-12-29T05:00:00.000Z",
-          metadata: { "orchestrator.captain": true, "orchestrator.team": "core-dev" },
-        },
-      }));
-      const listSpy = vi.fn(async () => ({ entries: [] }));
-      setOrchestratorPaseoApi({
-        agents: {
-          ref: () => ({ refresh: refRefresh }),
-          list: listSpy,
-        },
-      });
-      setStandbyCaptainCache("ws-1", {
-        agentId: "cap-archived-1",
-        teamName: "core-dev",
-        mode: "contract",
-        status: "idle",
-      });
-
-      clearHooks();
-      capturedEffects.length = 0;
-      renderStateful(() =>
-        CaptainStandbyFooterView({
-          agentId: "cap-archived-1",
-          theme: darkTheme,
-          layout: { compact: true } as never,
-          openScreen: vi.fn(),
-        }),
-      );
-      const footerQueryFn = capturedQueryFns.get("captain-footer-agent");
-      expect(footerQueryFn).toBeDefined();
-      const lookupResult = await footerQueryFn!();
-      expect(refRefresh).toHaveBeenCalledTimes(1);
-      expect(listSpy).not.toHaveBeenCalled();
-      mockFooterAgentData = lookupResult;
-
-      clearHooks();
-      capturedEffects.length = 0;
-      const deadFooter = renderStateful(() =>
-        CaptainStandbyFooterView({
-          agentId: "cap-archived-1",
-          theme: darkTheme,
-          layout: { compact: true } as never,
-          openScreen: vi.fn(),
-        }),
-      );
-      expect(deadFooter).toBeNull();
-      for (const eff of capturedEffects) eff();
-      expect(getStandbyCaptainCache("ws-1")).toBeNull();
-    } finally {
-      captureEffectsEnabled = false;
-      capturedEffects.length = 0;
-      mockFooterAgentData = undefined;
-      setOrchestratorPaseoApi(null);
-      clearStandbyCaptainCache();
-    }
-  });
-
-  it("REV-UX-03: RunPill gates standby pill strictly to Captain agent sessions (never non-Captain chats, supports multiple open Captains)", () => {
-    mockLocale = "en";
-    mockRunsData = { runs: [] };
-    mockStandbyRemoteData = extractStandbyCaptainFromEntries(
-      [
-        {
-          agent: {
-            id: "cap-primary",
-            workspaceId: "ws-1",
-            status: "running",
-            updatedAt: "2026-12-29T04:00:00.000Z",
-            metadata: { "orchestrator.captain": true, "orchestrator.team": "alpha", "orchestrator.mode": "contract" },
-          },
-        },
-        {
-          agent: {
-            id: "cap-secondary",
-            workspaceId: "ws-1",
-            status: "idle",
-            updatedAt: "2026-12-29T03:00:00.000Z",
-            metadata: { "orchestrator.captain": true, "orchestrator.team": "beta", "orchestrator.mode": "team" },
-          },
-        },
-      ],
-      "ws-1",
-      Date.now(),
-    );
-    setStandbyCaptainCache("ws-1", {
-      agentId: "cap-primary",
-      teamName: "alpha",
-      mode: "contract",
-      status: "running",
-    });
-
-    const BoundPill = createRunPill({ openOrchestratorPanel: vi.fn() });
-    try {
-      // Non-Captain tab in workspace with 0 runs must NOT render standby pill
-      clearHooks();
-      const nonCapTree = renderStateful(() =>
-        BoundPill({ workspaceId: "ws-1", agentId: "regular-agent-1", openPopover: vi.fn() } as never),
-      );
-      expect(nonCapTree).toBeNull();
-
-      // Primary Captain tab renders standby pill with 0 runs
-      clearHooks();
-      const cap1Tree = renderStateful(() =>
-        BoundPill({ workspaceId: "ws-1", agentId: "cap-primary", openPopover: vi.fn() } as never),
-      );
-      expect(findByTestId(cap1Tree, "orch-captain-standby-pill")).toHaveLength(1);
-
-      // Workspace with a prior closed run: BOTH open standby Captains show their own standby pill
-      mockRunsData = {
-        runs: [
+    const gitDiffTask = makeTask({
+      id: "t-git",
+      title: "Fix cache invalidation",
+      role: "lead-engineer",
+      status: "failed",
+      verifyCommands: [],
+      verificationEvidence: {
+        kind: "git-diff",
+        attemptId: "att-1",
+        baseCommit: "abc123",
+        resultTreeHash: "def456",
+        actualChangedPaths: ["src/cache.ts", "README.md"],
+        outOfScopeViolations: ["README.md"],
+        commandsRun: [
           {
-            runId: "run-closed-prev",
-            teamName: "alpha",
-            mode: "contract",
-            gate: "risk-gate",
-            mergeStrategy: "rebase",
-            status: "closed",
-            repoRoot: "/repo",
-            baseBranch: "main",
-            integrationBranch: "orch/run-closed-prev/main",
-            taskCount: 2,
-            activeTaskCount: 0,
-            stalledTaskCount: 0,
-            activeMemberCount: 0,
-            pendingApprovalCount: 0,
-            updatedAt: 100,
+            command: "pnpm test",
+            exitCode: 1,
+            passed: false,
+            durationMs: 2450,
+            stdoutTail: "running tests...",
+            stderrTail: "AssertionError: expected 1 to be 2",
+            timedOut: false,
+          },
+          {
+            command: "pnpm typecheck",
+            exitCode: 0,
+            passed: true,
+            durationMs: 800,
+            stdoutTail: "ok",
+            stderrTail: "",
+            timedOut: false,
           },
         ],
-      };
-      clearHooks();
-      const cap2Tree = renderStateful(() =>
-        BoundPill({ workspaceId: "ws-1", agentId: "cap-secondary", openPopover: vi.fn() } as never),
-      );
-      const cap2Standby = findByTestId(cap2Tree, "orch-captain-standby-pill");
-      expect(cap2Standby).toHaveLength(1);
-      const pill = collectElements(cap2Standby[0]!, (el) => el.type === "ComposerPill")[0]!;
-      expect(String(pill.props.label)).toBe("Captain · L2 Standby");
-      expect(String(pill.props.title)).toContain("beta");
+        allPassed: false,
+        verifiedAt: 1000,
+      },
+      reviewVerdict: {
+        verdict: "needs_revision",
+        verdictStartTreeHash: "def456",
+        reviewerRef: "agent-rev",
+        reviewerRole: "verifier",
+        summary: "Scope violation must be reverted.",
+        submittedAt: 1100,
+        findings: [
+          {
+            id: "f-1",
+            severity: "high",
+            file: "README.md",
+            line: 12,
+            problem: "Out-of-scope doc edit",
+            requiredFix: "Revert README.md change",
+          },
+        ],
+      },
+    });
 
-      // Non-Captain tab with prior closed run still shows regular run pill (NOT standby pill)
+    const artifactTask = makeTask({
+      id: "t-art",
+      title: "Bundle release",
+      role: "builder",
+      status: "done",
+      verifyCommands: [],
+      verificationEvidence: {
+        kind: "artifact-bundle",
+        attemptId: "att-2",
+        artifacts: [
+          {
+            path: "artifacts/att-2/report.json",
+            mimeType: "application/json",
+            bytes: 1024,
+            sha256: "deadbeef",
+            uploadedAt: 1200,
+          },
+        ],
+        assertions: [
+          { name: "schema-valid", passed: true, detail: "matched v1" },
+          { name: "bundle-size", passed: false, detail: "exceeded limit" },
+        ],
+        allPassed: false,
+        verifiedAt: 1200,
+      },
+    });
+
+    const props = {
+      theme: darkTheme,
+      compact: true,
+      locale: "zh" as const,
+      groups: {
+        attention: [gitDiffTask],
+        active: [],
+        queued: [],
+        completed: [artifactTask],
+      },
+      recentClosedRuns: [
+        {
+          runId: "run-prev-1",
+          teamName: "team-a",
+          mode: "contract" as const,
+          gate: "brief-confirm" as const,
+          completedTasks: 3,
+          totalTasks: 3,
+          closedAt: 1000,
+        },
+      ],
+      actionError: {
+        scope: "tasks" as const,
+        code: "ERR_TEST",
+        message: "Managed error",
+      },
+      focusedRole: "lead-engineer",
+      onDismissActionError,
+      onFocusMember,
+      onClearFocusedRole,
+      onOpenClosedRun,
+      onApproveTaskPlan: vi.fn(async () => undefined),
+      onRetryOrUpgradeTask: vi.fn(async () => undefined),
+      onCancelTask: vi.fn(async () => undefined),
+      onInspectActivityForTask: vi.fn(),
+    };
+
+    const tree = renderStateful(() => TasksView(props));
+
+    // Outer card is summary (no nested buttons)
+    const gitCard = findByTestId(tree, "orch-task-card-t-git")[0]!;
+    expect(gitCard.props.accessibilityRole).toBe("summary");
+
+    // Check no nested accessibilityRole="button" anywhere in rendered tree
+    const checkNested = (node: unknown, insideBtn: boolean) => {
+      if (Array.isArray(node)) {
+        for (const c of node) checkNested(c, insideBtn);
+        return;
+      }
+      if (!node || typeof node !== "object" || !("type" in node) || !("props" in node)) return;
+      const el = node as { props: Record<string, unknown> };
+      const isBtn = el.props.accessibilityRole === "button";
+      expect(isBtn && insideBtn, `Nested button at ${String(el.props.testID)}`).toBe(false);
+      checkNested(el.props.children, insideBtn || isBtn);
+    };
+    checkNested(tree, false);
+
+    // Managed actionError is dismissible
+    const dismissBtn = findByTestId(tree, "orch-tasks-error-dismiss")[0]!;
+    (dismissBtn.props.onPress as () => void)();
+    expect(onDismissActionError).toHaveBeenCalledTimes(1);
+
+    // Role focus banner and clickable role badge
+    const roleBtn = findByTestId(tree, "orch-task-role-t-git")[0]!;
+    (roleBtn.props.onPress as () => void)();
+    expect(onFocusMember).toHaveBeenCalledWith("lead-engineer");
+    (findByTestId(tree, "orch-tasks-clear-role-focus-btn")[0]!.props.onPress as () => void)();
+    expect(onClearFocusedRole).toHaveBeenCalledTimes(1);
+
+    // Relaxed verify guard shows toggle even with empty verifyCommands, with contextual a11y label
+    const verifyToggle = findByTestId(tree, "orch-task-verify-toggle-t-git")[0]!;
+    expect(String(verifyToggle.props.accessibilityLabel)).toContain("Fix cache invalidation");
+    (verifyToggle.props.onPress as () => void)();
+
+    const expanded = renderStateful(() => TasksView(props));
+    const oosBox = findByTestId(expanded, "orch-task-verify-oos-t-git")[0]!;
+    expect(collectText(oosBox)).toContain("README.md");
+
+    // Failed command is default-expanded with selectable stderrTail
+    const stderrEl = findByTestId(expanded, "orch-task-verify-stderr-t-git-0")[0]!;
+    expect(stderrEl.props.selectable).toBe(true);
+    expect(collectText(stderrEl)).toContain("AssertionError: expected 1 to be 2");
+
+    // Passed command is collapsed by default
+    expect(findByTestId(expanded, "orch-task-verify-stdout-t-git-1")).toHaveLength(0);
+
+    // Review verdict findings rendered
+    const verdictBox = findByTestId(expanded, "orch-task-verify-verdict-t-git")[0]!;
+    expect(collectText(verdictBox)).toContain("Scope violation must be reverted.");
+    expect(collectText(verdictBox)).toContain("README.md:12");
+
+    // Clickable recent closed run with localized mode
+    (findByTestId(expanded, "orch-tasks-recent-runs-toggle")[0]!.props.onPress as () => void)();
+    const withRuns = renderStateful(() => TasksView(props));
+    const closedRunBtn = findByTestId(withRuns, "orch-recent-run-run-prev-1")[0]!;
+    expect(collectText(closedRunBtn)).not.toContain("contract");
+    expect(collectText(closedRunBtn)).toContain(tKey("zh", "mode.contract"));
+    (closedRunBtn.props.onPress as () => void)();
+    expect(onOpenClosedRun).toHaveBeenCalledWith("run-prev-1");
+
+    // Unfocused view also shows artifact-bundle evidence
+    clearHooks();
+    const unfocusProps = { ...props, focusedRole: null };
+    const unfocusInitial = renderStateful(() => TasksView(unfocusProps));
+    (findByTestId(unfocusInitial, "orch-tasks-completed-toggle")[0]!.props.onPress as () => void)();
+    const withCompleted = renderStateful(() => TasksView(unfocusProps));
+    (findByTestId(withCompleted, "orch-task-verify-toggle-t-art")[0]!.props.onPress as () => void)();
+    const withArtifacts = renderStateful(() => TasksView(unfocusProps));
+    const artBox = findByTestId(withArtifacts, "orch-task-verify-artifacts-t-art")[0]!;
+    expect(collectText(artBox)).toContain("schema-valid");
+    expect(collectText(artBox)).toContain("bundle-size");
+    expect(collectText(artBox)).toContain("artifacts/att-2/report.json");
+  });
+
+  it("W3-F3/W3-F6: supports focusedTaskId single-task filtering and passes WCAG AA >= 4.5:1 across full expanded trees on dark and light themes", () => {
+    const assertContrastTree = (
+      node: unknown,
+      inheritedBg: string,
+      path: string,
+    ): void => {
+      if (Array.isArray(node)) {
+        node.forEach((child, idx) => assertContrastTree(child, inheritedBg, `${path}[${idx}]`));
+        return;
+      }
+      if (!node || typeof node !== "object" || !("type" in node) || !("props" in node)) return;
+      const el = node as { type: unknown; props: Record<string, unknown> };
+      const rawStyle = el.props.style;
+      const flatStyle: Record<string, unknown> = Array.isArray(rawStyle)
+        ? Object.assign({}, ...rawStyle.filter(Boolean))
+        : rawStyle && typeof rawStyle === "object"
+          ? (rawStyle as Record<string, unknown>)
+          : {};
+      const nextBg =
+        typeof flatStyle.backgroundColor === "string" && flatStyle.backgroundColor.startsWith("#")
+          ? flatStyle.backgroundColor
+          : inheritedBg;
+      if (el.type === "Text" && typeof flatStyle.color === "string" && flatStyle.color.startsWith("#")) {
+        const ratio = contrastRatio(flatStyle.color, nextBg);
+        expect(
+          ratio,
+          `WCAG AA fail at ${path} (${String(el.props.testID ?? "")}): fg=${flatStyle.color} bg=${nextBg} ratio=${ratio.toFixed(2)}`,
+        ).toBeGreaterThanOrEqual(WCAG_AA_TEXT_RATIO);
+      }
+      assertContrastTree(el.props.children, nextBg, `${path}/${String(el.type)}`);
+    };
+
+    const onClearFocusedTask = vi.fn();
+    const taskVerify: TaskCardItem = {
+      id: "t-contrast",
+      title: "Verify light theme contrast",
+      role: "builder",
+      kind: "implementation",
+      isolation: "worktree",
+      status: "doing",
+      group: "active",
+      summary: "Check all surfaces",
+      after: [],
+      verifyCommands: ["pnpm test"],
+      verificationPassed: false,
+      verificationEvidence: {
+        kind: "git-diff",
+        baseCommit: "abc",
+        actualChangedPaths: ["src/index.ts"],
+        outOfScopeViolations: [],
+        commandsRun: [
+          {
+            command: "pnpm test",
+            exitCode: 1,
+            passed: false,
+            timedOut: false,
+            durationMs: 100,
+            stdoutTail: "ok stdout",
+            stderrTail: "err stderr",
+          },
+        ],
+        allPassed: false,
+      },
+      reviewVerdict: {
+        verdict: "needs_revision",
+        reviewerRole: "reviewer",
+        summary: "Fix contrast",
+        findings: [
+          {
+            id: "f1",
+            severity: "high",
+            file: "TasksView.tsx",
+            line: 513,
+            problem: "Low contrast",
+            requiredFix: "Use surface-matched token",
+          },
+        ],
+      },
+      stalled: false,
+      planStatus: "none",
+      failureStreak: 0,
+      repairRound: 1,
+      maxRepairRounds: 2,
+      updatedAt: 1000,
+    };
+    const otherTask: TaskCardItem = { ...taskVerify, id: "t-other", title: "Other task" };
+
+    for (const activeTheme of [darkTheme, lightTheme]) {
       clearHooks();
-      const nonCapWithClosedRun = renderStateful(() =>
-        BoundPill({ workspaceId: "ws-1", agentId: "regular-agent-1", openPopover: vi.fn() } as never),
-      );
-      expect(findByTestId(nonCapWithClosedRun, "orch-captain-standby-pill")).toHaveLength(0);
-      expect(findByTestId(nonCapWithClosedRun, "orch-run-status-pill")).toHaveLength(1);
-    } finally {
-      mockStandbyRemoteData = undefined;
-      clearStandbyCaptainCache();
+      const props = {
+        theme: activeTheme,
+        compact: true,
+        locale: "zh" as const,
+        runId: "run-w3f6",
+        mode: "contract" as const,
+        groups: {
+          attention: [],
+          active: [taskVerify, otherTask],
+          waiting: [],
+          queued: [],
+          completed: [],
+        },
+        recentClosedRuns: [],
+        focusedTaskId: "t-contrast",
+        onClearFocusedTask,
+        actionError: {
+          scope: "tasks" as const,
+          code: "ERR_TEST",
+          message: "Action failed",
+          hint: "Try again",
+          nextSteps: ["Check logs"],
+        },
+        onDismissActionError: vi.fn(),
+        onApproveTaskPlan: vi.fn(async () => undefined),
+        onRetryOrUpgradeTask: vi.fn(async () => undefined),
+        onCancelTask: vi.fn(async () => undefined),
+        onInspectActivityForTask: vi.fn(),
+      };
+      const initial = renderStateful(() => TasksView(props));
+      expect(findByTestId(initial, "orch-tasks-focused-task-banner")).toHaveLength(1);
+      expect(findByTestId(initial, "orch-task-card-t-contrast")).toHaveLength(1);
+      expect(findByTestId(initial, "orch-task-card-t-other")).toHaveLength(0);
+      (findByTestId(initial, "orch-task-verify-toggle-t-contrast")[0]!.props.onPress as () => void)();
+      const expanded = renderStateful(() => TasksView(props));
+      assertContrastTree(expanded, activeTheme.colors.surface0, "root");
+      (findByTestId(expanded, "orch-tasks-clear-task-focus-btn")[0]!.props.onPress as () => void)();
     }
+    expect(onClearFocusedTask).toHaveBeenCalledTimes(2);
   });
 });

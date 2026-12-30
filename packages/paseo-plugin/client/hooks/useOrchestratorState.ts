@@ -38,10 +38,14 @@ import {
   toSelectableEscalatorMode,
   type ActivitySeverity,
   type ActivityTimelineItem,
+  type CaptainCardSummary,
   type ClosedRunDigest,
   type DeliverErrorState,
   type HostAgentProfileSummary,
   type LogicalTeamSummary,
+  type MemberCardItem,
+  type MemberGroups,
+  type MemberTaskBrief,
   type MergeQueueCardItem,
   type NextActionCommand,
   type OrchestratorActionError,
@@ -56,7 +60,7 @@ import {
   type TaskCardItem,
   type WorkspaceBindingDraft,
 } from "../../shared/ui-contracts.js";
-import { messages, resolveUiLocale } from "../i18n.js";
+import { messages, resolveUiLocale, tKey } from "../i18n.js";
 import {
   catalogKey,
   logsKey,
@@ -525,6 +529,8 @@ function toTaskCardItem(task: TaskContract, run: RunState): TaskCardItem {
     after: task.after,
     verifyCommands: task.verifyCommands,
     verificationPassed,
+    verificationEvidence: task.evidence ?? null,
+    reviewVerdict: task.verdict ?? null,
     stalled,
     verdict: task.verdict ? task.verdict.verdict : null,
     planStatus: task.plan ? task.plan.status : "none",
@@ -760,6 +766,238 @@ export function computeDeliverReadyCount(
   return unresolvedCount + Math.max(0, deliverState.aheadCommits);
 }
 
+/**
+ * Dynamically decide whether the Deliver tab should be shown.
+ *
+ * `engine.ts` stores a placeholder `orch/<runId>/main` string on L1/L2 runs
+ * because `RunStateSchema.integrationBranch` requires a non-empty string, so
+ * we only treat `integrationBranch` as enabling Deliver on non-contract runs
+ * when it differs from that placeholder, when `allowMergeQueue === true`, or
+ * when merge queue items already exist.
+ */
+export function computeShowDeliverTab(
+  activeRun: Pick<RunSnapshotSummary, "runId" | "mode" | "integrationBranch"> | null,
+  mergeItemsCount: number,
+  allowMergeQueue?: boolean,
+): boolean {
+  if (!activeRun) return false;
+  if (activeRun.mode === "contract" || allowMergeQueue === true) return true;
+  if (mergeItemsCount > 0) return true;
+  const branch = activeRun.integrationBranch?.trim();
+  if (branch && branch !== `orch/${activeRun.runId}/main`) return true;
+  return false;
+}
+
+interface MemberHostInfo {
+  readonly id?: string;
+  readonly hostId?: string;
+  readonly label?: string;
+  readonly online?: boolean;
+}
+
+function matchTopologyInstructions(
+  role: string,
+  topology: TeamTopology | undefined,
+): string {
+  if (!topology) return "";
+  const anchor = topology.anchors.find((a) => a.role === role);
+  const raw =
+    anchor?.instructions ??
+    topology.dynamicRoles.find((d) =>
+      d.pattern.endsWith("*")
+        ? role.startsWith(d.pattern.slice(0, -1))
+        : role === d.pattern,
+    )?.instructions ??
+    "";
+  const firstLine = raw
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .find((line) => line.length > 0);
+  if (!firstLine) return "";
+  return firstLine.length > 140 ? `${firstLine.slice(0, 139)}…` : firstLine;
+}
+
+/**
+ * Kernel `parkLease` marks waiting_dependency members with `state = "attention"`.
+ * Distinguish expected parked waiting from genuine anomalies so they sort behind
+ * `working` and never trigger red/yellow alert badges.
+ */
+export function isParkedWaitingMember(member: MemberCardItem): boolean {
+  return (
+    member.state === "attention" &&
+    member.activeTasks.length > 0 &&
+    member.activeTasks.every((t) => t.status === "waiting_dependency")
+  );
+}
+
+function activeMemberSortRank(member: MemberCardItem): number {
+  if (isParkedWaitingMember(member)) return 2;
+  if (
+    member.state === "stalled" ||
+    member.state === "offline" ||
+    member.state === "attention"
+  ) {
+    return 0;
+  }
+  if (member.isRetired && member.hasOpenTasks) return 4;
+  if (member.state === "working") return 1;
+  if (
+    member.activeTasks.length > 0 &&
+    member.activeTasks.every((t) => t.status === "waiting_dependency")
+  ) {
+    return 2;
+  }
+  return 3;
+}
+
+function canUpgradeMemberTier(
+  role: string,
+  currentTier: string,
+  topology: TeamTopology | undefined,
+): boolean {
+  if (!topology) return false;
+  const dyn = topology.dynamicRoles.find((d) =>
+    d.pattern.endsWith("*")
+      ? role.startsWith(d.pattern.slice(0, -1))
+      : role === d.pattern,
+  );
+  const candidateTiers = dyn?.upgradeTiers ?? [];
+  if (candidateTiers.length === 0) return false;
+  const currentIndex = candidateTiers.indexOf(currentTier);
+  const nextTier =
+    currentIndex >= 0 ? candidateTiers[currentIndex + 1] : candidateTiers[0];
+  return Boolean(
+    nextTier && (!topology.tiers || topology.tiers[nextTier] !== undefined),
+  );
+}
+
+/**
+ * Project `RunState.members` into sorted `active` and `retired` groups using
+ * `run.teamTopology ?? rawTopologies.find(t => t.name === run.teamName)` as
+ * the fallback topology, enriched with `catalog.hosts` and `route.fallback`
+ * events (zero additional RPCs).
+ */
+export function buildMemberGroups(
+  run: RunState | null,
+  rawTopologies: ReadonlyArray<TeamTopology>,
+  catalogHosts: ReadonlyArray<MemberHostInfo>,
+  events: ReadonlyArray<OrchEvent>,
+): MemberGroups {
+  if (!run) return { active: [], retired: [] };
+  const resolvedTopology =
+    run.teamTopology ?? rawTopologies.find((t) => t.name === run.teamName);
+
+  const fallbackByRole = new Map<string, string>();
+  for (const evt of events) {
+    if (evt.type === "route.fallback") {
+      fallbackByRole.set(
+        evt.role,
+        `${evt.fromModel} -> ${evt.toModel} [${evt.trigger}]`,
+      );
+    }
+  }
+
+  const allTasks = Object.values(run.tasks);
+  const active: MemberCardItem[] = [];
+  const retired: MemberCardItem[] = [];
+
+  for (const member of Object.values(run.members)) {
+    const activeTasks: MemberTaskBrief[] = [];
+    const pendingTasks: MemberTaskBrief[] = [];
+    let completedTaskCount = 0;
+
+    for (const task of allTasks) {
+      if (task.role !== member.role) continue;
+      if (task.status === "done" || task.status === "cancelled") {
+        completedTaskCount += 1;
+        continue;
+      }
+      const lease = task.activeAttemptId
+        ? run.leases[task.activeAttemptId]
+        : undefined;
+      const waitingDependency =
+        task.status === "waiting_dependency" ||
+        lease?.status === "waiting_dependency";
+      const stalled =
+        !waitingDependency &&
+        (lease?.status === "stalled" ||
+          lease?.status === "host_offline" ||
+          (task.status === "doing" && member.state === "stalled"));
+      const brief: MemberTaskBrief = {
+        id: task.id,
+        title: task.title,
+        status: waitingDependency ? "waiting_dependency" : task.status,
+        kind: task.kind,
+        stalled,
+      };
+      if (brief.status === "doing" || brief.status === "waiting_dependency") {
+        activeTasks.push(brief);
+      } else {
+        pendingTasks.push(brief);
+      }
+    }
+
+    const hostId = member.agentRef.hostId;
+    const hostEntry = catalogHosts.find(
+      (entry) => entry.hostId === hostId || entry.id === hostId,
+    );
+    const hasOpenTasks = activeTasks.length > 0 || pendingTasks.length > 0;
+    const isRetired = member.state === "retired";
+    const item: MemberCardItem = {
+      role: member.role,
+      tier: member.tier,
+      tierSummary: resolvedTopology?.tiers?.[member.tier]?.summary ?? "",
+      roleInstructionsHeadline: matchTopologyInstructions(
+        member.role,
+        resolvedTopology,
+      ),
+      state: member.state,
+      ...(member.provider ? { provider: member.provider } : {}),
+      ...(member.model ? { model: member.model } : {}),
+      ...(member.reasoningEffort
+        ? { reasoningEffort: member.reasoningEffort }
+        : {}),
+      hostId,
+      hostLabel: hostEntry?.label || hostId,
+      ...(typeof hostEntry?.online === "boolean"
+        ? { hostOnline: hostEntry.online }
+        : {}),
+      transportMode: member.transportMode,
+      agentId: member.agentRef.agentId,
+      degradedCapabilities: member.degradedCapabilities,
+      ...(fallbackByRole.has(member.role)
+        ? { lastFallbackNote: fallbackByRole.get(member.role) }
+        : {}),
+      activeTasks,
+      pendingTasks,
+      completedTaskCount,
+      lastSeenAt: member.lastSeenAt,
+      hasOpenTasks,
+      isRetired,
+      canUpgrade: canUpgradeMemberTier(member.role, member.tier, resolvedTopology),
+    };
+
+    if (!isRetired || hasOpenTasks) {
+      active.push(item);
+    } else {
+      retired.push(item);
+    }
+  }
+
+  active.sort((a, b) => {
+    const rankDiff = activeMemberSortRank(a) - activeMemberSortRank(b);
+    if (rankDiff !== 0) return rankDiff;
+    if (b.lastSeenAt !== a.lastSeenAt) return b.lastSeenAt - a.lastSeenAt;
+    return a.role.localeCompare(b.role);
+  });
+  retired.sort((a, b) => {
+    if (b.lastSeenAt !== a.lastSeenAt) return b.lastSeenAt - a.lastSeenAt;
+    return a.role.localeCompare(b.role);
+  });
+
+  return { active, retired };
+}
+
 export function formatOrchEvent(evt: OrchEvent): FormattedOrchEvent {
   const raw = evt as unknown as Record<string, unknown>;
   const { seq: _seq, runId: _runId, at: _at, type: _type, ...details } = raw;
@@ -933,6 +1171,7 @@ export interface UseOrchestratorStateResult {
   readonly launching: boolean;
   readonly savingBinding: boolean;
   readonly delivering: boolean;
+  readonly controlBusy: boolean;
   readonly actionError: OrchestratorActionError | null;
   readonly setActiveTab: (tab: OrchestratorTabId) => void;
   readonly setActivityFilter: (filter: "all" | "notes" | "errors") => void;
@@ -948,6 +1187,10 @@ export interface UseOrchestratorStateResult {
   }) => Promise<string | null>;
   readonly rebindRoleProfile: (roleId: string, profileId: string) => Promise<void>;
   readonly executeNextAction: (command: NextActionCommand) => Promise<void>;
+  readonly pauseRun: (reason?: string) => Promise<void>;
+  readonly resumeRun: (reason?: string) => Promise<void>;
+  readonly closeRun: (reason?: string) => Promise<void>;
+  readonly resumeCaptainWake: (reason?: string) => Promise<void>;
   readonly approveTaskPlan: (
     taskId: string,
     approved: boolean,
@@ -961,6 +1204,7 @@ export interface UseOrchestratorStateResult {
   readonly retryOrUpgradeTask: (
     taskId: string,
     upgradeTier?: boolean,
+    errorScope?: "tasks" | "members",
   ) => Promise<void>;
   readonly cancelTask: (taskId: string) => Promise<void>;
   readonly retryMergeItem: (itemId: string) => Promise<void>;
@@ -1018,6 +1262,7 @@ export function useOrchestratorState({
   const [focusedTaskId, setFocusedTaskId] = useState<string | null>(params?.taskId ?? null);
   const [pendingTaskId, setPendingTaskId] = useState<string | null>(null);
   const [pendingMergeItemId, setPendingMergeItemId] = useState<string | null>(null);
+  const [controlBusy, setControlBusy] = useState(false);
   const [occConflictDetected, setOccConflictDetected] = useState(false);
   const [lastDeliverError, setLastDeliverError] = useState<DeliverErrorState | null>(null);
   const [actionError, setActionError] = useState<OrchestratorActionError | null>(null);
@@ -1358,15 +1603,94 @@ export function useOrchestratorState({
     return items.sort((a, b) => b.timestamp - a.timestamp);
   }, [detailQuery.data, logsQuery.data?.entries, noteBodies]);
 
+  const memberGroups = useMemo<MemberGroups>(
+    () =>
+      buildMemberGroups(
+        runState,
+        rawTopologies,
+        catalogQuery.data?.hosts ?? [],
+        detailQuery.data?.events ?? [],
+      ),
+    [runState, rawTopologies, catalogQuery.data?.hosts, detailQuery.data?.events],
+  );
+
+  const showDeliverTab = useMemo(
+    () => computeShowDeliverTab(activeRun, deliverState.queueItems.length),
+    [activeRun, deliverState.queueItems.length],
+  );
+
   const badges = useMemo(() => {
     const tasksAttentionCount =
       taskGroups.attention.length + (activeRun?.pendingApprovals.length ?? 0);
-    const deliverReadyCount = computeDeliverReadyCount(deliverState);
-    const unreadErrorCount = (logsQuery.data?.entries ?? []).filter(
-      (entry) => entry.level === "error" || entry.level === "warn",
+    const membersAttentionCount = memberGroups.active.filter(
+      (m) =>
+        m.state === "stalled" ||
+        m.state === "offline" ||
+        (m.state === "attention" && !isParkedWaitingMember(m)) ||
+        (m.isRetired && m.hasOpenTasks),
     ).length;
-    return { tasksAttentionCount, deliverReadyCount, unreadErrorCount };
-  }, [taskGroups.attention.length, activeRun?.pendingApprovals.length, deliverState, logsQuery.data?.entries]);
+    const deliverReadyCount = computeDeliverReadyCount(deliverState);
+    // Align 100% with ActivityView's Errors pill filter (severity error|warn).
+    const unreadErrorCount = activityItems.filter(
+      (item) => item.severity === "error" || item.severity === "warn",
+    ).length;
+    return {
+      tasksAttentionCount,
+      membersAttentionCount,
+      deliverReadyCount,
+      unreadErrorCount,
+    };
+  }, [
+    taskGroups.attention.length,
+    activeRun?.pendingApprovals.length,
+    memberGroups.active,
+    deliverState,
+    activityItems,
+  ]);
+
+  const changedFileCount = useMemo(() => {
+    if (!runState) return 0;
+    const changed = new Set<string>();
+    for (const task of Object.values(runState.tasks)) {
+      const ev = task.evidence;
+      if (ev && ev.kind === "git-diff") {
+        for (const p of ev.actualChangedPaths) {
+          if (p) changed.add(p);
+        }
+      }
+    }
+    return changed.size;
+  }, [runState]);
+
+  const captainSummary = useMemo<CaptainCardSummary | null>(() => {
+    if (!activeRun) return null;
+    const resolvedTopology =
+      runState?.teamTopology ?? rawTopologies.find((t) => t.name === runState?.teamName);
+    const captainRef = runState?.captainRef;
+    const hostId = captainRef?.hostId || "local";
+    const hostEntry = (catalogQuery.data?.hosts ?? []).find(
+      (entry) => entry.hostId === hostId,
+    );
+    const captainBindingId = workspaceTeam?.roleBindings.captain;
+    const captainProfile = availableProfiles.find((p) => p.id === captainBindingId);
+    const tier = resolvedTopology?.orchestratorTier || "captain";
+    return {
+      agentId: activeRun.captainAgentId,
+      hostId,
+      hostLabel: hostEntry?.label || hostId,
+      tier,
+      ...(captainProfile?.provider ? { provider: captainProfile.provider } : {}),
+      ...(captainProfile?.model ? { model: captainProfile.model } : {}),
+      wakePaused: activeRun.captainWakePaused,
+    };
+  }, [
+    activeRun,
+    runState,
+    rawTopologies,
+    catalogQuery.data?.hosts,
+    workspaceTeam?.roleBindings.captain,
+    availableProfiles,
+  ]);
 
   const nextAction = useMemo(
     () =>
@@ -1376,8 +1700,20 @@ export function useOrchestratorState({
         workspaceTeam,
         taskGroups,
         deliverState,
+        showDeliverTab,
+        changedFileCount,
+        currentGitBranch,
       }),
-    [activeRun, availableTeams, workspaceTeam, taskGroups, deliverState],
+    [
+      activeRun,
+      availableTeams,
+      workspaceTeam,
+      taskGroups,
+      deliverState,
+      showDeliverTab,
+      changedFileCount,
+      currentGitBranch,
+    ],
   );
 
   const invalidateRunQueries = useCallback(async () => {
@@ -1556,7 +1892,7 @@ export function useOrchestratorState({
     async (taskId: string, approved: boolean, feedback?: string) => {
       if (!activeRunId || !runState) return;
       const approval = Object.values(runState.approvals).find(
-        (a) => a.status === "pending" && a.taskId === taskId,
+        (a) => a.status === "pending" && a.taskId === taskId && a.kind === "plan",
       );
       if (!approval) return;
       setPendingTaskId(taskId);
@@ -1570,7 +1906,7 @@ export function useOrchestratorState({
   );
 
   const retryOrUpgradeTask = useCallback(
-    async (taskId: string, upgradeTier?: boolean) => {
+    async (taskId: string, upgradeTier?: boolean, errorScope: "tasks" | "members" = "tasks") => {
       if (!activeRunId || !runState) return;
       const task = runState.tasks[taskId];
       if (!task) return;
@@ -1578,7 +1914,9 @@ export function useOrchestratorState({
       setActionError(null);
       try {
         if (upgradeTier) {
-          const topology = runState.teamTopology;
+          const topology =
+            runState.teamTopology ??
+            rawTopologies.find((t) => t.name === runState.teamName);
           const currentTier = runState.members[task.role]?.tier;
           const dyn = topology?.dynamicRoles.find((d) =>
             d.pattern.endsWith("*")
@@ -1598,9 +1936,14 @@ export function useOrchestratorState({
               : undefined;
           if (!validTier) {
             setActionError({
-              scope: "tasks",
+              scope: errorScope,
               code: "ERR_NO_UPGRADE_TIER",
-              message: `No higher capability tier is available for role "${task.role}"${currentTier ? ` (current: ${currentTier})` : ""}.`,
+              message: currentTier
+                ? tKey(locale, "errors.noUpgradeTierWithCurrent", {
+                    role: task.role,
+                    tier: currentTier,
+                  })
+                : tKey(locale, "errors.noUpgradeTier", { role: task.role }),
             });
             return;
           }
@@ -1623,12 +1966,12 @@ export function useOrchestratorState({
         await invalidateRunQueries();
       } catch (error) {
         const info = extractErrorInfo(error);
-        setActionError({ scope: "tasks", code: info.code, message: info.message, hint: info.hint });
+        setActionError({ scope: errorScope, code: info.code, message: info.message, hint: info.hint });
       } finally {
         setPendingTaskId(null);
       }
     },
-    [activeRunId, runState, roleAction, taskAction, invalidateRunQueries],
+    [activeRunId, runState, rawTopologies, locale, roleAction, taskAction, invalidateRunQueries],
   );
 
   const cancelTask = useCallback(
@@ -1717,6 +2060,53 @@ export function useOrchestratorState({
     [activeRunId, mergeAction, invalidateRunQueries],
   );
 
+  const runLifecycleControl = useCallback(
+    async (
+      action: "pause" | "resume" | "close" | "resume_captain_wake",
+      reason?: string,
+    ) => {
+      if (!activeRunId) return;
+      setControlBusy(true);
+      setActionError(null);
+      try {
+        await controlRun({
+          action,
+          runId: activeRunId,
+          ...(reason ? { reason } : {}),
+        });
+        await invalidateRunQueries();
+      } catch (error) {
+        const info = extractErrorInfo(error);
+        setActionError({
+          scope: "header",
+          code: info.code,
+          message: info.message,
+          hint: info.hint,
+        });
+      } finally {
+        setControlBusy(false);
+      }
+    },
+    [activeRunId, controlRun, invalidateRunQueries],
+  );
+
+  const pauseRun = useCallback(
+    (reason?: string) => runLifecycleControl("pause", reason),
+    [runLifecycleControl],
+  );
+  const resumeRun = useCallback(
+    (reason?: string) => runLifecycleControl("resume", reason),
+    [runLifecycleControl],
+  );
+  const closeRun = useCallback(
+    (reason?: string) => runLifecycleControl("close", reason),
+    [runLifecycleControl],
+  );
+  const resumeCaptainWake = useCallback(
+    (reason?: string) => runLifecycleControl("resume_captain_wake", reason),
+    [runLifecycleControl],
+  );
+
   const executeNextAction = useCallback(
     async (command: NextActionCommand) => {
       try {
@@ -1740,7 +2130,7 @@ export function useOrchestratorState({
             setActionError({
               scope: "header",
               code: "ERR_CAPTAIN_NAV_UNAVAILABLE",
-              message: "Open the Captain conversation to confirm the brief and start execution.",
+              message: tKey(locale, "errors.captainNavUnavailable"),
             });
           }
           return;
@@ -1767,7 +2157,7 @@ export function useOrchestratorState({
         });
       }
     },
-    [startCaptain, controlRun, invalidateRunQueries, deliverToTargetBranch, onOpenCaptain],
+    [startCaptain, controlRun, invalidateRunQueries, deliverToTargetBranch, onOpenCaptain, locale],
   );
 
   const inspectActivityForTask = useCallback((taskId: string) => {
@@ -1799,7 +2189,10 @@ export function useOrchestratorState({
     recentClosedRuns,
     nextAction,
     activeTab,
+    showDeliverTab,
+    captainSummary,
     badges,
+    memberGroups,
     taskGroups,
     deliverState,
     activityState: {
@@ -1818,6 +2211,7 @@ export function useOrchestratorState({
     launching: launchMutation.isPending,
     savingBinding: saveBindingMutation.isPending,
     delivering,
+    controlBusy,
     actionError,
     setActiveTab,
     setActivityFilter,
@@ -1830,6 +2224,10 @@ export function useOrchestratorState({
     startCaptain,
     rebindRoleProfile,
     executeNextAction,
+    pauseRun,
+    resumeRun,
+    closeRun,
+    resumeCaptainWake,
     approveTaskPlan,
     resolvePendingApproval,
     retryOrUpgradeTask,

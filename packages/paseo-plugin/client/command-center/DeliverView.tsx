@@ -33,14 +33,43 @@ function statusBorderColor(theme: DeliverTheme, status: MergeStatus): string {
   return statusColor(theme, status);
 }
 
+function isUnresolvedQueueStatus(status: MergeStatus): boolean {
+  return (
+    status === "queued" ||
+    status === "merging" ||
+    status === "conflict" ||
+    status === "smoke_failed" ||
+    status === "failed"
+  );
+}
+
+function localizedRunStatus(
+  status: NonNullable<DeliverViewProps["runStatus"]>,
+  locale: DeliverViewProps["locale"],
+): string {
+  if (status === "active") return tKey(locale, "runs.statusActive");
+  if (status === "paused") return tKey(locale, "runs.statusPaused");
+  if (status === "awaiting_brief") return tKey(locale, "runs.statusAwaitingBrief");
+  if (status === "closed") return tKey(locale, "runs.statusClosed");
+  return tKey(locale, "runs.statusDraft");
+}
+
+function localizedMergeStatus(
+  status: MergeStatus,
+  locale: DeliverViewProps["locale"],
+): string {
+  return tKey(locale, `mergeStatus.${status}`);
+}
+
 /**
  * M2-Slice-B: DeliverView — merge queue inspection, conflict/failure recovery,
- * dirty workspace risk notice, and target branch delivery action.
+ * dirty workspace risk notice, pre-flight blockers, and target branch delivery action.
  */
 export function DeliverView({
   theme,
   compact,
   locale,
+  runStatus,
   workspaceDirty,
   state,
   pendingItemId = null,
@@ -138,6 +167,35 @@ export function DeliverView({
   };
 
   const isDelivering = delivering || localDelivering;
+  const unresolvedQueueCount = state.queueItems.filter((item) =>
+    isUnresolvedQueueStatus(item.status),
+  ).length;
+  const deliverBlockers: string[] = [];
+  if (runStatus !== undefined && runStatus !== "active") {
+    deliverBlockers.push(
+      tKey(locale, "deliver.blockerNotActive", {
+        status: localizedRunStatus(runStatus, locale),
+      }),
+    );
+  }
+  if (unresolvedQueueCount > 0) {
+    deliverBlockers.push(
+      tKey(locale, "deliver.blockerUnresolvedQueue", {
+        count: unresolvedQueueCount,
+      }),
+    );
+  }
+  if (workspaceDirty) {
+    deliverBlockers.push(tKey(locale, "deliver.blockerDirtyWorkspace"));
+  }
+  if (state.aheadCommits === 0) {
+    deliverBlockers.push(
+      tKey(locale, "deliver.blockerNoAheadCommits", {
+        branch: state.targetBranch,
+      }),
+    );
+  }
+  const deliverDisabled = isDelivering || deliverBlockers.length > 0;
   const integrationBranch = state.integrationBranch ?? state.targetBranch;
   const branchSummaryText = tKey(locale, "deliver.branchSummary", {
     integration: integrationBranch,
@@ -301,11 +359,12 @@ export function DeliverView({
             accessibilityRole="button"
             accessibilityLabel={deliverA11yLabel}
             accessibilityState={{
-              disabled: isDelivering,
+              disabled: deliverDisabled,
               busy: isDelivering,
             }}
-            disabled={isDelivering}
+            disabled={deliverDisabled}
             onPress={() => {
+              if (deliverDisabled) return;
               void handleDeliver().catch(() => undefined);
             }}
             style={({ pressed }) => ({
@@ -321,7 +380,7 @@ export function DeliverView({
               borderWidth: 1,
               borderColor: theme.colors.accent,
               backgroundColor: theme.colors.accent,
-              opacity: isDelivering ? 0.55 : pressed ? 0.85 : 1,
+              opacity: deliverDisabled ? 0.5 : pressed ? 0.85 : 1,
             })}
           >
             {isDelivering ? (
@@ -363,6 +422,45 @@ export function DeliverView({
               >
                 {tKey(locale, "deliver.dirtyWarning")}
               </Text>
+            </View>
+          ) : null}
+
+          {deliverBlockers.length > 0 ? (
+            <View
+              testID="orch-deliver-blockers"
+              accessibilityRole="summary"
+              accessibilityLabel={tKey(locale, "deliver.blockersTitle")}
+              style={{
+                padding: compact ? 8 : 10,
+                borderRadius: 8,
+                borderWidth: 1,
+                borderColor: theme.colors.border,
+                backgroundColor: theme.colors.surface2,
+                gap: 4,
+              }}
+            >
+              <Text
+                style={{
+                  color: dangerOnSurface2,
+                  fontSize: fontSm,
+                  fontWeight: "700",
+                }}
+              >
+                {tKey(locale, "deliver.blockersTitle")}
+              </Text>
+              {deliverBlockers.map((reason, idx) => (
+                <Text
+                  key={`blocker-${idx}`}
+                  selectable
+                  style={{
+                    color: theme.colors.foreground,
+                    fontSize: fontSm,
+                    lineHeight: fontSm * 1.35,
+                  }}
+                >
+                  {`• ${reason}`}
+                </Text>
+              ))}
             </View>
           ) : null}
         </View>
@@ -415,12 +513,13 @@ export function DeliverView({
             const retryLabel = tKey(locale, "deliver.retryMerge");
             const resolveLabel = tKey(locale, "deliver.resolveConflict");
 
+            const statusLabel = localizedMergeStatus(item.status, locale);
             return (
               <View
                 key={item.id}
                 testID={`orch-merge-item-${item.id}`}
-                accessibilityRole="button"
-                accessibilityLabel={`${item.taskTitle} (${item.status})`}
+                accessibilityRole="summary"
+                accessibilityLabel={`${item.taskTitle} (${statusLabel})`}
                 accessibilityState={{ disabled: itemBusy, busy: itemBusy }}
                 style={{
                   padding: compact ? 10 : 12,
@@ -486,7 +585,7 @@ export function DeliverView({
                         fontWeight: "700",
                       }}
                     >
-                      {item.status}
+                      {statusLabel}
                     </Text>
                   </View>
                 </View>

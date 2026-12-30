@@ -1,6 +1,6 @@
 import { useEffect, useState, type ComponentType } from "react";
 import { useMutation, useQuery } from "@tanstack/react-query";
-import { Pressable, Text, View, type ViewStyle } from "react-native";
+import { Pressable, Text, View } from "react-native";
 import {
   useRpc,
   useTranslation,
@@ -8,28 +8,21 @@ import {
   type PluginComposerPillItemProps,
   type PluginComposerPillPopoverProps,
 } from "@getpaseo/plugin/client";
-import { ComposerPill, ScrollView } from "@getpaseo/plugin/client/ui";
+import { ComposerPill } from "@getpaseo/plugin/client/ui";
 import {
-  ActionButton,
-  EmptyState,
-  ErrorBanner,
-  SectionCard,
-  StatusBadge,
   resolveReadableTextOnSurface,
   resolveSolidButtonForeground,
-  type BadgeTone,
   type UiTheme,
 } from "../ui-kit.js";
 import {
-  orchApprovalResolveRpc,
   orchRunControlRpc,
   orchRunDetailRpc,
   orchRunsListRpc,
   RunSummarySchema,
 } from "../../shared/rpc.js";
 import type {
+  ApprovalKind,
   ApprovalRequest,
-  MergeStrategy,
   RunMode,
   RunStatus,
 } from "../../shared/contracts.js";
@@ -48,6 +41,7 @@ import {
   extractStandbyCaptainFromEntries,
   extractStandbyCaptainInfo,
   findStandbyCaptainByAgentId,
+  formatOrchEvent,
   getOrchestratorPaseoApi,
   getStandbyCaptainCache,
   getStandbyCaptainCacheEntry,
@@ -68,12 +62,23 @@ import {
 
 type RunSummary = z.infer<typeof RunSummarySchema>;
 
-const MODE_ORDER: readonly RunMode[] = ["none", "delegation", "team", "contract"];
-const MERGE_STRATEGY_ORDER: readonly MergeStrategy[] = ["rebase", "merge"];
-const MERGE_STRATEGY_LABEL: Record<MergeStrategy, string> = {
+const MERGE_STRATEGY_LABEL = {
   rebase: "Rebase",
   merge: "Merge",
-};
+} as const;
+
+function tierCodeForMode(mode: RunMode): string {
+  if (mode === "delegation") return "L1";
+  if (mode === "team") return "L2";
+  if (mode === "contract") return "L3";
+  return "L0";
+}
+
+function approvalKindLabel(t: (key: I18nKey) => string, kind: ApprovalKind): string {
+  if (kind === "plan") return t("approvalKind.plan");
+  if (kind === "risk_action") return t("approvalKind.risk_action");
+  return t("approvalKind.user_confirm");
+}
 
 function modeLabel(t: (key: I18nKey) => string, mode: RunMode): string {
   if (mode === "none") return t("mode.none");
@@ -102,22 +107,26 @@ function errText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-function statusTone(status: RunStatus): BadgeTone {
-  if (status === "active") return "success";
-  if (status === "paused") return "warning";
-  if (status === "awaiting_brief") return "info";
-  return "neutral";
+function statusDotColor(theme: UiTheme, status: RunStatus): string {
+  if (status === "active") return theme.colors.statusSuccess;
+  if (status === "paused") return theme.colors.statusWarning;
+  if (status === "awaiting_brief") return theme.colors.accent;
+  return theme.colors.foregroundMuted;
 }
 
 export interface RunPillDeliverContext {
   readyToDeliver?: boolean;
   mergeIssueCount?: number;
+  offlineOrAttentionMemberCount?: number;
+  unreadErrorCount?: number;
 }
 
 /**
- * Resolve the target OrchestratorPanel tab when clicking the composer RunPill:
+ * Resolve the target OrchestratorPanel tab when clicking the composer RunPill / popover CTA:
  * - Blocked / paused / awaiting brief / pending approval / stalled tasks -> `"tasks"`
  * - Active L2/L3 run when run detail confirms deliver readiness or merge-queue issues -> `"deliver"`
+ * - Active run with offline/attention members -> `"members"`
+ * - Active run with unread error signals -> `"activity"`
  * - Otherwise (including active runs with 0 active leases whose completion state is unknown) -> `"tasks"`
  */
 export function resolveRunPillTargetTab(
@@ -149,6 +158,20 @@ export function resolveRunPillTargetTab(
   ) {
     return "deliver";
   }
+  if (
+    run.status === "active" &&
+    detail &&
+    (detail.offlineOrAttentionMemberCount ?? 0) > 0
+  ) {
+    return "members";
+  }
+  if (
+    run.status === "active" &&
+    detail &&
+    (detail.unreadErrorCount ?? 0) > 0
+  ) {
+    return "activity";
+  }
   return "tasks";
 }
 
@@ -170,18 +193,9 @@ function useWorkspaceRun(workspaceId: string) {
   };
 }
 
-interface ResolveApprovalInput {
-  runId: string;
-  approvalId: string;
-  status: "approved" | "rejected";
-}
-
 type RunControlInput =
-  | { action: "pause"; runId: string; reason?: string }
   | { action: "resume"; runId: string; reason?: string }
-  | { action: "resume_captain_wake"; runId: string; reason?: string }
-  | { action: "set_mode"; runId: string; mode: RunMode }
-  | { action: "set_merge_strategy"; runId: string; mergeStrategy: MergeStrategy };
+  | { action: "resume_captain_wake"; runId: string; reason?: string };
 
 export interface RunPillActions {
   openOrchestratorPanel?: (
@@ -189,6 +203,7 @@ export interface RunPillActions {
     params?: OrchestratorPanelParams,
   ) => void;
   openTeamPanel?: (workspaceId: string) => void;
+  openAgent?: (input: { agentId: string; serverId?: string }) => void;
 }
 
 interface RunPillViewProps extends PluginComposerPillItemProps {
@@ -198,8 +213,8 @@ interface RunPillViewProps extends PluginComposerPillItemProps {
 
 /**
  * Composer pill showing the current workspace Run status and counts.
- * When `actions.openOrchestratorPanel` is wired, pressing jumps directly to the
- * unified `orchestrator` panel at the relevant blocked or active tab.
+ * Clicking a Run pill opens the compact 4-row Quick Peek popover first;
+ * pure standby Captain pills keep the direct jump into the wizard.
  */
 function useWorkspaceStandbyCaptain(
   workspaceId: string,
@@ -391,7 +406,6 @@ function RunPillView({
   const label = `${attention ? "● " : ""}${parts.join(" · ")}`;
   const title = `${t("pills.runLabel", { status: currentStatusLabel })} · ${run.runId} · ${run.teamName} · ${strategyLabel}`;
   const a11yLabel = t("pills.runA11y", { status: currentStatusLabel });
-  const targetTab = resolveRunPillTargetTab(run);
 
   const popoverComponent: ComponentType<PluginComposerPillPopoverProps> =
     popover ??
@@ -401,17 +415,6 @@ function RunPillView({
       : RunPillPopover);
 
   const handlePress = (): void => {
-    if (actions?.openOrchestratorPanel) {
-      if (closed) {
-        actions.openOrchestratorPanel(workspaceId, { tab: "tasks" });
-      } else {
-        actions.openOrchestratorPanel(workspaceId, {
-          tab: targetTab,
-          runId: run.runId,
-        });
-      }
-      return;
-    }
     openPopover(popoverComponent);
   };
 
@@ -437,8 +440,9 @@ export function RunPill(props: PluginComposerPillItemProps) {
 
 /**
  * Factory creating a composer Run pill carrying host actions:
- * - `openOrchestratorPanel(workspaceId, params)`: direct jump on click
+ * - `openOrchestratorPanel(workspaceId, params)`: used by popover CTA and standby direct jump
  * - `openTeamPanel(workspaceId)`: fallback action for popover CTA
+ * - `openAgent(input)`: optional navigation to the Captain chat from popover
  */
 export function createRunPill(
   actions?: RunPillActions,
@@ -788,11 +792,26 @@ export function createCaptainStandbyFooter(
   };
 }
 
-/** Scrollable fallback popover with quick approval, pause/resume and RunMode switching. */
+const MEMBER_SORT_PRIORITY: Record<string, number> = {
+  stalled: 0,
+  offline: 1,
+  attention: 2,
+  working: 3,
+  idle: 4,
+};
+
+/**
+ * Strict 4-row Quick Peek popover (280–320px wide, <=220px tall, zero scroll, zero forms):
+ * - Row 1: Run title + tier badge (L1/L2/L3) + status dot
+ * - Row 2: Compact progress bar + done/total + up to 2 active role capsules
+ * - Row 3 (conditional): Hidden when healthy; 1-line blocker summary + at most 1 inline rescue button
+ * - Row 4: [Go to Captain chat] (hidden when already in Captain chat) + [Open command center ->]
+ */
 export function RunPillPopover({
   theme,
   layout,
   workspaceId,
+  agentId,
   close,
   openScreen,
   actions,
@@ -805,7 +824,6 @@ export function RunPillPopover({
   const { run, query: runsQuery, workspaceRoots } = useWorkspaceRun(workspaceId);
   const runId = run?.runId;
   const readDetail = useRpc(orchRunDetailRpc);
-  const resolveApprovalRpc = useRpc(orchApprovalResolveRpc);
   const controlRpc = useRpc(orchRunControlRpc);
   const detailQuery = useQuery({
     queryKey: runDetailKey(runId ?? ""),
@@ -816,52 +834,10 @@ export function RunPillPopover({
     enabled: runId !== undefined,
     refetchInterval: 5000,
   });
-  const resolveApproval = useMutation({
-    mutationFn: (input: ResolveApprovalInput) =>
-      resolveApprovalRpc({
-        runId: input.runId,
-        approvalId: input.approvalId,
-        status: input.status,
-        feedback:
-          input.status === "approved"
-            ? "approved from RunPill"
-            : "rejected from RunPill",
-      }),
-    onSuccess: (_result, input) => {
-      setFeedback({
-        ok: true,
-        text: `${t("workspaceTeam.approvalSubmitted")} (${input.approvalId}: ${input.status})`,
-      });
-      void detailQuery.refetch();
-      void runsQuery.refetch();
-    },
-    onError: (error) =>
-      setFeedback({
-        ok: false,
-        text: `${t("workspaceTeam.approvalFailed")}: ${errText(error)}`,
-      }),
-  });
   const controlRun = useMutation({
     mutationFn: (input: RunControlInput) => controlRpc(input),
-    onSuccess: (result, input) => {
-      if (result.action === "gc") {
-        setFeedback({
-          ok: true,
-          text: `GC: -${result.removedPaths.length} worktrees, -${result.removedBranches.length} branches`,
-        });
-      } else {
-        const label =
-          input.action === "pause"
-            ? t("workspaceTeam.pausedInfo")
-            : input.action === "resume"
-              ? t("workspaceTeam.resumedInfo")
-              : input.action === "resume_captain_wake"
-                ? t("live.wakeResumedInfo")
-                : input.action === "set_mode"
-                  ? `${t("workspaceTeam.mode")}: ${modeLabel(t, input.mode)}`
-                  : `${t("workspaceTeam.mergeStrategy")}: ${MERGE_STRATEGY_LABEL[input.mergeStrategy]}`;
-        setFeedback({ ok: true, text: `${label}: ${result.run.runId}` });
-      }
+    onSuccess: () => {
+      setFeedback(null);
       void detailQuery.refetch();
       void runsQuery.refetch();
     },
@@ -873,57 +849,135 @@ export function RunPillPopover({
   const status = detail?.status ?? run?.status ?? "draft";
   const closed = status === "closed";
   const mode = detail?.mode ?? run?.mode ?? "none";
-  const mergeStrategy = detail?.mergeStrategy ?? run?.mergeStrategy ?? "rebase";
+  const tierCode = tierCodeForMode(mode);
+  const displayTitle =
+    detail?.displayName || run?.displayName || run?.teamName || t("pill.run");
+
   const approvals: ApprovalRequest[] = detail
     ? Object.values(detail.approvals)
         .filter((approval) => approval.status === "pending")
         .sort((a, b) => a.createdAt - b.createdAt)
     : [];
   const pendingCount = detail ? approvals.length : (run?.pendingApprovalCount ?? 0);
-  const stalledCount = run?.stalledTaskCount ?? 0;
+  const stalledCount = detail
+    ? Object.values(detail.leases).filter(
+        (lease) => lease.status === "stalled" || lease.status === "host_offline",
+      ).length
+    : (run?.stalledTaskCount ?? 0);
   const wakePaused = detail?.captainWakePaused === true;
-  const pendingOutbox = detail
-    ? detail.captainOutbox.filter(
-        (item) => item.status === "pending" || item.status === "inflight",
+  const mergeIssueCount = detail
+    ? detail.mergeQueue.filter(
+        (item) =>
+          item.status === "conflict" ||
+          item.status === "smoke_failed" ||
+          item.status === "failed",
       ).length
     : 0;
-  const sharedNotesCount =
-    detailQuery.data?.sharedNotes?.length ??
-    (detail ? Object.keys(detail.sharedNotes).length : 0);
+  const hasActiveMergeItem = detail
+    ? detail.mergeQueue.some(
+        (item) => item.status === "queued" || item.status === "merging",
+      )
+    : false;
+  const latestDeliveredAt = (detailQuery.data?.events ?? []).reduce(
+    (latest, evt) =>
+      evt.type === "merge.delivered" ? Math.max(latest, evt.at) : latest,
+    0,
+  );
+  const aheadCommits = detail
+    ? detail.mergeQueue.filter(
+        (item) => item.status === "merged" && item.updatedAt > latestDeliveredAt,
+      ).length
+    : 0;
+  const tasksList = detail ? Object.values(detail.tasks) : [];
+  const totalTasks = detail ? tasksList.length : (run?.taskCount ?? 0);
+  const doneTasks = detail
+    ? tasksList.filter((task) => task.status === "done").length
+    : 0;
+  const allTasksDone =
+    tasksList.length > 0 &&
+    tasksList.every((task) => task.status === "done" || task.status === "cancelled");
+  const isDeliverMode =
+    mode === "contract" || (detail ? detail.mergeQueue.length > 0 : false);
+  const readyToDeliver =
+    status === "active" &&
+    isDeliverMode &&
+    !hasActiveMergeItem &&
+    mergeIssueCount === 0 &&
+    allTasksDone &&
+    aheadCommits > 0;
 
-  const smallFs = fs(theme, "sm", 12);
-  const baseFs = fs(theme, "base", 14);
-  const titleFs = fs(theme, "lg", 16);
-  const small = {
-    color: theme.colors.foregroundMuted,
-    fontSize: smallFs,
-    lineHeight: Math.round(smallFs * 1.4),
+  // Distinguish kernel parkLease expected waiting_dependency ("attention" with all active tasks waiting)
+  // from true anomalies requiring user attention.
+  const isParkedMember = (member: { role: string; state: string }): boolean => {
+    if (member.state !== "attention") return false;
+    const activeTasks = tasksList.filter(
+      (task) =>
+        task.role === member.role &&
+        (task.status === "doing" || task.status === "waiting_dependency"),
+    );
+    return (
+      activeTasks.length > 0 &&
+      activeTasks.every((task) => task.status === "waiting_dependency")
+    );
   };
-  const base = {
-    color: theme.colors.foreground,
-    fontSize: baseFs,
-    lineHeight: Math.round(baseFs * 1.4),
+
+  const memberSortRank = (member: { role: string; state: string }): number => {
+    if (member.state === "stalled") return 0;
+    if (member.state === "offline") return 1;
+    if (member.state === "attention") return isParkedMember(member) ? 4 : 2;
+    if (member.state === "working") return 3;
+    return 5;
   };
-  const title = {
-    color: theme.colors.foreground,
-    fontSize: titleFs,
-    lineHeight: Math.round(titleFs * 1.35),
-    fontWeight: "700" as const,
-  };
-  const row: ViewStyle = {
-    flexDirection: "row",
-    flexWrap: "wrap",
-    alignItems: "center",
-    gap: compact ? 6 : 8,
-  };
-  const openRuns = (): void => {
-    openScreen({ screenId: RUNS_SCREEN_ID, ...(runId ? { params: { runId } } : {}) });
+
+  const offlineOrAttentionMemberCount = detail
+    ? Object.values(detail.members).filter((member) => {
+        if (member.state === "offline" || member.state === "stalled") return true;
+        if (member.state === "attention") return !isParkedMember(member);
+        return false;
+      }).length
+    : 0;
+
+  const unreadErrorCount =
+    (detailQuery.data?.events ?? []).reduce((count, evt) => {
+      const formatted = formatOrchEvent(evt);
+      return formatted.severity === "error" ? count + 1 : count;
+    }, 0) +
+    (detailQuery.data?.commLog ?? []).filter(
+      (comm) => comm.deliveryStatus === "dropped" || comm.deliveryStatus === "stale",
+    ).length;
+
+  const activeRoleCapsules = detail
+    ? Object.values(detail.members)
+        .filter((member) => member.state !== "retired")
+        .sort((a, b) => memberSortRank(a) - memberSortRank(b))
+        .slice(0, 2)
+    : [];
+
+  const deliverContext: RunPillDeliverContext | undefined = detail
+    ? {
+        readyToDeliver,
+        mergeIssueCount,
+        offlineOrAttentionMemberCount,
+        unreadErrorCount,
+      }
+    : undefined;
+
+  const resolvedTargetTab: OrchestratorTabId =
+    !closed && run ? resolveRunPillTargetTab(run, deliverContext) : "tasks";
+
+  const captainAgentId = detail?.captainRef?.agentId ?? "";
+  const inCaptainChat = Boolean(
+    agentId && captainAgentId && agentId === captainAgentId,
+  );
+  const showGoToCaptain = Boolean(
+    captainAgentId && !inCaptainChat && actions?.openAgent,
+  );
+
+  const openPanelAt = (tab: OrchestratorTabId): void => {
     close();
-  };
-  const openTeamPanel = (): void => {
     if (actions?.openOrchestratorPanel) {
       actions.openOrchestratorPanel(workspaceId, {
-        tab: !closed && run ? resolveRunPillTargetTab(run) : "tasks",
+        tab,
         ...(!closed && runId ? { runId } : {}),
       });
     } else if (actions?.openTeamPanel) {
@@ -934,475 +988,459 @@ export function RunPillPopover({
         ...(runId ? { params: { runId } } : {}),
       });
     }
-    close();
   };
 
+  const openCaptainChat = (): void => {
+    if (!captainAgentId || !actions?.openAgent) return;
+    close();
+    actions.openAgent({ agentId: captainAgentId });
+  };
+
+  const openRuns = (): void => {
+    close();
+    openScreen({
+      screenId: RUNS_SCREEN_ID,
+      ...(runId ? { params: { runId } } : {}),
+    });
+  };
+
+  // Row 3 conditional blocker descriptor (strictly null when healthy or closed)
+  type BlockerSlot = {
+    summary: string;
+    actionLabel: string;
+    actionTestID: string;
+    tone: "warning" | "danger" | "accent";
+    onAction: () => void;
+    disabled?: boolean;
+  };
+  let blocker: BlockerSlot | null = null;
+  if (feedback && !feedback.ok) {
+    blocker = {
+      summary: feedback.text,
+      actionLabel: t("common.dismiss"),
+      actionTestID: "run-pill-blocker-action",
+      tone: "danger",
+      onAction: () => setFeedback(null),
+    };
+  } else if (runId && !closed) {
+    if (pendingCount > 0) {
+      const firstKind = approvals[0]?.kind;
+      const kindSuffix = firstKind ? ` · ${approvalKindLabel(t, firstKind)}` : "";
+      blocker = {
+        summary: `${t("runPill.pendingApprovalAlert", { count: pendingCount })}${kindSuffix}`,
+        actionLabel: t("runPill.reviewNowBtn"),
+        actionTestID: "run-pill-blocker-action",
+        tone: "warning",
+        onAction: () => openPanelAt("tasks"),
+      };
+    } else if (wakePaused) {
+      blocker = {
+        summary: t("live.wakePaused"),
+        actionLabel: t("live.resumeWake"),
+        actionTestID: "run-pill-resume-wake",
+        tone: "warning",
+        disabled: controlRun.isPending,
+        onAction: () =>
+          controlRun.mutate({
+            action: "resume_captain_wake",
+            runId,
+            reason: "resumed from RunPill",
+          }),
+      };
+    } else if (status === "awaiting_brief") {
+      blocker = {
+        summary: t("runPill.awaitingBriefBadge"),
+        actionLabel: t("runPill.reviewNowBtn"),
+        actionTestID: "run-pill-blocker-action",
+        tone: "warning",
+        onAction: () => openPanelAt("tasks"),
+      };
+    } else if (status === "paused") {
+      blocker = {
+        summary: t("runPill.pausedBadge"),
+        actionLabel: t("runPill.resumeBtn"),
+        actionTestID: "run-pill-resume",
+        tone: "warning",
+        disabled: controlRun.isPending,
+        onAction: () =>
+          controlRun.mutate({
+            action: "resume",
+            runId,
+            reason: "resumed from RunPill",
+          }),
+      };
+    } else if (mergeIssueCount > 0) {
+      blocker = {
+        summary: t("runPill.conflictAlert", { count: mergeIssueCount }),
+        actionLabel: t("runPill.reviewNowBtn"),
+        actionTestID: "run-pill-blocker-action",
+        tone: "danger",
+        onAction: () => openPanelAt("deliver"),
+      };
+    } else if (stalledCount > 0) {
+      blocker = {
+        summary: t("runPill.stalledAlert", { count: stalledCount }),
+        actionLabel: t("runPill.reviewNowBtn"),
+        actionTestID: "run-pill-blocker-action",
+        tone: "danger",
+        onAction: () => openPanelAt("tasks"),
+      };
+    } else if (readyToDeliver) {
+      blocker = {
+        summary: t("runPill.readyToDeliverAlert"),
+        actionLabel: t("runPill.deliverBtn"),
+        actionTestID: "run-pill-blocker-action",
+        tone: "accent",
+        onAction: () => openPanelAt("deliver"),
+      };
+    }
+  }
+
+  const smallFs = fs(theme, "sm", 12);
+  const baseFs = fs(theme, "base", 14);
+  const titleFg = resolveReadableTextOnSurface(
+    theme.colors.foreground,
+    theme.colors.surface0,
+  );
+  const mutedFg = resolveReadableTextOnSurface(
+    theme.colors.foregroundMuted,
+    theme.colors.surface0,
+  );
+  const tierFg = resolveReadableTextOnSurface(
+    theme.colors.accent,
+    theme.colors.surface2,
+  );
+  const capsuleFg = resolveReadableTextOnSurface(
+    theme.colors.foreground,
+    theme.colors.surface2,
+  );
+  const primaryFg = resolveSolidButtonForeground(
+    theme.colors.accent,
+    theme.colors.accentForeground,
+  );
+  const secondaryFg = resolveReadableTextOnSurface(
+    theme.colors.foreground,
+    theme.colors.surface2,
+  );
+  const progressPct =
+    totalTasks > 0 ? Math.min(100, Math.round((doneTasks / totalTasks) * 100)) : 0;
+
+  const blockerColorRaw =
+    blocker?.tone === "danger"
+      ? theme.colors.statusDanger
+      : blocker?.tone === "warning"
+        ? theme.colors.statusWarning
+        : theme.colors.accent;
+  const blockerTextFg = resolveReadableTextOnSurface(
+    blockerColorRaw,
+    theme.colors.surface1,
+  );
+  const blockerBtnFg = resolveSolidButtonForeground(blockerColorRaw);
+  const currentStatusText = statusLabel(t, status);
+
   return (
-    <ScrollView
+    <View
       testID="run-pill-popover"
       style={{
-        flex: 1,
-        minHeight: 0,
-        ...(!compact ? { maxHeight: 420 } : {}),
+        width: compact ? "100%" : 304,
+        ...(compact ? {} : { minWidth: 280 }),
+        maxWidth: 320,
+        maxHeight: 220,
+        overflow: "hidden",
         backgroundColor: theme.colors.surface0,
+        borderRadius: 10,
+        paddingHorizontal: 12,
+        paddingVertical: 10,
+        gap: 8,
       }}
-      contentContainerStyle={{
-        paddingHorizontal: 14,
-        paddingTop: compact ? 6 : 14,
-        paddingBottom: compact ? 20 : 14,
-        gap: compact ? 10 : 12,
-      }}
-      keyboardShouldPersistTaps="handled"
-      showsVerticalScrollIndicator
     >
-      <View style={{ gap: compact ? 8 : 12 }}>
-        <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 8 }}>
-          <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-            <Text style={{ ...title, flexShrink: 1 }}>
-              {run?.teamName ?? t("pill.run")}
-            </Text>
-            <Text style={{ ...small, flexShrink: 1 }}>
-              {runId ? `${runId} · ${run?.repoRoot ?? ""}` : t("pill.run")}
+      {/* Row 1: Title + Tier badge (L1/L2/L3) + Status dot */}
+      <View
+        testID="run-pill-row-1"
+        style={{
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 6,
+          minHeight: 24,
+        }}
+      >
+        <Text
+          numberOfLines={1}
+          style={{
+            flex: 1,
+            minWidth: 0,
+            color: titleFg,
+            fontSize: baseFs,
+            lineHeight: Math.round(baseFs * 1.3),
+            fontWeight: "700",
+          }}
+        >
+          {runId ? displayTitle : t("pill.run")}
+        </Text>
+        {runId ? (
+          <View
+            testID="run-pill-tier-badge"
+            style={{
+              paddingHorizontal: 6,
+              paddingVertical: 2,
+              borderRadius: 6,
+              backgroundColor: theme.colors.surface2,
+              borderWidth: 1,
+              borderColor: theme.colors.border,
+            }}
+          >
+            <Text
+              numberOfLines={1}
+              style={{
+                color: tierFg,
+                fontSize: smallFs,
+                lineHeight: Math.round(smallFs * 1.2),
+                fontWeight: "700",
+              }}
+            >
+              {t("runPill.tierBadge", { tier: tierCode })}
             </Text>
           </View>
-          {runId ? (
-            <StatusBadge
-              theme={theme}
-              layout={layout}
-              label={statusLabel(t, status)}
-              tone={statusTone(status)}
-            />
-          ) : null}
-        </View>
-
-        {runId &&
-        (pendingCount > 0 || stalledCount > 0 || wakePaused || sharedNotesCount > 0) ? (
-          <View style={row}>
-            {wakePaused ? (
-              <StatusBadge
-                theme={theme}
-                layout={layout}
-                label={`${t("live.wakePaused")} (${pendingOutbox})`}
-                tone="warning"
-                testID="run-pill-wake-paused"
-              />
-            ) : null}
-            {pendingCount > 0 ? (
-              <StatusBadge
-                theme={theme}
-                layout={layout}
-                label={t("tasks.pendingApprovalsTitle", { count: pendingCount })}
-                tone="warning"
-              />
-            ) : null}
-            {stalledCount > 0 ? (
-              <StatusBadge
-                theme={theme}
-                layout={layout}
-                label={t("tasks.groupAttention", { count: stalledCount })}
-                tone="danger"
-              />
-            ) : null}
-            {sharedNotesCount > 0 ? (
-              <StatusBadge
-                theme={theme}
-                layout={layout}
-                label={t("live.sharedNotes", { count: sharedNotesCount })}
-                tone="accent"
-              />
-            ) : null}
-          </View>
         ) : null}
-
-        {runId && !closed && wakePaused ? (
-          <View style={row}>
-            <ActionButton
-              theme={theme}
-              layout={layout}
-              label={t("live.resumeWake")}
-              variant="primary"
-              disabled={controlRun.isPending}
-              testID="run-pill-resume-wake"
-              onPress={() =>
-                controlRun.mutate({
-                  action: "resume_captain_wake",
-                  runId,
-                  reason: "resumed from RunPill",
-                })
-              }
-            />
-          </View>
-        ) : null}
-
-        {feedback ? (
-          feedback.ok ? (
-            <Text style={{ color: theme.colors.statusSuccess, fontSize: fs(theme, "sm", 12) }}>
-              {feedback.text}
-            </Text>
-          ) : (
-            <ErrorBanner
-              theme={theme}
-              layout={layout}
-              message={feedback.text}
-              onDismiss={() => setFeedback(null)}
-            />
-          )
-        ) : null}
-
-        {!runId ? (
-          runsQuery.isPending || !workspaceRoots.ready ? (
-            <Text style={small}>{t("runs.loadingList")}</Text>
-          ) : runsQuery.isError ? (
-            <ErrorBanner
-              theme={theme}
-              layout={layout}
-              title={t("runs.errorRuns")}
-              message={errText(runsQuery.error)}
-              onRetry={() => void runsQuery.refetch()}
-            />
-          ) : (
-            <EmptyState
-              theme={theme}
-              layout={layout}
-              title={t("runs.emptyAllTitle")}
-              description={t("runs.emptyAllDesc")}
-              actionLabel={t("cmd.openRuns")}
-              onAction={openRuns}
-            />
-          )
-        ) : closed ? (
-          <>
-            <SectionCard
-              theme={theme}
-              layout={layout}
-              title={t("runs.statusClosed")}
-              subtitle={`${runId} · ${statusLabel(t, status)}`}
-            >
-              <View testID="run-pill-closed-notice" style={{ gap: 6 }}>
-                <Text style={base}>{t("banner.closedSubtitle")}</Text>
-              </View>
-              <View style={row}>
-                <ActionButton
-                  theme={theme}
-                  layout={layout}
-                  label={t("subagents.openTeamPanel")}
-                  variant="primary"
-                  testID="run-pill-open-team-panel"
-                  onPress={openTeamPanel}
-                />
-                <ActionButton
-                  theme={theme}
-                  layout={layout}
-                  label={t("cmd.openRuns")}
-                  variant="secondary"
-                  testID="run-pill-open-runs"
-                  onPress={openRuns}
-                />
-              </View>
-            </SectionCard>
-
-            {detailQuery.isPending ? (
-              <Text style={small}>{t("runs.loadingDetail")}</Text>
-            ) : null}
-            {detailQuery.isError ? (
-              <ErrorBanner
-                theme={theme}
-                layout={layout}
-                message={`${t("runs.errorDetail")}: ${errText(detailQuery.error)}`}
-                onRetry={() => void detailQuery.refetch()}
-              />
-            ) : null}
-            {detail ? (
-              <SectionCard
-                theme={theme}
-                layout={layout}
-                title={t("workspaceTeam.pendingApprovalsTitle", {
-                  count: approvals.length,
-                })}
-                subtitle={`${statusLabel(t, status)} · ${modeLabel(t, mode)} · ${MERGE_STRATEGY_LABEL[mergeStrategy]}`}
-              >
-                {approvals.length === 0 ? (
-                  <Text style={small}>{t("common.empty")}</Text>
-                ) : null}
-                {approvals.map((approval) => (
-                  <View
-                    key={approval.id}
-                    style={{
-                      backgroundColor: theme.colors.surface2,
-                      borderColor: theme.colors.border,
-                      borderWidth: 1,
-                      borderRadius: 8,
-                      padding: compact ? 8 : 10,
-                      gap: 6,
-                    }}
-                  >
-                    <Text style={base}>{approval.summary}</Text>
-                    <Text style={small}>
-                      {approval.kind}
-                      {approval.role ? ` · ${approval.role}` : ""}
-                      {approval.taskId ? ` · ${approval.taskId}` : ""}
-                    </Text>
-                  </View>
-                ))}
-              </SectionCard>
-            ) : null}
-          </>
-        ) : (
-          <>
-            <SectionCard
-              theme={theme}
-              layout={layout}
-              title={t("pill.run")}
-              subtitle={`${modeLabel(t, mode)} · ${statusLabel(t, status)} · ${MERGE_STRATEGY_LABEL[mergeStrategy]}`}
-              headerRight={
-                status === "active" ? (
-                  <ActionButton
-                    theme={theme}
-                    layout={layout}
-                    label={t("workspaceTeam.pause")}
-                    variant="secondary"
-                    disabled={controlRun.isPending}
-                    testID="run-pill-pause"
-                    onPress={() =>
-                      controlRun.mutate({
-                        action: "pause",
-                        runId,
-                        reason: "paused from RunPill",
-                      })
-                    }
-                  />
-                ) : status === "paused" ? (
-                  <ActionButton
-                    theme={theme}
-                    layout={layout}
-                    label={t("workspaceTeam.resume")}
-                    variant="primary"
-                    disabled={controlRun.isPending}
-                    testID="run-pill-resume"
-                    onPress={() =>
-                      controlRun.mutate({
-                        action: "resume",
-                        runId,
-                        reason: "resumed from RunPill",
-                      })
-                    }
-                  />
-                ) : undefined
-              }
-            >
-              <Text style={small}>{t("workspaceTeam.mode")}</Text>
-              <View style={{ gap: 6 }}>
-                {[MODE_ORDER.slice(0, 2), MODE_ORDER.slice(2, 4)].map(
-                  (pair, pairIdx) => (
-                    <View key={pairIdx} style={{ flexDirection: "row", gap: 6 }}>
-                      {pair.map((item) => {
-                        const active = mode === item;
-                        return (
-                          <Pressable
-                            key={item}
-                            disabled={controlRun.isPending}
-                            accessibilityRole="button"
-                            accessibilityLabel={modeLabel(t, item)}
-                            accessibilityState={{
-                              selected: active,
-                              disabled: controlRun.isPending,
-                            }}
-                            aria-pressed={active}
-                            testID={`run-pill-mode-${item}`}
-                            onPress={() =>
-                              controlRun.mutate({
-                                action: "set_mode",
-                                runId,
-                                mode: item,
-                              })
-                            }
-                            style={({ pressed }) => ({
-                              flex: 1,
-                              minHeight: 44,
-                              paddingHorizontal: 8,
-                              paddingVertical: 6,
-                              borderRadius: 8,
-                              borderWidth: 1,
-                              borderColor: active
-                                ? theme.colors.accent
-                                : theme.colors.border,
-                              backgroundColor: active
-                                ? theme.colors.accent
-                                : theme.colors.surface2,
-                              alignItems: "center",
-                              justifyContent: "center",
-                              opacity: controlRun.isPending ? 0.5 : pressed ? 0.85 : 1,
-                            })}
-                          >
-                            <Text
-                              numberOfLines={1}
-                              style={{
-                                color: active
-                                  ? theme.colors.accentForeground
-                                  : theme.colors.foreground,
-                                fontSize: fs(theme, "sm", 12),
-                                fontWeight: active ? "700" : "500",
-                              }}
-                            >
-                              {modeLabel(t, item)}
-                            </Text>
-                          </Pressable>
-                        );
-                      })}
-                    </View>
-                  ),
-                )}
-              </View>
-              <Text style={small}>{t("workspaceTeam.mergeStrategy")}</Text>
-              <View style={{ flexDirection: "row", gap: 6 }}>
-                {MERGE_STRATEGY_ORDER.map((item) => {
-                  const active = mergeStrategy === item;
-                  return (
-                    <Pressable
-                      key={item}
-                      disabled={controlRun.isPending}
-                      accessibilityRole="button"
-                      accessibilityLabel={MERGE_STRATEGY_LABEL[item]}
-                      accessibilityState={{
-                        selected: active,
-                        disabled: controlRun.isPending,
-                      }}
-                      aria-pressed={active}
-                      testID={`run-pill-merge-${item}`}
-                      onPress={() =>
-                        controlRun.mutate({
-                          action: "set_merge_strategy",
-                          runId,
-                          mergeStrategy: item,
-                        })
-                      }
-                      style={({ pressed }) => ({
-                        flex: 1,
-                        minHeight: 44,
-                        paddingHorizontal: 8,
-                        paddingVertical: 6,
-                        borderRadius: 8,
-                        borderWidth: 1,
-                        borderColor: active
-                          ? theme.colors.accent
-                          : theme.colors.border,
-                        backgroundColor: active
-                          ? theme.colors.accent
-                          : theme.colors.surface2,
-                        alignItems: "center",
-                        justifyContent: "center",
-                        opacity: controlRun.isPending ? 0.5 : pressed ? 0.85 : 1,
-                      })}
-                    >
-                      <Text
-                        numberOfLines={1}
-                        style={{
-                          color: active
-                            ? theme.colors.accentForeground
-                            : theme.colors.foreground,
-                          fontSize: fs(theme, "sm", 12),
-                          fontWeight: active ? "700" : "500",
-                        }}
-                      >
-                        {MERGE_STRATEGY_LABEL[item]}
-                      </Text>
-                    </Pressable>
-                  );
-                })}
-              </View>
-            </SectionCard>
-
-            <SectionCard
-              theme={theme}
-              layout={layout}
-              title={t("workspaceTeam.pendingApprovalsTitle", {
-                count: approvals.length,
-              })}
-              subtitle={t("workspaceTeam.pendingApprovalsSubtitle")}
-            >
-              {detailQuery.isPending ? (
-                <Text style={small}>{t("runs.loadingDetail")}</Text>
-              ) : null}
-              {detailQuery.isError ? (
-                <ErrorBanner
-                  theme={theme}
-                  layout={layout}
-                  message={`${t("runs.errorDetail")}: ${errText(detailQuery.error)}`}
-                  onRetry={() => void detailQuery.refetch()}
-                />
-              ) : null}
-              {!detailQuery.isPending &&
-              !detailQuery.isError &&
-              approvals.length === 0 ? (
-                <Text style={small}>{t("common.empty")}</Text>
-              ) : null}
-              {approvals.map((approval) => (
-                <View
-                  key={approval.id}
-                  style={{
-                    backgroundColor: theme.colors.surface2,
-                    borderColor: theme.colors.border,
-                    borderWidth: 1,
-                    borderRadius: 8,
-                    padding: compact ? 8 : 10,
-                    gap: 6,
-                  }}
-                >
-                  <Text style={base}>{approval.summary}</Text>
-                  <Text style={small}>
-                    {approval.kind}
-                    {approval.role ? ` · ${approval.role}` : ""}
-                    {approval.taskId ? ` · ${approval.taskId}` : ""}
-                  </Text>
-                  <View style={row}>
-                    <ActionButton
-                      theme={theme}
-                      layout={layout}
-                      label={t("workspaceTeam.approve")}
-                      variant="primary"
-                      disabled={resolveApproval.isPending}
-                      testID={`run-pill-approve-${approval.id}`}
-                      onPress={() =>
-                        resolveApproval.mutate({
-                          runId,
-                          approvalId: approval.id,
-                          status: "approved",
-                        })
-                      }
-                    />
-                    <ActionButton
-                      theme={theme}
-                      layout={layout}
-                      label={t("workspaceTeam.reject")}
-                      variant="danger"
-                      disabled={resolveApproval.isPending}
-                      testID={`run-pill-reject-${approval.id}`}
-                      onPress={() =>
-                        resolveApproval.mutate({
-                          runId,
-                          approvalId: approval.id,
-                          status: "rejected",
-                        })
-                      }
-                    />
-                  </View>
-                </View>
-              ))}
-            </SectionCard>
-          </>
-        )}
-
-        {runId && !closed ? (
-          <ActionButton
-            theme={theme}
-            layout={layout}
-            label={t("cmd.openRuns")}
-            variant="ghost"
-            onPress={openRuns}
+        {runId ? (
+          <View
+            testID="run-pill-status-dot"
+            accessibilityLabel={currentStatusText}
+            style={{
+              width: 8,
+              height: 8,
+              borderRadius: 4,
+              backgroundColor: statusDotColor(theme, status),
+              flexShrink: 0,
+            }}
           />
         ) : null}
       </View>
-    </ScrollView>
+
+      {/* Row 2: Compact progress bar + done/total + up to 2 active role capsules */}
+      <View
+        testID="run-pill-row-2"
+        style={{
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 6,
+          minHeight: 22,
+        }}
+      >
+        {!runId ? (
+          <Text
+            numberOfLines={1}
+            style={{ flex: 1, color: mutedFg, fontSize: smallFs }}
+          >
+            {runsQuery.isPending || !workspaceRoots.ready
+              ? t("runs.loadingList")
+              : runsQuery.isError
+                ? t("runs.errorRuns")
+                : t("runs.emptyAllTitle")}
+          </Text>
+        ) : (
+          <>
+            <View
+              testID="run-pill-progress-bar"
+              style={{
+                flex: 1,
+                minWidth: 36,
+                height: 6,
+                borderRadius: 3,
+                backgroundColor: theme.colors.surface2,
+                overflow: "hidden",
+              }}
+            >
+              <View
+                style={{
+                  width: `${progressPct}%`,
+                  height: 6,
+                  borderRadius: 3,
+                  backgroundColor: closed
+                    ? theme.colors.foregroundMuted
+                    : theme.colors.accent,
+                }}
+              />
+            </View>
+            <Text
+              testID="run-pill-progress-count"
+              numberOfLines={1}
+              style={{
+                color: mutedFg,
+                fontSize: smallFs,
+                fontWeight: "600",
+                flexShrink: 0,
+              }}
+            >
+              {t("runPill.progressSummary", { done: doneTasks, total: totalTasks })}
+            </Text>
+            {activeRoleCapsules.map((member) => (
+              <View
+                key={member.role}
+                testID={`run-pill-role-capsule-${member.role}`}
+                style={{
+                  maxWidth: 74,
+                  paddingHorizontal: 6,
+                  paddingVertical: 2,
+                  borderRadius: 999,
+                  backgroundColor: theme.colors.surface2,
+                  borderWidth: 1,
+                  borderColor: theme.colors.border,
+                  flexShrink: 1,
+                }}
+              >
+                <Text
+                  numberOfLines={1}
+                  style={{
+                    color: capsuleFg,
+                    fontSize: smallFs,
+                    lineHeight: Math.round(smallFs * 1.15),
+                    fontWeight: "500",
+                  }}
+                >
+                  {member.role}
+                </Text>
+              </View>
+            ))}
+          </>
+        )}
+      </View>
+
+      {/* Row 3: Conditional blocker slot (hidden entirely when healthy) */}
+      {blocker ? (
+        <View
+          testID="run-pill-row-3"
+          style={{
+            flexDirection: "row",
+            alignItems: "center",
+            gap: 8,
+            minHeight: 44,
+            paddingHorizontal: 8,
+            borderRadius: 8,
+            backgroundColor: theme.colors.surface1,
+            borderWidth: 1,
+            borderColor: blockerColorRaw,
+          }}
+        >
+          <Text
+            numberOfLines={1}
+            style={{
+              flex: 1,
+              minWidth: 0,
+              color: blockerTextFg,
+              fontSize: smallFs,
+              lineHeight: Math.round(smallFs * 1.3),
+              fontWeight: "600",
+            }}
+          >
+            {blocker.summary}
+          </Text>
+          <Pressable
+            testID={blocker.actionTestID}
+            accessibilityRole="button"
+            accessibilityLabel={blocker.actionLabel}
+            accessibilityState={{ disabled: Boolean(blocker.disabled) }}
+            disabled={blocker.disabled}
+            onPress={blocker.onAction}
+            style={({ pressed }) => ({
+              minHeight: 44,
+              paddingHorizontal: 10,
+              borderRadius: 6,
+              backgroundColor: blockerColorRaw,
+              alignItems: "center",
+              justifyContent: "center",
+              flexShrink: 0,
+              opacity: blocker.disabled ? 0.5 : pressed ? 0.8 : 1,
+            })}
+          >
+            <Text
+              numberOfLines={1}
+              style={{
+                color: blockerBtnFg,
+                fontSize: smallFs,
+                fontWeight: "700",
+              }}
+            >
+              {blocker.actionLabel}
+            </Text>
+          </Pressable>
+        </View>
+      ) : null}
+
+      {/* Row 4: Footer dual entry */}
+      <View
+        testID="run-pill-row-4"
+        style={{
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 6,
+          minHeight: 44,
+        }}
+      >
+        {showGoToCaptain ? (
+          <Pressable
+            testID="run-pill-go-captain"
+            accessibilityRole="button"
+            accessibilityLabel={t("runPill.goToCaptain")}
+            onPress={openCaptainChat}
+            style={({ pressed }) => ({
+              flex: 1,
+              minWidth: 0,
+              minHeight: 44,
+              paddingHorizontal: 8,
+              borderRadius: 8,
+              borderWidth: 1,
+              borderColor: theme.colors.border,
+              backgroundColor: theme.colors.surface2,
+              alignItems: "center",
+              justifyContent: "center",
+              opacity: pressed ? 0.8 : 1,
+            })}
+          >
+            <Text
+              numberOfLines={1}
+              style={{
+                color: secondaryFg,
+                fontSize: smallFs,
+                fontWeight: "600",
+              }}
+            >
+              {t("runPill.goToCaptain")}
+            </Text>
+          </Pressable>
+        ) : null}
+        <Pressable
+          testID="run-pill-open-command-center"
+          accessibilityRole="button"
+          accessibilityLabel={
+            runId ? t("runPill.openCommandCenter") : t("cmd.openRuns")
+          }
+          onPress={runId ? () => openPanelAt(resolvedTargetTab) : openRuns}
+          style={({ pressed }) => ({
+            flex: 1,
+            minWidth: 0,
+            minHeight: 44,
+            paddingHorizontal: 10,
+            borderRadius: 8,
+            backgroundColor: theme.colors.accent,
+            alignItems: "center",
+            justifyContent: "center",
+            opacity: pressed ? 0.85 : 1,
+          })}
+        >
+          <Text
+            numberOfLines={1}
+            style={{
+              color: primaryFg,
+              fontSize: smallFs,
+              fontWeight: "700",
+            }}
+          >
+            {runId ? t("runPill.openCommandCenter") : t("cmd.openRuns")}
+          </Text>
+        </Pressable>
+      </View>
+    </View>
   );
 }
 
