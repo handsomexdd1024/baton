@@ -147,6 +147,121 @@ describe("isolation/KernelVerifier", () => {
     expect(drift.resultTreeHash).not.toBe(res.resultTreeHash);
   });
 
+  it("filters otherActiveScopes into otherLeaseFilteredPaths with strict priority over secrets, baselineDirty, and outOfScope", async () => {
+    const { repo, manager } = await setupRepo();
+
+    // Pre-existing dirty files before lease issuance:
+    // - README.md (unchanged baseline -> baselineFilteredPaths even if in otherActiveScopes)
+    // - .env (secret -> NEVER exempted by baselineDirty or otherActiveScopes)
+    await fs.writeFile(path.join(repo, "README.md"), "# Unchanged baseline\n", "utf8");
+    await fs.writeFile(path.join(repo, ".env"), "SECRET=1\n", "utf8");
+    const ws = await manager.provisionWorkspace(
+      "run-other",
+      makeTask({ isolation: "shared-soft", inScope: ["src/a/**"] }),
+    );
+
+    // Peer writes inside otherActiveScopes ("src/b/**"), task writes inside "src/a/**".
+    await fs.mkdir(path.join(repo, "src", "a"), { recursive: true });
+    await fs.mkdir(path.join(repo, "src", "b"), { recursive: true });
+    await fs.writeFile(path.join(repo, "src", "a", "mine.ts"), "export const a = 1;\n", "utf8");
+    await fs.writeFile(path.join(repo, "src", "b", "peer.ts"), "export const b = 2;\n", "utf8");
+    await fs.mkdir(path.join(repo, "certs"), { recursive: true });
+    await fs.writeFile(path.join(repo, "certs", "server.key"), "KEYDATA\n", "utf8");
+
+    // 1) Secret files (.env untouched in baselineDirty AND certs/server.key listed in otherActiveScopes)
+    //    must ALWAYS fail verification and never be exempted.
+    const withSecrets = await verifier.verifyGitDiffTask({
+      task: makeTask({ isolation: "shared-soft", inScope: ["src/a/**"] }),
+      lease: makeLease({ baseCommit: ws.baseCommit, worktreePath: repo }),
+      worktreePath: repo,
+      baselineDirty: ws.baselineDirty,
+      otherActiveScopes: ["README.md", "src/b/**", "certs/server.key", ".env"],
+    });
+    expect(withSecrets.allPassed).toBe(false);
+    expect(withSecrets.baselineFilteredPaths).toEqual(["README.md"]);
+    expect(withSecrets.otherLeaseFilteredPaths).toEqual(["src/b/peer.ts"]);
+    expect(withSecrets.actualChangedPaths).toEqual([".env", "certs/server.key", "src/a/mine.ts"]);
+    expect(withSecrets.outOfScopeViolations).toEqual([".env", "certs/server.key"]);
+
+    // 2) After removing secrets, peer file is cleanly filtered into otherLeaseFilteredPaths and passes.
+    await fs.rm(path.join(repo, ".env"));
+    await fs.rm(path.join(repo, "certs", "server.key"));
+    const clean = await verifier.verifyGitDiffTask({
+      task: makeTask({ isolation: "shared-soft", inScope: ["src/a/**"] }),
+      lease: makeLease({ baseCommit: ws.baseCommit, worktreePath: repo }),
+      worktreePath: repo,
+      baselineDirty: ws.baselineDirty,
+      otherActiveScopes: ["README.md", "src/b/**"],
+    });
+    expect(clean.allPassed).toBe(true);
+    expect(clean.baselineFilteredPaths).toEqual(["README.md"]);
+    expect(clean.otherLeaseFilteredPaths).toEqual(["src/b/peer.ts"]);
+    expect(clean.actualChangedPaths).toEqual(["src/a/mine.ts"]);
+    expect(clean.outOfScopeViolations).toEqual([]);
+
+    // 3a) W1-H1: Disjoint sibling outOfScope coexistence — Task A puts sibling's
+    //     module (src/b/**) in outOfScope; peer writes inside otherActiveScopes
+    //     must still be cleanly attributed to otherLeaseFilteredPaths.
+    const siblingOutCoexist = await verifier.verifyGitDiffTask({
+      task: makeTask({
+        isolation: "shared-soft",
+        inScope: ["src/a/**"],
+        outOfScope: ["src/b/peer.ts"],
+      }),
+      lease: makeLease({ baseCommit: ws.baseCommit, worktreePath: repo }),
+      worktreePath: repo,
+      baselineDirty: ws.baselineDirty,
+      otherActiveScopes: ["src/b/**"],
+    });
+    expect(siblingOutCoexist.allPassed).toBe(true);
+    expect(siblingOutCoexist.otherLeaseFilteredPaths).toEqual(["src/b/peer.ts"]);
+    expect(siblingOutCoexist.outOfScopeViolations).toEqual([]);
+
+    // 3b) W1-H1: Own inScope ∩ outOfScope is NEVER exempted by otherActiveScopes.
+    const ownOverlapOut = await verifier.verifyGitDiffTask({
+      task: makeTask({
+        isolation: "shared-soft",
+        inScope: ["src/a/**", "src/b/peer.ts"],
+        outOfScope: ["src/b/peer.ts"],
+      }),
+      lease: makeLease({ baseCommit: ws.baseCommit, worktreePath: repo }),
+      worktreePath: repo,
+      baselineDirty: ws.baselineDirty,
+      otherActiveScopes: ["src/b/**"],
+    });
+    expect(ownOverlapOut.allPassed).toBe(false);
+    expect(ownOverlapOut.otherLeaseFilteredPaths).toEqual([]);
+    expect(ownOverlapOut.outOfScopeViolations).toEqual(["src/b/peer.ts"]);
+
+    // 3c) W1-H1: Defense-in-depth ignores broad / empty-prefix exclusion globs.
+    const broadFiltered = await verifier.verifyGitDiffTask({
+      task: makeTask({
+        isolation: "shared-soft",
+        inScope: ["src/a/**"],
+      }),
+      lease: makeLease({ baseCommit: ws.baseCommit, worktreePath: repo }),
+      worktreePath: repo,
+      baselineDirty: ws.baselineDirty,
+      otherActiveScopes: ["**", "**/*", "/**", "**/*.ts", "*.ts", ".", "*"],
+    });
+    expect(broadFiltered.allPassed).toBe(false);
+    expect(broadFiltered.otherLeaseFilteredPaths).toEqual([]);
+    expect(broadFiltered.outOfScopeViolations).toEqual(["src/b/peer.ts"]);
+
+    // 4) Unattributed out-of-scope file still fails strictly.
+    await fs.writeFile(path.join(repo, "stray.ts"), "export const s = 0;\n", "utf8");
+    const stray = await verifier.verifyGitDiffTask({
+      task: makeTask({ isolation: "shared-soft", inScope: ["src/a/**"] }),
+      lease: makeLease({ baseCommit: ws.baseCommit, worktreePath: repo }),
+      worktreePath: repo,
+      baselineDirty: ws.baselineDirty,
+      otherActiveScopes: ["src/b/**"],
+    });
+    expect(stray.allPassed).toBe(false);
+    expect(stray.otherLeaseFilteredPaths).toEqual(["src/b/peer.ts"]);
+    expect(stray.outOfScopeViolations).toEqual(["stray.ts"]);
+  });
+
   it("verifyArtifactBundleTask checks existence, containment, byte size, sha256, assertions, and emptiness", async () => {
     const dir = await fs.mkdtemp(path.join(os.tmpdir(), "orch-art-test-"));
     tempDirs.push(dir);

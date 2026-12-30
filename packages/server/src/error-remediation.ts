@@ -536,18 +536,36 @@ function remediationForRole(
             ],
       };
     } else if (mode === "delegation" || tier === "L1") {
+      const targetMode = recommendedMode === "contract" ? "contract" : "team";
+      const targetLabel = targetMode === "contract" ? "L3 (contract)" : "L2 (team)";
       result = {
         message: error.message,
-        hint: "L1 (delegation) limits runs to <=3 active light tasks, <=1 concurrent writer, shared-soft/read-only isolation, and disables review, MergeQueue, and SharedNotes.",
+        hint: "L1 (delegation) limits runs to <=4 active light tasks, <=1 concurrent writer, shared-soft/read-only isolation, allows SharedNotes, and disables worktree, review, and MergeQueue.",
         nextSteps: isMember
           ? [
-              "Report to the Captain via member_report(kind=\"blocker\") to request escalating the run from L1 (delegation) to L2 (team).",
-              "Avoid tier-restricted features (SharedNotes, worktree, review, MergeQueue) while in L1 (delegation).",
+              `Report to the Captain via member_report(kind="blocker") to request escalating the run from L1 (delegation) to ${targetLabel}.`,
+              "Avoid tier-restricted features (worktree, review, MergeQueue) while in L1 (delegation); SharedNotes is allowed.",
               "Wait for the Captain to escalate or reassign the task before retrying.",
             ]
           : [
-              `Call orch_run(action="set_mode", runId="${runId ?? "<runId>"}", mode="team") to escalate to L2 (team).`,
-              "Or keep the run within L1 limits (<=3 active light tasks, <=1 concurrent writer, no worktree/review/notes/merge).",
+              `Call orch_run(action="set_mode", runId="${runId ?? "<runId>"}", mode="${targetMode}") to escalate to ${targetLabel}.`,
+              "Or keep the run within L1 limits (<=4 active light tasks, <=1 concurrent writer, SharedNotes allowed, no worktree/review/merge).",
+              "Inspect current tierPolicy via orch_status(runId) before retrying.",
+            ],
+      };
+    } else if (mode === "team" || tier === "L2") {
+      result = {
+        message: error.message,
+        hint: "L2 (team) runs in-place in shared-soft (<=3 concurrent writers gated by inScope mutex) with SharedNotes and review allowed, and forbids worktree and MergeQueue; escalate to L3 (contract) for worktree/MergeQueue.",
+        nextSteps: isMember
+          ? [
+              "Report to the Captain via member_report(kind=\"blocker\") to request escalating the run from L2 (team) to L3 (contract).",
+              "Use shared-soft/remote-env/remote-git isolation and avoid worktree or MergeQueue while in L2 (team).",
+              "Wait for the Captain to escalate or amend the task before retrying.",
+            ]
+          : [
+              `Call orch_run(action="set_mode", runId="${runId ?? "<runId>"}", mode="contract") to escalate to L3 (contract).`,
+              "Or keep the run in-place under L2 (shared-soft, <=3 concurrent writers with inScope mutex, no worktree/MergeQueue).",
               "Inspect current tierPolicy via orch_status(runId) before retrying.",
             ],
       };

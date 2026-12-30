@@ -353,7 +353,7 @@ describe("core/machine/liveness parked (waiting_dependency) semantics", () => {
 
   it("treats waiting_dependency as non-terminal, non-ready, non-revoking on amend, and blocking mode downgrades", () => {
     const base = makeRunState({
-      mode: "team",
+      mode: "contract",
       members: {
         "engineer-1": makeMember("engineer-1", DEV_A_REF),
       },
@@ -372,8 +372,8 @@ describe("core/machine/liveness parked (waiting_dependency) semantics", () => {
           id: "T2",
           title: "Downstream dependent",
           after: ["T1"],
-          grade: "light",
-          isolation: "shared-soft",
+          grade: "contract",
+          isolation: "worktree",
           inScope: ["src/b.ts"],
         }),
       ],

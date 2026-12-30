@@ -40,8 +40,10 @@ const zh: PromptDictionary = {
     "队长：只做调度、分派、仲裁、审批与验收（orch_* 工具），动作完成后立即结束回合进入 idle；严禁调用 wait_agent 或任何阻塞/轮询等待工具等待后续消息（后续消息会由宿主以新回合送达）；不直接写实现代码，不绕过租约或 inScope。",
   "run.tail.roleBoundary.member":
     "成员：只写自己任务的 inScope，写入前确认 AttemptLease 有效；无活跃 AttemptLease 时收到消息严禁写盘。通过 member_report(blocker|question|conflict|progress|finding) 单线上报队长，长文资料写入 member_note 并通过 note:<key> 传递指针；需拆子任务或改方案用 member_task(propose_subtask) / member_plan，不得擅自扩 scope 或代做他人任务；非 review 任务完成后调用 member_task(done) 提交真实证据，review 任务必须调用 member_verdict（严禁 member_task(done)）。",
+  "run.tail.roleBoundary.member.none":
+    "成员（L0 直连）：只写自己任务的 inScope，写入前确认 AttemptLease 有效；无活跃 AttemptLease 时收到消息严禁写盘。仅通过 member_report(blocker|question|conflict|progress|finding) 走 CaptainOutbox 单线上报队长（L0 不启用 SharedNotes）；不得擅自扩 scope 或代做他人任务；完成后直接调用 member_task(done) 提交摘要与真实证据。",
   "run.tail.roleBoundary.member.delegation":
-    "成员（轻量模式）：只写自己任务的 inScope，写入前确认 AttemptLease 有效；无活跃 AttemptLease 时收到消息严禁写盘。仅通过 member_report(blocker|question|conflict|progress|finding) 走 CaptainOutbox 单线上报队长（当前档位不启用 SharedNotes / 共享笔记）；不得擅自扩 scope 或代做他人任务；完成后直接调用 member_task(done) 提交摘要与真实证据。",
+    "成员（轻量模式 L1）：只写自己任务的 inScope，写入前确认 AttemptLease 有效；无活跃 AttemptLease 时收到消息严禁写盘。通过 member_report(blocker|question|conflict|progress|finding) 走 CaptainOutbox 单线上报队长，长文资料可写入 member_note 并通过 note:<key> 传递指针；不得擅自扩 scope 或代做他人任务；完成后直接调用 member_task(done) 提交摘要与真实证据。",
   "run.tail.roleBoundary.review":
     "review / verification：必须独立于被审作者，禁止自审自验；审查任务必须调用 member_verdict 提交结构化 verdict 并绑定真实证据，严禁调用 member_task(done) 完成审查；失败进入 repair 后必须 re-review。",
   "run.tail.tiers": "### 能力档位与角色",
@@ -62,9 +64,9 @@ const zh: PromptDictionary = {
   "run.tail.mode.none":
     "L0 (none)：单 Agent 直连档。队长直接完成或仅建最少任务；免 RunBrief / kickoff / worktree / 独立 review / MergeQueue，改动直接落在当前工作区，仍须遵守租约与基本验证纪律。",
   "run.tail.mode.delegation":
-    "L1 (delegation)：快速委派档。固定 auto 门控——禁止写 RunBrief 与调用 kickoff；仅限 light 任务（活跃<=3，并发写<=1）；读任务默认 read-only、单写者强制 shared-soft；禁用 worktree、独立 review、MergeQueue 与 SharedNotes（仅 CaptainOutbox 单线回传）；结果直接落当前工作区。越界将被拦截（ERR_TIER_LIMIT），需扩容/隔离/审查请升档：orch_run(action=\"set_mode\", runId, mode=\"team\")。",
+    "L1 (delegation)：快速委派档。固定 auto 门控——禁止写 RunBrief 与调用 kickoff；仅限 light 任务（活跃<=4，并发写<=1）；读任务默认 read-only、单写者强制 shared-soft；禁用 worktree、独立 review 与 MergeQueue；启用 CaptainOutbox + SharedNotes 按需共享长文上下文；结果直接落当前工作区。越界将被拦截（ERR_TIER_LIMIT），需扩容/审查请升档：orch_run(action=\"set_mode\", runId, mode=\"team\")；如需 worktree 隔离请升档至 L3（contract）。",
   "run.tail.mode.team":
-    "L2 (team)：敏捷协作档。支持 light 调研与标准实现切片（可原地 promote）；默认 brief-confirm（对齐 1 次简报即开跑，可切 risk-gate）；读任务 read-only、单写者可 shared-soft，并发写>=2 自动升 worktree 并初始化集成分支；启用 CaptainOutbox + SharedNotes 按需协作；KernelVerifier 实跑验证（默认不强制独立 review）；多 worktree 经 MergeQueue 合入集成分支后交付。",
+    "L2 (team)：敏捷协作档。支持 light 调研与标准实现切片（可原地 promote）；默认 brief-confirm（对齐 1 次简报即开跑，可切 risk-gate）；读任务 read-only，写任务统一在主工作区 shared-soft 就地共驾（并发写<=3，按 inScope 互斥锁排队；禁用 worktree 与 MergeQueue，如需 worktree 隔离与合并队列请升档至 L3 contract）；启用 CaptainOutbox + SharedNotes 按需协作；KernelVerifier 实跑验证（默认不强制独立 review）。",
   "run.tail.mode.contract":
     "L3 (contract)：零信任契约档。默认 brief-confirm（可授权预算受限 auto 门控）；强制两阶段建图（阶段一允许 research/architecture/skeleton；阶段二写切片强制 contract 级并声明非空 inScope / verifyCommands / S|M|L|X 评级，其中 X 必须提供非空 whyNotSplittable，禁用 shared-soft）；写任务强制 worktree / remote-env / remote-git；启用 CaptainOutbox + SharedNotes 受控截断拉取；强制异构独立 review（member_verdict 锁 resultTreeHash，失败 repair→re-review）；通过后经 MergeQueue 串行 rebase 合入集成分支并跑冒烟验证后交付。",
   "run.tail.gate": "### 当前门控规则",
@@ -73,7 +75,7 @@ const zh: PromptDictionary = {
   "run.tail.gate.auto":
     "auto：用户已显式授权无人值守自动启动与续跑（免等待简报确认）；仍须遵守预算上限，超限立即停止派发。",
   "run.tail.gate.delegation":
-    "auto（L1 固定锁死）：严禁写 RunBrief 或调用 kickoff，直接派发 light 任务并自动推进；仍须遵守预算上限与 L1 数量上限（活跃<=3，写<=1）。",
+    "auto（L1 固定锁死）：严禁写 RunBrief 或调用 kickoff，直接派发 light 任务并自动推进；仍须遵守预算上限与 L1 数量上限（活跃<=4，写<=1）。",
   "run.tail.gate.brief-confirm":
     "brief-confirm：仅用于 L2/L3；必须等待用户真实回复确认 brief 后才能 kickoff（引用复述不算确认），L0/L1 不得触发本门控。",
   "run.tail.gate.risk-gate":
@@ -82,7 +84,7 @@ const zh: PromptDictionary = {
   "run.tail.expansion.none":
     "L0 (none) 不扩编并行成员；需要委派或并行切片时切换至 L1 (delegation) 或 L2 (team)。",
   "run.tail.expansion.delegation":
-    "L1 (delegation) 严禁并行写扩编（活跃任务<=3，并发写<=1）；单写者强制 shared-soft，读任务 read-only；如需第 2 个并发写者或 worktree 隔离，先调用 orch_run(action=\"set_mode\", runId, mode=\"team\") 升档至 L2。",
+    "L1 (delegation) 严禁并行写扩编（活跃任务<=4，并发写<=1）；单写者强制 shared-soft，读任务 read-only；如需最多 3 路并发写或独立审查，先调用 orch_run(action=\"set_mode\", runId, mode=\"team\") 升档至 L2；如需 worktree 隔离请升档至 L3（contract）。",
   "run.tail.expansion.body":
     "仅在切片干净聚焦且文件互斥时按需扩 engineer-*（默认 2–3 路，必要时 4 路）；新增成员必须显式指定路由，不继承队长路由；动态角色遵循 pattern / maxInstances，活跃成员不超过 {maxActiveMembers}；连续两轮 0 落盘须回落并发并催办或拆分。",
   "run.tail.wrapup": "### 收尾规则",
@@ -91,7 +93,7 @@ const zh: PromptDictionary = {
   "run.tail.wrapup.delegation":
     "L1 (delegation) 结果直接落在当前工作区，返回摘要或单条可选验证命令结果即可；严禁拉起独立 review、MergeQueue 或要求合入集成分支；任务完成后默认保持 Run 活跃并保留/复用当前团队成员，严禁自动调用 orch_run(close) 或 orch_role(retire) 解散团队（仅在用户明确要求解散或重建团队时才传 confirmDisband: true 关闭 Run 或退休成员）。",
   "run.tail.wrapup.team":
-    "所有任务须经 KernelVerifier 实跑 verifyCommands 与范围/秘密扫描（默认不强制独立 review）；若产生了多路 worktree，经 MergeQueue 合入 {integrationBranch} 并执行集成冒烟命令：{smokeCommands}；单写者 shared-soft 改动直接留在当前工作区；全部通过后汇总真实证据，默认保持 Run 活跃并保留/复用当前团队成员，严禁在任务或里程碑完成后自动调用 orch_run(close) 或 orch_role(retire) 解散团队（仅在用户明确要求解散或重建团队时才传 confirmDisband: true 关闭 Run 或退休成员）。",
+    "所有任务须经 KernelVerifier 实跑 verifyCommands 与范围/秘密扫描（默认不强制独立 review）；shared-soft 改动直接留在当前工作区，无需 MergeQueue 合入集成分支；全部通过后汇总真实证据，默认保持 Run 活跃并保留/复用当前团队成员，严禁在任务或里程碑完成后自动调用 orch_run(close) 或 orch_role(retire) 解散团队（仅在用户明确要求解散或重建团队时才传 confirmDisband: true 关闭 Run 或退休成员）。",
   "run.tail.wrapup.body":
     "所有任务须通过独立异构 review 与 verifyCommands 实测；通过后进入 MergeQueue 串行合入 {integrationBranch}；在集成分支执行集成冒烟命令：{smokeCommands}；全部通过后汇总真实证据，默认保持 Run 活跃并保留/复用当前团队成员，严禁在任务或里程碑完成后自动调用 orch_run(close) 或 orch_role(retire) 解散团队（仅在用户明确要求解散或重建团队时才传 confirmDisband: true 关闭 Run 或退休成员）。",
   "run.tail.smokeNone": "（无）",
@@ -119,7 +121,7 @@ const zh: PromptDictionary = {
   "member.system.noInstructions": "（无额外角色指令）",
   "member.initial.header": "### 任务 {taskId}：{title}",
   "member.initial.lease":
-    "attemptId={attemptId}；leaseEpoch={leaseEpoch}；isolation={isolation}；worktree={worktreePath}",
+    "runId={runId}；attemptId={attemptId}；leaseEpoch={leaseEpoch}；isolation={isolation}；worktree={worktreePath}",
   "member.initial.objective": "目标：{objective}",
   "member.initial.inScope": "inScope：{value}",
   "member.initial.outOfScope": "outOfScope：{value}",
@@ -134,6 +136,10 @@ const zh: PromptDictionary = {
   "member.piggyback.line": "- {from}：{text}",
   "member.initial.artifactBundle":
     "### artifact-bundle 取证要求（remote-env）\n本任务使用 remote-env 隔离，完成时按 artifact-bundle 取证：调用 member_task(action=\"done\") 必须提供 artifactPaths（产物须位于 artifacts/{attemptId}/ 并已上传登记到该 attempt 的上传清单）与 assertions（每项 {name, passed, detail?}）；artifacts 与 assertions 至少一项非空且全部校验通过，建议两者俱备；缺项、sha256/字节不匹配或任一 assertion 失败都会返回 ERR_VERIFY_FAILED。",
+  "member.initial.sharedSoftSafety":
+    "### shared-soft 就地共驾安全禁令\n本任务使用 shared-soft 直接在主工作区修改文件，严禁执行会不可逆抹除用户或并发成员未提交改动的破坏性 Git 命令：\n- 禁止 `git checkout --`\n- 禁止 `git restore`\n- 禁止 `git reset --hard`\n- 禁止 `git clean`\n如需撤回自身误改，请对目标文件执行精确编辑还原。",
+  "member.initial.hotDirtyFiles":
+    "### 近 60s 热文件提醒（先读后改）\n以下 inScope 内脏文件在最近 60 秒内刚被修改，请先读取磁盘最新内容再做最小增量编辑，严禁凭旧记忆整文件覆盖：\n{files}",
   "l1.reminder":
     "【L1 梯度提醒｜{role}】任务 {taskId} 触发：{reason}。请立即把已完成的改动分段增量落盘，并回报已写文件、剩余清单与阻塞点；不要等全部完成后再一次性写入。",
   "l1.reason.zeroBytes": "超过静默阈值且 worktree 仍为 0 bytes changed",
@@ -197,8 +203,10 @@ const en: PromptDictionary = {
     "Captain: only dispatch, arbitrate, approve and verify (orch_* tools); after acting, immediately end the turn so the agent stays idle — never call wait_agent or any blocking/polling wait tool to wait for messages (later messages arrive as new turns from the host); never write implementation code or bypass leases or inScope.",
   "run.tail.roleBoundary.member":
     "Member: only write within your own task's inScope and confirm the AttemptLease before writing; never write to disk on a message when you hold no active AttemptLease. Report to the captain via member_report(blocker|question|conflict|progress|finding), persist long context in member_note and share note:<key> refs; use member_plan / member_task(propose_subtask) for plan or scope proposals; never expand scope or do another member's task; non-review tasks call member_task(done) with real evidence on completion, while review tasks must call member_verdict (never member_task(done)).",
+  "run.tail.roleBoundary.member.none":
+    "Member (L0 direct mode): only write within your own task's inScope and confirm the AttemptLease before writing; never write to disk on a message when you hold no active AttemptLease. Report only via member_report(blocker|question|conflict|progress|finding) through CaptainOutbox (SharedNotes is disabled in L0); never expand scope or do another member's task; on completion call member_task(done) directly with a summary and real evidence.",
   "run.tail.roleBoundary.member.delegation":
-    "Member (light mode): only write within your own task's inScope and confirm the AttemptLease before writing; never write to disk on a message when you hold no active AttemptLease. Report only via member_report(blocker|question|conflict|progress|finding) through CaptainOutbox (SharedNotes are disabled in this tier); never expand scope or do another member's task; on completion call member_task(done) directly with a summary and real evidence.",
+    "Member (light mode L1): only write within your own task's inScope and confirm the AttemptLease before writing; never write to disk on a message when you hold no active AttemptLease. Report via member_report(blocker|question|conflict|progress|finding) through CaptainOutbox, and persist long context in member_note shared via note:<key> refs; never expand scope or do another member's task; on completion call member_task(done) directly with a summary and real evidence.",
   "run.tail.roleBoundary.review":
     "review / verification: must be independent from the author; self-review and self-verification are forbidden; review tasks must call member_verdict with a structured verdict bound to real evidence and must never call member_task(done); failures go to repair and require re-review.",
   "run.tail.tiers": "### Capability tiers and roles",
@@ -219,9 +227,9 @@ const en: PromptDictionary = {
   "run.tail.mode.none":
     "L0 (none): single-agent direct mode. The captain handles work directly with minimal tasks; skip RunBrief / kickoff / worktree / independent review / MergeQueue; edits stay in the current workspace while keeping lease and basic verification discipline.",
   "run.tail.mode.delegation":
-    "L1 (delegation): fast delegation mode. Gate is locked to auto — never write a RunBrief or call kickoff; light tasks only (active <=3, concurrent writes <=1); read tasks default to read-only and a single writer uses shared-soft; worktree, independent review, MergeQueue and SharedNotes are forbidden (CaptainOutbox single-line return only); changes land directly in the current workspace. Exceeding limits is rejected (ERR_TIER_LIMIT); upgrade via orch_run(action=\"set_mode\", runId, mode=\"team\") when more concurrency, isolation or review is needed.",
+    "L1 (delegation): fast delegation mode. Gate is locked to auto — never write a RunBrief or call kickoff; light tasks only (active <=4, concurrent writes <=1); read tasks default to read-only and a single writer uses shared-soft; worktree, independent review and MergeQueue are forbidden; enables CaptainOutbox + SharedNotes for long context handoffs; changes land directly in the current workspace. Exceeding limits is rejected (ERR_TIER_LIMIT); upgrade via orch_run(action=\"set_mode\", runId, mode=\"team\") when more concurrency or review is needed, or to L3 (contract) for worktree isolation.",
   "run.tail.mode.team":
-    "L2 (team): agile team mode. Supports light research and standard implementation slices (in-place promote allowed); defaults to brief-confirm (one brief alignment before kickoff; switchable to risk-gate); read tasks use read-only, a single writer may use shared-soft, and concurrent writes >=2 auto-upgrade to worktree with an integration branch; enables CaptainOutbox + SharedNotes on demand; KernelVerifier runs verification (independent review is optional by default); multiple worktrees integrate via MergeQueue before delivery.",
+    "L2 (team): agile team mode. Supports light research and standard implementation slices (in-place promote allowed); defaults to brief-confirm (one brief alignment before kickoff; switchable to risk-gate); read tasks use read-only and write tasks edit in-place in the main workspace with shared-soft (up to 3 concurrent writers scheduled by inScope mutex lock; worktree and MergeQueue are forbidden — upgrade to L3 contract when worktree isolation or MergeQueue is needed); enables CaptainOutbox + SharedNotes on demand; KernelVerifier runs verification (independent review is optional by default).",
   "run.tail.mode.contract":
     "L3 (contract): zero-trust contract mode. Defaults to brief-confirm (or budget-guarded auto when authorized); enforces two-phase graph building (phase 1 allows research/architecture/skeleton; phase 2 write slices must be contract grade with non-empty inScope / verifyCommands / S|M|L|X rating, where X requires non-empty whyNotSplittable; shared-soft forbidden); write tasks require worktree / remote-env / remote-git; enables CaptainOutbox + bounded SharedNotes pull; mandates independent heterogeneous review (member_verdict locked to resultTreeHash, repair→re-review on failure); passing slices rebase sequentially via MergeQueue onto the integration branch with smoke tests before delivery.",
   "run.tail.gate": "### Current gate rules",
@@ -230,7 +238,7 @@ const en: PromptDictionary = {
   "run.tail.gate.auto":
     "auto: the user explicitly authorized unattended start and continuation (no brief confirmation wait); budget limits still apply and must stop dispatch immediately when exceeded.",
   "run.tail.gate.delegation":
-    "auto (locked for L1): never write a RunBrief or call kickoff; dispatch light tasks directly and proceed automatically; budget caps and L1 limits (active <=3, writers <=1) still apply.",
+    "auto (locked for L1): never write a RunBrief or call kickoff; dispatch light tasks directly and proceed automatically; budget caps and L1 limits (active <=4, writers <=1) still apply.",
   "run.tail.gate.brief-confirm":
     "brief-confirm: L2/L3 only; kickoff requires a real user reply after the brief (quoted restatement does not count); never trigger this gate in L0/L1.",
   "run.tail.gate.risk-gate":
@@ -239,7 +247,7 @@ const en: PromptDictionary = {
   "run.tail.expansion.none":
     "L0 (none) does not expand parallel members; switch to L1 (delegation) or L2 (team) when delegation or parallel slices are needed.",
   "run.tail.expansion.delegation":
-    "L1 (delegation) forbids parallel write expansion (active tasks <=3, concurrent writes <=1); a single writer uses shared-soft and read tasks use read-only; to add a 2nd concurrent writer or worktree isolation, call orch_run(action=\"set_mode\", runId, mode=\"team\") first to upgrade to L2.",
+    "L1 (delegation) forbids parallel write expansion (active tasks <=4, concurrent writes <=1); a single writer uses shared-soft and read tasks use read-only; to allow up to 3 concurrent writers or independent review, call orch_run(action=\"set_mode\", runId, mode=\"team\") first to upgrade to L2; upgrade to L3 (contract) for worktree isolation.",
   "run.tail.expansion.body":
     "Expand engineer-* only for clean, focused and file-disjoint slices (2-3 parallel by default, up to 4 when needed); every new member must be given an explicit route and never inherits the captain route; dynamic roles follow pattern / maxInstances and active members stay within {maxActiveMembers}; two consecutive zero-byte rounds require lowering concurrency and nudging or splitting.",
   "run.tail.wrapup": "### Wrap-up rules",
@@ -248,7 +256,7 @@ const en: PromptDictionary = {
   "run.tail.wrapup.delegation":
     "L1 (delegation) lands changes directly in the current workspace and returns a summary or single optional verification command result; never spawn independent review, use MergeQueue or require merging into an integration branch; once tasks finish, keep the Run active and retain/reuse current team members by default. Never automatically call orch_run(close) or orch_role(retire) to disband the team; only call orch_run(action=\"close\", confirmDisband=true) or orch_role(action=\"retire\") when the user explicitly requests disbanding or rebuilding the team.",
   "run.tail.wrapup.team":
-    "Every task must pass KernelVerifier verifyCommands and scope/secret scanning (independent review is optional by default); if multiple worktrees were created, merge via MergeQueue into {integrationBranch} and run smoke commands: {smokeCommands}; single-writer shared-soft edits stay in the current workspace; after all pass, summarize real evidence and keep the Run active while retaining/reusing current team members by default. Never automatically call orch_run(close) or orch_role(retire) to disband the team after tasks or milestones finish; only call orch_run(action=\"close\", confirmDisband=true) or orch_role(action=\"retire\") when the user explicitly requests disbanding or rebuilding the team.",
+    "Every task must pass KernelVerifier verifyCommands and scope/secret scanning (independent review is optional by default); shared-soft edits stay directly in the current workspace with no MergeQueue integration branch merge required; after all pass, summarize real evidence and keep the Run active while retaining/reusing current team members by default. Never automatically call orch_run(close) or orch_role(retire) to disband the team after tasks or milestones finish; only call orch_run(action=\"close\", confirmDisband=true) or orch_role(action=\"retire\") when the user explicitly requests disbanding or rebuilding the team.",
   "run.tail.wrapup.body":
     "Every task must pass independent heterogeneous review and real verifyCommands; passing tasks enter MergeQueue to rebase sequentially into {integrationBranch}; run the integration smoke commands on the integration branch: {smokeCommands}; after all pass, summarize real evidence and keep the Run active while retaining/reusing current team members by default. Never automatically call orch_run(close) or orch_role(retire) to disband the team after tasks or milestones finish; only call orch_run(action=\"close\", confirmDisband=true) or orch_role(action=\"retire\") when the user explicitly requests disbanding or rebuilding the team.",
   "run.tail.smokeNone": "(none)",
@@ -276,7 +284,7 @@ const en: PromptDictionary = {
   "member.system.noInstructions": "(no extra role instructions)",
   "member.initial.header": "### Task {taskId}: {title}",
   "member.initial.lease":
-    "attemptId={attemptId}; leaseEpoch={leaseEpoch}; isolation={isolation}; worktree={worktreePath}",
+    "runId={runId}; attemptId={attemptId}; leaseEpoch={leaseEpoch}; isolation={isolation}; worktree={worktreePath}",
   "member.initial.objective": "Objective: {objective}",
   "member.initial.inScope": "inScope: {value}",
   "member.initial.outOfScope": "outOfScope: {value}",
@@ -316,6 +324,10 @@ const en: PromptDictionary = {
     "Approval {approvalId} is still pending: {summary}. Call orch_approve or adjust the plan promptly.",
   "member.initial.artifactBundle":
     "### artifact-bundle evidence requirements (remote-env)\nThis task uses remote-env isolation and is verified via artifact-bundle: on member_task(action=\"done\") you must provide artifactPaths (artifacts under artifacts/{attemptId}/, already uploaded and recorded in this attempt's upload manifest) and assertions (each {name, passed, detail?}); artifacts and assertions need at least one non-empty set with all checks passing — provide both when possible; missing items, sha256/byte mismatches or any failed assertion return ERR_VERIFY_FAILED.",
+  "member.initial.sharedSoftSafety":
+    "### shared-soft in-place safety restrictions\nThis task uses shared-soft to edit directly in the main workspace. Destructive Git commands that can wipe uncommitted user or peer changes are strictly forbidden:\n- Forbidden: `git checkout --`\n- Forbidden: `git restore`\n- Forbidden: `git reset --hard`\n- Forbidden: `git clean`\nIf you need to revert your own mistaken edit, restore the file with a targeted edit instead.",
+  "member.initial.hotDirtyFiles":
+    "### Recently modified files (last 60s — read before editing)\nThe following dirty files inside inScope were modified within the last 60 seconds. Read the latest disk contents first and apply minimal incremental edits; never overwrite whole files from stale memory:\n{files}",
 };
 
 export const PROMPT_MESSAGES: Record<PromptLanguage, PromptDictionary> = { zh, en };

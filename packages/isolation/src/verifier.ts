@@ -39,6 +39,7 @@ const KILL_GRACE_MS = 1_500;
 export interface GitDiffSnapshot {
   actualChangedPaths: string[];
   baselineFilteredPaths: string[];
+  otherLeaseFilteredPaths: string[];
   resultTreeHash: string;
 }
 
@@ -64,6 +65,44 @@ function normalizePath(raw: string): string {
     .replaceAll("\\", "/")
     .replace(/^\.\//, "")
     .replace(/\/+$/, "");
+}
+
+const BROAD_EXCLUSION_PATTERNS: ReadonlySet<string> = new Set([
+  ".",
+  "*",
+  "**",
+  "**/*",
+  "**/**",
+  "/*",
+  "/**",
+  "/",
+]);
+
+function isBroadExclusionGlob(rawPattern: string): boolean {
+  const norm = normalizePath(rawPattern).replace(/^\/+/, "");
+  if (norm.length === 0) return true;
+  if (BROAD_EXCLUSION_PATTERNS.has(norm) || BROAD_EXCLUSION_PATTERNS.has(normalizePath(rawPattern))) {
+    return true;
+  }
+  if (hasWildcard(norm)) {
+    const firstWild = norm.search(/[*?[\]]/);
+    const beforeWild = firstWild >= 0 ? norm.slice(0, firstWild) : norm;
+    const slashIdx = beforeWild.lastIndexOf("/");
+    const fixedPrefix = slashIdx >= 0 ? beforeWild.slice(0, slashIdx) : "";
+    if (fixedPrefix.length === 0) return true;
+  }
+  return false;
+}
+
+function normalizeOtherScopes(scopes: readonly string[] | undefined): string[] {
+  if (!scopes) return [];
+  const out: string[] = [];
+  for (const raw of scopes) {
+    const norm = normalizePath(raw);
+    if (norm.length === 0 || isBroadExclusionGlob(raw)) continue;
+    out.push(norm);
+  }
+  return out;
 }
 
 function hasWildcard(pattern: string): boolean {
@@ -113,7 +152,7 @@ function matchesGlob(filePath: string, rawPattern: string): boolean {
   return globToRegExp(pat).test(p);
 }
 
-function matchesSecretGlob(filePath: string, rawPattern: string): boolean {
+export function matchesSecretGlob(filePath: string, rawPattern: string): boolean {
   if (matchesGlob(filePath, rawPattern)) return true;
   const pat = normalizePath(rawPattern);
   // Bare secret patterns like ".env" or ".env.*" also block nested occurrences.
@@ -380,8 +419,19 @@ export async function collectGitDiffSnapshot(params: {
   worktreePath: string;
   baseCommit: string;
   baselineDirty?: Readonly<Record<string, string>>;
+  otherActiveScopes?: readonly string[];
+  ownInScope?: readonly string[];
+  ownOutOfScope?: readonly string[];
 }): Promise<GitDiffSnapshot> {
-  const { git, worktreePath, baseCommit, baselineDirty } = params;
+  const {
+    git,
+    worktreePath,
+    baseCommit,
+    baselineDirty,
+    otherActiveScopes,
+    ownInScope,
+    ownOutOfScope,
+  } = params;
   const diffPaths = await git.getDiffNameOnly(worktreePath, baseCommit);
   const statusPaths = parsePorcelainPaths(await git.getStatusPorcelain(worktreePath));
 
@@ -392,30 +442,69 @@ export async function collectGitDiffSnapshot(params: {
   }
   const candidates = [...candidateSet].sort();
 
-  if (!baselineDirty) {
+  const normalizedOtherScopes = normalizeOtherScopes(otherActiveScopes);
+
+  if (!baselineDirty && normalizedOtherScopes.length === 0) {
     // Worktree/remote-git: resultTreeHash must equal the future commit tree.
     const resultTreeHash = await computeTempIndexTreeHash(git, worktreePath, null);
     return {
       actualChangedPaths: candidates,
       baselineFilteredPaths: [],
+      otherLeaseFilteredPaths: [],
       resultTreeHash,
     };
   }
 
-  const currentDirty = await captureDirtyFingerprints(git, worktreePath);
+  const normalizedOwnIn = (ownInScope ?? [])
+    .map(normalizePath)
+    .filter((p) => p.length > 0);
+
+  const currentDirty = baselineDirty
+    ? await captureDirtyFingerprints(git, worktreePath)
+    : null;
   const actualChangedPaths: string[] = [];
   const baselineFilteredPaths: string[] = [];
+  const otherLeaseFilteredPaths: string[] = [];
   for (const p of candidates) {
-    const baseFingerprint = baselineDirty[p];
-    if (
-      baseFingerprint !== undefined &&
-      currentDirty[p] !== undefined &&
-      currentDirty[p] === baseFingerprint
-    ) {
-      // Pre-existing dirt untouched by this task; not part of the net diff.
-      baselineFilteredPaths.push(p);
+    // 1) Hard-blocked secret paths are never exempted by baselineDirty or otherActiveScopes.
+    const hitsSecret = HARD_BLOCKED_SECRET_GLOBS.some((glob) =>
+      matchesSecretGlob(p, glob),
+    );
+    if (hitsSecret) {
+      actualChangedPaths.push(p);
       continue;
     }
+
+    // 2) Pre-existing dirt untouched since lease issue (identical sha256 fingerprint).
+    if (currentDirty !== null && baselineDirty !== undefined) {
+      const baseFingerprint = baselineDirty[p];
+      if (
+        baseFingerprint !== undefined &&
+        currentDirty[p] !== undefined &&
+        currentDirty[p] === baseFingerprint
+      ) {
+        baselineFilteredPaths.push(p);
+        continue;
+      }
+    }
+
+    // 3) Paths belonging to another active write lease's inScope (only when not
+    //    inside this task's own inScope). Own inScope∩outOfScope and unattributed
+    //    outOfScope paths fall through to step 4 and are rejected by checkScopeCompliance.
+    if (normalizedOtherScopes.length > 0) {
+      const hitsOwnIn =
+        normalizedOwnIn.length > 0 &&
+        normalizedOwnIn.some((glob) => matchesGlob(p, glob));
+      if (
+        !hitsOwnIn &&
+        normalizedOtherScopes.some((glob) => matchesGlob(p, glob))
+      ) {
+        otherLeaseFilteredPaths.push(p);
+        continue;
+      }
+    }
+
+    // 4) Remaining net diff path (validated strictly against inScope/outOfScope/secrets).
     actualChangedPaths.push(p);
   }
 
@@ -425,7 +514,12 @@ export async function collectGitDiffSnapshot(params: {
     baseCommit,
     actualChangedPaths,
   );
-  return { actualChangedPaths, baselineFilteredPaths, resultTreeHash };
+  return {
+    actualChangedPaths,
+    baselineFilteredPaths,
+    otherLeaseFilteredPaths,
+    resultTreeHash,
+  };
 }
 
 /**
@@ -456,12 +550,18 @@ export class KernelVerifier {
     worktreePath: string;
     baseCommit: string;
     baselineDirty?: Readonly<Record<string, string>>;
+    otherActiveScopes?: readonly string[];
+    ownInScope?: readonly string[];
+    ownOutOfScope?: readonly string[];
   }): Promise<GitDiffSnapshot> {
     return await collectGitDiffSnapshot({
       git: this.git,
       worktreePath: params.worktreePath,
       baseCommit: params.baseCommit,
       baselineDirty: params.baselineDirty,
+      otherActiveScopes: params.otherActiveScopes,
+      ownInScope: params.ownInScope,
+      ownOutOfScope: params.ownOutOfScope,
     });
   }
 
@@ -477,8 +577,23 @@ export class KernelVerifier {
     commandTimeoutMs?: number;
     /** Baseline fingerprints from worktree provisioning (AUD-19). */
     baselineDirty?: Readonly<Record<string, string>>;
-  }): Promise<VerificationEvidence & { kind: "git-diff"; baselineFilteredPaths: string[] }> {
-    const { task, lease, worktreePath, cacheEnv, commandTimeoutMs } = params;
+    /** In-scope globs belonging to other active write leases in the same repo. */
+    otherActiveScopes?: readonly string[];
+  }): Promise<
+    VerificationEvidence & {
+      kind: "git-diff";
+      baselineFilteredPaths: string[];
+      otherLeaseFilteredPaths: string[];
+    }
+  > {
+    const {
+      task,
+      lease,
+      worktreePath,
+      cacheEnv,
+      commandTimeoutMs,
+      otherActiveScopes,
+    } = params;
     const baseCommit = lease.baseCommit ?? (await this.git.getHeadCommit(worktreePath));
     const leaseBaseline = (
       lease as AttemptLease & { baselineDirty?: Record<string, string> }
@@ -489,6 +604,9 @@ export class KernelVerifier {
       worktreePath,
       baseCommit,
       baselineDirty,
+      otherActiveScopes,
+      ownInScope: task.inScope,
+      ownOutOfScope: task.outOfScope,
     });
     const actualChangedPaths = snapshot.actualChangedPaths;
     const resultTreeHash = snapshot.resultTreeHash;
@@ -518,6 +636,7 @@ export class KernelVerifier {
       resultTreeHash,
       actualChangedPaths,
       baselineFilteredPaths: snapshot.baselineFilteredPaths,
+      otherLeaseFilteredPaths: snapshot.otherLeaseFilteredPaths,
       outOfScopeViolations: scope.violations,
       commandsRun,
       allPassed: scope.ok && allCommandsPassed,

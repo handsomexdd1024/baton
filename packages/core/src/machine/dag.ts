@@ -54,12 +54,42 @@ function segmentPrefix(prefix: string, full: string): boolean {
   return full.startsWith(`${prefix}/`);
 }
 
-function scopesOverlap(rawA: string, rawB: string): boolean {
+const FULL_REPO_SCOPE_PATTERNS: ReadonlySet<string> = new Set([
+  ".",
+  "*",
+  "**",
+  "**/*",
+  "**/**",
+  "/*",
+  "/**",
+  "/",
+]);
+
+/**
+ * Returns true when an `inScope` list degrades to a full-repo exclusive lock
+ * (empty after normalization, whole-repo wildcard like `**`, `.`, `*`, `/**`,
+ * or any wildcard pattern with an empty fixed prefix such as `**\/*.ts` or `*.ts`).
+ */
+export function isFullRepoScope(inScope: readonly string[]): boolean {
+  const normalized = inScope
+    .map(normalizeScope)
+    .filter((entry) => entry.length > 0);
+  if (normalized.length === 0) return true;
+  return normalized.some(
+    (entry) =>
+      FULL_REPO_SCOPE_PATTERNS.has(entry) ||
+      (isWildcard(entry) && scopeFixedPrefix(entry).length === 0),
+  );
+}
+
+export function scopesOverlap(rawA: string, rawB: string): boolean {
   const a = normalizeScope(rawA);
   const b = normalizeScope(rawB);
   if (a.length === 0 || b.length === 0) return false;
   if (a === b) return true;
-  if (a === "**" || b === "**") return true;
+  if (FULL_REPO_SCOPE_PATTERNS.has(a) || FULL_REPO_SCOPE_PATTERNS.has(b)) {
+    return true;
+  }
 
   const wildA = isWildcard(a);
   const wildB = isWildcard(b);
@@ -76,6 +106,23 @@ function scopesOverlap(rawA: string, rawB: string): boolean {
     return segmentPrefix(preA, b);
   }
   return segmentPrefix(preB, a);
+}
+
+/**
+ * Shared-soft mutex check: returns true when two tasks cannot run concurrently
+ * (either degrades to a full-repo lock, or any pair of inScope entries overlap).
+ */
+export function scopesConflictForSharedSoft(
+  scopeA: readonly string[],
+  scopeB: readonly string[],
+): boolean {
+  if (isFullRepoScope(scopeA) || isFullRepoScope(scopeB)) return true;
+  for (const a of scopeA) {
+    for (const b of scopeB) {
+      if (scopesOverlap(a, b)) return true;
+    }
+  }
+  return false;
 }
 
 function findCyclePath(
@@ -229,19 +276,47 @@ function resolveIsolationForMode(
   mode: RunState["mode"],
   input: NewTaskInput,
   hostIsRemote: boolean,
-): TaskIsolation {
+  templateIsolation?: TaskIsolation,
+): { isolation: TaskIsolation; clampedFromWorktree: boolean } {
+  const policy = MODE_POLICY_TABLE[mode];
   if (mode === "delegation" && !hostIsRemote) {
     // L1 enforces read-only for read tasks and shared-soft for write/other tasks.
-    if (isReadOnlyTaskKind(input.kind)) return "read-only";
-    return "shared-soft";
+    if (isReadOnlyTaskKind(input.kind)) {
+      return { isolation: "read-only", clampedFromWorktree: false };
+    }
+    const clampedFromWorktree =
+      input.isolation === undefined && templateIsolation === "worktree";
+    return { isolation: "shared-soft", clampedFromWorktree };
   }
-  if (input.isolation) return input.isolation;
-  return resolveDefaultIsolation(mode, input.kind, undefined, hostIsRemote);
+  if (input.isolation !== undefined) {
+    return { isolation: input.isolation, clampedFromWorktree: false };
+  }
+  const resolved = resolveDefaultIsolation(
+    mode,
+    input.kind,
+    undefined,
+    hostIsRemote,
+    undefined,
+    templateIsolation,
+  );
+  const clampedFromWorktree =
+    templateIsolation === "worktree" &&
+    !policy.allowWorktree &&
+    !hostIsRemote &&
+    !isReadOnlyTaskKind(input.kind) &&
+    resolved === "shared-soft";
+  return { isolation: resolved, clampedFromWorktree };
 }
 
 export interface AddTasksToRunContext {
   /** Select isolation using the host policy (for example remote-git / remote-env). */
   hostIsRemote?: boolean;
+  /**
+   * Optional role-template default isolation (single value or map keyed by role/task id).
+   * Unlike explicit `input.isolation === "worktree"`, template defaults are silently
+   * clamped to `"shared-soft"` (with a non-blocking warning) when `!policy.allowWorktree`.
+   */
+  templateDefaultIsolation?: TaskIsolation | Readonly<Record<string, TaskIsolation>>;
   /** Reject unsplit L tasks and parallel inScope overlaps instead of warning. */
   strict?: boolean;
   /** Explicitly allow L tasks to remain unsplit even under strict policy. */
@@ -381,7 +456,7 @@ export function addTasksToRun(
     );
   }
 
-  // Enforce active non-terminal task cap (L1: <= 3).
+  // Enforce active non-terminal task cap (L1: <= 4).
   if (
     policy.maxActiveTasks !== null &&
     existingActiveCount + inputs.length > policy.maxActiveTasks
@@ -438,26 +513,41 @@ export function addTasksToRun(
           },
         );
       }
-      if (input.isolation === "worktree") {
-        return err(
-          "ERR_TIER_LIMIT",
-          `L1 (delegation) forbids worktree isolation for task "${input.title}"; escalate to L2 (team)`,
-          {
-            mode: state.mode,
-            tier: policy.tier,
-            taskId: input.id ?? null,
-            isolation: input.isolation,
-            recommendedMode: "team",
-          },
-        );
-      }
     }
 
-    const resolvedIsolation = resolveIsolationForMode(
-      state.mode,
-      input,
-      hostIsRemote,
-    );
+    if (!policy.allowWorktree && input.isolation === "worktree") {
+      return err(
+        "ERR_TIER_LIMIT",
+        `${policy.tier} (${state.mode}) forbids worktree isolation for task "${input.title}"; use "shared-soft" or escalate to L3 (contract)`,
+        {
+          mode: state.mode,
+          tier: policy.tier,
+          taskId: input.id ?? null,
+          isolation: input.isolation,
+          recommendedMode: "contract",
+        },
+      );
+    }
+
+    const templateDefault = normalizedContext.templateDefaultIsolation;
+    const templateIsolation =
+      typeof templateDefault === "string"
+        ? templateDefault
+        : templateDefault?.[input.role] ??
+          (input.id ? templateDefault?.[input.id] : undefined);
+
+    const { isolation: resolvedIsolation, clampedFromWorktree } =
+      resolveIsolationForMode(
+        state.mode,
+        input,
+        hostIsRemote,
+        templateIsolation,
+      );
+    if (clampedFromWorktree) {
+      warnings.push(
+        `Clamped role template isolation from "worktree" to "shared-soft" for task "${input.title}" under ${policy.tier} (${state.mode})`,
+      );
+    }
 
     if (state.mode === "contract" && isPhase2WriteKind(input.kind)) {
       if (input.grade !== "contract") {
@@ -637,7 +727,8 @@ export function addTasksToRun(
   const addedSet = new Set(addedIds);
 
   // L1 (delegation): reject a 2nd concurrent non-terminal workspace writer task (includes skeleton).
-  if (policy.maxConcurrentWriters !== null) {
+  // L2 (team, maxConcurrentWriters = 3): concurrency and inScope mutex queuing happen at dispatch time.
+  if (policy.maxConcurrentWriters === 1) {
     const activeWriteIds = allIds.filter((id) => {
       const task = nextTasks[id]!;
       return !isTerminalStatus(task.status) && isWorkspaceWriterKind(task.kind);
@@ -661,31 +752,6 @@ export function addTasksToRun(
           );
         }
       }
-    }
-  }
-
-  // L2 (team): keep the 1st writer as shared-soft; auto-escalate 2nd and subsequent
-  // concurrent workspace writer tasks (includes skeleton) from shared-soft to worktree.
-  if (policy.autoEscalateConcurrentWritersToWorktree) {
-    const seenExistingWriters = allIds.filter((id) => {
-      if (addedSet.has(id)) return false;
-      const task = nextTasks[id]!;
-      return !isTerminalStatus(task.status) && isWorkspaceWriterKind(task.kind);
-    });
-    const acceptedWriters = [...seenExistingWriters];
-    for (const id of addedIds) {
-      const task = nextTasks[id]!;
-      if (isTerminalStatus(task.status) || !isWorkspaceWriterKind(task.kind)) continue;
-      const hasConcurrentWriter = acceptedWriters.some((otherId) =>
-        areConcurrent(id, otherId),
-      );
-      if (hasConcurrentWriter && task.isolation === "shared-soft") {
-        nextTasks[id] = { ...task, isolation: "worktree" };
-        warnings.push(
-          `Auto-escalated concurrent write task "${id}" isolation from "shared-soft" to "worktree" under L2 (team)`,
-        );
-      }
-      acceptedWriters.push(id);
     }
   }
 
@@ -853,22 +919,14 @@ export function amendTaskInRun(
     );
   }
 
-  const escalatedWriterIds: string[] = [];
   if (
     (patch.after !== undefined || isWorkspaceWriterKind(updatedTask.kind)) &&
-    (policy.maxConcurrentWriters !== null ||
-      policy.autoEscalateConcurrentWritersToWorktree)
+    policy.maxConcurrentWriters === 1
   ) {
     const ancestors = buildAncestorMap(nextTasks);
     const areConcurrent = (idA: string, idB: string): boolean => {
       const aDependsOnB = ancestors.get(idA)?.has(idB) ?? false;
       const bDependsOnA = ancestors.get(idB)?.has(idA) ?? false;
-      return !aDependsOnB && !bDependsOnA;
-    };
-    const prevAncestors = buildAncestorMap(state.tasks);
-    const wasConcurrent = (idA: string, idB: string): boolean => {
-      const aDependsOnB = prevAncestors.get(idA)?.has(idB) ?? false;
-      const bDependsOnA = prevAncestors.get(idB)?.has(idA) ?? false;
       return !aDependsOnB && !bDependsOnA;
     };
     const writerIds = Object.keys(nextTasks)
@@ -878,76 +936,30 @@ export function amendTaskInRun(
         return !isTerminalStatus(task.status) && isWorkspaceWriterKind(task.kind);
       });
 
-    if (policy.maxConcurrentWriters !== null) {
-      for (let i = 0; i < writerIds.length; i += 1) {
-        for (let j = i + 1; j < writerIds.length; j += 1) {
-          const idA = writerIds[i]!;
-          const idB = writerIds[j]!;
-          if (
-            patch.after === undefined &&
-            idA !== updatedTask.id &&
-            idB !== updatedTask.id
-          ) {
-            continue;
-          }
-          if (areConcurrent(idA, idB)) {
-            return err(
-              "ERR_TIER_LIMIT",
-              `${policy.tier} (${state.mode}) allows at most ${policy.maxConcurrentWriters} concurrent write task(s); amending "${updatedTask.id}" would let "${idA}" and "${idB}" run concurrently. Escalate to L2 (team)`,
-              {
-                mode: state.mode,
-                tier: policy.tier,
-                conflictingTaskIds: [idA, idB],
-                limit: policy.maxConcurrentWriters,
-                recommendedMode: "team",
-              },
-            );
-          }
+    for (let i = 0; i < writerIds.length; i += 1) {
+      for (let j = i + 1; j < writerIds.length; j += 1) {
+        const idA = writerIds[i]!;
+        const idB = writerIds[j]!;
+        if (
+          patch.after === undefined &&
+          idA !== updatedTask.id &&
+          idB !== updatedTask.id
+        ) {
+          continue;
         }
-      }
-    }
-
-    if (policy.autoEscalateConcurrentWritersToWorktree) {
-      const prioritizedWriterIds = [...writerIds].sort((a, b) => {
-        const aIsUpdated = a === updatedTask.id ? 1 : 0;
-        const bIsUpdated = b === updatedTask.id ? 1 : 0;
-        if (aIsUpdated !== bIsUpdated) return aIsUpdated - bIsUpdated;
-        const aActive = nextTasks[a]!.activeAttemptId !== null ? 0 : 1;
-        const bActive = nextTasks[b]!.activeAttemptId !== null ? 0 : 1;
-        if (aActive !== bActive) return aActive - bActive;
-        const aCreated = nextTasks[a]!.createdAt;
-        const bCreated = nextTasks[b]!.createdAt;
-        if (aCreated !== bCreated) return aCreated - bCreated;
-        return a.localeCompare(b);
-      });
-      const acceptedWriters: string[] = [];
-      for (const id of prioritizedWriterIds) {
-        const task = nextTasks[id]!;
-        const hasConcurrentWriter = acceptedWriters.some((otherId) =>
-          areConcurrent(id, otherId),
-        );
-        const hasNewlyConcurrentWriter =
-          id === updatedTask.id
-            ? hasConcurrentWriter
-            : acceptedWriters.some(
-                (otherId) =>
-                  areConcurrent(id, otherId) && !wasConcurrent(id, otherId),
-              );
-        if (hasNewlyConcurrentWriter && task.isolation === "shared-soft") {
-          if (id === updatedTask.id) {
-            updatedTask.isolation = "worktree";
-            nextTasks[patch.taskId] = updatedTask;
-          } else {
-            nextTasks[id] = {
-              ...task,
-              isolation: "worktree",
-              contractRevision: task.contractRevision + 1,
-              updatedAt: now,
-            };
-            escalatedWriterIds.push(id);
-          }
+        if (areConcurrent(idA, idB)) {
+          return err(
+            "ERR_TIER_LIMIT",
+            `${policy.tier} (${state.mode}) allows at most ${policy.maxConcurrentWriters} concurrent write task(s); amending "${updatedTask.id}" would let "${idA}" and "${idB}" run concurrently. Escalate to L2 (team)`,
+            {
+              mode: state.mode,
+              tier: policy.tier,
+              conflictingTaskIds: [idA, idB],
+              limit: policy.maxConcurrentWriters,
+              recommendedMode: "team",
+            },
+          );
         }
-        acceptedWriters.push(id);
       }
     }
   }
@@ -962,7 +974,7 @@ export function amendTaskInRun(
       activeLease.status === "active" ||
       activeLease.status === "waiting_dependency");
 
-  let nextSeq = state.eventSeq + 1;
+  const nextSeq = state.eventSeq + 1;
   const events: OrchEvent[] = [
     {
       seq: nextSeq,
@@ -973,18 +985,6 @@ export function amendTaskInRun(
       contractRevision: updatedTask.contractRevision,
     },
   ];
-  for (const escalatedId of escalatedWriterIds) {
-    nextSeq += 1;
-    const escalatedTask = nextTasks[escalatedId]!;
-    events.push({
-      seq: nextSeq,
-      runId: state.runId,
-      at: now,
-      type: "task.amended",
-      taskId: escalatedId,
-      contractRevision: escalatedTask.contractRevision,
-    });
-  }
 
   const nextState: RunState = {
     ...state,
@@ -1719,7 +1719,7 @@ export function applyReviewVerdict(
       isolation:
         reviewedTask.isolation === "read-only" &&
         WRITE_REVIEWED_KINDS.has(reviewedTask.kind)
-          ? "worktree"
+          ? MODE_POLICY_TABLE[state.mode].defaultWriteIsolation
           : reviewedTask.isolation,
       ...(reviewedTask.reviewQuorum !== undefined
         ? { reviewQuorum: reviewedTask.reviewQuorum }

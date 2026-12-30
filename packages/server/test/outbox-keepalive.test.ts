@@ -29,6 +29,7 @@ import {
   processMergeQueueForRun,
 } from "@baton/server";
 import { makeRouteProfile, makeTopology } from "../../core/test/fixtures.js";
+import { dispatchReadyTasks } from "../src/engine-dispatch.js";
 
 const realDateNow = Date.now.bind(Date);
 const realSetTimeout = globalThis.setTimeout.bind(globalThis);
@@ -2383,12 +2384,7 @@ describe("CaptainOutbox hybrid scheduler & Prefix Cache keepalive", () => {
 
   it("Stage 2.3: merge_succeeded buffers mid-pipeline in parallel runs and wakes on final task merge (conflicts still wake)", async () => {
     const rig = await createRig({ captainDebounceMs: 0, captainKeepaliveEndedMs: 0 });
-    // Switch to L2 team mode so git-diff tasks auto-enqueue into MergeQueue without waiting for review.
-    await rig.router.callCaptainTool(
-      "orch_run",
-      { action: "set_mode", runId: rig.runId, mode: "team" },
-      rig.captainRef,
-    );
+    // Stay in L3 contract mode with independent review tasks so MergeQueue runs under v1.1 policy.
     await rig.router.callCaptainTool(
       "orch_tasks",
       {
@@ -2396,7 +2392,9 @@ describe("CaptainOutbox hybrid scheduler & Prefix Cache keepalive", () => {
         runId: rig.runId,
         tasks: [
           makeTaskInput({ id: "t-p1", title: "Parallel 1", role: "engineer-1", isolation: "worktree", inScope: ["src/p1.ts"] }),
+          makeTaskInput({ id: "t-p1-rev", kind: "review", title: "Review P1", role: "reviewer-1", reviewedTaskId: "t-p1", isolation: "read-only", after: ["t-p1"], inScope: [], verifyCommands: [] }),
           makeTaskInput({ id: "t-p2", title: "Parallel 2", role: "engineer-2", isolation: "worktree", inScope: ["src/p2.ts"] }),
+          makeTaskInput({ id: "t-p2-rev", kind: "review", title: "Review P2", role: "reviewer-1", reviewedTaskId: "t-p2", isolation: "read-only", after: ["t-p2"], inScope: [], verifyCommands: [] }),
         ],
       },
       rig.captainRef,
@@ -2420,7 +2418,32 @@ describe("CaptainOutbox hybrid scheduler & Prefix Cache keepalive", () => {
     } finally {
       advSpy1.mockRestore();
     }
+    await rig.engine.advanceRun(rig.runId);
+    const s0Rev = (await rig.engine.getRun(rig.runId))!;
+    const advSpy1Rev = vi.spyOn(rig.engine, "requestAdvance").mockImplementation(() => {});
+    try {
+      expect(
+        parseData(
+          await rig.router.callMemberTool(
+            "member_verdict",
+            {
+              runId: rig.runId,
+              taskId: "t-p1-rev",
+              attemptId: s0Rev.tasks["t-p1-rev"]!.activeAttemptId!,
+              verdict: "pass",
+              summary: "p1 ok",
+            },
+            s0Rev.members["reviewer-1"]!.agentRef,
+          ),
+        ).mergeEnqueued,
+      ).toBe(true);
+    } finally {
+      advSpy1Rev.mockRestore();
+    }
 
+    // Drain pre-merge task_completed/review_verdict notices so t-p1 + t-p2 merges
+    // coalesce without hitting the piggyback buffer limit on item 4.
+    await rig.engine.captainOutbox.flushCaptainOutbox(rig.runId, { forceDrainPiggyback: true });
     // t-p2 is still doing -> t-p1 merge_succeeded MUST be buffered with wakeRequired=false!
     const logBeforeMerge1 = rig.driver.calls.length;
     await processMergeQueueForRun(rig.engine, rig.runId);
@@ -2432,12 +2455,11 @@ describe("CaptainOutbox hybrid scheduler & Prefix Cache keepalive", () => {
     expect(bufferedMerge1).toBeDefined();
     expect(bufferedMerge1?.wakeRequired).toBe(false);
 
-    // Complete t-p2 and merge -> final task triggers immediate wake containing both merges + [all_tasks_terminal].
+    // Complete t-p2, pass review, and merge -> final task triggers immediate wake containing both merges + [all_tasks_terminal].
     const s1 = (await rig.engine.getRun(rig.runId))!;
     const att2 = s1.tasks["t-p2"]!.activeAttemptId!;
     const wt2 = s1.leases[att2]!.worktreePath!;
     await fs.writeFile(path.join(wt2, "src", "p2.ts"), "export const p2 = 2;\n", "utf8");
-    const logBeforeMerge2 = rig.driver.calls.length;
     const advSpy2 = vi.spyOn(rig.engine, "requestAdvance").mockImplementation(() => {});
     try {
       expect(
@@ -2452,7 +2474,35 @@ describe("CaptainOutbox hybrid scheduler & Prefix Cache keepalive", () => {
     } finally {
       advSpy2.mockRestore();
     }
+    await rig.engine.advanceRun(rig.runId);
+    const s1Rev = (await rig.engine.getRun(rig.runId))!;
+    // Pause auto-wake briefly across t-p2-rev verdict so the buffered t-p1 merge
+    // is verified to coalesce with t-p2 merge on the final merge wake.
+    await rig.store.withRunLock(rig.runId, async () => {
+      const snap = (await rig.store.loadSnapshot(rig.runId))!;
+      await rig.engine.persistAndEmit({ ...snap, captainWakePaused: true }, []);
+    });
+    expect(
+      parseData(
+        await rig.router.callMemberTool(
+          "member_verdict",
+          {
+            runId: rig.runId,
+            taskId: "t-p2-rev",
+            attemptId: s1Rev.tasks["t-p2-rev"]!.activeAttemptId!,
+            verdict: "pass",
+            summary: "p2 ok",
+          },
+          s1Rev.members["reviewer-1"]!.agentRef,
+        ),
+      ).mergeEnqueued,
+    ).toBe(true);
+    await rig.store.withRunLock(rig.runId, async () => {
+      const snap = (await rig.store.loadSnapshot(rig.runId))!;
+      await rig.engine.persistAndEmit({ ...snap, captainWakePaused: false }, []);
+    });
 
+    const logBeforeMerge2 = rig.driver.calls.length;
     await processMergeQueueForRun(rig.engine, rig.runId);
     await waitForRealIo(() => captainMessages(rig, logBeforeMerge2).length >= 1);
     const finalMsgs = captainMessages(rig, logBeforeMerge2);
@@ -2466,17 +2516,13 @@ describe("CaptainOutbox hybrid scheduler & Prefix Cache keepalive", () => {
     // Real merge conflict while another task is still active MUST wake Captain immediately.
     const rigConf = await createRig({ captainDebounceMs: 0, captainKeepaliveEndedMs: 0 });
     await rigConf.router.callCaptainTool(
-      "orch_run",
-      { action: "set_mode", runId: rigConf.runId, mode: "team" },
-      rigConf.captainRef,
-    );
-    await rigConf.router.callCaptainTool(
       "orch_tasks",
       {
         action: "add",
         runId: rigConf.runId,
         tasks: [
           makeTaskInput({ id: "t-conf", title: "Conflict task", role: "engineer-1", isolation: "worktree", inScope: ["src/conf.ts"] }),
+          makeTaskInput({ id: "t-conf-rev", kind: "review", title: "Review conf", role: "reviewer-1", reviewedTaskId: "t-conf", isolation: "read-only", after: ["t-conf"], inScope: [], verifyCommands: [] }),
           makeTaskInput({ id: "t-keep-active", title: "Keep active", role: "engineer-2", isolation: "worktree", inScope: ["src/keep.ts"] }),
         ],
       },
@@ -2513,6 +2559,23 @@ describe("CaptainOutbox hybrid scheduler & Prefix Cache keepalive", () => {
     } finally {
       advSpyConf.mockRestore();
     }
+    await rigConf.engine.advanceRun(rigConf.runId);
+    const sConfRev = (await rigConf.engine.getRun(rigConf.runId))!;
+    expect(
+      parseData(
+        await rigConf.router.callMemberTool(
+          "member_verdict",
+          {
+            runId: rigConf.runId,
+            taskId: "t-conf-rev",
+            attemptId: sConfRev.tasks["t-conf-rev"]!.activeAttemptId!,
+            verdict: "pass",
+            summary: "conf reviewed",
+          },
+          sConfRev.members["reviewer-1"]!.agentRef,
+        ),
+      ).mergeEnqueued,
+    ).toBe(true);
     await processMergeQueueForRun(rigConf.engine, rigConf.runId);
     await waitForRealIo(() => captainMessages(rigConf, logBeforeConf).length >= 1);
     const confMsgs = captainMessages(rigConf, logBeforeConf);
@@ -2522,19 +2585,17 @@ describe("CaptainOutbox hybrid scheduler & Prefix Cache keepalive", () => {
   it("Stage 2.3b: advanceRun drains >=3 queued merge entries and wakes Captain on final merge with [all_tasks_terminal]", async () => {
     const rig = await createRig({ captainDebounceMs: 0, captainKeepaliveEndedMs: 0 });
     await rig.router.callCaptainTool(
-      "orch_run",
-      { action: "set_mode", runId: rig.runId, mode: "team" },
-      rig.captainRef,
-    );
-    await rig.router.callCaptainTool(
       "orch_tasks",
       {
         action: "add",
         runId: rig.runId,
         tasks: [
           makeTaskInput({ id: "t-q1", title: "Queue 1", role: "engineer-1", isolation: "worktree", inScope: ["src/q1.ts"] }),
+          makeTaskInput({ id: "t-q1-rev", kind: "review", title: "Review Q1", role: "reviewer-1", reviewedTaskId: "t-q1", isolation: "read-only", after: ["t-q1"], inScope: [], verifyCommands: [] }),
           makeTaskInput({ id: "t-q2", title: "Queue 2", role: "engineer-2", isolation: "worktree", inScope: ["src/q2.ts"] }),
+          makeTaskInput({ id: "t-q2-rev", kind: "review", title: "Review Q2", role: "reviewer-1", reviewedTaskId: "t-q2", isolation: "read-only", after: ["t-q2"], inScope: [], verifyCommands: [] }),
           makeTaskInput({ id: "t-q3", title: "Queue 3", role: "engineer-3", isolation: "worktree", inScope: ["src/q3.ts"] }),
+          makeTaskInput({ id: "t-q3-rev", kind: "review", title: "Review Q3", role: "reviewer-1", reviewedTaskId: "t-q3", isolation: "read-only", after: ["t-q3"], inScope: [], verifyCommands: [] }),
         ],
       },
       rig.captainRef,
@@ -2559,6 +2620,26 @@ describe("CaptainOutbox hybrid scheduler & Prefix Cache keepalive", () => {
               s0.members[role]!.agentRef,
             ),
           ).ok,
+        ).toBe(true);
+      }
+      for (const revId of ["t-q1-rev", "t-q2-rev", "t-q3-rev"] as const) {
+        await dispatchReadyTasks(rig.engine, rig.runId);
+        const sRev = (await rig.engine.getRun(rig.runId))!;
+        const revAtt = sRev.tasks[revId]!.activeAttemptId!;
+        expect(
+          parseData(
+            await rig.router.callMemberTool(
+              "member_verdict",
+              {
+                runId: rig.runId,
+                taskId: revId,
+                attemptId: revAtt,
+                verdict: "pass",
+                summary: `${revId} ok`,
+              },
+              sRev.members["reviewer-1"]!.agentRef,
+            ),
+          ).mergeEnqueued,
         ).toBe(true);
       }
     } finally {

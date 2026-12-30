@@ -360,7 +360,7 @@ describe("core/prompts prefix cache & truncation", () => {
       expect(tailL1).toContain("L1 (delegation)");
       expect(tailL1).toContain("RunBrief");
       expect(tailL1).toContain("kickoff");
-      expect(tailL1).toContain("<=3");
+      expect(tailL1).toContain("<=4");
       expect(tailL1).toContain("<=1");
       expect(tailL1).toContain("shared-soft");
       expect(tailL1).toContain("read-only");
@@ -375,9 +375,7 @@ describe("core/prompts prefix cache & truncation", () => {
       expect(tailL1).toContain(lang === "zh" ? "门控：auto" : "gate: auto");
       expect(tailL1).not.toContain("门控：brief-confirm");
       expect(tailL1).not.toContain("gate: brief-confirm");
-      // Role boundary, expansion, gate and wrapup must NOT nudge L1 into brief/review/MergeQueue/SharedNotes
-      expect(tailL1).not.toContain("member_note");
-      expect(tailL1).not.toContain("note:<key>");
+      // Role boundary, expansion, gate and wrapup must NOT nudge L1 into brief/review/MergeQueue
       expect(tailL1).not.toContain("member_verdict");
       expect(tailL1).not.toContain("orch/run-l1/main");
       expect(tailL1).not.toContain("pnpm smoke");
@@ -393,6 +391,26 @@ describe("core/prompts prefix cache & truncation", () => {
     }
     expect(buildTierPolicyBrief("delegation", "zh")).toContain("禁止写 RunBrief");
     expect(buildTierPolicyBrief("delegation", "en")).toContain("never write a RunBrief");
+
+    // W1-H4 core & W1-L1: L1 enables SharedNotes (member_note) while omitting review,
+    // and L1/L2 template isolation displays effective "shared-soft" instead of "worktree".
+    for (const lang of ["zh", "en"] as const) {
+      const wtTopology = {
+        ...topology,
+        anchors: topology.anchors.map((a) => ({ ...a, isolation: "worktree" as const })),
+        dynamicRoles: topology.dynamicRoles.map((d) => ({ ...d, isolation: "worktree" as const })),
+      };
+      const l1Tail = buildRunTailInjection(makeRunState({ runId: "run-l1-notes", language: lang, mode: "delegation" }), wtTopology);
+      expect(l1Tail).toContain("member_note");
+      expect(l1Tail).toContain("note:<key>");
+      expect(l1Tail).not.toContain("member_verdict");
+      expect(l1Tail).not.toContain(lang === "zh" ? "隔离=worktree" : "isolation=worktree");
+      expect(l1Tail).toContain(lang === "zh" ? "隔离=shared-soft" : "isolation=shared-soft");
+
+      const l2Tail = buildRunTailInjection(makeRunState({ runId: "run-l2-clamp", language: lang, mode: "team" }), wtTopology);
+      expect(l2Tail).not.toContain(lang === "zh" ? "隔离=worktree" : "isolation=worktree");
+      expect(l2Tail).toContain(lang === "zh" ? "隔离=shared-soft" : "isolation=shared-soft");
+    }
 
     // L2 (team) — zh & en
     for (const lang of ["zh", "en"] as const) {
@@ -410,22 +428,22 @@ describe("core/prompts prefix cache & truncation", () => {
       expect(tailL2).toContain("L2 (team)");
       expect(tailL2).toContain("brief-confirm");
       expect(tailL2).toContain("shared-soft");
-      expect(tailL2).toContain(">=2");
+      expect(tailL2).toContain("inScope");
       expect(tailL2).toContain("worktree");
       expect(tailL2).toContain("SharedNotes");
       expect(tailL2).toContain("KernelVerifier");
       expect(tailL2).toContain("MergeQueue");
       expect(tailL2).toContain("member_note");
-      expect(tailL2).toContain("orch/run-l2/main");
-      expect(tailL2).toContain("pnpm smoke");
+      expect(tailL2).not.toContain("orch/run-l2/main");
+      expect(tailL2).not.toContain("pnpm smoke");
       expect(tailL2).toContain("orch_run(close)");
       expect(tailL2).toContain("orch_role(retire)");
       expect(tailL2).toContain("confirmDisband");
       expect(tailL2).toContain(lang === "zh" ? "默认保持 Run 活跃" : "keep the Run active");
       expect(tailL2).toContain(lang === "zh" ? "用户明确要求解散或重建" : "explicitly requests disbanding or rebuilding");
     }
-    expect(buildTierPolicyBrief("team", "zh")).toContain("并发写>=2 自动升 worktree");
-    expect(buildTierPolicyBrief("team", "en")).toContain("concurrent writes >=2 auto-upgrade to worktree");
+    expect(buildTierPolicyBrief("team", "zh")).toContain("并发写<=3");
+    expect(buildTierPolicyBrief("team", "en")).toContain("up to 3 concurrent writers");
 
     // L3 (contract) — zh & en
     for (const lang of ["zh", "en"] as const) {
@@ -567,7 +585,10 @@ describe("core/prompts prefix cache & truncation", () => {
       degradedCapabilities: [],
     };
 
-    const packet = buildInitialTaskPacket(baseTask, lease, deps, "en");
+    const packet = buildInitialTaskPacket(baseTask, lease, deps, "en", undefined, { runId: "run-dogfood-1" });
+    // W1-DOGFOOD-01: member.initial.lease must expose runId for shared-soft/read-only members.
+    expect(packet).toContain("runId=run-dogfood-1");
+    expect(buildInitialTaskPacket(baseTask, lease, deps, "zh", undefined, { runId: "run-dogfood-1" })).toContain("runId=run-dogfood-1");
     expect(packet).toContain(`kept ${MAX_DEP_SUMMARY_CHARS}`);
     expect(packet).toContain("kept 0");
     expect(packet).toContain("task_show: DEP-1");
@@ -599,6 +620,43 @@ describe("core/prompts prefix cache & truncation", () => {
     expect(standalone).toContain("fresh-epoch-2");
     expect(standalone).not.toContain("stale-epoch-1");
     expect(standalone).not.toContain("expired-ok");
+
+    // shared-soft write task injects destructive-git prohibitions and optional hotDirtyFiles (capped at 10)
+    const softWriteTask: TaskContract = {
+      ...baseTask,
+      kind: "implementation",
+      isolation: "shared-soft",
+    };
+    const hotFiles = Array.from({ length: 12 }, (_, i) => `src/hot-${i + 1}.ts`);
+    for (const lang of ["zh", "en"] as const) {
+      const softPacket = buildInitialTaskPacket(
+        softWriteTask,
+        lease,
+        [],
+        lang,
+        undefined,
+        { hotDirtyFiles: [...hotFiles, "src/hot-1.ts", "   "] },
+      );
+      expect(softPacket).toContain("git checkout --");
+      expect(softPacket).toContain("git restore");
+      expect(softPacket).toContain("git reset --hard");
+      expect(softPacket).toContain("git clean");
+      expect(softPacket).toContain("src/hot-1.ts");
+      expect(softPacket).toContain("src/hot-10.ts");
+      expect(softPacket).not.toContain("src/hot-11.ts");
+      expect(softPacket.indexOf("src/hot-1.ts")).toBeLessThan(softPacket.indexOf("src/index.ts"));
+    }
+
+    // worktree & read-only tasks do not receive shared-soft safety prohibition
+    const wtPacket = buildInitialTaskPacket(baseTask, lease, [], "en");
+    expect(wtPacket).not.toContain("git reset --hard");
+    const roPacket = buildInitialTaskPacket(
+      { ...softWriteTask, kind: "research", isolation: "read-only" },
+      lease,
+      [],
+      "en",
+    );
+    expect(roPacket).not.toContain("git reset --hard");
   });
 });
 

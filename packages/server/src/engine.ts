@@ -163,6 +163,14 @@ export interface NotifyCaptainOptions {
   extraDedupKeys?: readonly string[];
 }
 
+export function normalizeRepoRootKey(repoRoot: string): string {
+  const trimmed = repoRoot.trim();
+  if (/^[a-zA-Z]:[\\/]/.test(trimmed) || trimmed.startsWith("\\\\")) {
+    return trimmed.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+  }
+  return path.resolve(trimmed);
+}
+
 export function normalizeDedupSegment(raw: string, maxLen = 120): string {
   const normalized = raw.trim().replace(/\s+/g, " ").toLowerCase().slice(0, maxLen);
   return normalized.length > 0 ? normalized : "empty";
@@ -318,6 +326,7 @@ export class OrchestratorEngine {
   private readonly listeners = new Map<string, Set<(ev: OrchEvent) => void>>();
   private readonly repoWorktrees = new Map<string, WorktreeManager>();
   private readonly repoMergeQueues = new Map<string, MergeQueue>();
+  private readonly verifyMutexByRepo = new Map<string, Promise<void>>();
   private readonly leaseTierMap = new Map<string, string>();
   private readonly leaseBaselineDirty = new Map<string, Record<string, string>>();
   private readonly intentionallyArchivedAgents = new Set<string>();
@@ -419,8 +428,53 @@ export class OrchestratorEngine {
     return this.leaseBaselineDirty.get(attemptId);
   }
 
+  updateLeaseBaselineDirty(
+    attemptId: string,
+    patch: Readonly<Record<string, string | null>>,
+  ): void {
+    const existing = this.leaseBaselineDirty.get(attemptId);
+    if (!existing) return;
+    const next = { ...existing };
+    for (const [relPath, hash] of Object.entries(patch)) {
+      if (hash === null) {
+        delete next[relPath];
+      } else {
+        next[relPath] = hash;
+      }
+    }
+    this.leaseBaselineDirty.set(attemptId, next);
+  }
+
   clearLeaseBaselineDirty(attemptId: string): void {
     this.leaseBaselineDirty.delete(attemptId);
+  }
+
+  /**
+   * Per-repo FIFO async mutex used to serialize shared-soft verifyGitDiffTask
+   * runs across concurrent tasks/runs targeting the same repository root.
+   * The lock is released unconditionally in `finally`.
+   */
+  async withRepoVerifyMutex<T>(
+    repoRoot: string,
+    fn: () => Promise<T>,
+  ): Promise<T> {
+    const key = normalizeRepoRootKey(repoRoot);
+    const prev = this.verifyMutexByRepo.get(key) ?? Promise.resolve();
+    let release!: () => void;
+    const current = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const tail = prev.then(() => current);
+    this.verifyMutexByRepo.set(key, tail);
+    await prev;
+    try {
+      return await fn();
+    } finally {
+      release();
+      if (this.verifyMutexByRepo.get(key) === tail) {
+        this.verifyMutexByRepo.delete(key);
+      }
+    }
   }
 
   getFallbackEndpoint(runId: string, taskId: string): RouteEndpoint | undefined {
@@ -1299,10 +1353,13 @@ export class OrchestratorEngine {
       input.teamTopology?.defaultGate ??
       modePolicy.defaultGate;
     const effectiveStatus = modePolicy.skipBriefAndKickoff ? "active" : "draft";
-    const integrationBranch =
-      effectiveMode === "team" || effectiveMode === "contract"
-        ? (await wt.ensureIntegrationBranch(runId, baseBranch)).branchName
-        : `orch/${runId}/main`;
+    // Only L3 (allowMergeQueue === true) eagerly initializes orch/<runId>/main;
+    // L1/L2 stay in-place on the user's working branch without creating a git branch.
+    // Keep the schema-required placeholder string because RunStateSchema.integrationBranch
+    // in @baton/protocol is currently z.string().min(1) (outside Wave 1B scope).
+    const integrationBranch = modePolicy.allowMergeQueue
+      ? (await wt.ensureIntegrationBranch(runId, baseBranch)).branchName
+      : `orch/${runId}/main`;
     let mergeStrategy = input.mergeStrategy ?? input.teamTopology?.mergeStrategy;
     if (mergeStrategy === undefined) {
       try {

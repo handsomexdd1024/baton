@@ -53,6 +53,8 @@ import {
   type ProvisionedWorkspace,
 } from "@baton/isolation";
 import {
+  collectOtherActiveSharedSoftScopes,
+  evaluateSharedSoftDispatchGate,
   resolveTaskLineageRoot,
   verifyAndCompleteTask,
 } from "./engine-dispatch.js";
@@ -462,10 +464,20 @@ async function computeLiveTreeHash(
       // instead of hashing unrelated pre-existing dirty files.
       if (!baselineDirty) return "";
       try {
+        const otherActiveScopes = await collectOtherActiveSharedSoftScopes(
+          engine,
+          state.repoRoot,
+          reviewedTask.id,
+          evidenceLease.attemptId,
+          state,
+        );
         const snapshot = await engine.deps.verifier.computeGitDiffSnapshot({
           worktreePath: evidenceLease.worktreePath,
           baseCommit: evidenceLease.baseCommit ?? "HEAD",
           baselineDirty,
+          ownInScope: reviewedTask.inScope,
+          ownOutOfScope: reviewedTask.outOfScope,
+          ...(otherActiveScopes.length > 0 ? { otherActiveScopes } : {}),
         });
         return snapshot.resultTreeHash;
       } catch {
@@ -612,8 +624,8 @@ function checkClaimTierPolicy(state: RunState, task: TaskContract): ToolCallResu
     if (task.isolation === "worktree") {
       return fail(
         "ERR_TIER_LIMIT",
-        `L1 (delegation) forbids worktree isolation for task "${task.id}"; escalate to L2 (team)`,
-        { mode: state.mode, tier: policy.tier, taskId: task.id, isolation: task.isolation, recommendedMode: "team" },
+        `L1 (delegation) forbids worktree isolation for task "${task.id}"; escalate to L3 (contract)`,
+        { mode: state.mode, tier: policy.tier, taskId: task.id, isolation: task.isolation, recommendedMode: "contract" },
       );
     }
     if (
@@ -633,6 +645,13 @@ function checkClaimTierPolicy(state: RunState, task: TaskContract): ToolCallResu
         },
       );
     }
+  }
+  if (state.mode === "team" && !policy.allowWorktree && task.isolation === "worktree") {
+    return fail(
+      "ERR_TIER_LIMIT",
+      `L2 (team) forbids worktree isolation for task "${task.id}"; escalate to L3 (contract)`,
+      { mode: state.mode, tier: policy.tier, taskId: task.id, isolation: task.isolation, recommendedMode: "contract" },
+    );
   }
   if (state.mode === "contract" && isPhase2WriteKind(task.kind)) {
     if (task.grade !== "contract") {
@@ -877,28 +896,33 @@ async function handleClaim(
       gateResult = tierError;
       return;
     }
-    let nextSnapshot = state;
-    const modePolicy = MODE_POLICY_TABLE[state.mode];
-    if (
-      modePolicy.autoEscalateConcurrentWritersToWorktree &&
-      isWorkspaceWriterKind(task.kind) &&
-      task.isolation === "shared-soft" &&
-      hasOtherActiveWriterLease(state, taskId)
-    ) {
-      const ts = engine.now();
-      const escalatedTask: TaskContract = {
-        ...task,
-        isolation: "worktree",
-        updatedAt: ts,
-      };
-      nextSnapshot = {
-        ...state,
-        tasks: { ...state.tasks, [taskId]: escalatedTask },
-        updatedAt: ts,
-      };
-      await engine.persistAndEmit(nextSnapshot, []);
+    const claimPolicy = MODE_POLICY_TABLE[state.mode];
+    const scopeGate = evaluateSharedSoftDispatchGate(
+      state,
+      task,
+      claimPolicy.maxConcurrentWriters,
+    );
+    if (!scopeGate.allowed) {
+      gateResult = fail(
+        scopeGate.reason === "max_concurrent_writers"
+          ? "ERR_CONCURRENCY_LIMIT"
+          : "ERR_LEASE_CONFLICT",
+        `Cannot claim shared-soft task "${taskId}" (${scopeGate.reason}) while conflicting writer lease(s) are active`,
+        {
+          runId,
+          taskId,
+          mode: state.mode,
+          tier: claimPolicy.tier,
+          reason: scopeGate.reason,
+          activeWriterCount: scopeGate.activeWriterCount,
+          maxConcurrentWriters: claimPolicy.maxConcurrentWriters,
+          candidateFullRepo: scopeGate.candidateFullRepo,
+          conflictingTaskIds: scopeGate.conflictingTaskIds,
+        },
+      );
+      return;
     }
-    pending.snapshot = nextSnapshot;
+    pending.snapshot = state;
     pending.tierId = member.tier;
   });
 
@@ -936,7 +960,7 @@ async function handleClaim(
   try {
     if (
       taskForProvisioning.isolation === "worktree" &&
-      (pending.snapshot.mode === "team" || pending.snapshot.mode === "contract")
+      MODE_POLICY_TABLE[pending.snapshot.mode].allowWorktree
     ) {
       await engine
         .worktreesFor(pending.snapshot.repoRoot)
@@ -1064,25 +1088,37 @@ async function handleClaim(
         result = secondTierError;
         return;
       }
+      const secondPolicy = MODE_POLICY_TABLE[state.mode];
+      const secondScopeGate = evaluateSharedSoftDispatchGate(
+        state,
+        task,
+        secondPolicy.maxConcurrentWriters,
+      );
+      if (!secondScopeGate.allowed) {
+        result = fail(
+          secondScopeGate.reason === "max_concurrent_writers"
+            ? "ERR_CONCURRENCY_LIMIT"
+            : "ERR_LEASE_CONFLICT",
+          `Cannot claim shared-soft task "${taskId}" (${secondScopeGate.reason}) while conflicting writer lease(s) are active`,
+          {
+            runId,
+            taskId,
+            mode: state.mode,
+            tier: secondPolicy.tier,
+            reason: secondScopeGate.reason,
+            activeWriterCount: secondScopeGate.activeWriterCount,
+            maxConcurrentWriters: secondPolicy.maxConcurrentWriters,
+            candidateFullRepo: secondScopeGate.candidateFullRepo,
+            conflictingTaskIds: secondScopeGate.conflictingTaskIds,
+          },
+        );
+        return;
+      }
       if (task.isolation !== taskForProvisioning.isolation) {
         result = fail(
           "ERR_INVALID_STATE",
           `Task "${taskId}" isolation changed concurrently from "${taskForProvisioning.isolation}" to "${task.isolation}"; retry claim`,
           { taskId, previousIsolation: taskForProvisioning.isolation, currentIsolation: task.isolation },
-        );
-        return;
-      }
-      const secondModePolicy = MODE_POLICY_TABLE[state.mode];
-      if (
-        secondModePolicy.autoEscalateConcurrentWritersToWorktree &&
-        isWorkspaceWriterKind(task.kind) &&
-        task.isolation === "shared-soft" &&
-        hasOtherActiveWriterLease(state, taskId)
-      ) {
-        result = fail(
-          "ERR_INVALID_STATE",
-          `Concurrent writer lease became active while claiming "${taskId}" in L2 (team); retry claim to escalate to worktree`,
-          { taskId, mode: state.mode, tier: secondModePolicy.tier },
         );
         return;
       }
@@ -1285,7 +1321,8 @@ async function handleDone(
   if (
     preserveBaselineForReview &&
     preservedBaselineDirty &&
-    verified.evidence?.kind === "git-diff"
+    verified.evidence?.kind === "git-diff" &&
+    engine.getLeaseBaselineDirty(attemptId) === undefined
   ) {
     engine.setLeaseBaselineDirty(attemptId, preservedBaselineDirty);
   }
@@ -1784,8 +1821,8 @@ async function handleNote(
       if (!policy.allowSharedNotes) {
         result = fail(
           "ERR_TIER_LIMIT",
-          `${policy.tier} (${state.mode}) does not enable SharedNotes; escalate to L2 (team)`,
-          { mode: state.mode, tier: policy.tier, feature: "sharedNotes", recommendedMode: "team" },
+          `${policy.tier} (${state.mode}) does not enable SharedNotes; escalate to L1 (delegation) or L2 (team)`,
+          { mode: state.mode, tier: policy.tier, feature: "sharedNotes", recommendedMode: "delegation" },
         );
         return;
       }
@@ -1879,8 +1916,8 @@ async function handleNote(
     if (!policy.allowSharedNotes) {
       result = fail(
         "ERR_TIER_LIMIT",
-        `${policy.tier} (${state.mode}) does not enable SharedNotes; escalate to L2 (team)`,
-        { mode: state.mode, tier: policy.tier, feature: "sharedNotes", recommendedMode: "team" },
+        `${policy.tier} (${state.mode}) does not enable SharedNotes; escalate to L1 (delegation) or L2 (team)`,
+        { mode: state.mode, tier: policy.tier, feature: "sharedNotes", recommendedMode: "delegation" },
       );
       return;
     }

@@ -5,10 +5,19 @@ import type {
   PromptLanguage,
   TaskContract,
 } from "@baton/protocol";
+import { isReadOnlyTaskKind } from "../machine/mode.js";
 import { t } from "./i18n.js";
 
 export const MAX_DEP_SUMMARY_CHARS = 2_000;
 export const MAX_TOTAL_DEP_SUMMARY_CHARS = 12_000;
+export const MAX_HOT_DIRTY_FILES = 10;
+
+export interface BuildInitialTaskPacketOptions {
+  /** Run identifier injected into the initial lease header for shared-soft/read-only members. */
+  runId?: string;
+  /** Dirty files inside inScope modified within the last 60s (capped to 10 lines). */
+  hotDirtyFiles?: readonly string[];
+}
 
 /**
  * Fallback team label for callers that do not know the run's team name. Callers
@@ -108,16 +117,36 @@ export function buildInitialTaskPacket(
   completedDeps: readonly TaskContract[],
   lang: PromptLanguage,
   pendingDeliveries?: readonly MemberPendingDelivery[],
+  opts?: BuildInitialTaskPacketOptions,
 ): string {
   const none = t(lang, "member.initial.none");
   const sections: string[] = [
     t(lang, "member.initial.header", { taskId: task.id, title: task.title }),
     t(lang, "member.initial.lease", {
+      runId: opts?.runId ?? none,
       attemptId: lease.attemptId,
       leaseEpoch: lease.leaseEpoch,
       isolation: task.isolation,
       worktreePath: lease.worktreePath ?? none,
     }),
+  ];
+
+  const hotFiles = [
+    ...new Set(
+      (opts?.hotDirtyFiles ?? [])
+        .map((file) => file.trim())
+        .filter((file) => file.length > 0),
+    ),
+  ].slice(0, MAX_HOT_DIRTY_FILES);
+  if (hotFiles.length > 0) {
+    sections.push(
+      t(lang, "member.initial.hotDirtyFiles", {
+        files: hotFiles.map((file) => `- ${file}`).join("\n"),
+      }),
+    );
+  }
+
+  sections.push(
     t(lang, "member.initial.objective", { objective: task.objective }),
     t(lang, "member.initial.inScope", {
       value: bulletList(task.inScope, none),
@@ -131,7 +160,11 @@ export function buildInitialTaskPacket(
     t(lang, "member.initial.verifyCommands", {
       value: bulletList(task.verifyCommands, none),
     }),
-  ];
+  );
+
+  if (task.isolation === "shared-soft" && !isReadOnlyTaskKind(task.kind)) {
+    sections.push(t(lang, "member.initial.sharedSoftSafety"));
+  }
 
   if (completedDeps.length > 0) {
     const depLines: string[] = [

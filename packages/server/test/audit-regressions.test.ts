@@ -2728,14 +2728,14 @@ describe("Audit regressions (server engine, tool routers & HTTP IPC)", () => {
       expect(roCapMsgs[0]!.text).toContain("[all_tasks_terminal]");
     }
 
-    // 2. Git-diff final task (in L2 team mode, where review is optional before MergeQueue)
+    // 2. Git-diff final task (in L3 contract mode with independent review pass)
     //    -> merge_succeeded + all_tasks_terminal coalesced into 1 wake
     const rig = await createRig();
     const run = await rig.engine.createRun({
       runId: "run-coalesce-merge",
       repoRoot: rig.repoRoot,
       teamName: "default-dev",
-      mode: "team",
+      mode: "contract",
       gate: "risk-gate",
       captainRef: rig.captainRef,
       integrationSmokeCommands: ['node -e "process.exit(0)"'],
@@ -2760,6 +2760,17 @@ describe("Audit regressions (server engine, tool routers & HTTP IPC)", () => {
             inScope: ["src/app.ts"],
             verifyCommands: [],
           }),
+          makeTaskInput({
+            id: "t-solo-rev",
+            kind: "review",
+            title: "Review solo",
+            role: "reviewer-1",
+            reviewedTaskId: "t-solo",
+            isolation: "read-only",
+            after: ["t-solo"],
+            inScope: [],
+            verifyCommands: [],
+          }),
         ],
       },
       rig.captainRef,
@@ -2776,6 +2787,20 @@ describe("Audit regressions (server engine, tool routers & HTTP IPC)", () => {
       ref1,
     );
     expect(doneRes.isError).toBeFalsy();
+    await rig.engine.advanceRun(run.runId);
+
+    const s1 = (await rig.engine.getRun(run.runId))!;
+    const revRef = s1.members["reviewer-1"]!.agentRef;
+    const revAtt = s1.tasks["t-solo-rev"]!.activeAttemptId!;
+    const verdictRes = parseData(
+      await rig.router.callMemberTool(
+        "member_verdict",
+        { runId: run.runId, taskId: "t-solo-rev", attemptId: revAtt, verdict: "pass", summary: "ok" },
+        revRef,
+      ),
+    );
+    expect(verdictRes.ok).toBe(true);
+    expect(verdictRes.mergeEnqueued).toBe(true);
 
     const logBeforeMerge = rig.driver.calls.length;
     await processMergeQueueForRun(rig.engine, run.runId);
@@ -4212,10 +4237,10 @@ describe("Audit regressions (server engine, tool routers & HTTP IPC)", () => {
     expect(l1Created.tierPolicy).toMatchObject({
       tier: "L1",
       mode: "delegation",
-      maxActiveTasks: 3,
+      maxActiveTasks: 4,
       maxConcurrentWriters: 1,
       allowWorktree: false,
-      allowSharedNotes: false,
+      allowSharedNotes: true,
       allowReviewTasks: false,
       allowMergeQueue: false,
     });
@@ -4226,16 +4251,15 @@ describe("Audit regressions (server engine, tool routers & HTTP IPC)", () => {
     );
     expect(l1Status.tierPolicy).toMatchObject({ tier: "L1", mode: "delegation" });
 
-    // L1 rejects SharedNotes (captain & member) and MergeQueue with ERR_TIER_LIMIT + escalation nextSteps
-    const capNoteErr = parseData(
+    // L1 allows SharedNotes (captain & member) and rejects MergeQueue with ERR_TIER_LIMIT recommending L3 (contract)
+    const capNoteOk = parseData(
       await rig.router.callCaptainTool(
         "orch_note",
-        { action: "write", runId: l1RunId, key: "k1", title: "Note", body: "blocked" },
+        { action: "write", runId: l1RunId, key: "k1", title: "Note", body: "allowed in L1" },
         rig.captainRef,
       ),
     );
-    expect(capNoteErr.code).toBe("ERR_TIER_LIMIT");
-    expect((capNoteErr.nextSteps as string[]).some((s) => s.includes('mode="team"'))).toBe(true);
+    expect(capNoteOk.ok).toBe(true);
 
     const mergeErr = parseData(
       await rig.router.callCaptainTool(
@@ -4245,6 +4269,8 @@ describe("Audit regressions (server engine, tool routers & HTTP IPC)", () => {
       ),
     );
     expect(mergeErr.code).toBe("ERR_TIER_LIMIT");
+    expect((mergeErr.details as { recommendedMode?: string }).recommendedMode).toBe("contract");
+    expect((mergeErr.nextSteps as string[]).some((s) => s.includes('mode="contract"'))).toBe(true);
 
     // Add single light write task in L1 -> dispatches immediately without brief/kickoff, shared-soft
     const addL1 = parseData(
@@ -4273,14 +4299,15 @@ describe("Audit regressions (server engine, tool routers & HTTP IPC)", () => {
     expect(l1State.tasks["l1-w1"]?.isolation).toBe("shared-soft");
     const l1MemberRef = l1State.members["engineer-1"]!.agentRef;
 
-    const memNoteErr = parseData(
+    const memNoteOk = parseData(
       await rig.router.callMemberTool(
         "member_note",
         { action: "list", runId: l1RunId },
         l1MemberRef,
       ),
     );
-    expect(memNoteErr.code).toBe("ERR_TIER_LIMIT");
+    expect(memNoteOk.ok).toBe(true);
+    expect(memNoteOk.count).toBe(1);
 
     // Upgrading L1 -> L3 while shared-soft write lease is active fails with ERR_INVALID_STATE + blockers
     const blockedL3 = parseData(
@@ -4293,7 +4320,7 @@ describe("Audit regressions (server engine, tool routers & HTTP IPC)", () => {
     expect(blockedL3.code).toBe("ERR_INVALID_STATE");
     expect((blockedL3.details as { blockers: { sharedSoftWriteLeases: string[] } }).blockers.sharedSoftWriteLeases).toHaveLength(1);
 
-    // L1 -> L2 escalation succeeds; adding 2nd concurrent write task auto-escalates it to worktree & creates integration branch
+    // L1 -> L2 escalation succeeds; adding 2nd disjoint write task stays in shared-soft (no worktree, no integration branch)
     const toTeam = parseData(
       await rig.router.callCaptainTool(
         "orch_run",
@@ -4302,7 +4329,49 @@ describe("Audit regressions (server engine, tool routers & HTTP IPC)", () => {
       ),
     );
     expect(toTeam.ok).toBe(true);
-    expect(toTeam.tierPolicy).toMatchObject({ tier: "L2", mode: "team" });
+    expect(toTeam.tierPolicy).toMatchObject({
+      tier: "L2",
+      mode: "team",
+      maxConcurrentWriters: 3,
+      allowWorktree: false,
+      allowMergeQueue: false,
+    });
+
+    // L2 rejects explicit worktree and MergeQueue with ERR_TIER_LIMIT recommending contract
+    const l2ExplicitWt = parseData(
+      await rig.router.callCaptainTool(
+        "orch_tasks",
+        {
+          action: "add",
+          runId: l1RunId,
+          tasks: [
+            makeTaskInput({
+              id: "l2-wt-denied",
+              grade: "contract",
+              kind: "implementation",
+              isolation: "worktree",
+              title: "Explicit worktree denied in L2",
+              role: "engineer-2",
+              inScope: ["src/wt.ts"],
+              verifyCommands: ['node -e "process.exit(0)"'],
+            }),
+          ],
+        },
+        rig.captainRef,
+      ),
+    );
+    expect(l2ExplicitWt.code).toBe("ERR_TIER_LIMIT");
+    expect((l2ExplicitWt.details as { recommendedMode?: string }).recommendedMode).toBe("contract");
+
+    const l2MergeDenied = parseData(
+      await rig.router.callCaptainTool(
+        "orch_merge",
+        { action: "enqueue", runId: l1RunId, taskId: "l1-w1" },
+        rig.captainRef,
+      ),
+    );
+    expect(l2MergeDenied.code).toBe("ERR_TIER_LIMIT");
+    expect((l2MergeDenied.details as { recommendedMode?: string }).recommendedMode).toBe("contract");
 
     const addL2Second = parseData(
       await rig.router.callCaptainTool(
@@ -4327,20 +4396,21 @@ describe("Audit regressions (server engine, tool routers & HTTP IPC)", () => {
     );
     expect(addL2Second.ok).toBe(true);
     const l2State = (await rig.engine.getRun(l1RunId))!;
-    expect(l2State.tasks["l2-w2"]?.isolation).toBe("worktree");
+    expect(l2State.tasks["l2-w2"]?.isolation).toBe("shared-soft");
     const l2Att = l2State.tasks["l2-w2"]!.activeAttemptId!;
-    expect(l2State.leases[l2Att]?.branchName).toBeTruthy();
+    expect(l2State.leases[l2Att]?.branchName).toBeNull();
 
-    // F-09: integration branch ref must actually exist in git after L1->L2 escalation + 2nd writer
+    // L2 must NOT create an integration branch ref in git
     const { execFileSync } = await import("node:child_process");
-    const intBranchRef = execFileSync(
-      "git",
-      ["rev-parse", "--verify", `refs/heads/orch/${l1RunId}/main`],
-      { cwd: l2State.repoRoot, encoding: "utf8" },
-    ).trim();
-    expect(intBranchRef).toMatch(/^[0-9a-f]{40}$/);
+    expect(() =>
+      execFileSync(
+        "git",
+        ["rev-parse", "--verify", `refs/heads/orch/${l1RunId}/main`],
+        { cwd: l2State.repoRoot, encoding: "utf8", stdio: "pipe" },
+      ),
+    ).toThrow();
 
-    // Downgrading L2 -> L1 while worktree/contract lease is active is blocked with detailed blockers
+    // Downgrading L2 -> L1 while contract lease is active is blocked with detailed blockers
     const blockedDown = parseData(
       await rig.router.callCaptainTool(
         "orch_run",
@@ -4349,7 +4419,7 @@ describe("Audit regressions (server engine, tool routers & HTTP IPC)", () => {
       ),
     );
     expect(blockedDown.code).toBe("ERR_INVALID_STATE");
-    expect((blockedDown.details as { activeWorktrees: number; activeContractLeases: number }).activeWorktrees).toBeGreaterThanOrEqual(1);
+    expect((blockedDown.details as { activeContractLeases: number }).activeContractLeases).toBeGreaterThanOrEqual(1);
 
     // 2. L3 (contract): blocks MergeQueue enqueue until heterogeneous independent review(pass) exists
     const l3Run = await createActiveRun(rig, "run-m1-l3-merge-gate");
@@ -4562,7 +4632,7 @@ describe("Audit regressions (server engine, tool routers & HTTP IPC)", () => {
     );
     expect(claim2L1.code).toBe("ERR_TIER_LIMIT");
 
-    // Switch to L2 (team): claiming w2 now auto-escalates w2 to worktree and ensures integration branch
+    // Switch to L2 (team): claiming disjoint w2 stays in shared-soft (no auto-worktree, no branch)
     const toL2 = parseData(
       await rig.router.callCaptainTool(
         "orch_run",
@@ -4576,8 +4646,8 @@ describe("Audit regressions (server engine, tool routers & HTTP IPC)", () => {
     );
     expect(claim2L2.ok).toBe(true);
     const afterClaim2 = (await rig.engine.getRun(l1ClaimRunId))!;
-    expect(afterClaim2.tasks["w2"]?.isolation).toBe("worktree");
-    expect(afterClaim2.leases[afterClaim2.tasks["w2"]!.activeAttemptId!]?.branchName).toBeTruthy();
+    expect(afterClaim2.tasks["w2"]?.isolation).toBe("shared-soft");
+    expect(afterClaim2.leases[afterClaim2.tasks["w2"]!.activeAttemptId!]?.branchName).toBeNull();
 
     // --- F-08: L3 manual orch_merge(enqueue) on an unreviewed skeleton branch is blocked ---
     const l3SkelRun = await createActiveRun(rig, "run-f08-l3-skel");
@@ -4638,7 +4708,7 @@ describe("Audit regressions (server engine, tool routers & HTTP IPC)", () => {
     const setModeFail = parseData(
       await rig.router.callCaptainTool(
         "orch_run",
-        { action: "set_mode", runId: failSetModeRunId, mode: "team" },
+        { action: "set_mode", runId: failSetModeRunId, mode: "contract" },
         rig.captainRef,
       ),
     );

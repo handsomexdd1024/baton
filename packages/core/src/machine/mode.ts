@@ -85,7 +85,7 @@ export const MODE_POLICY_TABLE: Readonly<Record<RunMode, ModePolicy>> = {
     defaultGate: "auto",
     lockedGate: "auto",
     skipBriefAndKickoff: true,
-    maxActiveTasks: 3,
+    maxActiveTasks: 4,
     maxConcurrentWriters: 1,
     allowedGrades: ["light"],
     phase2WriteGrade: null,
@@ -93,7 +93,7 @@ export const MODE_POLICY_TABLE: Readonly<Record<RunMode, ModePolicy>> = {
     allowedWriteIsolations: ["shared-soft"],
     allowWorktree: false,
     autoEscalateConcurrentWritersToWorktree: false,
-    allowSharedNotes: false,
+    allowSharedNotes: true,
     allowReviewTasks: false,
     allowMergeQueue: false,
     requireIndependentReviewForMerge: false,
@@ -106,16 +106,16 @@ export const MODE_POLICY_TABLE: Readonly<Record<RunMode, ModePolicy>> = {
     lockedGate: null,
     skipBriefAndKickoff: false,
     maxActiveTasks: null,
-    maxConcurrentWriters: null,
+    maxConcurrentWriters: 3,
     allowedGrades: ["light", "contract"],
     phase2WriteGrade: null,
     defaultWriteIsolation: "shared-soft",
-    allowedWriteIsolations: ["shared-soft", "worktree", "remote-env", "remote-git"],
-    allowWorktree: true,
-    autoEscalateConcurrentWritersToWorktree: true,
+    allowedWriteIsolations: ["shared-soft", "remote-env", "remote-git"],
+    allowWorktree: false,
+    autoEscalateConcurrentWritersToWorktree: false,
     allowSharedNotes: true,
     allowReviewTasks: true,
-    allowMergeQueue: true,
+    allowMergeQueue: false,
     requireIndependentReviewForMerge: false,
     requireTwoPhasePlanning: false,
   },
@@ -337,8 +337,10 @@ function isRemoteHost(host?: string): boolean {
  * `host` keeps backward compatibility with the caller-provided host label;
  * `hostIsRemote` lets callers signal a remote host without a host name
  * (optional, defaults to false).
- * `concurrentWriters` allows L2 (`team`) to auto-escalate to `worktree`
- * when 2 or more concurrent write tasks are active or scheduled.
+ * `concurrentWriters` is kept for signature compatibility; auto-escalation
+ * only fires if a mode policy enables `autoEscalateConcurrentWritersToWorktree`.
+ * `requestedTemplateIsolation` silently clamps role-template `worktree` defaults
+ * to `"shared-soft"` whenever `!policy.allowWorktree` (non-remote, non-read-only).
  */
 export function resolveDefaultIsolation(
   mode: RunMode,
@@ -346,6 +348,7 @@ export function resolveDefaultIsolation(
   host?: string | boolean,
   hostIsRemote?: boolean,
   concurrentWriters?: number,
+  requestedTemplateIsolation?: TaskIsolation,
 ): TaskIsolation {
   const remote =
     hostIsRemote === true ||
@@ -360,6 +363,16 @@ export function resolveDefaultIsolation(
   if (READ_ONLY_KINDS.has(kind)) return "read-only";
 
   const policy = MODE_POLICY_TABLE[mode];
+  if (requestedTemplateIsolation !== undefined) {
+    if (requestedTemplateIsolation === "worktree" && !policy.allowWorktree) {
+      return "shared-soft";
+    }
+    if (policy.allowedWriteIsolations.includes(requestedTemplateIsolation)) {
+      return requestedTemplateIsolation;
+    }
+    return policy.defaultWriteIsolation;
+  }
+
   if (
     policy.autoEscalateConcurrentWritersToWorktree &&
     WORKSPACE_WRITER_KINDS.has(kind) &&
@@ -774,18 +787,32 @@ export function promoteTaskToContract(
     );
   }
 
+  if (input.isolation === "worktree" && !policy.allowWorktree) {
+    return err(
+      "ERR_TIER_LIMIT",
+      `${policy.tier} (${state.mode}) forbids worktree isolation for promoting task "${task.id}"; escalate to L3 (contract)`,
+      {
+        runId: state.runId,
+        taskId: task.id,
+        mode: state.mode,
+        tier: policy.tier,
+        isolation: input.isolation,
+        recommendedMode: "contract",
+      },
+    );
+  }
+
   const nextIsolation =
     input.isolation ??
-    resolveDefaultIsolation("contract", task.kind, undefined, hostIsRemote);
+    resolveDefaultIsolation(state.mode, task.kind, undefined, hostIsRemote);
 
   if (
-    state.mode === "contract" &&
     isWriteTaskKind(task.kind) &&
     !policy.allowedWriteIsolations.includes(nextIsolation)
   ) {
     return err(
       "ERR_TIER_LIMIT",
-      `L3 (contract) requires write task "${task.id}" isolation in [${policy.allowedWriteIsolations.join(", ")}], got "${nextIsolation}"`,
+      `${policy.tier} (${state.mode}) requires write task "${task.id}" isolation in [${policy.allowedWriteIsolations.join(", ")}], got "${nextIsolation}"`,
       {
         runId: state.runId,
         taskId: task.id,
@@ -793,6 +820,7 @@ export function promoteTaskToContract(
         tier: policy.tier,
         isolation: nextIsolation,
         allowedWriteIsolations: [...policy.allowedWriteIsolations],
+        ...(state.mode !== "contract" ? { recommendedMode: "contract" } : {}),
       },
     );
   }

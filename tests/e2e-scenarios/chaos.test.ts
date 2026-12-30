@@ -313,7 +313,7 @@ describe("5 Chaos Scenarios E2E (MockHostDriver + real git/FsStore)", () => {
     expect(promoted.ok).toBe(true);
     const afterPromote = (await engine.getRun(runId))!.tasks["t-light"]!;
     expect(afterPromote.grade).toBe("contract");
-    expect(afterPromote.isolation).toBe("worktree");
+    expect(afterPromote.isolation).toBe("shared-soft");
     expect(afterPromote.contractRevision).toBe(beforePromote.contractRevision + 1);
   });
 

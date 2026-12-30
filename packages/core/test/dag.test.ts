@@ -7,7 +7,10 @@ import {
   completeLease,
   computeReadyTaskIds,
   findExpiredTrailingReviewQuorums,
+  isFullRepoScope,
   issueLease,
+  scopesConflictForSharedSoft,
+  scopesOverlap,
   validateAcyclic,
 } from "@baton/core";
 import type { ReviewVerdict, VerificationEvidence } from "@baton/protocol";
@@ -511,14 +514,24 @@ describe("core/machine/dag", () => {
     expect(l1Ok.value.state.tasks["R2"]?.isolation).toBe("read-only");
     expect(l1Ok.value.state.tasks["W1"]?.isolation).toBe("shared-soft");
 
-    // L1: 4th active non-terminal task rejected with ERR_TIER_LIMIT
+    // L1: 4th active non-terminal task succeeds; 5th rejected with ERR_TIER_LIMIT
     const l1Fourth = addTasksToRun(
       l1Ok.value.state,
       [makeTaskInput({ id: "R3", grade: "light", kind: "research", title: "Read 3", inScope: [] })],
       NOW + 1,
     );
-    expect(l1Fourth.ok).toBe(false);
-    if (!l1Fourth.ok) expect(l1Fourth.error.code).toBe("ERR_TIER_LIMIT");
+    expect(l1Fourth.ok).toBe(true);
+    if (!l1Fourth.ok) return;
+    const l1Fifth = addTasksToRun(
+      l1Fourth.value.state,
+      [makeTaskInput({ id: "R4", grade: "light", kind: "research", title: "Read 4", inScope: [] })],
+      NOW + 2,
+    );
+    expect(l1Fifth.ok).toBe(false);
+    if (!l1Fifth.ok) {
+      expect(l1Fifth.error.code).toBe("ERR_TIER_LIMIT");
+      expect(l1Fifth.error.details).toMatchObject({ limit: 4 });
+    }
 
     // L1: 2nd concurrent write task rejected with ERR_TIER_LIMIT
     const l1SecondWrite = addTasksToRun(
@@ -543,9 +556,18 @@ describe("core/machine/dag", () => {
     );
     expect(l1SeqWrite.ok).toBe(true);
 
-    // L1: explicit worktree, independent review, and contract grade rejected
+    // L1: explicit worktree rejected recommending contract; review & contract grade rejected recommending team
+    const l1Wt = addTasksToRun(
+      l1Base,
+      [makeTaskInput({ id: "BW", grade: "light", kind: "implementation", title: "WT", isolation: "worktree" })],
+      NOW,
+    );
+    expect(l1Wt.ok).toBe(false);
+    if (!l1Wt.ok) {
+      expect(l1Wt.error.code).toBe("ERR_TIER_LIMIT");
+      expect(l1Wt.error.details).toMatchObject({ recommendedMode: "contract" });
+    }
     for (const bad of [
-      makeTaskInput({ id: "BW", grade: "light", kind: "implementation", title: "WT", isolation: "worktree" }),
       makeTaskInput({ id: "BR", grade: "light", kind: "review", title: "Review", inScope: [] }),
       makeTaskInput({ id: "BC", grade: "contract", kind: "implementation", title: "Contract" }),
     ]) {
@@ -554,7 +576,43 @@ describe("core/machine/dag", () => {
       if (!res.ok) expect(res.error.code).toBe("ERR_TIER_LIMIT");
     }
 
-    // L2 (team): single write task stays shared-soft; 2nd & 3rd concurrent writers auto-escalate to worktree
+    // L2 (team): explicit isolation:"worktree" rejected with ERR_TIER_LIMIT + recommendedMode:"contract"
+    const l2ExplicitWt = addTasksToRun(
+      makeRunState({ mode: "team" }),
+      [makeTaskInput({ id: "L2WT", grade: "contract", kind: "implementation", title: "L2 WT", isolation: "worktree", inScope: ["src/wt.ts"] })],
+      NOW,
+    );
+    expect(l2ExplicitWt.ok).toBe(false);
+    if (!l2ExplicitWt.ok) {
+      expect(l2ExplicitWt.error.code).toBe("ERR_TIER_LIMIT");
+      expect(l2ExplicitWt.error.details).toMatchObject({ recommendedMode: "contract" });
+    }
+
+    // Dual-channel clamp: role template worktree defaults silently clamp to shared-soft in L1/L2
+    const l1TemplateClamp = addTasksToRun(
+      l1Base,
+      [makeTaskInput({ id: "TC1", grade: "light", kind: "implementation", title: "Template L1", inScope: ["src/t1.ts"] })],
+      NOW,
+      { templateDefaultIsolation: { "engineer-1": "worktree" } },
+    );
+    expect(l1TemplateClamp.ok).toBe(true);
+    if (l1TemplateClamp.ok) {
+      expect(l1TemplateClamp.value.state.tasks["TC1"]?.isolation).toBe("shared-soft");
+      expect(l1TemplateClamp.value.warnings.some((w) => w.includes("Clamped") && w.includes("shared-soft"))).toBe(true);
+    }
+    const l2TemplateClamp = addTasksToRun(
+      makeRunState({ mode: "team" }),
+      [makeTaskInput({ id: "TC2", grade: "contract", kind: "implementation", title: "Template L2", inScope: ["src/t2.ts"] })],
+      NOW,
+      { templateDefaultIsolation: "worktree" },
+    );
+    expect(l2TemplateClamp.ok).toBe(true);
+    if (l2TemplateClamp.ok) {
+      expect(l2TemplateClamp.value.state.tasks["TC2"]?.isolation).toBe("shared-soft");
+      expect(l2TemplateClamp.value.warnings.some((w) => w.includes("Clamped") && w.includes("shared-soft"))).toBe(true);
+    }
+
+    // L2 (team): concurrent writers stay shared-soft (no error, no auto-escalation to worktree)
     const l2First = addTasksToRun(
       makeRunState({ mode: "team" }),
       [makeTaskInput({ id: "T1", grade: "contract", kind: "implementation", title: "First", inScope: ["src/a.ts"] })],
@@ -579,15 +637,17 @@ describe("core/machine/dag", () => {
       [
         makeTaskInput({ id: "T2", grade: "contract", kind: "implementation", title: "Second", inScope: ["src/b.ts"] }),
         makeTaskInput({ id: "T3", grade: "contract", kind: "repair", title: "Third", inScope: ["src/c.ts"] }),
+        makeTaskInput({ id: "T4", grade: "contract", kind: "implementation", title: "Fourth queued", inScope: ["src/d.ts"] }),
       ],
       NOW + 2,
     );
     expect(l2Concurrent.ok).toBe(true);
     if (!l2Concurrent.ok) return;
     expect(l2Concurrent.value.state.tasks["T1"]?.isolation).toBe("shared-soft");
-    expect(l2Concurrent.value.state.tasks["T2"]?.isolation).toBe("worktree");
-    expect(l2Concurrent.value.state.tasks["T3"]?.isolation).toBe("worktree");
-    expect(l2Concurrent.value.warnings.some((w) => w.includes("T2") && w.includes("worktree"))).toBe(true);
+    expect(l2Concurrent.value.state.tasks["T2"]?.isolation).toBe("shared-soft");
+    expect(l2Concurrent.value.state.tasks["T3"]?.isolation).toBe("shared-soft");
+    expect(l2Concurrent.value.state.tasks["T4"]?.isolation).toBe("shared-soft");
+    expect(l2Concurrent.value.warnings.some((w) => w.includes("worktree"))).toBe(false);
 
     // L3 (contract): phase-1 research/architecture/skeleton may be light;
     // phase-2 write tasks MUST be grade='contract' and forbid shared-soft.
@@ -648,7 +708,7 @@ describe("core/machine/dag", () => {
     expect(l1BadAmend.ok).toBe(false);
     if (!l1BadAmend.ok) expect(l1BadAmend.error.code).toBe("ERR_TIER_LIMIT");
 
-    // L2: amending W2.after = [] auto-escalates W2 from shared-soft to worktree (also tested with skeleton + impl)
+    // L2: amending W2.after = [] keeps both writers in shared-soft (no auto-escalation to worktree)
     const l2Seq = addTasksToRun(
       makeRunState({ mode: "team" }),
       [
@@ -663,7 +723,8 @@ describe("core/machine/dag", () => {
     const l2Amend = amendTaskInRun(l2Seq.value.state, { runId: l2Seq.value.state.runId, taskId: "W2", after: [] }, NOW + 1);
     expect(l2Amend.ok).toBe(true);
     if (l2Amend.ok) {
-      expect(l2Amend.value.task.isolation).toBe("worktree");
+      expect(l2Amend.value.task.isolation).toBe("shared-soft");
+      expect(l2Amend.value.state.tasks["SK1"]?.isolation).toBe("shared-soft");
     }
 
     // L3: amending inScope = [] on a contract write task is rejected with ERR_CONTRACT_VIOLATION
@@ -715,35 +776,36 @@ describe("core/machine/dag", () => {
     expect(l2Sever.ok).toBe(true);
     if (l2Sever.ok) {
       expect(l2Sever.value.state.tasks["W1"]?.isolation).toBe("shared-soft");
-      expect(l2Sever.value.state.tasks["W2"]?.isolation).toBe("worktree");
-      expect(l2Sever.value.events.some((e) => e.type === "task.amended" && e.taskId === "W2")).toBe(true);
+      expect(l2Sever.value.state.tasks["W2"]?.isolation).toBe("shared-soft");
+      expect(l2Sever.value.events).toHaveLength(1);
+      expect(l2Sever.value.events[0]).toMatchObject({ type: "task.amended", taskId: "R1" });
     }
+  });
 
-    // When the downstream writer already holds an active lease, preserve it and escalate the idle writer.
-    const l2ActiveDown = addTasksToRun(
-      makeRunState({ mode: "team" }),
-      [
-        makeTaskInput({ id: "W1", grade: "light", kind: "implementation", title: "W1", inScope: ["src/a.ts"] }),
-        makeTaskInput({ id: "R1", grade: "light", kind: "research", title: "R1", after: ["W1"], inScope: [] }),
-        makeTaskInput({ id: "W2", grade: "light", kind: "implementation", title: "W2", after: ["R1"], inScope: ["src/b.ts"] }),
-      ],
-      NOW,
-    );
-    expect(l2ActiveDown.ok).toBe(true);
-    if (!l2ActiveDown.ok) return;
-    const withActiveW2 = {
-      ...l2ActiveDown.value.state,
-      tasks: {
-        ...l2ActiveDown.value.state.tasks,
-        W2: { ...l2ActiveDown.value.state.tasks["W2"]!, activeAttemptId: "att-w2", status: "doing" as const },
-      },
-    };
-    const l2SeverPreserveActive = amendTaskInRun(withActiveW2, { runId: withActiveW2.runId, taskId: "R1", after: [] }, NOW + 1);
-    expect(l2SeverPreserveActive.ok).toBe(true);
-    if (l2SeverPreserveActive.ok) {
-      expect(l2SeverPreserveActive.value.state.tasks["W2"]?.isolation).toBe("shared-soft");
-      expect(l2SeverPreserveActive.value.state.tasks["W1"]?.isolation).toBe("worktree");
-    }
+  it("exports scopesOverlap, isFullRepoScope, and scopesConflictForSharedSoft for shared-soft locking", () => {
+    expect(isFullRepoScope([])).toBe(true);
+    expect(isFullRepoScope(["   ", "./"])).toBe(true);
+    expect(isFullRepoScope(["**"])).toBe(true);
+    expect(isFullRepoScope(["."])).toBe(true);
+    expect(isFullRepoScope(["*"])).toBe(true);
+    expect(isFullRepoScope(["**/*"])).toBe(true);
+    expect(isFullRepoScope(["/**"])).toBe(true);
+    expect(isFullRepoScope(["/"])).toBe(true);
+    expect(isFullRepoScope(["**/*.ts"])).toBe(true);
+    expect(isFullRepoScope(["*.ts"])).toBe(true);
+    expect(isFullRepoScope(["src/**", "*"])).toBe(true);
+    expect(isFullRepoScope(["packages/core/src/**"])).toBe(false);
+    expect(isFullRepoScope(["packages/core/src/index.ts"])).toBe(false);
+
+    expect(scopesOverlap("packages/core/src", "packages/core/src/index.ts")).toBe(true);
+    expect(scopesOverlap("packages/core/**", "packages/isolation/**")).toBe(false);
+    expect(scopesOverlap(".", "packages/core/src/index.ts")).toBe(true);
+    expect(scopesOverlap("*", "packages/core/src/index.ts")).toBe(true);
+
+    expect(scopesConflictForSharedSoft(["packages/core/**"], ["packages/isolation/**"])).toBe(false);
+    expect(scopesConflictForSharedSoft(["packages/core/**"], ["packages/core/src/machine/dag.ts"])).toBe(true);
+    expect(scopesConflictForSharedSoft([], ["packages/core/src/index.ts"])).toBe(true);
+    expect(scopesConflictForSharedSoft(["packages/core/**"], ["**"])).toBe(true);
   });
 
   it("B3: supports reviewQuorum=2 join barrier (pass+pass, duplicate reviewer rejected, pass+reject, pass+needs_revision, needs_revision+needs_revision dedup, 180s trailing timeout, rootTaskId propagation)", () => {

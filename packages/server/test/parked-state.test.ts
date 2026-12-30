@@ -827,7 +827,8 @@ describe("server parked state (orch_tasks park/unpark & member boundaries)", () 
     expect(afterAdvanceL1?.tasks["FIX-2"]?.status).toBe("todo");
     expect(afterAdvanceL1?.tasks["FIX-2"]?.activeAttemptId).toBeNull();
 
-    // In L2 (team) mode, parked shared-soft writer T1 escalates FIX-2 from shared-soft -> worktree
+    // In L2 (team) mode, parked shared-soft writer T1 (src/main.ts) does NOT escalate
+    // disjoint FIX-2 (src/fix2.ts) to worktree; it dispatches in-place in shared-soft.
     await store.saveSnapshotAtomic({
       ...afterAdvanceL1!,
       mode: "team",
@@ -837,8 +838,9 @@ describe("server parked state (orch_tasks park/unpark & member boundaries)", () 
       },
     });
     await engine.advanceRun(runId);
-    const afterEscalation = await store.loadSnapshot(runId);
-    expect(afterEscalation?.tasks["FIX-2"]?.isolation).toBe("worktree");
+    const afterL2Dispatch = await store.loadSnapshot(runId);
+    expect(afterL2Dispatch?.tasks["FIX-2"]?.isolation).toBe("shared-soft");
+    expect(afterL2Dispatch?.tasks["FIX-2"]?.activeAttemptId).toBeTruthy();
   });
 
   it("allows parked member_report and returns ERR_INVALID_STATE on done over HTTP /mcp while blocking /artifacts (PARK-03)", async () => {

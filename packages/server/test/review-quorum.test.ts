@@ -561,12 +561,12 @@ describe("server reviewQuorum dual-review join barrier", () => {
   });
 
   it("handles pass + reject by escalating immediately and never enqueueing into MergeQueue", async () => {
-    const rig = await setup("team");
+    const rig = await setup("contract");
     const { attR1, attR2 } = await rig.seedDualReviewedTask({
       reviewQuorum: 2,
     });
 
-    // In team mode with explicit reviewQuorum: 2, 1/2 pass must still NOT enqueue
+    // In contract mode with explicit reviewQuorum: 2, 1/2 pass must still NOT enqueue
     const r1Res = await routeMemberTool(
       rig.engine,
       "member_verdict",
@@ -1000,8 +1000,34 @@ describe("server reviewQuorum dual-review join barrier", () => {
     expect((dupClaim.data as { code: string }).code).toBe("ERR_SELF_REVIEW_FORBIDDEN");
   });
 
-  it("B3-R2-H1: blocks team-mode task with reviewQuorum=2 and 0 review tasks from auto-enqueueing into MergeQueue", async () => {
+  it("B3-R2-H1: blocks team-mode task with reviewQuorum=2 and rejects worktree isolation under L2 policy", async () => {
     const rig = await setup("team");
+    const rejectedWt = await routeCaptainTool(
+      rig.engine,
+      "orch_tasks",
+      {
+        action: "add",
+        runId: rig.runId,
+        tasks: [
+          {
+            id: "T-TEAM-WT-DENIED",
+            grade: "contract",
+            kind: "implementation",
+            title: "Team worktree denied",
+            objective: "Should fail in L2",
+            role: "engineer-1",
+            inScope: ["src/team.ts"],
+            acceptance: ["passes"],
+            verifyCommands: ["node -e \"process.exit(0)\""],
+            isolation: "worktree",
+          },
+        ],
+      },
+      CAPTAIN_REF,
+    );
+    expect(rejectedWt.isError).toBe(true);
+    expect((rejectedWt.data as { code: string }).code).toBe("ERR_TIER_LIMIT");
+
     const addRes = await routeCaptainTool(
       rig.engine,
       "orch_tasks",
@@ -1020,7 +1046,7 @@ describe("server reviewQuorum dual-review join barrier", () => {
             inScope: ["src/team.ts"],
             acceptance: ["passes"],
             verifyCommands: ["node -e \"process.exit(0)\""],
-            isolation: "worktree",
+            isolation: "shared-soft",
           },
         ],
       },
@@ -1029,15 +1055,9 @@ describe("server reviewQuorum dual-review join barrier", () => {
     expect(addRes.isError).toBeFalsy();
 
     const task = (await rig.store.loadSnapshot(rig.runId))!.tasks["T-TEAM-Q2"]!;
-    await rig.worktrees.ensureIntegrationBranch(rig.runId, "main");
     const wt = await rig.worktrees.provisionWorkspace(rig.runId, task);
     await fs.mkdir(path.join(wt.worktreePath!, "src"), { recursive: true });
     await fs.writeFile(path.join(wt.worktreePath!, "src", "team.ts"), "export const x = 1;\n", "utf8");
-    await execFile("git", ["add", "-A"], { cwd: wt.worktreePath! });
-    await execFile("git", ["commit", "-m", "team change"], {
-      cwd: wt.worktreePath!,
-      env: { ...process.env, GIT_TERMINAL_PROMPT: "0", LC_ALL: "C" },
-    });
 
     let attemptId = "";
     await rig.store.withRunLock(rig.runId, async () => {

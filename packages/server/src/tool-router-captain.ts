@@ -56,6 +56,7 @@ import {
   type RouteEndpoint,
   type RunState,
   type TaskContract,
+  type TaskIsolation,
   type TeamTopology,
   type TierRouteSpec,
   type ToolCallResult,
@@ -480,7 +481,7 @@ async function handleRun(engine: OrchestratorEngine, input: OrchRunInput, caller
         );
       }
       const preview = loaded.state;
-      if (input.mode === "team" || input.mode === "contract") {
+      if (MODE_POLICY_TABLE[input.mode].allowMergeQueue) {
         const check = transitionRunMode(preview, input.mode, engine.now());
         if (!check.ok) {
           return failResult(check.error);
@@ -569,6 +570,25 @@ function resolveRoleCfg(topology: TeamTopology, role: string): { tierId: string;
   const base = role.replace(/-\d+$/, "");
   const tier = topology.tiers[base] ? base : (Object.keys(topology.tiers)[0] ?? "engineer");
   return { tierId: tier, instructions: "" };
+}
+
+function buildTemplateDefaultIsolationMap(
+  topology: TeamTopology | null,
+  tasks: readonly NewTaskInput[],
+): Record<string, TaskIsolation> | undefined {
+  if (!topology) return undefined;
+  const map: Record<string, TaskIsolation> = {};
+  for (const task of tasks) {
+    const anchor = topology.anchors.find((a) => a.role === task.role);
+    const dynamic = !anchor
+      ? topology.dynamicRoles.find((d) => matchesPattern(d.pattern, task.role))
+      : undefined;
+    const iso = anchor?.isolation ?? dynamic?.isolation;
+    if (!iso) continue;
+    map[task.role] = iso;
+    if (task.id) map[task.id] = iso;
+  }
+  return Object.keys(map).length > 0 ? map : undefined;
 }
 
 async function resolveRoleRoute(
@@ -906,9 +926,15 @@ async function handleTasks(engine: OrchestratorEngine, input: OrchTasksInput, ca
       );
     }
     const pre = loaded.state;
+    const topology = await engine.resolveRunTopology(pre).catch(() => null);
+    const templateDefaultIsolation = buildTemplateDefaultIsolationMap(
+      topology,
+      input.tasks as NewTaskInput[],
+    );
+    const addCtx = templateDefaultIsolation ? { templateDefaultIsolation } : undefined;
     let ensuredBranch = false;
-    if (pre.mode === "team" || pre.mode === "contract") {
-      const preRes = addTasksToRun(pre, input.tasks as NewTaskInput[], engine.now());
+    if (MODE_POLICY_TABLE[pre.mode].allowWorktree) {
+      const preRes = addTasksToRun(pre, input.tasks as NewTaskInput[], engine.now(), addCtx);
       if (preRes.ok) {
         const preNeedsBranch = preRes.value.addedIds.some(
           (id) => preRes.value.state.tasks[id]?.isolation === "worktree",
@@ -935,10 +961,10 @@ async function handleTasks(engine: OrchestratorEngine, input: OrchTasksInput, ca
     }
     let branchTarget: { repoRoot: string; runId: string; baseBranch: string; integrationBranch: string; addedIds: string[] } | null = null;
     const addRes = await mutate(engine, input.runId, callerRef, (state, now) => {
-      const res = addTasksToRun(state, input.tasks as NewTaskInput[], now);
+      const res = addTasksToRun(state, input.tasks as NewTaskInput[], now, addCtx);
       if (!res.ok) return { error: res.error };
       const needsIntegrationBranch =
-        (res.value.state.mode === "team" || res.value.state.mode === "contract") &&
+        MODE_POLICY_TABLE[res.value.state.mode].allowWorktree &&
         res.value.addedIds.some((id) => res.value.state.tasks[id]?.isolation === "worktree");
       if (needsIntegrationBranch && !ensuredBranch) {
         branchTarget = {
@@ -1069,7 +1095,7 @@ async function handleTasks(engine: OrchestratorEngine, input: OrchTasksInput, ca
     }
     const pre = loaded.state;
     let ensuredBranch = false;
-    if (pre.mode === "team" || pre.mode === "contract") {
+    if (MODE_POLICY_TABLE[pre.mode].allowWorktree) {
       const preRes = promoteTaskToContract(pre, {
         runId: pre.runId, taskId: input.taskId, inScope: input.inScope, acceptance: input.acceptance,
         verifyCommands: input.verifyCommands,
@@ -1108,7 +1134,7 @@ async function handleTasks(engine: OrchestratorEngine, input: OrchTasksInput, ca
       if (
         !ensuredBranch &&
         res.value.task.isolation === "worktree" &&
-        (res.value.state.mode === "team" || res.value.state.mode === "contract")
+        MODE_POLICY_TABLE[res.value.state.mode].allowWorktree
       ) {
         branchTarget = {
           repoRoot: res.value.state.repoRoot,
@@ -1680,8 +1706,8 @@ async function handleNote(engine: OrchestratorEngine, input: OrchNoteInput, call
     if (!policy.allowSharedNotes) {
       return failResult({
         code: "ERR_TIER_LIMIT",
-        message: `${policy.tier} (${loaded.state.mode}) does not enable SharedNotes; escalate to L2 (team)`,
-        details: { mode: loaded.state.mode, tier: policy.tier, feature: "sharedNotes", recommendedMode: "team" },
+        message: `${policy.tier} (${loaded.state.mode}) does not enable SharedNotes; escalate to L1 (delegation) or L2 (team)`,
+        details: { mode: loaded.state.mode, tier: policy.tier, feature: "sharedNotes", recommendedMode: "delegation" },
       });
     }
     const notes = Object.values(loaded.state.sharedNotes);
@@ -1694,8 +1720,8 @@ async function handleNote(engine: OrchestratorEngine, input: OrchNoteInput, call
     if (!policy.allowSharedNotes) {
       return failResult({
         code: "ERR_TIER_LIMIT",
-        message: `${policy.tier} (${loaded.state.mode}) does not enable SharedNotes; escalate to L2 (team)`,
-        details: { mode: loaded.state.mode, tier: policy.tier, feature: "sharedNotes", recommendedMode: "team" },
+        message: `${policy.tier} (${loaded.state.mode}) does not enable SharedNotes; escalate to L1 (delegation) or L2 (team)`,
+        details: { mode: loaded.state.mode, tier: policy.tier, feature: "sharedNotes", recommendedMode: "delegation" },
       });
     }
     const meta = loaded.state.sharedNotes[input.key];
@@ -1718,8 +1744,8 @@ async function handleNote(engine: OrchestratorEngine, input: OrchNoteInput, call
       return {
         error: {
           code: "ERR_TIER_LIMIT",
-          message: `${policy.tier} (${state.mode}) does not enable SharedNotes; escalate to L2 (team)`,
-          details: { mode: state.mode, tier: policy.tier, feature: "sharedNotes", recommendedMode: "team" },
+          message: `${policy.tier} (${state.mode}) does not enable SharedNotes; escalate to L1 (delegation) or L2 (team)`,
+          details: { mode: state.mode, tier: policy.tier, feature: "sharedNotes", recommendedMode: "delegation" },
         },
       };
     }
@@ -1762,8 +1788,8 @@ async function handleMerge(engine: OrchestratorEngine, input: OrchMergeInput, ca
     if (!policy.allowMergeQueue) {
       return failResult({
         code: "ERR_TIER_LIMIT",
-        message: `${policy.tier} (${loaded.state.mode}) does not enable MergeQueue; escalate to L2 (team)`,
-        details: { mode: loaded.state.mode, tier: policy.tier, feature: "mergeQueue", recommendedMode: "team" },
+        message: `${policy.tier} (${loaded.state.mode}) does not enable MergeQueue; escalate to L3 (contract)`,
+        details: { mode: loaded.state.mode, tier: policy.tier, feature: "mergeQueue", recommendedMode: "contract" },
       });
     }
     if (loaded.state.status !== "active") {
@@ -1805,8 +1831,8 @@ async function handleMerge(engine: OrchestratorEngine, input: OrchMergeInput, ca
         return {
           error: {
             code: "ERR_TIER_LIMIT",
-            message: `${policy.tier} (${state.mode}) does not enable MergeQueue; escalate to L2 (team)`,
-            details: { mode: state.mode, tier: policy.tier, feature: "mergeQueue", recommendedMode: "team" },
+            message: `${policy.tier} (${state.mode}) does not enable MergeQueue; escalate to L3 (contract)`,
+            details: { mode: state.mode, tier: policy.tier, feature: "mergeQueue", recommendedMode: "contract" },
           },
         };
       }
@@ -1862,8 +1888,8 @@ async function handleMerge(engine: OrchestratorEngine, input: OrchMergeInput, ca
         return {
           error: {
             code: "ERR_TIER_LIMIT",
-            message: `${policy.tier} (${state.mode}) does not enable MergeQueue; escalate to L2 (team)`,
-            details: { mode: state.mode, tier: policy.tier, feature: "mergeQueue", recommendedMode: "team" },
+            message: `${policy.tier} (${state.mode}) does not enable MergeQueue; escalate to L3 (contract)`,
+            details: { mode: state.mode, tier: policy.tier, feature: "mergeQueue", recommendedMode: "contract" },
           },
         };
       }
@@ -1892,8 +1918,8 @@ async function handleMerge(engine: OrchestratorEngine, input: OrchMergeInput, ca
       return {
         error: {
           code: "ERR_TIER_LIMIT",
-          message: `${policy.tier} (${state.mode}) does not enable MergeQueue; escalate to L2 (team)`,
-          details: { mode: state.mode, tier: policy.tier, feature: "mergeQueue", recommendedMode: "team" },
+          message: `${policy.tier} (${state.mode}) does not enable MergeQueue; escalate to L3 (contract)`,
+          details: { mode: state.mode, tier: policy.tier, feature: "mergeQueue", recommendedMode: "contract" },
         },
       };
     }

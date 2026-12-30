@@ -4,6 +4,7 @@ import type {
   RunState,
   TeamTopology,
 } from "@baton/protocol";
+import { MODE_POLICY_TABLE } from "../machine/mode.js";
 import { t } from "./i18n.js";
 
 function compareStrings(a: string, b: string): number {
@@ -102,16 +103,23 @@ export function buildRunTailInjection(
     );
   }
 
-  // Role boundaries adapt by tier: L0/L1 omit SharedNotes and independent review.
-  const isLightMode = state.mode === "none" || state.mode === "delegation";
+  // Role boundaries adapt by tier: L0 omits SharedNotes & review; L1 enables SharedNotes but omits review.
+  const isNoneMode = state.mode === "none";
+  const isDelegationMode = state.mode === "delegation";
+  const isLightMode = isNoneMode || isDelegationMode;
+  const allowWorktree = MODE_POLICY_TABLE[state.mode].allowWorktree;
+  const effectiveTemplateIsolation = (iso: string): string =>
+    !allowWorktree && iso === "worktree" ? "shared-soft" : iso;
   const roleBoundaryLines: string[] = [
     t(lang, "run.tail.roleBoundaries"),
     t(lang, "run.tail.roleBoundary.captain"),
     t(
       lang,
-      isLightMode
-        ? "run.tail.roleBoundary.member.delegation"
-        : "run.tail.roleBoundary.member",
+      isNoneMode
+        ? "run.tail.roleBoundary.member.none"
+        : isDelegationMode
+          ? "run.tail.roleBoundary.member.delegation"
+          : "run.tail.roleBoundary.member",
     ),
   ];
   if (!isLightMode) {
@@ -143,7 +151,7 @@ export function buildRunTailInjection(
         role: anchor.role,
         tier: anchor.tier,
         singleton: anchor.singleton ? yes : no,
-        isolation: anchor.isolation,
+        isolation: effectiveTemplateIsolation(anchor.isolation),
         toolPolicy: anchor.toolPolicy,
       }),
     );
@@ -167,7 +175,7 @@ export function buildRunTailInjection(
         tier: role.tier,
         upgradeTiers: listOrNone(role.upgradeTiers, none),
         maxInstances: role.maxInstances,
-        isolation: role.isolation,
+        isolation: effectiveTemplateIsolation(role.isolation),
         toolPolicy: role.toolPolicy,
       }),
     );

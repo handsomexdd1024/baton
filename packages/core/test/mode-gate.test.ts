@@ -103,13 +103,39 @@ describe("core/machine/mode", () => {
     expect(promoted.ok).toBe(true);
     if (!promoted.ok) return;
     expect(promoted.value.task.grade).toBe("contract");
-    expect(promoted.value.task.isolation).toBe("worktree");
+    expect(promoted.value.task.isolation).toBe("shared-soft");
     expect(promoted.value.task.contractRevision).toBe(2);
     expect(promoted.value.events[0]).toMatchObject({
       type: "task.amended",
       taskId: "L1",
       contractRevision: 2,
     });
+
+    // W1-H2: explicit worktree isolation during L2 promote is rejected with ERR_TIER_LIMIT recommending contract.
+    const addedForWt = addTasksToRun(
+      promoted.value.state,
+      [makeTaskInput({ id: "L2-WT", grade: "light", kind: "implementation", title: "Try worktree" })],
+      NOW + 2,
+    );
+    expect(addedForWt.ok).toBe(true);
+    if (!addedForWt.ok) return;
+    const rejectedWt = promoteTaskToContract(
+      addedForWt.value.state,
+      {
+        runId: addedForWt.value.state.runId,
+        taskId: "L2-WT",
+        inScope: ["packages/core/src/wt.ts"],
+        verifyCommands: ["pnpm test"],
+        acceptance: ["ok"],
+        isolation: "worktree",
+      },
+      NOW + 3,
+    );
+    expect(rejectedWt.ok).toBe(false);
+    if (!rejectedWt.ok) {
+      expect(rejectedWt.error.code).toBe("ERR_TIER_LIMIT");
+      expect(rejectedWt.error.details?.recommendedMode).toBe("contract");
+    }
 
     // Promoting an already-contract task fails
     const again = promoteTaskToContract(
@@ -147,12 +173,38 @@ describe("core/machine/mode", () => {
     expect(resolveDefaultIsolation("team", "implementation")).toBe("shared-soft");
     expect(resolveDefaultIsolation("team", "implementation", "local", false, 1)).toBe("shared-soft");
 
-    // worktree: L3 (contract) defaults, and L2 (team) when concurrentWriters >= 2
+    // worktree: L3 (contract) defaults; L2 (team) no longer auto-escalates concurrent writers
     expect(resolveDefaultIsolation("contract", "implementation")).toBe("worktree");
     expect(resolveDefaultIsolation("contract", "skeleton")).toBe("worktree");
-    expect(resolveDefaultIsolation("team", "implementation", undefined, false, 2)).toBe("worktree");
-    expect(resolveDefaultIsolation("team", "repair", "local", false, 3)).toBe("worktree");
-    expect(resolveDefaultIsolation("team", "integration", undefined, false, 2)).toBe("worktree");
+    expect(resolveDefaultIsolation("team", "implementation", undefined, false, 2)).toBe("shared-soft");
+    expect(resolveDefaultIsolation("team", "repair", "local", false, 3)).toBe("shared-soft");
+    expect(resolveDefaultIsolation("team", "integration", undefined, false, 2)).toBe("shared-soft");
+
+    // template default clamping: worktree clamps to shared-soft when !policy.allowWorktree
+    expect(
+      resolveDefaultIsolation("delegation", "implementation", "local", false, undefined, "worktree"),
+    ).toBe("shared-soft");
+    expect(
+      resolveDefaultIsolation("team", "implementation", "local", false, undefined, "worktree"),
+    ).toBe("shared-soft");
+    expect(
+      resolveDefaultIsolation("none", "implementation", "local", false, undefined, "worktree"),
+    ).toBe("shared-soft");
+    expect(
+      resolveDefaultIsolation("contract", "implementation", "local", false, undefined, "worktree"),
+    ).toBe("worktree");
+    expect(
+      resolveDefaultIsolation("contract", "implementation", "local", false, undefined, "shared-soft"),
+    ).toBe("worktree");
+    expect(
+      resolveDefaultIsolation("team", "research", "local", false, undefined, "worktree"),
+    ).toBe("read-only");
+    expect(
+      resolveDefaultIsolation("team", "implementation", "exusiai", true, undefined, "worktree"),
+    ).toBe("remote-git");
+    expect(
+      resolveDefaultIsolation("team", "verification", "exusiai", true, undefined, "worktree"),
+    ).toBe("remote-env");
 
     // remote-env (GUI / verification / custom on remote host)
     expect(resolveDefaultIsolation("contract", "verification", "exusiai")).toBe("remote-env");
@@ -217,7 +269,7 @@ describe("core/machine/mode", () => {
     );
     expect(promotedLocal.ok).toBe(true);
     if (promotedLocal.ok) {
-      expect(promotedLocal.value.task.isolation).toBe("worktree");
+      expect(promotedLocal.value.task.isolation).toBe("shared-soft");
     }
 
     const promotedRemote = promoteTaskToContract(
@@ -236,6 +288,31 @@ describe("core/machine/mode", () => {
     if (promotedRemote.ok) {
       expect(promotedRemote.value.task.grade).toBe("contract");
       expect(promotedRemote.value.task.isolation).toBe("remote-git");
+    }
+
+    // L3 (contract) promote still defaults to worktree for local write tasks.
+    const l3PromoteState = makeRunState({ mode: "team" });
+    const l3PromoteAdded = addTasksToRun(
+      l3PromoteState,
+      [makeTaskInput({ id: "L3-P", grade: "light", kind: "implementation", title: "L3 Impl" })],
+      NOW + 3,
+    );
+    expect(l3PromoteAdded.ok).toBe(true);
+    if (!l3PromoteAdded.ok) return;
+    const l3Promoted = promoteTaskToContract(
+      { ...l3PromoteAdded.value.state, mode: "contract" },
+      {
+        runId: l3PromoteAdded.value.state.runId,
+        taskId: "L3-P",
+        inScope: ["packages/core/src/l3.ts"],
+        verifyCommands: ["pnpm test"],
+        acceptance: ["ok"],
+      },
+      NOW + 4,
+    );
+    expect(l3Promoted.ok).toBe(true);
+    if (l3Promoted.ok) {
+      expect(l3Promoted.value.task.isolation).toBe("worktree");
     }
 
     // L3 (contract) rejects promoting a write task explicitly down to shared-soft
@@ -277,20 +354,22 @@ describe("core/machine/mode", () => {
       tier: "L1",
       lockedGate: "auto",
       skipBriefAndKickoff: true,
-      maxActiveTasks: 3,
+      maxActiveTasks: 4,
       maxConcurrentWriters: 1,
       allowWorktree: false,
-      allowSharedNotes: false,
+      allowSharedNotes: true,
       allowReviewTasks: false,
       allowMergeQueue: false,
     });
     expect(MODE_POLICY_TABLE.team).toMatchObject({
       tier: "L2",
-      autoEscalateConcurrentWritersToWorktree: true,
-      allowWorktree: true,
+      maxConcurrentWriters: 3,
+      allowedWriteIsolations: ["shared-soft", "remote-env", "remote-git"],
+      autoEscalateConcurrentWritersToWorktree: false,
+      allowWorktree: false,
       allowSharedNotes: true,
       allowReviewTasks: true,
-      allowMergeQueue: true,
+      allowMergeQueue: false,
       requireIndependentReviewForMerge: false,
     });
     expect(MODE_POLICY_TABLE.contract).toMatchObject({
@@ -307,14 +386,27 @@ describe("core/machine/mode", () => {
       tier: "L1",
       mode: "delegation",
       skipBriefAndKickoff: true,
-      maxActiveTasks: 3,
+      maxActiveTasks: 4,
       maxConcurrentWriters: 1,
       allowWorktree: false,
-      allowSharedNotes: false,
+      allowSharedNotes: true,
       allowReviewTasks: false,
       allowMergeQueue: false,
       requireIndependentReviewForMerge: false,
       allowedWriteIsolations: ["shared-soft"],
+    });
+    expect(summarizeTierPolicy("team")).toEqual({
+      tier: "L2",
+      mode: "team",
+      skipBriefAndKickoff: false,
+      maxActiveTasks: null,
+      maxConcurrentWriters: 3,
+      allowWorktree: false,
+      allowSharedNotes: true,
+      allowReviewTasks: true,
+      allowMergeQueue: false,
+      requireIndependentReviewForMerge: false,
+      allowedWriteIsolations: ["shared-soft", "remote-env", "remote-git"],
     });
   });
 
@@ -762,7 +854,7 @@ describe("core/machine/gate", () => {
     };
     expect(inspectModeTransitionBlockers(withMergedRepair, "team").activeWorktrees).toHaveLength(0);
 
-    // (c) Downgrade team -> delegation blocked by queued >3 tasks / concurrent writers / worktree / contract grade
+    // (c) Downgrade team -> delegation blocked by queued >4 tasks / concurrent writers / contract grade
     const l2Queued = addTasksToRun(
       makeRunState({ mode: "team" }),
       [
@@ -770,19 +862,20 @@ describe("core/machine/gate", () => {
         makeTaskInput({ id: "Q2", grade: "light", kind: "implementation", title: "Q2", inScope: ["b.ts"] }),
         makeTaskInput({ id: "Q3", grade: "contract", kind: "research", title: "Q3", inScope: [] }),
         makeTaskInput({ id: "Q4", grade: "light", kind: "research", title: "Q4", inScope: [] }),
+        makeTaskInput({ id: "Q5", grade: "light", kind: "research", title: "Q5", inScope: [] }),
       ],
       NOW,
     );
     expect(l2Queued.ok).toBe(true);
     if (!l2Queued.ok) return;
+    expect(l2Queued.value.state.tasks["Q2"]?.isolation).toBe("shared-soft");
     const downL1 = transitionRunMode(l2Queued.value.state, "delegation", NOW + 1);
     expect(downL1.ok).toBe(false);
     if (!downL1.ok) {
       const b = (downL1.error.details as { blockers: { activeWorktrees: string[]; incompatibleTasks: string[] } }).blockers;
-      expect(b.activeWorktrees).toContain("Q2");
-      expect(b.incompatibleTasks.some((s) => s.includes("Q2:isolation=worktree"))).toBe(true);
+      expect(b.activeWorktrees).toHaveLength(0);
       expect(b.incompatibleTasks.some((s) => s.includes("Q3:grade=contract"))).toBe(true);
-      expect(b.incompatibleTasks.some((s) => s.includes("activeTasks=4>3"))).toBe(true);
+      expect(b.incompatibleTasks.some((s) => s.includes("activeTasks=5>4"))).toBe(true);
       expect(b.incompatibleTasks.some((s) => s.includes("concurrentWriters:Q1,Q2"))).toBe(true);
     }
 
@@ -839,7 +932,6 @@ describe("core/machine/gate", () => {
           id: "C_EMPTY",
           grade: "contract",
           kind: "implementation",
-          isolation: "worktree",
           title: "Empty scope contract task",
           inScope: ["   "],
           verifyCommands: ["pnpm test"],
@@ -855,7 +947,7 @@ describe("core/machine/gate", () => {
     if (!upEmptyScope.ok) {
       expect(upEmptyScope.error.code).toBe("ERR_INVALID_STATE");
       const b = (upEmptyScope.error.details as { blockers: { incompatibleTasks: string[] } }).blockers;
-      expect(b.incompatibleTasks).toContain("C_EMPTY:inScope=empty");
+      expect(b.incompatibleTasks.some((s) => s.includes("C_EMPTY:") && s.includes("inScope=empty"))).toBe(true);
     }
   });
 

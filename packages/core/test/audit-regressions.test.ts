@@ -401,7 +401,7 @@ describe("Audit regressions (core state machine)", () => {
       {
         reviewedIsolation: "read-only",
         reviewIsolation: "read-only",
-        expectedRepair: "worktree",
+        expectedRepair: "shared-soft",
         expectedRereview: "read-only",
       },
     ];

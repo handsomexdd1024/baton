@@ -1,8 +1,9 @@
 import { randomUUID } from "node:crypto";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import {
+  MAX_HOT_DIRTY_FILES,
   MODE_POLICY_TABLE,
   addTasksToRun,
   buildInitialTaskPacket,
@@ -12,14 +13,17 @@ import {
   computeReadyTaskIds,
   drainMemberPendingDeliveries,
   hasIndependentReviewPass,
+  isFullRepoScope,
   isNonTerminalLeaseStatus,
   isPhase2WriteKind,
+  isReadOnlyTaskKind,
   isWorkspaceWriterKind,
   issueLease,
   negotiateCapabilities,
   resolveEffectiveReviewQuorum,
   resolveTierRoute,
   revokeActiveLease,
+  scopesOverlap,
   shouldMergeSuccessWakeCaptain,
   shouldTaskCompletionWakeCaptain,
 } from "@baton/core";
@@ -42,7 +46,13 @@ import {
   type VerificationEvidence,
 } from "@baton/protocol";
 import {
+  HARD_BLOCKED_SECRET_GLOBS,
+  captureDirtyFingerprints,
+  matchesSecretGlob,
+} from "@baton/isolation";
+import {
   normalizeDedupSegment,
+  normalizeRepoRootKey,
   type OrchestratorEngine,
 } from "./engine.js";
 import type { MemberSessionRecord } from "./lease-registry.js";
@@ -50,6 +60,285 @@ import type { MemberSessionRecord } from "./lease-registry.js";
 const DEFAULT_TOKEN_TTL_MS = 30 * 60_000;
 const DEFAULT_MCP_HOST = "127.0.0.1";
 const DEFAULT_MCP_PORT = 18787;
+export const HOT_DIRTY_FILE_WINDOW_MS = 60_000;
+
+function normalizeRelPath(raw: string): string {
+  return raw
+    .trim()
+    .replaceAll("\\", "/")
+    .replace(/^\.\//, "")
+    .replace(/\/+$/, "");
+}
+
+function escapeRegExpChar(ch: string): string {
+  return /[.+^${}()|[\]\\]/.test(ch) ? `\\${ch}` : ch;
+}
+
+function globMatchesRelPath(relPath: string, rawPattern: string): boolean {
+  const file = normalizeRelPath(relPath);
+  const pattern = normalizeRelPath(rawPattern);
+  if (file.length === 0 || pattern.length === 0) return false;
+  if (pattern === "." || pattern === "*" || pattern === "**" || pattern === "**/*") {
+    return true;
+  }
+  if (!/[*?[\]]/.test(pattern)) {
+    return file === pattern || file.startsWith(`${pattern}/`);
+  }
+  let regex = "^";
+  for (let i = 0; i < pattern.length; i += 1) {
+    const ch = pattern[i]!;
+    if (ch === "*") {
+      if (pattern[i + 1] === "*") {
+        if (pattern[i + 2] === "/") {
+          regex += "(?:.*/)?";
+          i += 2;
+        } else {
+          regex += ".*";
+          i += 1;
+        }
+      } else {
+        regex += "[^/]*";
+      }
+    } else if (ch === "?") {
+      regex += "[^/]";
+    } else {
+      regex += escapeRegExpChar(ch);
+    }
+  }
+  regex += "$";
+  return new RegExp(regex).test(file);
+}
+
+function isSharedSoftScopeParticipant(task: TaskContract): boolean {
+  return task.isolation === "shared-soft" && !isReadOnlyTaskKind(task.kind);
+}
+
+function taskOwnInScopeCoversPath(task: TaskContract, relPath: string): boolean {
+  // Read-only tasks with empty inScope own no write paths, so verified sibling
+  // writes must still propagate into their baseline to avoid diff pollution.
+  if (isReadOnlyTaskKind(task.kind) && task.inScope.length === 0) return false;
+  if (isFullRepoScope(task.inScope)) return true;
+  return task.inScope.some((glob) => globMatchesRelPath(relPath, glob));
+}
+
+function matchesSecretGlobLocal(relPath: string): boolean {
+  return HARD_BLOCKED_SECRET_GLOBS.some((glob) => matchesSecretGlob(relPath, glob));
+}
+
+export function getActiveSharedSoftWriterLeases(
+  state: RunState,
+  opts?: { excludeTaskId?: string; excludeAttemptId?: string },
+): Array<{ lease: AttemptLease; task: TaskContract }> {
+  const out: Array<{ lease: AttemptLease; task: TaskContract }> = [];
+  for (const lease of Object.values(state.leases)) {
+    if (!isNonTerminalLeaseStatus(lease.status)) continue;
+    if (opts?.excludeTaskId && lease.taskId === opts.excludeTaskId) continue;
+    if (opts?.excludeAttemptId && lease.attemptId === opts.excludeAttemptId) {
+      continue;
+    }
+    const leaseTask = state.tasks[lease.taskId];
+    if (!leaseTask) continue;
+    if (!isSharedSoftScopeParticipant(leaseTask)) continue;
+    out.push({ lease, task: leaseTask });
+  }
+  return out;
+}
+
+export function collectOtherActiveSharedSoftScopesFromState(
+  state: RunState,
+  opts?: { excludeTaskId?: string; excludeAttemptId?: string },
+): string[] {
+  const scopes = new Set<string>();
+  for (const { task } of getActiveSharedSoftWriterLeases(state, opts)) {
+    // Never forward a full-repo or empty-prefix lock glob as an exclusion mask.
+    if (isFullRepoScope(task.inScope)) continue;
+    for (const pattern of task.inScope) {
+      const trimmed = pattern.trim();
+      if (trimmed.length > 0) scopes.add(trimmed);
+    }
+  }
+  return [...scopes];
+}
+
+export async function collectOtherActiveSharedSoftScopes(
+  engine: OrchestratorEngine,
+  repoRoot: string,
+  excludeTaskId: string,
+  excludeAttemptId?: string,
+  currentRunState?: RunState | null,
+): Promise<string[]> {
+  const targetRepo = normalizeRepoRootKey(repoRoot);
+  const scopes = new Set<string>();
+  const addFromState = (st: RunState, isCurrentRun: boolean): void => {
+    if (normalizeRepoRootKey(st.repoRoot) !== targetRepo) return;
+    // Task IDs (e.g. T1, T2) and attemptId timestamps are scoped per-run;
+    // only apply excludeTaskId/excludeAttemptId to the current run so sibling
+    // runs on the same repoRoot are never masked.
+    for (const pattern of collectOtherActiveSharedSoftScopesFromState(st, {
+      ...(isCurrentRun ? { excludeTaskId } : {}),
+      ...(isCurrentRun && excludeAttemptId ? { excludeAttemptId } : {}),
+    })) {
+      scopes.add(pattern);
+    }
+  };
+  if (currentRunState) {
+    addFromState(currentRunState, true);
+  }
+  const allRuns = await engine.listRuns().catch(() => [] as RunState[]);
+  for (const run of allRuns) {
+    if (currentRunState && run.runId === currentRunState.runId) continue;
+    if (run.status === "closed") continue;
+    addFromState(run, false);
+  }
+  return [...scopes];
+}
+
+export type SharedSoftDispatchGateResult =
+  | { allowed: true }
+  | {
+      allowed: false;
+      reason: "max_concurrent_writers" | "full_repo_lock" | "scope_overlap";
+      activeWriterCount: number;
+      conflictingTaskIds: string[];
+      candidateFullRepo: boolean;
+    };
+
+export function evaluateSharedSoftDispatchGate(
+  state: RunState,
+  task: TaskContract,
+  maxConcurrentWriters: number | null,
+): SharedSoftDispatchGateResult {
+  const isL1Writer = isWorkspaceWriterKind(task.kind);
+  const isSharedSoftWriter = isSharedSoftScopeParticipant(task);
+  if (!isL1Writer && !isSharedSoftWriter) return { allowed: true };
+
+  // L1 (delegation) keeps the strict single-writer cap across all writer kinds.
+  if (maxConcurrentWriters === 1) {
+    if (!isL1Writer) return { allowed: true };
+    const otherWriters = Object.values(state.leases).filter((lease) => {
+      if (!isNonTerminalLeaseStatus(lease.status)) return false;
+      if (lease.taskId === task.id) return false;
+      const leaseTask = state.tasks[lease.taskId];
+      return leaseTask !== undefined && isWorkspaceWriterKind(leaseTask.kind);
+    });
+    if (otherWriters.length > 0) {
+      return {
+        allowed: false,
+        reason: "max_concurrent_writers",
+        activeWriterCount: otherWriters.length,
+        conflictingTaskIds: [...new Set(otherWriters.map((l) => l.taskId))],
+        candidateFullRepo: isFullRepoScope(task.inScope),
+      };
+    }
+    return { allowed: true };
+  }
+
+  if (!isSharedSoftWriter) return { allowed: true };
+
+  const activeWriters = getActiveSharedSoftWriterLeases(state, {
+    excludeTaskId: task.id,
+  });
+  const candidateFullRepo = isFullRepoScope(task.inScope);
+
+  if (
+    maxConcurrentWriters !== null &&
+    activeWriters.length >= maxConcurrentWriters
+  ) {
+    return {
+      allowed: false,
+      reason: "max_concurrent_writers",
+      activeWriterCount: activeWriters.length,
+      conflictingTaskIds: [...new Set(activeWriters.map((w) => w.task.id))],
+      candidateFullRepo,
+    };
+  }
+
+  const conflictingTaskIds: string[] = [];
+  let hasFullRepoConflict = false;
+  for (const active of activeWriters) {
+    const activeFullRepo = isFullRepoScope(active.task.inScope);
+    if (candidateFullRepo || activeFullRepo) {
+      hasFullRepoConflict = true;
+      conflictingTaskIds.push(active.task.id);
+      continue;
+    }
+    let overlaps = false;
+    for (const a of task.inScope) {
+      for (const b of active.task.inScope) {
+        if (scopesOverlap(a, b)) {
+          overlaps = true;
+          break;
+        }
+      }
+      if (overlaps) break;
+    }
+    if (overlaps) {
+      conflictingTaskIds.push(active.task.id);
+    }
+  }
+
+  if (conflictingTaskIds.length > 0) {
+    return {
+      allowed: false,
+      reason: hasFullRepoConflict ? "full_repo_lock" : "scope_overlap",
+      activeWriterCount: activeWriters.length,
+      conflictingTaskIds: [...new Set(conflictingTaskIds)],
+      candidateFullRepo,
+    };
+  }
+
+  return { allowed: true };
+}
+
+/**
+ * Find baseline-dirty files intersecting `inScope` whose mtime is within the
+ * last `windowMs` (default 60s), sorted newest-first, deduplicated, capped at
+ * `maxFiles` (default 10).
+ */
+export async function collectHotDirtyFiles(params: {
+  worktreePath: string;
+  inScope: readonly string[];
+  baselineDirty: Readonly<Record<string, string>>;
+  now: number;
+  windowMs?: number;
+  maxFiles?: number;
+}): Promise<string[]> {
+  const {
+    worktreePath,
+    inScope,
+    baselineDirty,
+    now,
+    windowMs = HOT_DIRTY_FILE_WINDOW_MS,
+    maxFiles = MAX_HOT_DIRTY_FILES,
+  } = params;
+  const fullRepo = isFullRepoScope(inScope);
+  const candidates = new Set<string>();
+  for (const rawPath of Object.keys(baselineDirty)) {
+    const rel = normalizeRelPath(rawPath);
+    if (rel.length === 0) continue;
+    if (fullRepo || inScope.some((glob) => globMatchesRelPath(rel, glob))) {
+      candidates.add(rel);
+    }
+  }
+  const hot: Array<{ path: string; mtimeMs: number }> = [];
+  for (const rel of candidates) {
+    const abs = path.resolve(worktreePath, rel);
+    try {
+      const info = await stat(abs);
+      if (!info.isFile()) continue;
+      if (now - info.mtimeMs <= windowMs) {
+        hot.push({ path: rel, mtimeMs: info.mtimeMs });
+      }
+    } catch {
+      // File may have been deleted or renamed after baseline capture.
+    }
+  }
+  hot.sort((a, b) => {
+    if (b.mtimeMs !== a.mtimeMs) return b.mtimeMs - a.mtimeMs;
+    return a.path < b.path ? -1 : a.path > b.path ? 1 : 0;
+  });
+  return hot.slice(0, maxFiles).map((item) => item.path);
+}
 
 export const IDLE_REUSE_TOKEN_LIMITS = {
   coding512k: 105_000,
@@ -1005,20 +1294,38 @@ export async function dispatchReadyTasks(
 
   const readyIds = computeReadyTaskIds(seedSnapshot);
   if (readyIds.length === 0) return;
-  const hasOtherActiveWriter = (state: RunState, currentTaskId: string): boolean =>
-    Object.values(state.leases).some((lease) => {
-      if (!isNonTerminalLeaseStatus(lease.status)) return false;
-      if (lease.taskId === currentTaskId) return false;
-      const leaseTask = state.tasks[lease.taskId];
-      return leaseTask !== undefined && isWorkspaceWriterKind(leaseTask.kind);
-    });
+  const logDeferredScopeLock = (
+    targetTask: TaskContract,
+    policyMaxWriters: number | null,
+    gate: Extract<SharedSoftDispatchGateResult, { allowed: false }>,
+  ): void => {
+    engine.logger.info(
+      "dispatch",
+      "dispatch_deferred_scope_lock",
+      `Deferred task "${targetTask.id}" (${gate.reason}); staying in todo until active shared-soft writer(s) release`,
+      {
+        runId,
+        taskId: targetTask.id,
+        role: targetTask.role,
+        details: {
+          reason: gate.reason,
+          activeWriterCount: gate.activeWriterCount,
+          maxConcurrentWriters: policyMaxWriters,
+          candidateFullRepo: gate.candidateFullRepo,
+          conflictingTaskIds: gate.conflictingTaskIds,
+        },
+      },
+    );
+  };
   const isTaskCompatibleWithMode = (state: RunState, candidate: TaskContract): boolean => {
     const policy = MODE_POLICY_TABLE[state.mode];
     if (state.mode === "none") return false;
     if (state.mode === "delegation") {
       if (candidate.kind === "review") return false;
       if (candidate.grade !== "light") return false;
-      if (candidate.isolation === "worktree") return false;
+    }
+    if (!policy.allowWorktree && candidate.isolation === "worktree") {
+      return false;
     }
     if (state.mode === "contract" && isPhase2WriteKind(candidate.kind)) {
       if (candidate.grade !== "contract") return false;
@@ -1035,21 +1342,20 @@ export async function dispatchReadyTasks(
 
     const task = snapshot.tasks[taskId];
     if (!task || task.status !== "todo" || task.activeAttemptId !== null) continue;
-    let effectiveTask: TaskContract = task;
+    const effectiveTask: TaskContract = task;
 
     const modePolicy = MODE_POLICY_TABLE[snapshot.mode];
     if (!isTaskCompatibleWithMode(snapshot, task)) {
       continue;
     }
 
-    const hasOtherActiveWriteLease = hasOtherActiveWriter(snapshot, taskId);
-
-    if (
-      modePolicy.maxConcurrentWriters !== null &&
-      isWorkspaceWriterKind(task.kind) &&
-      hasOtherActiveWriteLease
-    ) {
-      // L1 (delegation): never dispatch a 2nd concurrent writer (includes skeleton).
+    const scopeGate = evaluateSharedSoftDispatchGate(
+      snapshot,
+      task,
+      modePolicy.maxConcurrentWriters,
+    );
+    if (!scopeGate.allowed) {
+      logDeferredScopeLock(task, modePolicy.maxConcurrentWriters, scopeGate);
       continue;
     }
 
@@ -1219,83 +1525,6 @@ export async function dispatchReadyTasks(
         providerCaps,
       );
 
-      let dispatchMode = snapshot.mode;
-      let dispatchBaseBranch = snapshot.baseBranch;
-      if (
-        modePolicy.autoEscalateConcurrentWritersToWorktree &&
-        isWorkspaceWriterKind(task.kind) &&
-        task.isolation === "shared-soft" &&
-        hasOtherActiveWriteLease
-      ) {
-        let escalationAborted = false;
-        let escalatedNow = false;
-        await engine.deps.store.withRunLock(runId, async () => {
-          const current = await engine.deps.store.loadSnapshot(runId);
-          if (!current || current.status !== "active") {
-            escalationAborted = true;
-            return;
-          }
-          const curTask = current.tasks[task.id];
-          if (
-            !curTask ||
-            curTask.status !== "todo" ||
-            curTask.activeAttemptId !== null ||
-            !isTaskCompatibleWithMode(current, curTask)
-          ) {
-            escalationAborted = true;
-            return;
-          }
-          dispatchMode = current.mode;
-          dispatchBaseBranch = current.baseBranch;
-          const curPolicy = MODE_POLICY_TABLE[current.mode];
-          const curHasOtherWriter = hasOtherActiveWriter(current, curTask.id);
-          if (
-            curPolicy.maxConcurrentWriters !== null &&
-            isWorkspaceWriterKind(curTask.kind) &&
-            curHasOtherWriter
-          ) {
-            escalationAborted = true;
-            return;
-          }
-          if (
-            curPolicy.autoEscalateConcurrentWritersToWorktree &&
-            isWorkspaceWriterKind(curTask.kind) &&
-            curTask.isolation === "shared-soft" &&
-            curHasOtherWriter
-          ) {
-            const ts = engine.now();
-            const updatedCurTask: TaskContract = {
-              ...curTask,
-              isolation: "worktree",
-              updatedAt: ts,
-            };
-            await engine.persistAndEmit(
-              {
-                ...current,
-                tasks: { ...current.tasks, [task.id]: updatedCurTask },
-                updatedAt: ts,
-              },
-              [],
-            );
-            effectiveTask = updatedCurTask;
-            escalatedNow = true;
-            return;
-          }
-          effectiveTask = curTask;
-        });
-        if (escalationAborted) {
-          releaseSlot();
-          continue;
-        }
-        if (escalatedNow) {
-          engine.logger.info("dispatch", "l2_auto_escalate_worktree", `Auto-escalated concurrent write task "${taskId}" to worktree under L2 (team)`, {
-            runId,
-            taskId,
-            role: task.role,
-          });
-        }
-      }
-
       const preProvisionSnap = await engine.deps.store.loadSnapshot(runId);
       if (!preProvisionSnap || preProvisionSnap.status !== "active") {
         releaseSlot();
@@ -1312,13 +1541,28 @@ export async function dispatchReadyTasks(
         releaseSlot();
         continue;
       }
+      const preProvisionPolicy = MODE_POLICY_TABLE[preProvisionSnap.mode];
+      const preProvisionGate = evaluateSharedSoftDispatchGate(
+        preProvisionSnap,
+        preProvisionTask,
+        preProvisionPolicy.maxConcurrentWriters,
+      );
+      if (!preProvisionGate.allowed) {
+        logDeferredScopeLock(
+          preProvisionTask,
+          preProvisionPolicy.maxConcurrentWriters,
+          preProvisionGate,
+        );
+        releaseSlot();
+        continue;
+      }
       if (hasLineageConflict(preProvisionSnap, runId, preProvisionTask)) {
         releaseSlot();
         continue;
       }
 
-      if (preProvisionTask.isolation === "worktree" && (dispatchMode === "team" || dispatchMode === "contract")) {
-        await engine.worktreesFor(preProvisionSnap.repoRoot).ensureIntegrationBranch(runId, dispatchBaseBranch);
+      if (preProvisionTask.isolation === "worktree" && preProvisionPolicy.allowWorktree) {
+        await engine.worktreesFor(preProvisionSnap.repoRoot).ensureIntegrationBranch(runId, preProvisionSnap.baseBranch);
       }
 
       const lineageKey = resolveTaskLineageRoot(preProvisionSnap.tasks, preProvisionTask);
@@ -1335,6 +1579,20 @@ export async function dispatchReadyTasks(
           leaseEpoch: lineageAttempt,
         },
       );
+      const hotDirtyFiles =
+        preProvisionTask.isolation === "shared-soft" &&
+        !isReadOnlyTaskKind(preProvisionTask.kind) &&
+        ws.worktreePath !== null &&
+        ws.baselineDirty !== undefined
+          ? await collectHotDirtyFiles({
+              worktreePath: ws.worktreePath,
+              inScope: preProvisionTask.inScope,
+              baselineDirty: ws.baselineDirty,
+              now: engine.now(),
+            })
+          : [];
+      const packetOpts =
+        hotDirtyFiles.length > 0 ? { hotDirtyFiles } : undefined;
       // AUD-43: cryptographic suffix prevents attemptId collisions.
       let freshLeaseEpoch = preProvisionTask.leaseEpoch + 1;
       let attemptId = `att-${preProvisionTask.id}-e${freshLeaseEpoch}-${engine.now()}-${randomUUID().slice(0, 8)}`;
@@ -1494,20 +1752,13 @@ export async function dispatchReadyTasks(
           if (curTask.isolation !== effectiveTask.isolation) return;
           if (hasLineageConflict(current, runId, curTask)) return;
           const curPolicy = MODE_POLICY_TABLE[current.mode];
-          const curHasOtherWriter = hasOtherActiveWriter(current, curTask.id);
-          if (
-            curPolicy.maxConcurrentWriters !== null &&
-            isWorkspaceWriterKind(curTask.kind) &&
-            curHasOtherWriter
-          ) {
-            return;
-          }
-          if (
-            curPolicy.autoEscalateConcurrentWritersToWorktree &&
-            isWorkspaceWriterKind(curTask.kind) &&
-            curTask.isolation === "shared-soft" &&
-            curHasOtherWriter
-          ) {
+          const curGate = evaluateSharedSoftDispatchGate(
+            current,
+            curTask,
+            curPolicy.maxConcurrentWriters,
+          );
+          if (!curGate.allowed) {
+            logDeferredScopeLock(curTask, curPolicy.maxConcurrentWriters, curGate);
             return;
           }
 
@@ -1580,6 +1831,7 @@ export async function dispatchReadyTasks(
             completedDeps,
             nextState.language,
             drained.deliveries,
+            { runId, ...packetOpts },
           );
           reuseAgentRef = curMember.agentRef;
 
@@ -1803,6 +2055,8 @@ export async function dispatchReadyTasks(
         previewLease,
         completedDeps,
         snapshot.language,
+        undefined,
+        { runId, ...packetOpts },
       );
       const sameHostAsCaptain = await isSameHostAsCaptain(
         engine,
@@ -1893,20 +2147,13 @@ export async function dispatchReadyTasks(
         if (curTask.isolation !== effectiveTask.isolation) return;
         if (hasLineageConflict(current, runId, curTask)) return;
         const curPolicy = MODE_POLICY_TABLE[current.mode];
-        const curHasOtherWriter = hasOtherActiveWriter(current, curTask.id);
-        if (
-          curPolicy.maxConcurrentWriters !== null &&
-          isWorkspaceWriterKind(curTask.kind) &&
-          curHasOtherWriter
-        ) {
-          return;
-        }
-        if (
-          curPolicy.autoEscalateConcurrentWritersToWorktree &&
-          isWorkspaceWriterKind(curTask.kind) &&
-          curTask.isolation === "shared-soft" &&
-          curHasOtherWriter
-        ) {
+        const curGate = evaluateSharedSoftDispatchGate(
+          current,
+          curTask,
+          curPolicy.maxConcurrentWriters,
+        );
+        if (!curGate.allowed) {
+          logDeferredScopeLock(curTask, curPolicy.maxConcurrentWriters, curGate);
           return;
         }
         const ts = engine.now();
@@ -2356,16 +2603,42 @@ export async function verifyAndCompleteTask(
       await git.run(repoRoot, ["worktree", "remove", "--force", tmpWt]).catch(() => undefined);
       await rm(tmpWtRoot, { recursive: true, force: true }).catch(() => undefined);
     }
-  } else if (lease.worktreePath !== null) {
-    evidence = await engine.deps.verifier.verifyGitDiffTask({
-      task,
-      lease,
-      worktreePath: lease.worktreePath,
-      ...(baselineDirty ? { baselineDirty } : {}),
-    });
   }
+  const verifiedLease = lease!;
+  const verifiedTask = task!;
+  const completedRole = verifiedLease.role;
+  const completedEpoch = verifiedLease.leaseEpoch;
+  let shouldWakeCaptain = true;
 
-  if (evidence && !evidence.allPassed) {
+  const isBranchlessSharedWorkspace =
+    verifiedLease.branchName === null &&
+    verifiedLease.worktreePath !== null &&
+    (verifiedTask.isolation === "shared-soft" ||
+      verifiedTask.isolation === "read-only" ||
+      isReadOnlyTaskKind(verifiedTask.kind));
+
+  const completeAfterVerify = async (
+    verifiedEvidence: VerificationEvidence | null,
+    postDirtyPatch: Readonly<Record<string, string | null>> | null,
+    preservedBaseline?: Readonly<Record<string, string>>,
+  ): Promise<
+    | {
+        ok: true;
+        evidence: VerificationEvidence | null;
+        enqueuedMerge: boolean;
+        piggybackMessages: MemberPendingDelivery[];
+      }
+    | {
+        ok: false;
+        code: string;
+        message: string;
+        details?: Record<string, unknown>;
+        hint?: string;
+        nextSteps?: string[];
+      }
+  > => {
+    const evidence = verifiedEvidence;
+    if (evidence && !evidence.allPassed) {
     const verificationDetails =
       evidence.kind === "git-diff"
         ? {
@@ -2397,9 +2670,9 @@ export async function verifyAndCompleteTask(
 
   if (
     evidence?.kind === "git-diff" &&
-    lease.worktreePath &&
-    lease.branchName &&
-    MERGEABLE_KINDS.has(task.kind)
+    verifiedLease.worktreePath &&
+    verifiedLease.branchName &&
+    MERGEABLE_KINDS.has(verifiedTask.kind)
   ) {
     // Re-check lease state under lock right before committing so a concurrent
     // park/revoke never mutates the parked branch or returns ERR_LEASE_REVOKED.
@@ -2484,8 +2757,8 @@ export async function verifyAndCompleteTask(
     // AUD-06: never swallow commitTaskChanges failure; return ERR_VERIFY_FAILED.
     try {
       await engine.worktreesFor(runRepoRoot).commitTaskChanges(
-        lease.worktreePath,
-        `orch(${runId}): ${task.id} ${task.title}`,
+        verifiedLease.worktreePath,
+        `orch(${runId}): ${verifiedTask.id} ${verifiedTask.title}`,
       );
     } catch (commitErr) {
       return {
@@ -2527,9 +2800,6 @@ export async function verifyAndCompleteTask(
       "Report a blocker via member_report and do not reuse the old attemptId.",
     ],
   };
-  const completedRole = lease.role;
-  const completedEpoch = lease.leaseEpoch;
-  let shouldWakeCaptain = true;
 
   await engine.deps.store.withRunLock(runId, async () => {
     const current = await engine.deps.store.loadSnapshot(runId);
@@ -2636,6 +2906,16 @@ export async function verifyAndCompleteTask(
     }
 
     engine.releaseLeaseTier(attemptId);
+    if (
+      isBranchlessSharedWorkspace &&
+      verifiedEvidence?.kind === "git-diff" &&
+      preservedBaseline !== undefined
+    ) {
+      // Restore the live baseline captured inside VerifyMutex before releasing
+      // the lock so concurrent member_task(done) calls neither expose an
+      // undefined window nor overwrite sibling propagations with stale copies.
+      engine.setLeaseBaselineDirty(attemptId, { ...preservedBaseline });
+    }
     engine.clearFallbackState(runId, taskId);
     await engine.persistAndEmit(nextState, events);
     engine.leaseRegistry.unbindByAttempt(runId, attemptId, {
@@ -2654,21 +2934,134 @@ export async function verifyAndCompleteTask(
     };
   });
 
-  const finalResult = result as
-    | {
-        ok: true;
-        evidence: VerificationEvidence | null;
-        enqueuedMerge: boolean;
-        piggybackMessages: MemberPendingDelivery[];
+    const completedOut = result as
+      | {
+          ok: true;
+          evidence: VerificationEvidence | null;
+          enqueuedMerge: boolean;
+          piggybackMessages: MemberPendingDelivery[];
+        }
+      | {
+          ok: false;
+          code: string;
+          message: string;
+          details?: Record<string, unknown>;
+          hint?: string;
+          nextSteps?: string[];
+        };
+    // W1-B1: Propagate post-completion hashes of verified shared-soft writes
+    // into all other active and review-pending branchless leases on the same
+    // repoRoot BEFORE releasing VerifyMutex.
+    if (
+      completedOut.ok &&
+      postDirtyPatch &&
+      Object.keys(postDirtyPatch).length > 0
+    ) {
+      const targetRepo = normalizeRepoRootKey(runRepoRoot);
+      const runsToPatch: RunState[] = [];
+      const curRunSnap = await engine.deps.store.loadSnapshot(runId).catch(() => null);
+      if (curRunSnap) runsToPatch.push(curRunSnap);
+      const otherRuns = await engine.listRuns().catch(() => [] as RunState[]);
+      for (const r of otherRuns) {
+        if (r.runId === runId) continue;
+        if (r.status === "closed") continue;
+        if (normalizeRepoRootKey(r.repoRoot) !== targetRepo) continue;
+        runsToPatch.push(r);
       }
-    | {
-        ok: false;
-        code: string;
-        message: string;
-        details?: Record<string, unknown>;
-        hint?: string;
-        nextSteps?: string[];
-      };
+      for (const st of runsToPatch) {
+        const isCurrentRun = st.runId === runId;
+        for (const otherLease of Object.values(st.leases)) {
+          if (isCurrentRun && otherLease.attemptId === attemptId) continue;
+          if (otherLease.branchName !== null || otherLease.worktreePath === null) {
+            continue;
+          }
+          if (engine.getLeaseBaselineDirty(otherLease.attemptId) === undefined) {
+            continue;
+          }
+          const otherTask = st.tasks[otherLease.taskId];
+          if (!otherTask) continue;
+          const isActiveSibling = isNonTerminalLeaseStatus(otherLease.status);
+          const isReviewPending =
+            otherLease.status === "completed" &&
+            otherTask.evidence?.kind === "git-diff" &&
+            (otherTask.verdict === null ||
+              Object.values(st.tasks).some(
+                (t) =>
+                  t.kind === "review" &&
+                  t.reviewedTaskId === otherTask.id &&
+                  t.status !== "cancelled",
+              ));
+          if (!isActiveSibling && !isReviewPending) continue;
+          const filteredPatch: Record<string, string | null> = {};
+          for (const [relPath, hash] of Object.entries(postDirtyPatch)) {
+            if (matchesSecretGlobLocal(relPath)) continue;
+            if (taskOwnInScopeCoversPath(otherTask, relPath)) continue;
+            filteredPatch[relPath] = hash;
+          }
+          if (Object.keys(filteredPatch).length > 0) {
+            engine.updateLeaseBaselineDirty(otherLease.attemptId, filteredPatch);
+          }
+        }
+      }
+    }
+    return completedOut;
+  };
+
+  let finalResult: Awaited<ReturnType<typeof completeAfterVerify>>;
+  if (isBranchlessSharedWorkspace && !evidence) {
+    const wtPath = lease.worktreePath!;
+    finalResult = await engine.withRepoVerifyMutex(runRepoRoot, async () => {
+      const freshState = await engine.deps.store
+        .loadSnapshot(runId)
+        .catch(() => null);
+      const otherActiveScopes = await collectOtherActiveSharedSoftScopes(
+        engine,
+        runRepoRoot,
+        taskId,
+        attemptId,
+        freshState,
+      );
+      const freshBaseline = engine.getLeaseBaselineDirty(attemptId);
+      const verifiedEvidence = await engine.deps.verifier.verifyGitDiffTask({
+        task: task!,
+        lease: lease!,
+        worktreePath: wtPath,
+        ...(freshBaseline ? { baselineDirty: freshBaseline } : {}),
+        ...(otherActiveScopes.length > 0 ? { otherActiveScopes } : {}),
+      });
+      let postDirtyPatch: Record<string, string | null> | null = null;
+      if (
+        verifiedEvidence.allPassed &&
+        verifiedEvidence.kind === "git-diff" &&
+        !isReadOnlyTaskKind(task!.kind) &&
+        verifiedEvidence.actualChangedPaths.length > 0
+      ) {
+        const currentDirty = await captureDirtyFingerprints(
+          engine.deps.verifier.git,
+          wtPath,
+        ).catch(() => null);
+        if (currentDirty) {
+          postDirtyPatch = {};
+          for (const rawPath of verifiedEvidence.actualChangedPaths) {
+            const rel = normalizeRelPath(rawPath);
+            if (rel.length === 0 || matchesSecretGlobLocal(rel)) continue;
+            postDirtyPatch[rel] = currentDirty[rel] ?? null;
+          }
+        }
+      }
+      return await completeAfterVerify(verifiedEvidence, postDirtyPatch, freshBaseline);
+    });
+  } else {
+    if (!evidence && lease.worktreePath !== null) {
+      evidence = await engine.deps.verifier.verifyGitDiffTask({
+        task,
+        lease,
+        worktreePath: lease.worktreePath,
+        ...(baselineDirty ? { baselineDirty } : {}),
+      });
+    }
+    finalResult = await completeAfterVerify(evidence, null);
+  }
   if (finalResult.ok) {
     await engine.notifyCaptainWithOptionalTerminal(
       runId,
