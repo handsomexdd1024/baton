@@ -632,6 +632,9 @@ function buildTeamSummary(topology: TeamTopology): LogicalTeamSummary {
     defaultMode: toSelectableEscalatorMode(topology.defaultMode),
     defaultGate: topology.defaultGate,
     ...(topology.reviewPolicy ? { reviewPolicy: topology.reviewPolicy } : {}),
+    ...(typeof topology.stallAlertsEnabled === "boolean"
+      ? { stallAlertsEnabled: topology.stallAlertsEnabled }
+      : {}),
     roleIds,
     // Pass through flat TeamRole values untouched (no legacy tier/profile reshaping).
     roles: topology.roles,

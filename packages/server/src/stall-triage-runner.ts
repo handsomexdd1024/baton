@@ -24,6 +24,7 @@ import {
 import {
   CAPTAIN_OUTBOX_MAX_TEXT_CHARS,
   STALL_TRIAGE_RESULT_JSON_SCHEMA,
+  resolveStallAlertsEnabled,
   type AgentRef,
   type AttemptLease,
   type OrchEvent,
@@ -586,6 +587,14 @@ export class StallTriageRunner {
     await this.engine.deps.store.withRunLock(runId, async () => {
       const state = await this.engine.deps.store.loadSnapshot(runId);
       if (!state || state.status !== "active") return;
+      if (
+        !resolveStallAlertsEnabled(
+          state.mode,
+          state.teamTopology?.stallAlertsEnabled,
+        )
+      ) {
+        return;
+      }
       const lease = state.leases[attemptId];
       if (!lease || lease.status !== "active") return;
 
@@ -1179,6 +1188,11 @@ export class StallTriageRunner {
               ...(triageRoleProfile !== undefined
                 ? { profile: triageRoleProfile }
                 : {}),
+              ...(triageRunState &&
+              triageRunState.captainRef.workspaceId &&
+              triageRunState.captainRef.workspaceId !== "paseo"
+                ? { workspaceId: triageRunState.captainRef.workspaceId }
+                : {}),
               systemPrompt: promptBundle.systemPrompt,
               userPayload: promptBundle.userPayload,
               outputSchema: STALL_TRIAGE_RESULT_JSON_SCHEMA,
@@ -1377,6 +1391,16 @@ export class StallTriageRunner {
     if (this.disposed) return null;
     const runState = await this.engine.deps.store.loadSnapshot(params.runId).catch(() => null);
     const config = this.resolveConfig(runState?.runOverlay);
+    if (
+      !runState ||
+      !resolveStallAlertsEnabled(
+        runState.mode,
+        runState.teamTopology?.stallAlertsEnabled,
+      )
+    ) {
+      incrementMetric(this.metrics.runsTotal, makeMetricKey("phase1_annotate", "skipped_disabled"));
+      return null;
+    }
     if (!config.enabled) {
       incrementMetric(this.metrics.runsTotal, makeMetricKey("phase1_annotate", "skipped_disabled"));
       return null;
@@ -1529,6 +1553,19 @@ export class StallTriageRunner {
 
     const taskPromise = (async () => {
       try {
+        const gateState = await this.engine.deps.store
+          .loadSnapshot(runId)
+          .catch(() => null);
+        if (
+          !gateState ||
+          !resolveStallAlertsEnabled(
+            gateState.mode,
+            gateState.teamTopology?.stallAlertsEnabled,
+          )
+        ) {
+          incrementMetric(this.metrics.runsTotal, makeMetricKey("phase2_gate", "skipped_disabled"));
+          return;
+        }
         const res = await this.executeSidecar({
           phase: "phase2_gate",
           runId,
@@ -1772,6 +1809,19 @@ export class StallTriageRunner {
 
     const taskPromise = (async () => {
       try {
+        const gateState = await this.engine.deps.store
+          .loadSnapshot(runId)
+          .catch(() => null);
+        if (
+          !gateState ||
+          !resolveStallAlertsEnabled(
+            gateState.mode,
+            gateState.teamTopology?.stallAlertsEnabled,
+          )
+        ) {
+          incrementMetric(this.metrics.runsTotal, makeMetricKey("phase2_gate", "skipped_disabled"));
+          return;
+        }
         const res = await this.executeSidecar({
           phase: "phase2_gate",
           runId,

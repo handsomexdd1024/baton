@@ -102,6 +102,7 @@ export interface LogicalTeamSummary {
   readonly defaultMode: SelectableEscalatorMode;
   readonly defaultGate: HumanGate;
   readonly reviewPolicy?: ReviewPolicy;
+  readonly stallAlertsEnabled?: boolean;
   readonly roleIds: ReadonlyArray<string>;
   /** Actual flat role definitions; no profile or tier projection. */
   readonly roles: ReadonlyArray<TeamRole>;

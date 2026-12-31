@@ -417,6 +417,11 @@ export const TeamTopologySchema = z
     maxActiveMembers: z.number().int().positive().default(10),
     defaultCaptainProfileId: z.string().min(1).optional(),
     reviewPolicy: ReviewPolicySchema.optional(),
+    /**
+     * Team-level stall alerts switch. Undefined means enabled in L2/L3 modes;
+     * L0/L1 always resolve to false via `resolveStallAlertsEnabled`.
+     */
+    stallAlertsEnabled: z.boolean().optional(),
     roles: z.array(TeamRoleSchema).min(1),
   })
   .strict()
@@ -434,6 +439,19 @@ export const TeamTopologySchema = z
     });
   });
 export type TeamTopology = z.infer<typeof TeamTopologySchema>;
+
+/**
+ * Runtime hard gate for stall alerts: L0 (`none`) and L1 (`delegation`) are
+ * always disabled; L2 (`team`) and L3 (`contract`) default enabled unless the
+ * team explicitly sets `stallAlertsEnabled: false`.
+ */
+export function resolveStallAlertsEnabled(
+  mode: RunMode,
+  stallAlertsEnabled?: boolean,
+): boolean {
+  if (mode !== "team" && mode !== "contract") return false;
+  return stallAlertsEnabled !== false;
+}
 
 /** Stable lookup key for a team template; `name` is its display name. */
 export function teamKey(team: Pick<TeamTopology, "id" | "name">): string {

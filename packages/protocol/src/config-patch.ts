@@ -32,6 +32,7 @@ export const TeamFieldPatchSchema = z.discriminatedUnion("field", [
   z.object({ field: z.literal("mergeStrategy"), value: MergeStrategySchema }),
   z.object({ field: z.literal("language"), value: PromptLanguageSchema }),
   z.object({ field: z.literal("maxActiveMembers"), value: z.number().int().positive() }),
+  z.object({ field: z.literal("stallAlertsEnabled"), value: z.boolean() }),
 ]);
 export type TeamFieldPatch = z.infer<typeof TeamFieldPatchSchema>;
 

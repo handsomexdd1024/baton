@@ -625,6 +625,259 @@ export function unparkLease(
   });
 }
 
+/**
+ * Renews an escalated/stalled task lease in place: issues a fresh active lease
+ * with an incremented `leaseEpoch`, reusing the prior lease's physical worktree
+ * coordinates (`worktreePath` / `branchName` / `baseCommit`) and `agentRef`,
+ * resetting stall observation fields, and rebinding the original member.
+ *
+ * Rejects terminal tasks, `waiting_dependency` (use unpark), tasks that still
+ * hold an active lease, non-escalated/non-stalled tasks, and retired / offline /
+ * busy members.
+ */
+export function renewStalledLease(
+  state: RunState,
+  taskId: string,
+  reason: string | undefined,
+  now: number,
+): KernelResult<{
+  state: RunState;
+  lease: AttemptLease;
+  task: TaskContract;
+  priorLease: AttemptLease;
+  events: OrchEvent[];
+}> {
+  if (state.status !== "active") {
+    return err(
+      "ERR_INVALID_STATE",
+      `Cannot renew lease for task "${taskId}" while run "${state.runId}" is in status "${state.status}"`,
+      { runId: state.runId, taskId, status: state.status },
+    );
+  }
+
+  const task = state.tasks[taskId];
+  if (!task) {
+    return err("ERR_NOT_FOUND", `Task "${taskId}" not found`, { taskId });
+  }
+
+  const activeLease =
+    task.activeAttemptId !== null
+      ? state.leases[task.activeAttemptId]
+      : undefined;
+
+  if (
+    task.status === "done" ||
+    task.status === "cancelled" ||
+    task.status === "failed"
+  ) {
+    return err(
+      "ERR_INVALID_STATE",
+      `Cannot renew lease for task "${taskId}" in terminal status "${task.status}"`,
+      { taskId, status: task.status },
+    );
+  }
+
+  if (task.status === "waiting_dependency") {
+    return err(
+      "ERR_INVALID_STATE",
+      `Task "${taskId}" is parked in waiting_dependency; use unpark instead of renew_lease`,
+      {
+        taskId,
+        status: task.status,
+        activeAttemptId: task.activeAttemptId,
+        hint: "call orch_tasks(action=\"unpark\", ...)",
+      },
+    );
+  }
+
+  if (activeLease?.status === "active") {
+    return err(
+      "ERR_INVALID_STATE",
+      `Task "${taskId}" already has an active lease "${activeLease.attemptId}"; nothing to renew`,
+      {
+        taskId,
+        attemptId: activeLease.attemptId,
+        leaseStatus: activeLease.status,
+      },
+    );
+  }
+
+  const renewable =
+    task.status === "escalated" ||
+    (task.status === "doing" && activeLease?.status === "stalled");
+  if (!renewable) {
+    return err(
+      "ERR_INVALID_STATE",
+      `Cannot renew lease for task "${taskId}" in task status "${task.status}" / lease status "${activeLease?.status ?? "none"}" (expected escalated, or doing with a stalled lease)`,
+      {
+        taskId,
+        status: task.status,
+        attemptId: task.activeAttemptId,
+        leaseStatus: activeLease?.status ?? null,
+      },
+    );
+  }
+
+  let priorLease: AttemptLease | undefined;
+  if (task.activeAttemptId !== null) {
+    const byActive = state.leases[task.activeAttemptId];
+    if (byActive && byActive.taskId === taskId) priorLease = byActive;
+  }
+  if (!priorLease) {
+    priorLease = Object.values(state.leases)
+      .filter((lease) => lease.taskId === taskId)
+      .sort((a, b) => b.leaseEpoch - a.leaseEpoch)[0];
+  }
+  if (!priorLease) {
+    return err(
+      "ERR_INVALID_STATE",
+      `Task "${taskId}" has no prior lease to renew`,
+      { taskId, status: task.status },
+    );
+  }
+
+  if (
+    priorLease.status !== "stalled" &&
+    priorLease.status !== "revoked" &&
+    priorLease.status !== "interrupted"
+  ) {
+    return err(
+      "ERR_INVALID_STATE",
+      `Cannot renew task "${taskId}" from lease "${priorLease.attemptId}" in status "${priorLease.status}" (expected stalled, revoked, or interrupted)`,
+      {
+        taskId,
+        attemptId: priorLease.attemptId,
+        leaseStatus: priorLease.status,
+      },
+    );
+  }
+
+  const member = state.members[priorLease.role];
+  if (!member) {
+    return err(
+      "ERR_INVALID_STATE",
+      `Cannot renew task "${taskId}" because member role "${priorLease.role}" is not registered`,
+      { taskId, role: priorLease.role },
+    );
+  }
+  if (member.state === "retired" || member.state === "offline") {
+    return err(
+      "ERR_INVALID_STATE",
+      `Cannot renew task "${taskId}" because member role "${priorLease.role}" is ${member.state}`,
+      { taskId, role: priorLease.role, memberState: member.state },
+    );
+  }
+  const otherActiveLease = Object.values(state.leases).find(
+    (lease) =>
+      lease.role === priorLease.role &&
+      lease.taskId !== taskId &&
+      lease.status === "active",
+  );
+  if (
+    (member.activeTaskId !== null && member.activeTaskId !== taskId) ||
+    otherActiveLease !== undefined
+  ) {
+    return err(
+      "ERR_INVALID_STATE",
+      `Cannot renew task "${taskId}" because member role "${priorLease.role}" is busy on task "${member.activeTaskId ?? otherActiveLease?.taskId ?? "unknown"}"`,
+      {
+        taskId,
+        role: priorLease.role,
+        memberActiveTaskId: member.activeTaskId,
+        busyTaskId: member.activeTaskId ?? otherActiveLease?.taskId ?? null,
+        busyAttemptId: otherActiveLease?.attemptId ?? null,
+      },
+    );
+  }
+
+  const nextEpoch = Math.max(task.leaseEpoch, priorLease.leaseEpoch) + 1;
+  let suffix = 1;
+  let attemptId = `att-${taskId}-e${nextEpoch}-${now}-r${suffix}`;
+  while (Object.prototype.hasOwnProperty.call(state.leases, attemptId)) {
+    suffix += 1;
+    attemptId = `att-${taskId}-e${nextEpoch}-${now}-r${suffix}`;
+  }
+
+  const renewedLease: AttemptLease = {
+    attemptId,
+    taskId,
+    role: priorLease.role,
+    agentRef: priorLease.agentRef,
+    leaseEpoch: nextEpoch,
+    contractRevision: task.contractRevision,
+    baseCommit: priorLease.baseCommit,
+    worktreePath: priorLease.worktreePath,
+    branchName: priorLease.branchName,
+    status: "active",
+    startedAt: now,
+    lastActivityAt: now,
+    remindersSent: 0,
+    stallGraceCount: 0,
+    stallGraceUntil: null,
+    degradedCapabilities: [...(priorLease.degradedCapabilities ?? [])],
+  };
+
+  // Prior lease is already non-active (stalled/revoked/interrupted) — keep it
+  // untouched so the renewal record retains its original terminal reason.
+  const priorLeaseNext: AttemptLease = priorLease;
+
+  const renewedTask: TaskContract = {
+    ...task,
+    status: "doing",
+    activeAttemptId: attemptId,
+    leaseEpoch: nextEpoch,
+    updatedAt: now,
+  };
+
+  const trimmedReason = reason?.trim();
+  const nextSeq = state.eventSeq + 1;
+  const events: OrchEvent[] = [
+    {
+      seq: nextSeq,
+      runId: state.runId,
+      at: now,
+      type: "lease.resumed",
+      taskId,
+      attemptId,
+      leaseEpoch: nextEpoch,
+      role: priorLease.role,
+      reason: trimmedReason
+        ? `lease_renewed: ${trimmedReason}`
+        : "lease_renewed",
+    },
+  ];
+
+  const nextState: RunState = {
+    ...state,
+    tasks: { ...state.tasks, [taskId]: renewedTask },
+    leases: {
+      ...state.leases,
+      [priorLease.attemptId]: priorLeaseNext,
+      [attemptId]: renewedLease,
+    },
+    members: {
+      ...state.members,
+      [priorLease.role]: {
+        ...member,
+        state: "working",
+        activeTaskId: taskId,
+        activeAttemptId: attemptId,
+        lastSeenAt: now,
+      },
+    },
+    eventSeq: nextSeq,
+    updatedAt: now,
+  };
+
+  return ok({
+    state: nextState,
+    lease: renewedLease,
+    task: renewedTask,
+    priorLease,
+    events,
+  });
+}
+
 export function assertActiveLease(
   state: RunState,
   taskId: string,

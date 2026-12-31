@@ -11,12 +11,14 @@ import {
   type OrchestratorLogger,
 } from "@baton/core";
 import { GitExec, KernelVerifier, MergeQueue, WorktreeManager } from "@baton/isolation";
-import type {
-  AgentRef,
-  RunOverlay,
-  StallTriageResult,
-  TaskContract,
-  TeamTopology,
+import {
+  resolveStallAlertsEnabled,
+  type AgentRef,
+  type RunMode,
+  type RunOverlay,
+  type StallTriageResult,
+  type TaskContract,
+  type TeamTopology,
 } from "@baton/protocol";
 import {
   CIRCUIT_FAILURE_THRESHOLD,
@@ -245,6 +247,7 @@ describe("Wave 2C: Server Layer 1 funnel, Phase 1 async annotation, and Phase 2 
   async function setupRig(opts?: {
     profile?: RunOverlay;
     topology?: TeamTopology;
+    mode?: RunMode;
     livenessPolicy?: { maxL1Reminders: number; zeroByteStallMs: number; idleGraceMs: number };
     initialNow?: number;
     captainDebounceMs?: number;
@@ -319,7 +322,7 @@ describe("Wave 2C: Server Layer 1 funnel, Phase 1 async annotation, and Phase 2 
       repoRoot,
       teamName: topology.name,
       teamTopology: topology,
-      mode: "contract",
+      mode: opts?.mode ?? "contract",
       gate: "auto",
       captainRef: CAPTAIN_REF,
       testAuthorExempt: true,
@@ -1687,5 +1690,200 @@ describe("Wave 2C: Server Layer 1 funnel, Phase 1 async annotation, and Phase 2 
     expect(rig.engine.stallTriage.isInCooldown(att, rig.getNow())).toBe(true);
     rig.engine.releaseLeaseRole(att);
     expect(rig.engine.stallTriage.isInCooldown(att, rig.getNow())).toBe(false);
+  });
+
+  it("resolveStallAlertsEnabled only enables stall alerts for L2 team and L3 contract", () => {
+    for (const mode of ["none", "delegation"] as const) {
+      expect(resolveStallAlertsEnabled(mode, undefined)).toBe(false);
+      expect(resolveStallAlertsEnabled(mode, true)).toBe(false);
+      expect(resolveStallAlertsEnabled(mode, false)).toBe(false);
+    }
+    for (const mode of ["team", "contract"] as const) {
+      expect(resolveStallAlertsEnabled(mode, undefined)).toBe(true);
+      expect(resolveStallAlertsEnabled(mode, true)).toBe(true);
+      expect(resolveStallAlertsEnabled(mode, false)).toBe(false);
+    }
+  });
+
+  it("team-level stallAlertsEnabled=false skips sweep reminders, L2 escalations, sidecar queues, and turn_finished reminders while preserving attention cleanup", async () => {
+    const rig = await setupRig({
+      mode: "team",
+      topology: { ...makeTriageTopology(), stallAlertsEnabled: false },
+      livenessPolicy: { maxL1Reminders: 2, zeroByteStallMs: 180_000, idleGraceMs: 15_000 },
+    });
+    const s0 = await rig.addTasks([makeWorktreeTask({ id: "t-off", role: "engineer-1" })]);
+    const att = s0.tasks["t-off"]!.activeAttemptId!;
+    const ref = s0.members["engineer-1"]!.agentRef;
+
+    // Sweep path: idle > idleGraceMs would normally emit an L1 reminder.
+    rig.driver.setAgentStateOverride(ref, "idle");
+    rig.advanceMs(25_000);
+    rig.driver.setAgentActivity(ref, {
+      activities: [{ seq: 1, at: rig.getNow() - 20_000, kind: "assistant_message", text: "done thinking" }],
+      latestSeqEnd: 1,
+      activeTurnId: null,
+      contextTokens: 500,
+      hasCompletedNonErrorToolCallInTail: false,
+      truncated: false,
+    });
+    await rig.engine.reconcileSweep();
+    const s1 = (await rig.engine.getRun(rig.runId))!;
+    expect(s1.leases[att]!.status).toBe("active");
+    expect(s1.leases[att]!.remindersSent).toBe(0);
+    expect(rig.driver.triageRequests).toHaveLength(0);
+    expect(
+      rig.driver.calls.filter(
+        (c) => c.method === "sendMessage" && c.agentRef.agentId === ref.agentId,
+      ),
+    ).toHaveLength(0);
+
+    // Direct runner entry points must defensively skip when gated off.
+    const task = s1.tasks["t-off"]!;
+    const lease = s1.leases[att]!;
+    const cfg = rig.engine.stallTriage.resolveConfig(rig.profile);
+    const card = await rig.engine.stallTriage.triggerPhase1Annotation({
+      runId: rig.runId,
+      task,
+      lease,
+      dirtyBytes: 0,
+      now: rig.getNow(),
+    });
+    expect(card).toBeNull();
+    expect(rig.engine.stallTriage.metrics.runsTotal["phase1_annotate|skipped_disabled"]).toBe(1);
+
+    const sample = await rig.engine.stallTriage.collectTelemetrySample(lease, cfg, rig.getNow());
+    expect(
+      rig.engine.stallTriage.launchEarlyGreyZoneTriage({
+        runId: rig.runId,
+        task,
+        lease,
+        sample,
+        config: cfg,
+        now: rig.getNow(),
+      }),
+    ).toBe(true);
+    await waitFor(() => !rig.engine.stallTriage.isAttemptInFlight(att));
+    expect(
+      rig.engine.stallTriage.launchPhase2Gate({
+        runId: rig.runId,
+        task,
+        lease,
+        sample,
+        config: cfg,
+        now: rig.getNow(),
+      }),
+    ).toBe(true);
+    await waitFor(() => !rig.engine.stallTriage.isAttemptInFlight(att));
+    expect(rig.driver.triageRequests).toHaveLength(0);
+    expect(rig.engine.stallTriage.metrics.runsTotal["phase2_gate|skipped_disabled"]).toBe(2);
+
+    // turn_finished path: attention cleanup still runs, but no L1 reminder fires.
+    rig.driver.emitPermissionWaiting(ref, "shell");
+    await waitFor(
+      async () =>
+        (await rig.engine.getRun(rig.runId))!.members["engineer-1"]!.state === "attention",
+    );
+    rig.driver.emitTurnFinished(ref);
+    await waitFor(
+      async () =>
+        (await rig.engine.getRun(rig.runId))!.members["engineer-1"]!.state === "working",
+    );
+    const s2 = (await rig.engine.getRun(rig.runId))!;
+    expect(s2.leases[att]!.remindersSent).toBe(0);
+    expect(s2.leases[att]!.status).toBe("active");
+    expect(rig.driver.triageRequests).toHaveLength(0);
+  });
+
+  it("L1 delegation mode hard-gates stall alerts even when stallAlertsEnabled=true", async () => {
+    const rig = await setupRig({
+      mode: "delegation",
+      topology: { ...makeTriageTopology(), stallAlertsEnabled: true },
+      livenessPolicy: { maxL1Reminders: 2, zeroByteStallMs: 180_000, idleGraceMs: 15_000 },
+    });
+    const s0 = await rig.addTasks([
+      makeWorktreeTask({
+        id: "t-l1",
+        role: "engineer-1",
+        grade: "light",
+        isolation: "shared-soft",
+      }),
+    ]);
+    const att = s0.tasks["t-l1"]!.activeAttemptId!;
+    const ref = s0.members["engineer-1"]!.agentRef;
+
+    rig.driver.setAgentStateOverride(ref, "idle");
+    rig.advanceMs(25_000);
+    rig.driver.setAgentActivity(ref, {
+      activities: [{ seq: 1, at: rig.getNow() - 20_000, kind: "assistant_message", text: "done" }],
+      latestSeqEnd: 1,
+      activeTurnId: null,
+      contextTokens: 500,
+      hasCompletedNonErrorToolCallInTail: false,
+      truncated: false,
+    });
+    await rig.engine.reconcileSweep();
+    const s1 = (await rig.engine.getRun(rig.runId))!;
+    expect(s1.leases[att]!.status).toBe("active");
+    expect(s1.leases[att]!.remindersSent).toBe(0);
+    expect(rig.driver.triageRequests).toHaveLength(0);
+
+    rig.driver.emitTurnFinished(ref);
+    await new Promise((r) => setTimeout(r, 30));
+    const s2 = (await rig.engine.getRun(rig.runId))!;
+    expect(s2.leases[att]!.remindersSent).toBe(0);
+    expect(s2.leases[att]!.status).toBe("active");
+    expect(rig.driver.triageRequests).toHaveLength(0);
+  });
+
+  it("L3 contract mode keeps stall alerts enabled by default, fires L1 reminders on sweep and turn_finished, and forwards captain workspaceId to the sidecar", async () => {
+    const rig = await setupRig({
+      topology: { ...makeTriageTopology(), stallAlertsEnabled: true },
+      livenessPolicy: { maxL1Reminders: 2, zeroByteStallMs: 180_000, idleGraceMs: 15_000 },
+    });
+    const s0 = await rig.addTasks([makeWorktreeTask({ id: "t-on", role: "engineer-1" })]);
+    const att = s0.tasks["t-on"]!.activeAttemptId!;
+    const ref = s0.members["engineer-1"]!.agentRef;
+
+    rig.driver.setAgentStateOverride(ref, "idle");
+    rig.advanceMs(25_000);
+    rig.driver.setAgentActivity(ref, {
+      activities: [{ seq: 1, at: rig.getNow() - 20_000, kind: "assistant_message", text: "done" }],
+      latestSeqEnd: 1,
+      activeTurnId: null,
+      contextTokens: 500,
+      hasCompletedNonErrorToolCallInTail: false,
+      truncated: false,
+    });
+    await rig.engine.reconcileSweep();
+    const s1 = (await rig.engine.getRun(rig.runId))!;
+    expect(s1.leases[att]!.remindersSent).toBe(1);
+
+    // turn_finished path still fires the L1 ladder.
+    rig.driver.emitTurnFinished(ref);
+    await waitFor(
+      async () =>
+        (await rig.engine.getRun(rig.runId))!.leases[att]!.remindersSent === 2,
+    );
+
+    // Sidecar request carries the Captain's Paseo workspaceId.
+    const latest = (await rig.engine.getRun(rig.runId))!;
+    const task = latest.tasks["t-on"]!;
+    const lease = latest.leases[att]!;
+    const cfg = rig.engine.stallTriage.resolveConfig(rig.profile);
+    const sample = await rig.engine.stallTriage.collectTelemetrySample(lease, cfg, rig.getNow());
+    const res = await rig.engine.stallTriage.executeSidecar({
+      phase: "phase1_annotate",
+      runId: rig.runId,
+      task,
+      lease,
+      dirtyBytes: 0,
+      sample,
+      config: cfg,
+      livenessPolicy: rig.engine.livenessPolicy,
+      now: rig.getNow(),
+    });
+    expect(res.ok).toBe(true);
+    expect(rig.driver.triageRequests.length).toBeGreaterThanOrEqual(1);
+    expect(rig.driver.triageRequests.at(-1)!.workspaceId).toBe(CAPTAIN_REF.workspaceId);
   });
 });

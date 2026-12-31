@@ -299,7 +299,7 @@ describe("flat role scheduling, permissions, reassign & global MCP settings", ()
       expect(spawn.spec.transportMode).toBe("direct-mcp");
       expect(spawn.spec.mcpEndpoint?.url).toBe("http://127.0.0.1:18787/mcp");
     }
-    expect(rig.engine.concurrency.activeCount("engineer")).toBe(3);
+    expect(rig.engine.concurrency.activeCount(`${run.runId}:engineer`)).toBe(3);
 
     // Invalid concrete id for singleton never spawns and leaves the task queued.
     await rig.router.callCaptainTool(

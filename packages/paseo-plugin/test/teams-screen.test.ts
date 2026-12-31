@@ -1756,6 +1756,11 @@ describe("TeamsScreen helpers and i18n", () => {
       "teamWorkbench.assistApplyFailed",
       "teamWorkbench.validationModelUnavailable",
       "teamWorkbench.autosaveConflict",
+      "teamWorkbench.stallAlertsLabel",
+      "teamWorkbench.stallAlertsEnabled",
+      "teamWorkbench.stallAlertsDisabled",
+      "teamWorkbench.stallAlertsHint",
+      "teamWorkbench.stallAlertsInactiveNotice",
     ] as const) {
       expect(tKey("en", key)).not.toBe(key);
       expect(tKey("zh", key)).not.toBe(key);
@@ -1814,6 +1819,106 @@ describe("TeamsScreen helpers and i18n", () => {
     } finally {
       app.dispose();
       vi.useRealTimers();
+    }
+  });
+
+  it("normalizes boolean stallAlertsEnabled and drops non-boolean values", () => {
+    const fixture = createTeamsFixture();
+    const normalized = normalizeWorkbenchTeams([
+      { ...fixture[0], stallAlertsEnabled: false },
+      { ...fixture[1], stallAlertsEnabled: "yes" },
+    ]);
+    expect(normalized[0]!.stallAlertsEnabled).toBe(false);
+    expect(normalized[1]).not.toHaveProperty("stallAlertsEnabled");
+  });
+
+  it("renders stall alerts switch, hides inactive mode note in L3, and saves stallAlertsEnabled via autosave", async () => {
+    vi.useFakeTimers();
+    const save = vi.fn(async (input: unknown) => ({
+      teams: (input as { teams: unknown }).teams,
+      saved: true,
+      revision: "rev-2",
+    }));
+    rpcHandlers["orch.teams.save"] = save;
+    const app = mount();
+    try {
+      findOne(app.tree, "teams-team-defaults-entry").props.onPress();
+      app.render();
+      const section = findOne(app.tree, "teams-stall-alerts-section");
+      const sectionText = textOf(section);
+      expect(sectionText).toContain(tKey("en", "teamWorkbench.stallAlertsLabel"));
+      expect(sectionText).toContain(tKey("en", "teamWorkbench.stallAlertsHint"));
+      expect(sectionText).not.toContain("(stallAlertsEnabled)");
+      expect(findOne(app.tree, "teams-stall-alerts-on")).toBeDefined();
+      expect(findOne(app.tree, "teams-stall-alerts-off")).toBeDefined();
+      expect(findOne(app.tree, "teams-stall-alerts-on").props.selected).toBe(true);
+      expect(findOne(app.tree, "teams-stall-alerts-off").props.selected).toBe(false);
+      // team-alpha defaults to contract (L3), so no L0/L1 notice.
+      expect(findAll(app.tree, "teams-stall-alerts-mode-note")).toHaveLength(0);
+
+      findOne(app.tree, "teams-stall-alerts-off").props.onPress();
+      app.render();
+      expect(findOne(app.tree, "teams-stall-alerts-off").props.selected).toBe(true);
+      expect(findOne(app.tree, "teams-stall-alerts-on").props.selected).toBe(false);
+      await vi.advanceTimersByTimeAsync(500);
+      await flushPromises();
+
+      expect(save).toHaveBeenCalledTimes(1);
+      const savedTeams = (save.mock.calls[0]![0] as {
+        teams: Array<{ id: string; stallAlertsEnabled?: boolean }>;
+      }).teams;
+      expect(savedTeams[0]!.stallAlertsEnabled).toBe(false);
+
+      findOne(app.tree, "teams-stall-alerts-on").props.onPress();
+      app.render();
+      await vi.advanceTimersByTimeAsync(500);
+      await flushPromises();
+      expect(save).toHaveBeenCalledTimes(2);
+      const savedAfterOn = (save.mock.calls[1]![0] as {
+        teams: Array<{ id: string; stallAlertsEnabled?: boolean }>;
+      }).teams;
+      expect(savedAfterOn[0]!.stallAlertsEnabled).toBe(true);
+    } finally {
+      app.dispose();
+      vi.useRealTimers();
+    }
+  });
+
+  it("shows the stall alerts L0/L1 notice only when defaultMode is none or delegation", () => {
+    for (const mode of ["none", "delegation"] as const) {
+      setTeamsResponse(
+        createTeamsFixture().map((team, index) =>
+          index === 0 ? { ...team, defaultMode: mode } : team,
+        ),
+        "rev-1",
+      );
+      const app = mount();
+      try {
+        findOne(app.tree, "teams-team-defaults-entry").props.onPress();
+        app.render();
+        expect(findAll(app.tree, "teams-stall-alerts-mode-note")).toHaveLength(1);
+        expect(textOf(findOne(app.tree, "teams-stall-alerts-mode-note"))).toContain(
+          tKey("en", "teamWorkbench.stallAlertsInactiveNotice"),
+        );
+      } finally {
+        app.dispose();
+      }
+    }
+    for (const mode of ["team", "contract"] as const) {
+      setTeamsResponse(
+        createTeamsFixture().map((team, index) =>
+          index === 0 ? { ...team, defaultMode: mode } : team,
+        ),
+        "rev-1",
+      );
+      const app = mount();
+      try {
+        findOne(app.tree, "teams-team-defaults-entry").props.onPress();
+        app.render();
+        expect(findAll(app.tree, "teams-stall-alerts-mode-note")).toHaveLength(0);
+      } finally {
+        app.dispose();
+      }
     }
   });
 });

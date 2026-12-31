@@ -147,6 +147,12 @@ export interface StatelessTriageRequest {
   endpoint: RoleRouteEndpoint;
   /** Expanded native profile for profile-bound triage roles. */
   profile?: ResolvedAgentProfile;
+  /**
+   * Captain's native Paseo workspace id. When present and resolvable to a
+   * project, the sidecar runs inside a temporary background workspace bound to
+   * that project instead of creating a new top-level project.
+   */
+  workspaceId?: string;
   systemPrompt: string;
   userPayload: string;
   outputSchema: Record<string, unknown>;

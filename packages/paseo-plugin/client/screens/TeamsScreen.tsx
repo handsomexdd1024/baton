@@ -318,6 +318,9 @@ export function normalizeWorkbenchTeams(raw: unknown): TeamTopology[] {
       ...(parsedReviewPolicy.success
         ? { reviewPolicy: parsedReviewPolicy.data }
         : {}),
+      ...(typeof obj.stallAlertsEnabled === "boolean"
+        ? { stallAlertsEnabled: obj.stallAlertsEnabled }
+        : {}),
       roles,
     });
   });
@@ -2932,6 +2935,77 @@ export function TeamsScreen({ theme, layout }: PluginScreenProps) {
                 >
                   {t("teamWorkbench.defaultGateHint")}
                 </Text>
+                </View>
+                <View
+                  testID="teams-stall-alerts-section"
+                  style={{
+                    gap: 6,
+                    minWidth: 0,
+                    padding: compact ? 8 : 10,
+                    borderRadius: 8,
+                    borderWidth: 1,
+                    borderColor: theme.colors.border,
+                    backgroundColor: theme.colors.surface2,
+                  }}
+                >
+                  <Text style={fieldLabelStyle}>
+                    {t("teamWorkbench.stallAlertsLabel")}
+                  </Text>
+                  <View
+                    accessibilityRole="radiogroup"
+                    accessibilityLabel={t("teamWorkbench.stallAlertsLabel")}
+                    style={chipRowStyle}
+                  >
+                    <TierChip
+                      theme={theme}
+                      layout={layout}
+                      testID="teams-stall-alerts-on"
+                      label={t("teamWorkbench.stallAlertsEnabled")}
+                      selected={currentTeam.stallAlertsEnabled !== false}
+                      onPress={() =>
+                        updateCurrentTeam({ stallAlertsEnabled: true })
+                      }
+                      style={chipStyle}
+                    />
+                    <TierChip
+                      theme={theme}
+                      layout={layout}
+                      testID="teams-stall-alerts-off"
+                      label={t("teamWorkbench.stallAlertsDisabled")}
+                      selected={currentTeam.stallAlertsEnabled === false}
+                      onPress={() =>
+                        updateCurrentTeam({ stallAlertsEnabled: false })
+                      }
+                      style={chipStyle}
+                    />
+                  </View>
+                  <Text
+                    testID="teams-stall-alerts-hint"
+                    style={{
+                      color: mutedText,
+                      fontSize: smallFont,
+                      lineHeight: smallFont * 1.35,
+                      flexShrink: 1,
+                      minWidth: 0,
+                    }}
+                  >
+                    {t("teamWorkbench.stallAlertsHint")}
+                  </Text>
+                  {currentTeam.defaultMode === "none" ||
+                  currentTeam.defaultMode === "delegation" ? (
+                    <Text
+                      testID="teams-stall-alerts-mode-note"
+                      style={{
+                        color: mutedText,
+                        fontSize: smallFont,
+                        lineHeight: smallFont * 1.35,
+                        flexShrink: 1,
+                        minWidth: 0,
+                      }}
+                    >
+                      {t("teamWorkbench.stallAlertsInactiveNotice")}
+                    </Text>
+                  ) : null}
                 </View>
                 <View
                   testID="teams-review-policy-section"

@@ -143,6 +143,7 @@ function getTeamFieldValue(team: TeamTopology, field: string): unknown {
     case "mergeStrategy":
     case "language":
     case "maxActiveMembers":
+    case "stallAlertsEnabled":
       return team[field];
     default:
       return undefined;
@@ -171,6 +172,9 @@ function applyTeamField(
       break;
     case "maxActiveMembers":
       team.maxActiveMembers = op.value;
+      break;
+    case "stallAlertsEnabled":
+      team.stallAlertsEnabled = op.value;
       break;
   }
 }
@@ -402,6 +406,7 @@ export function generateSemanticDiff(
       "mergeStrategy",
       "language",
       "maxActiveMembers",
+      "stallAlertsEnabled",
     ] as const) {
       if (valuesEqual(prev[field], next[field])) continue;
       diff.push({

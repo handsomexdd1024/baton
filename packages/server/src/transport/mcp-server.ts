@@ -168,6 +168,10 @@ function enforceMemberScope(
       message: `runId mismatch: token bound to "${identity.runId}"`,
     };
   }
+  // RunId isolation above is always enforced. member_report is the member's
+  // escape channel to the Captain: it must remain callable even when the
+  // caller's lease token is stale, expired, revoked or parked.
+  if (toolName === "member_report") return null;
   // 2. Same-run attemptId mismatch: dynamic session tokens return
   //    ERR_LEASE_REVOKED (aligned with /artifacts); legacy HMAC tokens keep
   //    ERR_PERMISSION_DENIED.
@@ -374,7 +378,7 @@ async function claimsStateProblem(
 
 function createRoleScopedServer(router: ToolRouter, identity: McpIdentity): Server {
   const server = new Server(
-    { name: "baton", version: "1.3.1" },
+    { name: "baton", version: "1.3.2" },
     { capabilities: { tools: {} } },
   );
 

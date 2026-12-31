@@ -62,10 +62,11 @@ import {
 import {
   collectOtherActiveSharedSoftScopes,
   evaluateSharedSoftDispatchGate,
+  notifyCaptainLeaseRevokedSubmit,
   resolveTaskLineageRoot,
   verifyAndCompleteTask,
 } from "./engine-dispatch.js";
-import type { OrchestratorEngine } from "./engine.js";
+import { formatRoleConcurrencyKey, type OrchestratorEngine } from "./engine.js";
 import {
   applyRemediation,
   remediateMemberError,
@@ -985,7 +986,8 @@ async function handleClaim(
   );
   if (!maxConc.ok) return maxConc.result;
   const roleFamily = maxConc.roleFamily;
-  if (!engine.concurrency.acquire(roleFamily, maxConc.maxConcurrency)) {
+  const concurrencyKey = formatRoleConcurrencyKey(runId, roleFamily);
+  if (!engine.concurrency.acquire(concurrencyKey, maxConc.maxConcurrency)) {
     return fail(
       "ERR_CONCURRENCY_LIMIT",
       `Concurrency limit reached for role "${roleId}" (max=${maxConc.maxConcurrency})`,
@@ -1009,7 +1011,7 @@ async function handleClaim(
       taskForProvisioning,
     );
   } catch (error) {
-    engine.concurrency.release(roleFamily);
+    engine.concurrency.release(concurrencyKey);
     return fail(
       "ERR_INVALID_STATE",
       `Failed to provision workspace for task "${taskId}": ${
@@ -1179,7 +1181,7 @@ async function handleClaim(
         result = failKernel(issued);
         return;
       }
-      engine.registerLeaseRole(issued.value.lease.attemptId, roleFamily);
+      engine.registerLeaseRole(issued.value.lease.attemptId, concurrencyKey);
       if (workspace.baselineDirty) {
         engine.setLeaseBaselineDirty(
           issued.value.lease.attemptId,
@@ -1228,7 +1230,7 @@ async function handleClaim(
     });
   } finally {
     if (!leaseRegistered) {
-      engine.concurrency.release(roleFamily);
+      engine.concurrency.release(concurrencyKey);
     }
   }
   if (secondLockBudgetReason) {
@@ -1713,33 +1715,32 @@ async function handleReport(
     if (input.attemptId !== undefined) {
       const lease = state.leases[input.attemptId];
       if (!lease) {
+        // member_report is an escape channel: a member whose lease is gone
+        // (revoked/expired) can still report to the Captain, using the member's
+        // own binding when it matches the supplied attemptId.
+        attemptId = input.attemptId;
+        if (
+          member.activeAttemptId === input.attemptId &&
+          member.activeTaskId !== null
+        ) {
+          taskId = member.activeTaskId;
+        }
+      } else if (
+        lease.role !== role ||
+        !agentRefEquals(lease.agentRef, member.agentRef)
+      ) {
         result = fail(
-          "ERR_LEASE_REVOKED",
-          `Active lease "${input.attemptId}" not found`,
-          { attemptId: input.attemptId },
+          "ERR_PERMISSION_DENIED",
+          `Lease "${input.attemptId}" belongs to a different role or agent instance`,
+          { attemptId: input.attemptId, role },
         );
         return;
-      }
-      if (isCallerParkedLease(state, lease.taskId, input.attemptId, resolved.caller)) {
+      } else {
+        // Own lease (active, parked, stalled or revoked): reporting is always allowed.
         taskId = lease.taskId;
         attemptId = lease.attemptId;
         leaseEpoch = lease.leaseEpoch;
         boundLeaseStatus = lease.status;
-      } else {
-        const checked = requireLease(
-          state,
-          lease.taskId,
-          input.attemptId,
-          resolved.caller,
-        );
-        if (!checked.ok) {
-          result = failKernel(checked);
-          return;
-        }
-        taskId = checked.value.taskId;
-        attemptId = checked.value.attemptId;
-        leaseEpoch = checked.value.leaseEpoch;
-        boundLeaseStatus = checked.value.status;
       }
     } else if (member.activeAttemptId !== null) {
       const lease = state.leases[member.activeAttemptId];
@@ -3086,6 +3087,20 @@ async function handleVerdict(
       input.runId,
       emittedVerdictEvents.filter((ev) => ev.type !== "review.verdict"),
     );
+  }
+  const resultAfterRun = result as ToolCallResult | null;
+  if (resultAfterRun && resultAfterRun.isError) {
+    const errorCode = (resultAfterRun.data as { code?: string } | undefined)
+      ?.code;
+    if (errorCode === "ERR_LEASE_REVOKED") {
+      await notifyCaptainLeaseRevokedSubmit(
+        engine,
+        input.runId,
+        input.taskId,
+        input.attemptId,
+        input.summary,
+      );
+    }
   }
   if (result && !(result as ToolCallResult).isError) {
     engine.requestAdvance(input.runId);

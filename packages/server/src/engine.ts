@@ -9,6 +9,7 @@ import {
   createConcurrencyTracker,
   deriveRunDisplayName,
   enqueueCaptainOutbox,
+  evaluateLayer1TelemetryFunnel,
   evaluateSweepTick,
   evaluateTurnFinished,
   finalizeNonTerminalLeases,
@@ -44,6 +45,7 @@ import {
   formatAgentRef,
   isTerminalRunStatus,
   resolveEffectiveReviewPolicy,
+  resolveStallAlertsEnabled,
   validateReviewPolicyForTopology,
   type AgentRef,
   type AttemptLease,
@@ -349,6 +351,14 @@ const WRITABLE_ZERO_BYTE_TASK_KINDS: ReadonlySet<TaskContract["kind"]> = new Set
   "skeleton",
   "custom",
 ]);
+
+/** Per-run role-family concurrency slot key: isolates runs sharing one engine. */
+export function formatRoleConcurrencyKey(
+  runId: string,
+  roleFamily: string,
+): string {
+  return `${runId}:${roleFamily}`;
+}
 
 function isZeroByteStallEligible(task: TaskContract | undefined): boolean {
   if (!task) return false;
@@ -2539,14 +2549,22 @@ export class OrchestratorEngine {
       }
 
       const triageConfig = this.stallTriage.resolveConfig(snapshot.runOverlay);
+      const stallAlertsActive = resolveStallAlertsEnabled(
+        snapshot.mode,
+        snapshot.teamTopology?.stallAlertsEnabled,
+      );
 
       const hasTelemetryDriver =
         typeof this.deps.driver.readRecentActivities === "function" ||
         typeof this.deps.driver.getAgentContextTokens === "function";
       const telemetryByAttempt = new Map<string, LeaseTelemetrySample>();
 
-      for (const lease of Object.values(snapshot.leases)) {
+      if (stallAlertsActive) {
+        for (const lease of Object.values(snapshot.leases)) {
         if (lease.status !== "active") continue;
+        // Members blocked on permission approval (attention) are not stalled:
+        // skip telemetry + dirtyBytes stall checks entirely while attention holds.
+        if (snapshot.members[lease.role]?.state === "attention") continue;
         const task = snapshot.tasks[lease.taskId];
         const zeroByteEligible = isZeroByteStallEligible(task);
         let dirtyBytes: number | undefined;
@@ -2583,6 +2601,7 @@ export class OrchestratorEngine {
             now,
           );
           telemetryByAttempt.set(lease.attemptId, sample);
+        }
         }
       }
 
@@ -2731,12 +2750,57 @@ export class OrchestratorEngine {
             );
           }
 
+          // Sweep member-state reconciliation: a member still marked working with
+          // no live (active/waiting_dependency) lease drifted from a terminal lease;
+          // reset it to idle even when stall alerts are disabled for this mode/team.
+          let reconciledBeforeGate = false;
+          let reconciledMembers = working.members;
+          for (const [role, member] of Object.entries(working.members)) {
+            if (member.state !== "working") continue;
+            const boundLease = member.activeAttemptId
+              ? working.leases[member.activeAttemptId]
+              : undefined;
+            const hasLiveLease =
+              boundLease !== undefined &&
+              (boundLease.status === "active" ||
+                boundLease.status === "waiting_dependency");
+            if (hasLiveLease) continue;
+            reconciledMembers = {
+              ...reconciledMembers,
+              [role]: {
+                ...member,
+                state: "idle",
+                activeTaskId: null,
+                activeAttemptId: null,
+                lastSeenAt: now,
+              },
+            };
+            reconciledBeforeGate = true;
+          }
+          if (reconciledBeforeGate) {
+            working = { ...working, members: reconciledMembers, updatedAt: now };
+          }
+
+          if (
+            !resolveStallAlertsEnabled(
+              current.mode,
+              current.teamTopology?.stallAlertsEnabled,
+            )
+          ) {
+            // Stall alerts hard-gated off (L0/L1 or team-level disabled): keep
+            // review-quorum trailing handling and member reconciliation above,
+            // skip all stall sweep logic.
+            if (reconciledBeforeGate) {
+              await this.persistAndEmit(working, []);
+            }
+            return;
+          }
           const excludedFromSweep = new Set<string>();
           const baselineUpdates = new Map<string, AttemptLease>();
           const resetRemindersIds = new Set<string>();
           const forcedEvents: OrchEvent[] = [];
           const forcedReleasedAttempts: string[] = [];
-          let mutatedWithoutSweep = false;
+          let mutatedWithoutSweep = reconciledBeforeGate;
 
           const recordBaseline = (lease: AttemptLease, sample: LeaseTelemetrySample): AttemptLease => {
             const nextLease: AttemptLease = {
@@ -2752,6 +2816,11 @@ export class OrchestratorEngine {
           for (const attemptId of Object.keys(working.leases).sort()) {
             const lease = working.leases[attemptId];
             if (!lease || lease.status !== "active") continue;
+            // Attention members are waiting on permission approval, not stalled.
+            if (working.members[lease.role]?.state === "attention") {
+              excludedFromSweep.add(attemptId);
+              continue;
+            }
             const task = working.tasks[lease.taskId];
             if (!task || task.status === "waiting_dependency") continue;
 
@@ -2790,15 +2859,23 @@ export class OrchestratorEngine {
               dirtyBytes !== undefined &&
               isZeroByteStallEligible(task)
             ) {
-              const funnel = this.stallTriage.evaluateLayer1(
-                lease,
-                task,
-                dirtyBytes,
-                sample,
-                triageConfig,
-                this.livenessPolicy.idleGraceMs,
+              const funnel = evaluateLayer1TelemetryFunnel({
                 now,
-              );
+                task,
+                leaseStartedAt: lease.startedAt,
+                dirtyBytes,
+                activeTurn: sample.agentState === "working",
+                idleDurationMs: sample.idleDurationMs,
+                idleGraceMs: this.livenessPolicy.idleGraceMs,
+                noStreamOrUsageDeltaMs: sample.noStreamOrUsageDeltaMs,
+                monologueDurationMs: sample.monologueDurationMs,
+                recentToolCalls: sample.recentToolCalls,
+                priorToolTargetKeys: sample.priorToolTargetKeys,
+                hardZeroOutputWallMsSM: triageConfig.hardZeroOutputWallMsSM,
+                hardZeroOutputWallMsLXExplore: triageConfig.hardZeroOutputWallMsLXExplore,
+                isPermissionWaiting:
+                  working.members[lease.role]?.state === "attention",
+              });
 
               if (funnel.verdict === "healthy_fast_pass") {
                 recordBaseline(lease, sample);
@@ -3049,6 +3126,34 @@ export class OrchestratorEngine {
               }
             }
           }
+
+          // Sweep member-state reconciliation: a member still marked working with
+          // no live (active/waiting_dependency) lease drifted from a terminal lease;
+          // reset it to idle so new work can be dispatched.
+          let reconciledIdleMember = false;
+          for (const [role, member] of Object.entries(nextMembers)) {
+            if (member.state !== "working") continue;
+            const boundLease = member.activeAttemptId
+              ? nextLeases[member.activeAttemptId]
+              : undefined;
+            const hasLiveLease =
+              boundLease !== undefined &&
+              (boundLease.status === "active" ||
+                boundLease.status === "waiting_dependency");
+            if (hasLiveLease) continue;
+            nextMembers = {
+              ...nextMembers,
+              [role]: {
+                ...member,
+                state: "idle",
+                activeTaskId: null,
+                activeAttemptId: null,
+                lastSeenAt: now,
+              },
+            };
+            reconciledIdleMember = true;
+          }
+          if (reconciledIdleMember) mutatedWithoutSweep = true;
 
           if (
             immediateDecisions.length === 0 &&
@@ -3444,14 +3549,21 @@ export class OrchestratorEngine {
 
         if (ev.type === "turn_finished") {
           const leftAttention = memberEntry.state === "attention";
-          const turned = evaluateTurnFinished(
-            state,
-            memberEntry.role,
-            this.livenessPolicy,
-            ev.at,
+          const stallAlertsActive = resolveStallAlertsEnabled(
+            state.mode,
+            state.teamTopology?.stallAlertsEnabled,
           );
+          const turned: ReturnType<typeof evaluateTurnFinished> = stallAlertsActive
+            ? evaluateTurnFinished(
+                state,
+                memberEntry.role,
+                this.livenessPolicy,
+                ev.at,
+              )
+            : { state, decisions: [], events: [] };
           let nextState = turned.state;
           let clearedAttentionState = false;
+          let clearedMemberIdle = false;
           if (leftAttention) {
             const beforeLen = nextState.captainDedupKeys.length;
             nextState = clearCaptainDedupPrefix(
@@ -3489,10 +3601,52 @@ export class OrchestratorEngine {
               clearedAttentionState = true;
             }
           }
+          // If the turn ended without a live lease (e.g. lease was revoked,
+          // stalled or completed before this event arrived), reset the drifted
+          // working/stalled member to idle. Never override a stall escalation
+          // that evaluateTurnFinished just decided in this same event.
+          const currentMemberAfterTurn = nextState.members[memberEntry.role];
+          const escalatedThisTurn = turned.decisions.some(
+            (d) =>
+              d.action === "escalate_l2_stalled" &&
+              d.role === memberEntry.role,
+          );
+          if (
+            currentMemberAfterTurn &&
+            !escalatedThisTurn &&
+            (currentMemberAfterTurn.state === "working" ||
+              currentMemberAfterTurn.state === "stalled")
+          ) {
+            const boundLease = currentMemberAfterTurn.activeAttemptId
+              ? nextState.leases[currentMemberAfterTurn.activeAttemptId]
+              : undefined;
+            const hasLiveLease =
+              boundLease !== undefined &&
+              (boundLease.status === "active" ||
+                boundLease.status === "waiting_dependency");
+            if (!hasLiveLease) {
+              nextState = {
+                ...nextState,
+                members: {
+                  ...nextState.members,
+                  [memberEntry.role]: {
+                    ...currentMemberAfterTurn,
+                    state: "idle",
+                    activeTaskId: null,
+                    activeAttemptId: null,
+                    lastSeenAt: ev.at,
+                  },
+                },
+                updatedAt: ev.at,
+              };
+              clearedMemberIdle = true;
+            }
+          }
           if (
             turned.decisions.length > 0 ||
             turned.events.length > 0 ||
-            clearedAttentionState
+            clearedAttentionState ||
+            clearedMemberIdle
           ) {
             await this.persistAndEmit(nextState, turned.events);
             for (const d of turned.decisions) {

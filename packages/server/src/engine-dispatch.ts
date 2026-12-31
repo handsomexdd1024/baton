@@ -39,6 +39,7 @@ import {
   isTerminalRunStatus,
   ok,
   ReasoningEffortSchema,
+  resolveStallAlertsEnabled,
   type AgentRef,
   type ArtifactEntry,
   type AssertionResult,
@@ -60,6 +61,7 @@ import {
   isHardBlockedSecretPath,
 } from "@baton/isolation";
 import {
+  formatRoleConcurrencyKey,
   normalizeDedupSegment,
   normalizeRepoRootKey,
   type OrchestratorEngine,
@@ -90,6 +92,167 @@ export interface CiAttestationDiff {
   truncated?: boolean;
 }
 
+export interface ReviewTargetCoordinates {
+  reviewedTaskId: string;
+  worktreePath: string | null;
+  branchName: string | null;
+  baseCommit: string | null;
+  resultTreeHash: string | null;
+}
+
+export type ReviewTargetContext =
+  | RunState
+  | {
+      state?: RunState;
+      evidenceLease?: AttemptLease | null;
+    };
+
+function isRunStateContext(
+  context: ReviewTargetContext | undefined,
+): context is RunState {
+  return (
+    context !== undefined &&
+    typeof context === "object" &&
+    "leases" in context &&
+    "tasks" in context
+  );
+}
+
+/**
+ * Resolve the physical coordinates of the change a review (including
+ * auto-generated `*-rereview-*` tasks) must inspect. Prefers the lease recorded
+ * on the reviewed task's git-diff evidence, then the latest lease retaining a
+ * worktree/branch, so a reviewer whose cwd is the main repo default branch can
+ * still target the real worktree and branch.
+ */
+export function collectReviewTargetCoordinates(
+  reviewedTask: TaskContract,
+  context?: ReviewTargetContext,
+): ReviewTargetCoordinates {
+  const state = isRunStateContext(context)
+    ? context
+    : context?.state;
+  const explicitEvidenceLease = isRunStateContext(context)
+    ? undefined
+    : context?.evidenceLease ?? undefined;
+  const evidence =
+    reviewedTask.evidence ??
+    (reviewedTask.verificationFailures ?? []).at(-1)?.evidence ??
+    null;
+  const leases = state
+    ? Object.values(state.leases)
+        .filter((lease) => lease.taskId === reviewedTask.id)
+        .sort((a, b) => b.leaseEpoch - a.leaseEpoch)
+    : [];
+  const evidenceLease =
+    explicitEvidenceLease ??
+    (state && evidence?.attemptId ? state.leases[evidence.attemptId] : undefined);
+  const latestWithWorktree = leases.find((lease) => lease.worktreePath !== null);
+  const latestWithBranch = leases.find((lease) => lease.branchName !== null);
+  const latestWithBase = leases.find((lease) => lease.baseCommit !== null);
+  const worktreePath =
+    evidenceLease?.worktreePath ?? latestWithWorktree?.worktreePath ?? null;
+  const branchName =
+    evidenceLease?.branchName ?? latestWithBranch?.branchName ?? null;
+  const baseCommit =
+    (evidence?.kind === "git-diff" ? evidence.baseCommit : null) ??
+    evidenceLease?.baseCommit ??
+    latestWithBase?.baseCommit ??
+    null;
+  const resultTreeHash =
+    evidence?.kind === "git-diff" ? evidence.resultTreeHash : null;
+  return {
+    reviewedTaskId: reviewedTask.id,
+    worktreePath,
+    branchName,
+    baseCommit,
+    resultTreeHash,
+  };
+}
+
+export function buildReviewTargetBlock(
+  coordinates: ReviewTargetCoordinates,
+): string {
+  return [
+    "<review_target>",
+    `  <reviewedTaskId>${escapeXml(coordinates.reviewedTaskId)}</reviewedTaskId>`,
+    `  <worktreePath>${escapeXml(coordinates.worktreePath ?? "unknown")}</worktreePath>`,
+    `  <branchName>${escapeXml(coordinates.branchName ?? "unknown")}</branchName>`,
+    `  <baseCommit>${escapeXml(coordinates.baseCommit ?? "unknown")}</baseCommit>`,
+    `  <resultTreeHash>${escapeXml(coordinates.resultTreeHash ?? "unknown")}</resultTreeHash>`,
+    "  <instruction>Your cwd may be the main repo default branch, NOT the change under review. Inspect the files under worktreePath, or compare baseCommit..branchName with git diff; never mis-review old main-branch code.</instruction>",
+    "</review_target>",
+  ].join("\n");
+}
+
+/**
+ * Force-wake the Captain when a member's submission (done/verdict) hits
+ * ERR_LEASE_REVOKED. Includes the preserved worktree path and best-effort
+ * dirtyBytes so the Captain can choose in-place renew_lease without losing work.
+ */
+export async function notifyCaptainLeaseRevokedSubmit(
+  engine: OrchestratorEngine,
+  runId: string,
+  taskId: string,
+  attemptId: string,
+  summary?: string,
+): Promise<void> {
+  try {
+    const snapshot = await engine.deps.store
+      .loadSnapshot(runId)
+      .catch(() => null);
+    const lease = snapshot?.leases[attemptId];
+    const worktreePath = lease?.worktreePath ?? null;
+    let dirtyBytes: number | null = null;
+    if (snapshot && worktreePath) {
+      try {
+        dirtyBytes = await engine
+          .worktreesFor(snapshot.repoRoot)
+          .measureDirtyBytes(worktreePath);
+      } catch {
+        // Best-effort only: worktree may already be removed.
+      }
+    }
+    const memberSummary = (summary ?? "")
+      .trim()
+      .replace(/\s+/g, " ")
+      .slice(0, 300);
+    const leaseStatus = lease?.status ?? "missing";
+    const message =
+      `[lease_revoked_submit] Task "${taskId}" attempt "${attemptId}" submission was rejected with ERR_LEASE_REVOKED ` +
+      `(lease status: ${leaseStatus}; worktreePath: ${worktreePath ?? "none"}; dirtyBytes: ${
+        dirtyBytes === null ? "unknown" : dirtyBytes
+      }). ` +
+      `Member summary: "${memberSummary || "(no summary)"}". ` +
+      `Captain can call orch_tasks(action="renew_lease", runId="${runId}", taskId="${taskId}") to renew the lease in place so the member can submit directly with the new attemptId.`;
+    await engine.notifyCaptain(
+      runId,
+      message,
+      `lease_revoked_submit:${taskId}:${attemptId}`,
+      {
+        kind: "lease_revoked_submit",
+        taskId,
+        attemptId,
+        wakeRequired: true,
+      },
+    );
+  } catch (error) {
+    engine.logger.warn(
+      "engine-dispatch",
+      "lease_revoked_submit_notify_failed",
+      `Failed to notify Captain about ERR_LEASE_REVOKED for task "${taskId}" attempt "${attemptId}"`,
+      {
+        runId,
+        taskId,
+        details: {
+          attemptId,
+          error: error instanceof Error ? error.message : String(error),
+        },
+      },
+    );
+  }
+}
+
 function boundedEscapedDiffText(diff: CiAttestationDiff | undefined): {
   stat: string;
   patch: string;
@@ -112,9 +275,19 @@ function boundedEscapedDiffText(diff: CiAttestationDiff | undefined): {
 export function buildReviewCiAttestation(
   reviewedTask: TaskContract,
   diff?: CiAttestationDiff,
+  reviewContext?: ReviewTargetContext,
 ): string {
   const evidence = reviewedTask.evidence;
-  if (!evidence) return "";
+  if (!evidence) {
+    return reviewContext
+      ? buildReviewTargetBlock(
+          collectReviewTargetCoordinates(reviewedTask, reviewContext),
+        )
+      : "";
+  }
+  const reviewTargetBlock = buildReviewTargetBlock(
+    collectReviewTargetCoordinates(reviewedTask, reviewContext),
+  );
   const commandLines = evidence.kind === "git-diff"
     ? evidence.commandsRun.map((run) =>
         `  <command name="${escapeXml(run.command)}" exitCode="${run.exitCode}" durationMs="${run.durationMs}" timedOut="${run.timedOut}" passed="${run.passed}"/>`,
@@ -134,6 +307,7 @@ export function buildReviewCiAttestation(
       : "",
   ].filter(Boolean).join("\n");
   return [
+    reviewTargetBlock,
     "<ci_attestation>",
     `  <source>KernelVerifier; attemptId=${escapeXml(evidence.attemptId)}; verifiedAt=${evidence.verifiedAt}; allPassed=${evidence.allPassed}</source>`,
     `  <resultTreeHash>${escapeXml(resultTreeHash)}</resultTreeHash>`,
@@ -1696,14 +1870,27 @@ async function buildTaskPacketWithExecutionEvidence(
         : `Execution policy: file writes ${effective.permissions === "write" ? "allowed" : "forbidden"}; commands/builds ${effective.allowBash ? "allowed" : "forbidden"}. Non-review tasks follow the role's permissions and allowBash; review tasks and read-only roles must not write files or rerun builds.`,
     );
   }
+  const isReviewTask =
+    task.kind === "review" && task.reviewedTaskId !== undefined;
+  const reviewedTask = isReviewTask
+    ? state.tasks[task.reviewedTaskId!]
+    : undefined;
+  const reviewCoordinates = reviewedTask
+    ? collectReviewTargetCoordinates(reviewedTask, state)
+    : undefined;
+  const reviewTargetBlock = reviewCoordinates
+    ? buildReviewTargetBlock(reviewCoordinates)
+    : "";
   if (scopedReviewExecutionPacket) {
+    if (reviewTargetBlock) sections.push(reviewTargetBlock);
     sections.push(scopedReviewExecutionPacket);
-  } else if (task.kind === "review" && task.reviewedTaskId) {
-    const reviewedTask = state.tasks[task.reviewedTaskId];
-    if (reviewedTask) {
-      const diff = await collectAttestationDiff(engine, state, reviewedTask);
-      const attestation = buildReviewCiAttestation(reviewedTask, diff);
-      if (attestation) sections.push(attestation);
+  } else if (isReviewTask && reviewedTask) {
+    const diff = await collectAttestationDiff(engine, state, reviewedTask);
+    const attestation = buildReviewCiAttestation(reviewedTask, diff, state);
+    if (attestation) {
+      sections.push(attestation);
+    } else if (reviewTargetBlock) {
+      sections.push(reviewTargetBlock);
     }
   }
   if (task.preDebuggerRef) {
@@ -1711,6 +1898,60 @@ async function buildTaskPacketWithExecutionEvidence(
     sections.push(buildDebuggerTakeoverPacket(task, diff));
   }
   return sections.filter(Boolean).join("\n\n");
+}
+
+function countActiveLeasesForRoleFamily(
+  snapshot: RunState,
+  topology: TeamTopology,
+  roleFamily: string,
+): number {
+  return Object.values(snapshot.leases).filter(
+    (lease) =>
+      lease.status === "active" &&
+      resolveRoleFamily(lease.role, topology) === roleFamily,
+  ).length;
+}
+
+async function notifyConcurrencyStarvationIfNeeded(
+  engine: OrchestratorEngine,
+  runId: string,
+  taskId: string,
+  roleFamily: string,
+  topology: TeamTopology,
+): Promise<void> {
+  try {
+    const snapshot = await engine.deps.store
+      .loadSnapshot(runId)
+      .catch(() => null);
+    if (!snapshot) return;
+    const activeForFamily = countActiveLeasesForRoleFamily(
+      snapshot,
+      topology,
+      roleFamily,
+    );
+    if (activeForFamily > 0) return;
+    const message =
+      `[concurrency_starvation] No active lease slots for role family "${roleFamily}" while dispatching task "${taskId}"; ` +
+      `the concurrency limit was consumed without an active lease (possible cross-run leak or stale slot).`;
+    await engine.notifyCaptain(
+      runId,
+      message,
+      `concurrency_starvation:${runId}:${roleFamily}:${taskId}`,
+      { kind: "concurrency_starvation", taskId, wakeRequired: true },
+    );
+  } catch (error) {
+    engine.logger.warn(
+      "dispatch",
+      "concurrency_starvation_notify_failed",
+      `Failed to notify Captain about concurrency starvation for role "${roleFamily}"`,
+      {
+        runId,
+        taskId,
+        role: roleFamily,
+        details: { error: error instanceof Error ? error.message : String(error) },
+      },
+    );
+  }
 }
 
 export async function dispatchReadyTasks(
@@ -2000,6 +2241,7 @@ export async function dispatchReadyTasks(
       continue;
     }
     const roleFamily = resolvedRole.family;
+    const concurrencyKey = formatRoleConcurrencyKey(runId, roleFamily);
     if (!existingMember) {
       const liveMemberCount = Object.values(snapshot.members).filter(
         (member) => member.state !== "retired" && isRoleEnabledForRun(snapshot, member.role),
@@ -2021,7 +2263,14 @@ export async function dispatchReadyTasks(
         continue;
       }
     }
-    if (!engine.concurrency.acquire(roleFamily, resolvedRole.maxConcurrency)) {
+    if (!engine.concurrency.acquire(concurrencyKey, resolvedRole.maxConcurrency)) {
+      await notifyConcurrencyStarvationIfNeeded(
+        engine,
+        runId,
+        taskId,
+        roleFamily,
+        topology,
+      );
       if (engine.deps.logger) {
         engine.logger.warn("dispatch", "concurrency_limit", `Concurrency limit reached for role "${roleFamily}"`, {
           runId,
@@ -2041,7 +2290,7 @@ export async function dispatchReadyTasks(
     const releaseSlot = (): void => {
       if (!acquired) return;
       acquired = false;
-      engine.concurrency.release(roleFamily);
+      engine.concurrency.release(concurrencyKey);
     };
 
     let spawnedAgentRef: AgentRef | null = null;
@@ -2477,7 +2726,7 @@ export async function dispatchReadyTasks(
               },
             );
           }
-          engine.registerLeaseRole(issued.value.lease.attemptId, roleFamily);
+          engine.registerLeaseRole(issued.value.lease.attemptId, concurrencyKey);
           acquired = false;
         if (ws.baselineDirty) {
           engine.setLeaseBaselineDirty(issued.value.lease.attemptId, ws.baselineDirty);
@@ -2493,11 +2742,22 @@ export async function dispatchReadyTasks(
           engine.deps.driver.getAgentContextTokens ||
           engine.deps.driver.readRecentActivities
         ) {
-          await engine.stallTriage.sampleAndPersistLeaseBaseline(
-            runId,
-            attemptId,
-            reuseAgentRef,
-          );
+          const baselineSnap = await engine.deps.store
+            .loadSnapshot(runId)
+            .catch(() => null);
+          if (
+            baselineSnap &&
+            resolveStallAlertsEnabled(
+              baselineSnap.mode,
+              baselineSnap.teamTopology?.stallAlertsEnabled,
+            )
+          ) {
+            await engine.stallTriage.sampleAndPersistLeaseBaseline(
+              runId,
+              attemptId,
+              reuseAgentRef,
+            );
+          }
         }
 
         let sent = false;
@@ -2596,7 +2856,14 @@ export async function dispatchReadyTasks(
           // sendMessage returned false (e.g. previous turn_finished not landed
           // yet): roll back the hot-reuse lease cleanly and fall back to fresh
           // spawn instead of leaving the task stranded in todo.
-          if (!engine.concurrency.acquire(roleFamily, resolvedRole.maxConcurrency)) {
+          if (!engine.concurrency.acquire(concurrencyKey, resolvedRole.maxConcurrency)) {
+            await notifyConcurrencyStarvationIfNeeded(
+              engine,
+              runId,
+              taskId,
+              roleFamily,
+              topology,
+            );
             continue;
           }
           acquired = true;
@@ -2911,7 +3178,7 @@ export async function dispatchReadyTasks(
         }
         leased = true;
         supersededIdleRef = candidateSupersededRef;
-        engine.registerLeaseRole(issued.value.lease.attemptId, roleFamily);
+        engine.registerLeaseRole(issued.value.lease.attemptId, concurrencyKey);
         acquired = false;
         if (ws.baselineDirty) {
           engine.setLeaseBaselineDirty(issued.value.lease.attemptId, ws.baselineDirty);
@@ -2949,11 +3216,22 @@ export async function dispatchReadyTasks(
           (engine.deps.driver.getAgentContextTokens ||
             engine.deps.driver.readRecentActivities)
         ) {
-          await engine.stallTriage.sampleAndPersistLeaseBaseline(
-            runId,
-            attemptId,
-            spawnedAgentRef,
-          );
+          const baselineSnap = await engine.deps.store
+            .loadSnapshot(runId)
+            .catch(() => null);
+          if (
+            baselineSnap &&
+            resolveStallAlertsEnabled(
+              baselineSnap.mode,
+              baselineSnap.teamTopology?.stallAlertsEnabled,
+            )
+          ) {
+            await engine.stallTriage.sampleAndPersistLeaseBaseline(
+              runId,
+              attemptId,
+              spawnedAgentRef,
+            );
+          }
         }
         if (toArchiveSuperseded) {
         engine.leaseRegistry.revokeByAgent(
@@ -3035,6 +3313,14 @@ export async function dispatchReadyTasks(
           err,
         );
       }
+      const errorMessage =
+        err instanceof Error ? err.message : String(err);
+      await engine.notifyCaptain(
+        runId,
+        `[dispatch_failed] Failed to dispatch task "${taskId}" to role "${concreteRole}": ${errorMessage}`,
+        `dispatch_failed:${taskId}:${concreteRole}`,
+        { kind: "dispatch_failed", taskId, wakeRequired: true },
+      );
       if (!leased && issuedSessionId) {
         engine.leaseRegistry.revokeSession(
           issuedSessionId,
@@ -3162,6 +3448,13 @@ export async function verifyAndCompleteTask(
   }
 
   if (!task || !lease) {
+    await notifyCaptainLeaseRevokedSubmit(
+      engine,
+      runId,
+      taskId,
+      attemptId,
+      summary,
+    );
     return {
       ok: false,
       code: "ERR_LEASE_REVOKED",
@@ -3532,6 +3825,13 @@ export async function verifyAndCompleteTask(
       }
     });
     if (leaseSuperseded) {
+      await notifyCaptainLeaseRevokedSubmit(
+        engine,
+        runId,
+        taskId,
+        attemptId,
+        summary,
+      );
       return {
         ok: false as const,
         code: "ERR_LEASE_REVOKED",
@@ -3691,7 +3991,21 @@ export async function verifyAndCompleteTask(
         };
       }
     });
-    if (preCommitFailure) return preCommitFailure;
+    const preCommitFailureCode = (
+      preCommitFailure as { code?: string } | null
+    )?.code;
+    if (preCommitFailure) {
+      if (preCommitFailureCode === "ERR_LEASE_REVOKED") {
+        await notifyCaptainLeaseRevokedSubmit(
+          engine,
+          runId,
+          taskId,
+          attemptId,
+          summary,
+        );
+      }
+      return preCommitFailure;
+    }
 
     // AUD-06: never swallow commitTaskChanges failure; return ERR_VERIFY_FAILED.
     try {
@@ -4004,6 +4318,15 @@ export async function verifyAndCompleteTask(
       });
     }
     finalResult = await completeAfterVerify(evidence, null);
+  }
+  if (!finalResult.ok && finalResult.code === "ERR_LEASE_REVOKED") {
+    await notifyCaptainLeaseRevokedSubmit(
+      engine,
+      runId,
+      taskId,
+      attemptId,
+      summary,
+    );
   }
   if (finalResult.ok) {
     await engine.notifyCaptainWithOptionalTerminal(

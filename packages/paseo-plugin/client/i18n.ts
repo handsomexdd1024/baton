@@ -1166,6 +1166,13 @@ const en = {
     defaultGateLabel: "Default approval gate",
     defaultGateHint:
       "Applies to L2 Team and L3 Contract runs. L1 Delegation always runs in Auto gate.",
+    stallAlertsLabel: "Stall alerts",
+    stallAlertsEnabled: "Enabled",
+    stallAlertsDisabled: "Disabled",
+    stallAlertsHint:
+      "Available only in L2 (Team) and L3 (Contract) modes. Sends liveness reminders and runs stall triage when a member makes no progress; always off in L0/L1.",
+    stallAlertsInactiveNotice:
+      "Current default mode is L0/L1, so stall alerts will only take effect when this team runs in L2 or L3.",
     customModelOn: "On",
     customModelOff: "Off",
     validationTeamNameEmpty: "Team name is required.",
@@ -2527,6 +2534,13 @@ const zh = {
     defaultGateLabel: "默认审批门控",
     defaultGateHint:
       "适用于 L2 团队协作与 L3 契约工程；L1 轻量委派固定为全自动。",
+    stallAlertsLabel: "停滞提醒",
+    stallAlertsEnabled: "开启",
+    stallAlertsDisabled: "关闭",
+    stallAlertsHint:
+      "仅 L2（团队协作）与 L3（契约交付）模式可用。开启后成员长时间无进展将触发活性提醒与自动停滞分诊；L0 / L1 模式始终关闭。",
+    stallAlertsInactiveNotice:
+      "当前默认模式为 L0/L1，停滞提醒仅在以 L2 或 L3 模式启动该团队时生效。",
     customModelOn: "开启",
     customModelOff: "关闭",
     validationTeamNameEmpty: "团队名称不能为空。",

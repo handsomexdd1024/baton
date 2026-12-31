@@ -362,6 +362,7 @@ export interface Layer1TelemetryInput extends HardZeroOutputWallConfig {
   loopWindowCalls?: number;
   loopMaxUniqueArgHashes?: number;
   loopMinConsecutiveErrors?: number;
+  isPermissionWaiting?: boolean;
 }
 
 export type Layer1TelemetryVerdict =
@@ -466,6 +467,16 @@ export function evaluateLayer1TelemetryFunnel(
       ...base,
       verdict: "none",
       reason: "dirty_bytes_nonzero",
+      resetStallCounters: false,
+      skipSidecar: true,
+    };
+  }
+
+  if (input.isPermissionWaiting === true) {
+    return {
+      ...base,
+      verdict: "none",
+      reason: "permission_waiting",
       resetStallCounters: false,
       skipSidecar: true,
     };
@@ -587,6 +598,9 @@ export function evaluateSweepTick(
   for (const attemptId of Object.keys(state.leases).sort()) {
     const lease = state.leases[attemptId];
     if (!lease || lease.status !== "active") continue;
+    // Members blocked on a permission approval (attention) are not silent stalls:
+    // pause zero-output stall detection and L1/L2 escalation while attention holds.
+    if (state.members[lease.role]?.state === "attention") continue;
     if (
       lease.stallGraceUntil !== null &&
       lease.stallGraceUntil !== undefined &&

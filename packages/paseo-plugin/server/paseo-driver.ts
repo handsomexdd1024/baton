@@ -1774,6 +1774,7 @@ export class PaseoHostDriver implements HostDriver {
 
     let tmpDir: string | null = null;
     let handle: PaseoAgentHandle | null = null;
+    let createdTriageWorkspaceId: string | null = null;
     let reloaded = false;
     let timer: ReturnType<typeof setTimeout> | null = null;
     let onAbort: (() => void) | null = null;
@@ -1801,7 +1802,7 @@ export class PaseoHostDriver implements HostDriver {
             )
             .join("\n\n")
         : req.systemPrompt;
-      handle = await target.api.agents.create({
+      const agentCreateOptions = {
         config: {
           provider:
             profileConfig?.provider ??
@@ -1820,11 +1821,10 @@ export class PaseoHostDriver implements HostDriver {
           mcpServers: {},
           toolPolicy: {
             preapproved: [],
-            unmatched: "deny",
+            unmatched: "deny" as const,
             denyMessage: SIDECAR_DENY_MESSAGE,
           },
         },
-        cwd: tmpDir,
         prompt: req.userPayload,
         background: true,
         autoArchive: true,
@@ -1837,7 +1837,48 @@ export class PaseoHostDriver implements HostDriver {
           [SIDECAR_METADATA_KEY]: SIDECAR_METADATA_VALUE,
           hostId: target.hostId,
         },
-      });
+      };
+
+      // Ghost-project fix: when the Captain's Paseo workspace resolves to a
+      // native project, run the sidecar inside a temporary background
+      // workspace bound to that project instead of letting a top-level
+      // `agents.create({ cwd: tmpDir })` materialize a `baton-stall-triage-*`
+      // ghost project.
+      const requestedWorkspaceId = nonEmptyString(req.workspaceId);
+      if (
+        requestedWorkspaceId !== null &&
+        requestedWorkspaceId !== "paseo" &&
+        target.api.workspaces &&
+        typeof target.api.workspaces.ref === "function" &&
+        typeof target.api.workspaces.create === "function"
+      ) {
+        let projectId: string | null = null;
+        try {
+          const captainWsHandle = target.api.workspaces.ref(requestedWorkspaceId);
+          const captainWsSnap =
+            captainWsHandle.current() ??
+            (await captainWsHandle.refresh().catch(() => null));
+          projectId = nonEmptyString(captainWsSnap?.projectId);
+        } catch {
+          projectId = null;
+        }
+        if (projectId !== null) {
+          const wsHandle = await target.api.workspaces.create({
+            source: { kind: "directory", path: tmpDir, projectId },
+            title: "baton-stall-triage",
+            background: true,
+          });
+          createdTriageWorkspaceId = wsHandle.id;
+          handle = await wsHandle.agents.create(agentCreateOptions as never);
+        }
+      }
+
+      if (handle === null) {
+        handle = await target.api.agents.create({
+          ...agentCreateOptions,
+          cwd: tmpDir,
+        });
+      }
       this.sidecarAgentIds.add(agentKey(handle.id));
 
       if (req.signal?.aborted) {
@@ -1923,13 +1964,16 @@ export class PaseoHostDriver implements HostDriver {
       }
       if (handle !== null) {
         await handle.archive().catch(() => undefined);
-        const wsId =
-          typeof handle.workspaceId === "string" && handle.workspaceId.trim().length > 0
-            ? handle.workspaceId
-            : null;
-        if (wsId && typeof target.api.workspaces?.archive === "function") {
-          await target.api.workspaces.archive(wsId, { force: true }).catch(() => undefined);
-        }
+      }
+      const wsId =
+        createdTriageWorkspaceId ??
+        (handle !== null &&
+        typeof handle.workspaceId === "string" &&
+        handle.workspaceId.trim().length > 0
+          ? handle.workspaceId
+          : null);
+      if (wsId && typeof target.api.workspaces?.archive === "function") {
+        await target.api.workspaces.archive(wsId, { force: true }).catch(() => undefined);
       }
       if (tmpDir !== null) {
         await rm(tmpDir, { recursive: true, force: true }).catch(() => undefined);

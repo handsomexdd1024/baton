@@ -54,6 +54,7 @@ const LegacyTopologySchema = z
     language: PromptLanguageSchema.default("zh"),
     orchestratorTier: z.string().optional(),
     maxActiveMembers: z.number().int().positive().default(10),
+    stallAlertsEnabled: z.boolean().optional(),
     tiers: z.record(z.string(), z.unknown()).optional(),
     anchors: z.array(LegacyAnchorRoleSchema).default([]),
     dynamicRoles: z.array(LegacyDynamicRoleSchema).default([]),
@@ -464,6 +465,9 @@ export function migrateLegacyTeams(
       mergeStrategy: legacyTeam.mergeStrategy as MergeStrategy,
       language: legacyTeam.language as PromptLanguage,
       maxActiveMembers: legacyTeam.maxActiveMembers,
+      ...(typeof legacyTeam.stallAlertsEnabled === "boolean"
+        ? { stallAlertsEnabled: legacyTeam.stallAlertsEnabled }
+        : {}),
       roles,
     });
     if (!parsedNewTeam.success) {

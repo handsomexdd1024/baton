@@ -863,6 +863,41 @@ function isPhase2BusinessEngineerTask(task: TaskContract): boolean {
   );
 }
 
+/**
+ * Validates the L3 phase-2 integration smoke-command contract for a business
+ * engineer task assigned to `targetRole`. Shared by task add and reassign paths
+ * so both enforce identical rules: only contract-mode non-exempt implementation
+ * tasks held by engineer-* roles require at least one non-empty
+ * `integrationSmokeCommands` entry.
+ */
+export function validateL3Phase2SmokeCommandsForRole(
+  state: RunState,
+  task: Pick<TaskContract, "id" | "kind" | "testAuthor">,
+  targetRole: string,
+): KernelResult<void> {
+  if (
+    state.mode !== "contract" ||
+    state.testAuthorExempt ||
+    task.kind !== "implementation" ||
+    task.testAuthor === true ||
+    !isEngineerRole(targetRole)
+  ) {
+    return ok(undefined);
+  }
+  if (
+    !state.integrationSmokeCommands.some(
+      (command) => command.trim().length > 0,
+    )
+  ) {
+    return err(
+      "ERR_CONTRACT_VIOLATION",
+      `L3 phase-2 business-engineer task "${task.id}" (role "${targetRole}") requires non-empty integrationSmokeCommands unless testAuthorExempt is enabled; set them via orch_run(action="set_integration_smoke_commands", runId, integrationSmokeCommands[...]) or enable testAuthorExempt`,
+      { taskId: task.id, role: targetRole },
+    );
+  }
+  return ok(undefined);
+}
+
 function isIndependentTestAuthorInput(task: TaskContract): boolean {
   return task.testAuthor === true && task.kind === "implementation";
 }
@@ -1487,12 +1522,20 @@ export function addTasksToRun(
     }
 
     if (!state.testAuthorExempt && newBusinessIds.length > 0) {
-      if (!state.integrationSmokeCommands.some((command) => command.trim().length > 0)) {
-        return err(
-          "ERR_CONTRACT_VIOLATION",
-          `L3 phase-2 business-engineer batches require non-empty integrationSmokeCommands unless testAuthorExempt is enabled`,
-          { taskIds: newBusinessIds },
+      for (const businessId of newBusinessIds) {
+        const business = nextTasks[businessId]!;
+        const smokeValidation = validateL3Phase2SmokeCommandsForRole(
+          state,
+          business,
+          business.role,
         );
+        if (!smokeValidation.ok) {
+          return err(
+            smokeValidation.error.code,
+            smokeValidation.error.message,
+            { taskIds: newBusinessIds },
+          );
+        }
       }
 
       const existingIndependentTests = Object.values(state.tasks).filter(

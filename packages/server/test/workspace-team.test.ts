@@ -544,7 +544,7 @@ describe("Workspace team snapshot propagation across engine and tool routers", (
     const eng1Ref = claimMember.agentRef;
 
     // Occupy the single engineer-1 slot -> claim fails with ERR_CONCURRENCY_LIMIT.
-    expect(engine.concurrency.acquire("engineer-1", 1)).toBe(true);
+    expect(engine.concurrency.acquire(`${run.runId}:engineer-1`, 1)).toBe(true);
     const blockedClaim = await router.callMemberTool(
       "member_task",
       { action: "claim", runId: run.runId, taskId: "t-claim-1" },
@@ -552,7 +552,7 @@ describe("Workspace team snapshot propagation across engine and tool routers", (
     );
     expect(blockedClaim.isError).toBe(true);
     expect(blockedClaim.text).toContain("ERR_CONCURRENCY_LIMIT");
-    engine.concurrency.release("engineer-1");
+    engine.concurrency.release(`${run.runId}:engineer-1`);
 
     // Release slot -> claim succeeds via snapshot topology.
     const okClaim = await router.callMemberTool(

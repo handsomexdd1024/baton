@@ -281,10 +281,10 @@ describe("core/prompts prefix cache & truncation", () => {
     const modes = ["none", "delegation", "team", "contract"] as const;
     // Pinned standard-team golden FNV-1a 64-bit fingerprints (includes static tool quick reference with id?)
     // to prevent accidental prefix cache drift.
-    const goldenZhFp = "c21872b68d8e8cb8";
-    const goldenEnFp = "36fb0b4197f40a90";
-    expect(computePromptFingerprint(buildStaticCaptainSystemPrompt([], "zh"))).toBe("467c08a1ac1aafb3");
-    expect(computePromptFingerprint(buildStaticCaptainSystemPrompt([], "en"))).toBe("ab7af40404b6612f");
+    const goldenZhFp = "ce1eaf695713fd76";
+    const goldenEnFp = "bf2cf8b81fac470e";
+    expect(computePromptFingerprint(buildStaticCaptainSystemPrompt([], "zh"))).toBe("71b7ce4601ca0141");
+    expect(computePromptFingerprint(buildStaticCaptainSystemPrompt([], "en"))).toBe("3aada2453955c8f1");
 
     for (const mode of modes) {
       // Static prefix never varies with mode or run state

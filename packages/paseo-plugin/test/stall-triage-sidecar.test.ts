@@ -860,6 +860,195 @@ describe("Wave 2B: PaseoHostDriver.runStatelessTriage sandbox contracts", () => 
     expect(receivedEvents).toEqual([]);
     driver.dispose();
   });
+
+  it("runs sidecar inside a temporary workspace bound to the Captain project when workspaceId resolves a projectId", async () => {
+    let capturedWsCreateOpts: Record<string, unknown> | null = null;
+    let capturedAgentOpts: Record<string, unknown> | null = null;
+    const agentArchive = vi.fn(async () => ({ archivedAt: "2026-12-30T02:01:00Z" }));
+    const workspaceArchive = vi.fn(async () => ({ archivedAt: "2026-12-30T02:01:01Z" }));
+    const reload = vi.fn(async () => null);
+    const waitForFinish = vi.fn(async () => ({
+      status: "idle" as const,
+      final: null,
+      error: null,
+      lastMessage: JSON.stringify({
+        classification: "productive_deep_read",
+        confidence: 0.9,
+        recommendedAction: "grace_wait",
+        summary: "Reading core files.",
+        evidence: ["seq#1"],
+        suspectedLoopPattern: null,
+      }),
+    }));
+    const wsAgentCreate = vi.fn(async (opts: Record<string, unknown>) => {
+      capturedAgentOpts = opts;
+      return {
+        id: "sidecar-ws-1",
+        workspaceId: "triage-ws-1",
+        run: vi.fn(),
+        waitForFinish,
+        reload,
+        archive: agentArchive,
+      };
+    });
+    const workspaceCreate = vi.fn(async (opts: Record<string, unknown>) => {
+      capturedWsCreateOpts = opts;
+      const source = opts.source as { path?: unknown };
+      expect(await pathExists(String(source?.path))).toBe(true);
+      return {
+        id: "triage-ws-1",
+        agents: { create: wsAgentCreate },
+      };
+    });
+    const workspaceRef = vi.fn(() => ({
+      current: () => ({ projectId: "proj-captain-1" }),
+      refresh: vi.fn(async () => null),
+    }));
+    const topLevelCreate = vi.fn();
+
+    const mockApi = {
+      providers: {
+        snapshot: vi.fn(async () => ({
+          entries: [
+            {
+              provider: "deepseek-harness-native",
+              status: "ready",
+              enabled: true,
+              models: [
+                {
+                  id: "byr/deepseek-v4.1-flash-fast",
+                  isSelectable: true,
+                  thinkingOptions: [{ id: "low" }, { id: "medium" }],
+                },
+              ],
+              modes: [{ id: "planning", label: "Planning", colorTier: "planning" }],
+            },
+          ],
+        })),
+      },
+      agents: {
+        create: topLevelCreate,
+        subscribe: () => () => {},
+      },
+      workspaces: {
+        ref: workspaceRef,
+        create: workspaceCreate,
+        archive: workspaceArchive,
+      },
+      hosts: { list: vi.fn() },
+    } as unknown as PaseoApi;
+
+    capturing(mockApi);
+    const driver = new PaseoHostDriver({ pollIntervalMs: 0 });
+    const req = makeTriageRequest({ workspaceId: "ws-captain-1" });
+    const result = await driver.runStatelessTriage(req);
+
+    expect(result).not.toBeNull();
+    expect(JSON.parse(result!.rawText).classification).toBe("productive_deep_read");
+
+    expect(workspaceRef).toHaveBeenCalledWith("ws-captain-1");
+    expect(topLevelCreate).not.toHaveBeenCalled();
+    expect(workspaceCreate).toHaveBeenCalledTimes(1);
+    expect(capturedWsCreateOpts).not.toBeNull();
+    const source = capturedWsCreateOpts!.source as Record<string, unknown>;
+    const path = String(source.path);
+    expect(path.startsWith(os.tmpdir())).toBe(true);
+    expect(source.kind).toBe("directory");
+    expect(source.projectId).toBe("proj-captain-1");
+    expect(capturedWsCreateOpts!.title).toBe("baton-stall-triage");
+    expect(capturedWsCreateOpts!.background).toBe(true);
+
+    expect(wsAgentCreate).toHaveBeenCalledTimes(1);
+    expect(capturedAgentOpts).not.toBeNull();
+    expect("cwd" in capturedAgentOpts!).toBe(false);
+    expect(capturedAgentOpts!.prompt).toBe(req.userPayload);
+    expect(capturedAgentOpts!.background).toBe(true);
+    expect(capturedAgentOpts!.autoArchive).toBe(true);
+    expect(capturedAgentOpts!.outputSchema).toBe(STALL_TRIAGE_RESULT_JSON_SCHEMA);
+    expect(capturedAgentOpts!.labels).toEqual({
+      orchestrator: SIDECAR_LABEL_VALUE,
+      "orchestrator.ephemeral": "true",
+    });
+    expect(capturedAgentOpts!.metadata).toEqual({
+      [SIDECAR_METADATA_KEY]: SIDECAR_METADATA_VALUE,
+      hostId: "local",
+    });
+    const config = capturedAgentOpts!.config as Record<string, unknown>;
+    expect(config.modeId).toBe("planning");
+    expect(config.mcpServers).toEqual({});
+    expect(config.toolPolicy).toEqual({
+      preapproved: [],
+      unmatched: "deny",
+      denyMessage: expect.any(String),
+    });
+
+    expect(waitForFinish).toHaveBeenCalledTimes(1);
+    expect(agentArchive).toHaveBeenCalledTimes(1);
+    expect(workspaceArchive).toHaveBeenCalledWith("triage-ws-1", { force: true });
+    expect(await pathExists(path)).toBe(false);
+    driver.dispose();
+  });
+
+  it("archives the temporary workspace and deletes tmpDir when wsHandle.agents.create throws", async () => {
+    let capturedWsCreateOpts: Record<string, unknown> | null = null;
+    const workspaceArchive = vi.fn(async () => ({ archivedAt: "2026-12-30T02:01:01Z" }));
+    const wsAgentCreate = vi.fn(async () => {
+      throw new Error("workspace agent create failed");
+    });
+    const workspaceCreate = vi.fn(async (opts: Record<string, unknown>) => {
+      capturedWsCreateOpts = opts;
+      return {
+        id: "triage-ws-fail",
+        agents: { create: wsAgentCreate },
+      };
+    });
+    const mockApi = {
+      providers: {
+        snapshot: vi.fn(async () => ({
+          entries: [
+            {
+              provider: "deepseek-harness-native",
+              status: "ready",
+              enabled: true,
+              models: [
+                {
+                  id: "byr/deepseek-v4.1-flash-fast",
+                  isSelectable: true,
+                  thinkingOptions: [{ id: "medium" }],
+                },
+              ],
+              modes: [{ id: "planning", label: "Planning", colorTier: "planning" }],
+            },
+          ],
+        })),
+      },
+      agents: {
+        create: vi.fn(),
+        subscribe: () => () => {},
+      },
+      workspaces: {
+        ref: vi.fn(() => ({
+          current: () => ({ projectId: "proj-captain-2" }),
+          refresh: vi.fn(async () => null),
+        })),
+        create: workspaceCreate,
+        archive: workspaceArchive,
+      },
+      hosts: { list: vi.fn() },
+    } as unknown as PaseoApi;
+
+    capturing(mockApi);
+    const driver = new PaseoHostDriver({ pollIntervalMs: 0 });
+    await expect(
+      driver.runStatelessTriage(makeTriageRequest({ workspaceId: "ws-captain-2" })),
+    ).rejects.toThrow("workspace agent create failed");
+
+    expect(capturedWsCreateOpts).not.toBeNull();
+    const path = String((capturedWsCreateOpts!.source as Record<string, unknown>).path);
+    expect(workspaceArchive).toHaveBeenCalledWith("triage-ws-fail", { force: true });
+    expect(await pathExists(path)).toBe(false);
+    driver.dispose();
+  });
 });
 
 describe("Wave 2B: hooks.ts sidecar early-exit isolation", () => {

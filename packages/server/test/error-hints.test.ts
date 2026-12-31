@@ -1195,12 +1195,13 @@ describe("actionable tool error hints", () => {
     expectNoAuthContextLeak(crossRolePayload);
 
     const staleRevoked = await router.callMemberTool(
-      "member_report",
+      "member_task",
       {
+        action: "done",
         runId: run.runId,
-        kind: "progress",
-        text: "stale lease probe",
+        taskId: "t-1",
         attemptId: "att-stale-ghost",
+        summary: "stale lease probe",
       },
       engRef,
     );
@@ -1803,12 +1804,12 @@ describe("actionable tool error hints", () => {
       "packages/paseo-plugin/package.json",
     ]) {
       const parsed = JSON.parse(await fs.readFile(path.join(repoRoot, relPkg), "utf8")) as { version: string };
-      expect(parsed.version).toBe("1.3.1");
+      expect(parsed.version).toBe("1.3.2");
     }
     const mcpSource = await fs.readFile(
       path.join(repoRoot, "packages/server/src/transport/mcp-server.ts"),
       "utf8",
     );
-    expect(mcpSource).toContain('{ name: "baton", version: "1.3.1" }');
+    expect(mcpSource).toContain('{ name: "baton", version: "1.3.2" }');
   });
 });

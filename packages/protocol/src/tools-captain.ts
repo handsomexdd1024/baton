@@ -160,6 +160,13 @@ export const OrchRunInputSchema = z.discriminatedUnion("action", [
     mergeStrategy: MergeStrategySchema,
   }),
   z.object({
+    action: z.literal("set_integration_smoke_commands"),
+    runId: z.string().min(1),
+    integrationSmokeCommands: z.array(z.string().min(1)).min(1),
+  }).strict().describe(
+    "Set or replace the run's L3 phase-2 integrationSmokeCommands (non-empty command list) on an active or paused run. 在 active/paused 运行上设置或替换 L3 阶段二的 integrationSmokeCommands（非空命令列表）。",
+  ),
+  z.object({
     action: z.literal("resume_wake"),
     runId: z.string().min(1),
     reason: z.string().optional(),
@@ -214,6 +221,14 @@ export const OrchTasksInputSchema = z.discriminatedUnion("action", [
     reason: z.string().min(1).optional(),
   }).describe(
     "Resume a parked waiting_dependency task/lease in-place back to active, preserving attemptId/leaseEpoch, refreshing lastActivityAt, and notifying the original member. 将处于 waiting_dependency 的暂挂任务/租约原位恢复为 active，保留原 attemptId/leaseEpoch、刷新 lastActivityAt 并通知原成员续跑。",
+  ),
+  z.object({
+    action: z.literal("renew_lease"),
+    runId: z.string().min(1),
+    taskId: z.string().min(1),
+    reason: z.string().min(1).optional(),
+  }).strict().describe(
+    "Renew an escalated/stalled task lease in place: issue a fresh active attempt lease (incremented leaseEpoch) reusing the prior worktreePath/branchName/baseCommit/agentRef and rebind the original member. 原位续约 escalated/stalled 任务：签发新的 active 实验租约（leaseEpoch 递增），复用原 worktreePath/branchName/baseCommit/agentRef 并重绑原成员。",
   ),
   PromoteTaskInputSchema.extend({
     action: z.literal("promote"),

@@ -917,7 +917,7 @@ describe("Audit regressions (server engine, tool routers & HTTP IPC)", () => {
     );
 
     const s0 = (await rig.engine.getRun(run.runId))!;
-    const devBefore = rig.engine.concurrency.activeCount("engineer");
+    const devBefore = rig.engine.concurrency.activeCount(`${run.runId}:engineer`);
     expect(devBefore).toBe(1);
 
     // AUD-20: read-only review turn_finished must NOT trigger L2 stall
@@ -945,11 +945,11 @@ describe("Audit regressions (server engine, tool routers & HTTP IPC)", () => {
     const afterWriteTurn = (await rig.engine.getRun(run.runId))!;
     expect(afterWriteTurn.leases[engAtt]?.status).toBe("stalled");
     expect(afterWriteTurn.tasks["t-write"]?.status).toBe("escalated");
-    expect(rig.engine.concurrency.activeCount("engineer")).toBe(0);
+    expect(rig.engine.concurrency.activeCount(`${run.runId}:engineer`)).toBe(0);
 
     // AUD-21: host offline releases cua slot, sets task to todo & member offline
     const remoteAtt = s0.tasks["t-remote"]!.activeAttemptId!;
-    expect(rig.engine.concurrency.activeCount("cua")).toBe(1);
+    expect(rig.engine.concurrency.activeCount(`${run.runId}:cua`)).toBe(1);
     rig.driver.setHostOnline("exusiai", false);
     await flushMicrotasks();
 
@@ -958,7 +958,7 @@ describe("Audit regressions (server engine, tool routers & HTTP IPC)", () => {
     expect(afterOff.tasks["t-remote"]?.status).toBe("todo");
     expect(afterOff.tasks["t-remote"]?.activeAttemptId).toBeNull();
     expect(afterOff.members["cua-1"]?.state).toBe("offline");
-    expect(rig.engine.concurrency.activeCount("cua")).toBe(0);
+    expect(rig.engine.concurrency.activeCount(`${run.runId}:cua`)).toBe(0);
 
     // AUD-21: host online restores member & re-dispatches task (remote host reboot leaves old agent non-working)
     const cuaRef = s0.members["cua-1"]!.agentRef;
@@ -1014,7 +1014,7 @@ describe("Audit regressions (server engine, tool routers & HTTP IPC)", () => {
     // Pause run via unified pauseRun
     const paused = await rig.engine.pauseRun(run.runId, "operator pause");
     expect(paused.ok).toBe(true);
-    expect(rig.engine.concurrency.activeCount("engineer")).toBe(0);
+    expect(rig.engine.concurrency.activeCount(`${run.runId}:engineer`)).toBe(0);
 
     const calls = [
       rig.router.callMemberTool(
@@ -1226,7 +1226,7 @@ describe("Audit regressions (server engine, tool routers & HTTP IPC)", () => {
     expect(capturedPacket).toContain("src/app.ts");
     expect(afterFail.tasks["t-1-repair-r1"]?.status).toBe("todo");
     expect(afterFail.tasks["t-1-repair-r1"]?.activeAttemptId).toBeNull();
-    expect(rig.engine.concurrency.activeCount("engineer")).toBe(0);
+    expect(rig.engine.concurrency.activeCount(`${run.runId}:engineer`)).toBe(0);
     expect(
       afterFail.members["engineer-1"]?.pendingDeliveries.some((m) => m.text === "delta-mail-item"),
     ).toBe(true);
@@ -1297,7 +1297,7 @@ describe("Audit regressions (server engine, tool routers & HTTP IPC)", () => {
       ref1,
     );
     expect(c1.isError).toBe(false);
-    expect(rig.engine.concurrency.activeCount("engineer")).toBe(1);
+    expect(rig.engine.concurrency.activeCount(`${run.runId}:engineer`)).toBe(1);
 
     const c2 = await rig.router.callMemberTool(
       "member_task",
@@ -1307,7 +1307,7 @@ describe("Audit regressions (server engine, tool routers & HTTP IPC)", () => {
     expect(c2.isError).toBe(true);
     expect(c2.text).toContain("ERR_CONCURRENCY_LIMIT");
     expect(c2.text).toContain("max=1");
-    expect(rig.engine.concurrency.activeCount("engineer")).toBe(1);
+    expect(rig.engine.concurrency.activeCount(`${run.runId}:engineer`)).toBe(1);
   });
 
   it("AUD-27: member_report(blocker) wakes captain via outbox and member_task(done) preserves foreign-epoch pendingDeliveries", async () => {
@@ -1437,7 +1437,7 @@ describe("Audit regressions (server engine, tool routers & HTTP IPC)", () => {
     const after = (await rig.engine.getRun(run.runId))!;
     expect(after.tasks["t-nofb"]?.status).toBe("escalated");
     expect(after.tasks["t-nofb"]?.activeAttemptId).toBeNull();
-    expect(rig.engine.concurrency.activeCount("solo")).toBe(0);
+    expect(rig.engine.concurrency.activeCount(`${run.runId}:solo`)).toBe(0);
     expect(
       captainMessages(rig.driver, rig.captainRef).some(
         (m) => m.includes("[provider_error]") && m.includes("escalated"),
@@ -3530,7 +3530,7 @@ describe("Audit regressions (server engine, tool routers & HTTP IPC)", () => {
     expect(att1).toBeTruthy();
     expect(before.tasks["t-amend"]!.leaseEpoch).toBe(1);
     expect(before.tasks["t-amend"]!.contractRevision).toBe(1);
-    expect(rig.engine.concurrency.activeCount("cua")).toBe(1);
+    expect(rig.engine.concurrency.activeCount(`${run.runId}:cua`)).toBe(1);
 
     const timeline: string[] = [];
     let stateAtAbortStart: {
@@ -3549,7 +3549,7 @@ describe("Audit regressions (server engine, tool routers & HTTP IPC)", () => {
       stateAtAbortStart = {
         leaseStatus: snap.leases[att1]?.status,
         taskActiveAttempt: snap.tasks["t-amend"]?.activeAttemptId,
-        cuaActiveCount: rig.engine.concurrency.activeCount("cua"),
+        cuaActiveCount: rig.engine.concurrency.activeCount(`${run.runId}:cua`),
       };
       // Intentional delay so premature advanceRun would interleave spawnAgent before abort:end.
       await new Promise((r) => setTimeout(r, 30));
@@ -3563,7 +3563,7 @@ describe("Audit regressions (server engine, tool routers & HTTP IPC)", () => {
       return spawned;
     });
     const advanceSpy = vi.spyOn(rig.engine, "advanceRun").mockImplementation(async (runId) => {
-      cuaActiveAtAdvanceEntry = rig.engine.concurrency.activeCount("cua");
+      cuaActiveAtAdvanceEntry = rig.engine.concurrency.activeCount(`${run.runId}:cua`);
       timeline.push(`advance:start:${cuaActiveAtAdvanceEntry}`);
       return await origAdvance(runId);
     });
@@ -3611,7 +3611,7 @@ describe("Audit regressions (server engine, tool routers & HTTP IPC)", () => {
     expect(after.leases[att2!]!.status).toBe("active");
     expect(after.members["cua-1"]!.activeAttemptId).toBe(att2);
     expect(after.members["cua-1"]!.agentRef.agentId).not.toBe(oldRef.agentId);
-    expect(rig.engine.concurrency.activeCount("cua")).toBe(1);
+    expect(rig.engine.concurrency.activeCount(`${run.runId}:cua`)).toBe(1);
   });
 
   it("M0-3: concurrent advanceRun waits on abort barrier during in-flight amend abort and persist failure preserves slot", async () => {
@@ -3644,7 +3644,7 @@ describe("Audit regressions (server engine, tool routers & HTTP IPC)", () => {
     const before = (await rig.engine.getRun(run.runId))!;
     const att1 = before.tasks["t-barrier"]!.activeAttemptId!;
     const oldRef = before.members["cua-1"]!.agentRef;
-    expect(rig.engine.concurrency.activeCount("cua")).toBe(1);
+    expect(rig.engine.concurrency.activeCount(`${run.runId}:cua`)).toBe(1);
 
     // If persistAndEmit fails inside mutate(), tier slot must NOT be released and abort/advance must NOT run.
     const persistSpy = vi
@@ -3669,7 +3669,7 @@ describe("Audit regressions (server engine, tool routers & HTTP IPC)", () => {
     expect(persistSpy).toHaveBeenCalledTimes(1);
     expect(abortSpyForFail).not.toHaveBeenCalled();
     expect(advanceSpyForFail).not.toHaveBeenCalled();
-    expect(rig.engine.concurrency.activeCount("cua")).toBe(1);
+    expect(rig.engine.concurrency.activeCount(`${run.runId}:cua`)).toBe(1);
     const afterPersistFail = (await rig.engine.getRun(run.runId))!;
     expect(afterPersistFail.tasks["t-barrier"]!.activeAttemptId).toBe(att1);
     expect(afterPersistFail.leases[att1]!.status).toBe("active");
@@ -3722,7 +3722,7 @@ describe("Audit regressions (server engine, tool routers & HTTP IPC)", () => {
     const concurrentAdvance = rig.engine.advanceRun(run.runId);
     await flushMicrotasks(30);
     expect(spawnCount).toBe(0);
-    expect(rig.engine.concurrency.activeCount("cua")).toBe(1);
+    expect(rig.engine.concurrency.activeCount(`${run.runId}:cua`)).toBe(1);
 
     resolveAbort();
     const [rawAmend] = await Promise.all([amendPromise, concurrentAdvance]);
@@ -3742,7 +3742,7 @@ describe("Audit regressions (server engine, tool routers & HTTP IPC)", () => {
     expect(att2).not.toBe(att1);
     expect(after.tasks["t-barrier"]!.leaseEpoch).toBe(2);
     expect(after.leases[att2!]!.status).toBe("active");
-    expect(rig.engine.concurrency.activeCount("cua")).toBe(1);
+    expect(rig.engine.concurrency.activeCount(`${run.runId}:cua`)).toBe(1);
   });
 
   it("M0-3: orch_tasks(amend) handles abortAgent rejection, requiresRevoke=false advance, and error-path no-op", async () => {
@@ -3786,7 +3786,7 @@ describe("Audit regressions (server engine, tool routers & HTTP IPC)", () => {
     const before = (await rig.engine.getRun(run.runId))!;
     const att1 = before.tasks["t-abort-fail"]!.activeAttemptId!;
     expect(before.tasks["t-blocked"]!.status).toBe("pending");
-    expect(rig.engine.concurrency.activeCount("cua")).toBe(1);
+    expect(rig.engine.concurrency.activeCount(`${run.runId}:cua`)).toBe(1);
 
     // 1) abortAgent rejection fallback: still returns ok:true, releases tier slot, and re-dispatches.
     let activeAtAdvance: number | null = null;
@@ -3795,7 +3795,7 @@ describe("Audit regressions (server engine, tool routers & HTTP IPC)", () => {
       .spyOn(rig.driver, "abortAgent")
       .mockRejectedValueOnce(new Error("abort RPC timeout"));
     const advanceSpy = vi.spyOn(rig.engine, "advanceRun").mockImplementation(async (runId) => {
-      activeAtAdvance = rig.engine.concurrency.activeCount("cua");
+      activeAtAdvance = rig.engine.concurrency.activeCount(`${run.runId}:cua`);
       return await origAdvance(runId);
     });
 
@@ -3824,7 +3824,7 @@ describe("Audit regressions (server engine, tool routers & HTTP IPC)", () => {
     expect(att2).not.toBe(att1);
     expect(afterAbortFail.tasks["t-abort-fail"]!.leaseEpoch).toBe(2);
     expect(afterAbortFail.leases[att2!]!.status).toBe("active");
-    expect(rig.engine.concurrency.activeCount("cua")).toBe(1);
+    expect(rig.engine.concurrency.activeCount(`${run.runId}:cua`)).toBe(1);
 
     // 1b) Synchronous throw from abortAgent must also release tier slot and run advanceRun.
     abortSpy.mockClear();
@@ -3858,7 +3858,7 @@ describe("Audit regressions (server engine, tool routers & HTTP IPC)", () => {
     expect(att3).not.toBe(att2);
     expect(afterSyncThrow.tasks["t-abort-fail"]!.leaseEpoch).toBe(3);
     expect(afterSyncThrow.leases[att3!]!.status).toBe("active");
-    expect(rig.engine.concurrency.activeCount("cua")).toBe(1);
+    expect(rig.engine.concurrency.activeCount(`${run.runId}:cua`)).toBe(1);
 
     // 2) requiresRevoke=false: unblocking pending task skips abortAgent and still advances.
     abortSpy.mockClear();
@@ -3935,7 +3935,7 @@ describe("Audit regressions (server engine, tool routers & HTTP IPC)", () => {
     const att1 = before.tasks["t-proxy-amend"]!.activeAttemptId!;
     const oldRef = before.members["windows-ui-tester-1"]!.agentRef;
     expect(before.members["windows-ui-tester-1"]!.transportMode).toBe("direct-mcp");
-    expect(rig.engine.concurrency.activeCount("windows-ui-tester")).toBe(1);
+    expect(rig.engine.concurrency.activeCount(`${run.runId}:windows-ui-tester`)).toBe(1);
 
     const timeline: string[] = [];
     const sendCalls: Array<{ agentId: string; opts: Record<string, unknown> | undefined }> = [];
@@ -4004,7 +4004,7 @@ describe("Audit regressions (server engine, tool routers & HTTP IPC)", () => {
         (ev) => ev.type === "lease.revoked" && ev.reason === "idle_reuse_send_failed",
       ),
     ).toBe(false);
-    expect(rig.engine.concurrency.activeCount("windows-ui-tester")).toBe(1);
+    expect(rig.engine.concurrency.activeCount(`${run.runId}:windows-ui-tester`)).toBe(1);
   });
 
   it.each(["amend-first", "advance-first"] as const)(
@@ -4041,7 +4041,7 @@ describe("Audit regressions (server engine, tool routers & HTTP IPC)", () => {
       const att1 = before.tasks["t-race-direct"]!.activeAttemptId!;
       const oldRef = before.members["cua-1"]!.agentRef;
       expect(before.members["cua-1"]!.transportMode).toBe("direct-mcp");
-      expect(rig.engine.concurrency.activeCount("cua")).toBe(1);
+      expect(rig.engine.concurrency.activeCount(`${run.runId}:cua`)).toBe(1);
 
       const timeline: string[] = [];
       let spawnCount = 0;
@@ -4098,7 +4098,7 @@ describe("Audit regressions (server engine, tool routers & HTTP IPC)", () => {
       expect(after.tasks["t-race-direct"]!.leaseEpoch).toBe(2);
       expect(after.leases[att1]!.status).toBe("revoked");
       expect(after.leases[att2!]!.status).toBe("active");
-      expect(rig.engine.concurrency.activeCount("cua")).toBe(1);
+      expect(rig.engine.concurrency.activeCount(`${run.runId}:cua`)).toBe(1);
     },
   );
 
@@ -4136,7 +4136,7 @@ describe("Audit regressions (server engine, tool routers & HTTP IPC)", () => {
       const att1 = before.tasks["t-race-proxy"]!.activeAttemptId!;
       const oldRef = before.members["windows-ui-tester-1"]!.agentRef;
       expect(before.members["windows-ui-tester-1"]!.transportMode).toBe("direct-mcp");
-      expect(rig.engine.concurrency.activeCount("windows-ui-tester")).toBe(1);
+      expect(rig.engine.concurrency.activeCount(`${run.runId}:windows-ui-tester`)).toBe(1);
 
       const timeline: string[] = [];
       const origAbort = rig.driver.abortAgent.bind(rig.driver);
@@ -4200,7 +4200,7 @@ describe("Audit regressions (server engine, tool routers & HTTP IPC)", () => {
           (ev) => ev.type === "lease.revoked" && ev.reason === "idle_reuse_send_failed",
         ),
       ).toBe(false);
-      expect(rig.engine.concurrency.activeCount("windows-ui-tester")).toBe(1);
+      expect(rig.engine.concurrency.activeCount(`${run.runId}:windows-ui-tester`)).toBe(1);
     },
   );
 

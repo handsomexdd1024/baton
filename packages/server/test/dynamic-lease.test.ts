@@ -1851,7 +1851,7 @@ describe("1.1.0 B2: ActiveLeaseRegistry, direct-mcp dynamic sessions, 5-gate hot
         (ev) => ev.type === "lease.revoked" && ev.reason === "idle_reuse_send_failed",
       ),
     ).toBe(true);
-    expect(rig.engine.concurrency.activeCount("researcher")).toBe(1);
+    expect(rig.engine.concurrency.activeCount(`${run.runId}:researcher`)).toBe(1);
   });
 
   // ── B2 repair-r1 regression tests ──────────────────────────────────────────
@@ -2761,7 +2761,7 @@ describe("1.1.0 B2: ActiveLeaseRegistry, direct-mcp dynamic sessions, 5-gate hot
     failClosePersist.mockRestore();
     expect(badClose.isError).toBe(true);
     expect(releaseSpy).not.toHaveBeenCalled();
-    expect(rig.engine.concurrency.activeCount("researcher")).toBe(1);
+    expect(rig.engine.concurrency.activeCount(`${run.runId}:researcher`)).toBe(1);
 
     // Successful close releases the role slot and revokes/archives the agent via Run lifecycle.
     releaseSpy.mockRestore();
@@ -2799,7 +2799,7 @@ describe("1.1.0 B2: ActiveLeaseRegistry, direct-mcp dynamic sessions, 5-gate hot
       rig.captainRef,
     );
     expect(okClose.isError, okClose.text).toBeFalsy();
-    expect(rig.engine.concurrency.activeCount("researcher")).toBe(0);
+    expect(rig.engine.concurrency.activeCount(`${run.runId}:researcher`)).toBe(0);
     expect(closeOrder.indexOf(`archiveAgent:${ref2.agentId}`)).toBeGreaterThanOrEqual(0);
     expect(closeOrder.some((entry) => entry.startsWith("releaseLeaseRole:"))).toBe(true);
 

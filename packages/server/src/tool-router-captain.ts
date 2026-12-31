@@ -21,6 +21,7 @@ import {
   promoteTaskToContract,
   recordCommLog,
   recordSharedNoteMeta,
+  renewStalledLease,
   requestApproval,
   resolveAllowedReviewRoles,
   resolveApproval,
@@ -29,12 +30,14 @@ import {
   resolveFinalReviewQuorum,
   resolveTaskVerifyCommands,
   resolveRoleFamily,
+  resolveTeamRole,
   ROLE_UNRESOLVED_REASON,
   resumePausedRun,
   revokeActiveLease,
   submitRunBrief,
   summarizeTierPolicy,
   unparkLease,
+  validateL3Phase2SmokeCommandsForRole,
 } from "@baton/core";
 import {
   CAPTAIN_TOOL_NAMES,
@@ -48,6 +51,7 @@ import {
   formatAgentRef,
   isTerminalRunStatus,
   type AgentRef,
+  type AttemptLease,
   type BusyDeliveryBehavior,
   type MemberRecord,
   type MergeQueueEntry,
@@ -71,6 +75,7 @@ import {
 } from "@baton/protocol";
 import type { ZodType } from "zod";
 import {
+  formatRoleConcurrencyKey,
   pruneStalePauseOutboxNotices,
   type OrchestratorEngine,
 } from "./engine.js";
@@ -522,6 +527,49 @@ async function handleRun(engine: OrchestratorEngine, input: OrchRunInput, caller
         abortedRoles: paused.abortedRoles,
       });
     }
+    case "set_integration_smoke_commands":
+      return await mutate(engine, input.runId, callerRef, (state, now) => {
+        if (state.status !== "active" && state.status !== "paused") {
+          return {
+            error: {
+              code: "ERR_INVALID_STATE",
+              message: `Cannot set integrationSmokeCommands while run "${state.runId}" is "${state.status}"; only active or paused runs accept this action`,
+              details: { runId: state.runId, status: state.status },
+            },
+          };
+        }
+        const seen = new Set<string>();
+        const commands: string[] = [];
+        for (const raw of input.integrationSmokeCommands) {
+          const trimmed = raw.trim();
+          if (trimmed.length === 0 || seen.has(trimmed)) continue;
+          seen.add(trimmed);
+          commands.push(trimmed);
+        }
+        if (commands.length === 0) {
+          return {
+            error: {
+              code: "ERR_CONTRACT_VIOLATION",
+              message:
+                "integrationSmokeCommands must contain at least one non-empty command",
+              details: { runId: state.runId },
+            },
+          };
+        }
+        return {
+          state: {
+            ...state,
+            integrationSmokeCommands: commands,
+            updatedAt: now,
+          },
+          events: [],
+          data: {
+            runId: state.runId,
+            integrationSmokeCommands: commands,
+            previousIntegrationSmokeCommands: state.integrationSmokeCommands,
+          },
+        };
+      });
     case "resume":
       return await mutate(engine, input.runId, callerRef, (state, now) => {
         const res = resumePausedRun(state, engine.bootId, now);
@@ -1225,6 +1273,185 @@ async function handleTasks(
     }
     return unparkRes;
   }
+  if (input.action === "renew_lease") {
+    const preLoaded = await getAuthorized(engine, input.runId, callerRef);
+    if (preLoaded.failure || !preLoaded.state) {
+      return (
+        preLoaded.failure ??
+        failResult({ code: "ERR_NOT_FOUND", message: "Run not found" })
+      );
+    }
+    const topology = await engine.resolveRunTopology(preLoaded.state);
+    if (!topology) {
+      return failResult({
+        code: "ERR_NOT_FOUND",
+        message: `${ROLE_UNRESOLVED_REASON}: cannot renew lease for task "${input.taskId}" because this run has no frozen flat team topology; create a new run`,
+        details: { runId: input.runId, taskId: input.taskId },
+      });
+    }
+    const trimmedReason = input.reason?.trim();
+    let notifyTarget: {
+      role: string;
+      agentRef: AgentRef;
+      taskId: string;
+      attemptId: string;
+      leaseEpoch: number;
+      worktreePath: string | null;
+      branchName: string | null;
+      baseCommit: string | null;
+      priorAttemptId: string;
+      priorLeaseStatus: AttemptLease["status"];
+      provider?: string;
+      model?: string;
+    } | null = null;
+    let acquiredConcurrencyKey: string | null = null;
+    const renewRes = await mutate(
+      engine,
+      input.runId,
+      callerRef,
+      (state, now) => {
+        const renewed = renewStalledLease(
+          state,
+          input.taskId,
+          trimmedReason && trimmedReason.length > 0 ? trimmedReason : undefined,
+          now,
+        );
+        if (!renewed.ok) return { error: renewed.error };
+        const newLease = renewed.value.lease;
+        const roleSpec = resolveTeamRole(topology, newLease.role);
+        const roleFamily = resolveRoleFamily(newLease.role, topology);
+        const maxConcurrency = roleSpec?.maxConcurrency ?? 1;
+        const concurrencyKey = formatRoleConcurrencyKey(state.runId, roleFamily);
+        if (!engine.concurrency.acquire(concurrencyKey, maxConcurrency)) {
+          return {
+            error: {
+              code: "ERR_CONCURRENCY_LIMIT",
+              message: `Concurrency limit reached for role "${newLease.role}" (max=${maxConcurrency}) while renewing lease for task "${input.taskId}"`,
+              details: {
+                runId: state.runId,
+                taskId: input.taskId,
+                role: newLease.role,
+                roleFamily,
+                maxConcurrency,
+              },
+            },
+          };
+        }
+        acquiredConcurrencyKey = concurrencyKey;
+        const member = renewed.value.state.members[newLease.role];
+        notifyTarget = {
+          role: newLease.role,
+          agentRef: newLease.agentRef,
+          taskId: input.taskId,
+          attemptId: newLease.attemptId,
+          leaseEpoch: newLease.leaseEpoch,
+          worktreePath: newLease.worktreePath,
+          branchName: newLease.branchName,
+          baseCommit: newLease.baseCommit,
+          priorAttemptId: renewed.value.priorLease.attemptId,
+          priorLeaseStatus: renewed.value.priorLease.status,
+          ...(member?.provider !== undefined ? { provider: member.provider } : {}),
+          ...(member?.model !== undefined ? { model: member.model } : {}),
+        };
+        return {
+          state: renewed.value.state,
+          events: renewed.value.events,
+          advance: false,
+          data: {
+            runId: state.runId,
+            taskId: input.taskId,
+            attemptId: newLease.attemptId,
+            leaseEpoch: newLease.leaseEpoch,
+            status: newLease.status,
+            taskStatus: renewed.value.task.status,
+            role: newLease.role,
+            worktreePath: newLease.worktreePath,
+            branchName: newLease.branchName,
+            baseCommit: newLease.baseCommit,
+            priorAttemptId: renewed.value.priorLease.attemptId,
+            priorLeaseStatus: renewed.value.priorLease.status,
+            ...(trimmedReason && trimmedReason.length > 0
+              ? { reason: trimmedReason }
+              : {}),
+            leaseRenewed: true,
+            task: renewed.value.task,
+            lease: newLease,
+          },
+        };
+      },
+    );
+    if (renewRes.isError) {
+      if (acquiredConcurrencyKey !== null) {
+        engine.concurrency.release(acquiredConcurrencyKey);
+      }
+      return renewRes;
+    }
+    const target = notifyTarget as unknown as {
+      role: string;
+      agentRef: AgentRef;
+      taskId: string;
+      attemptId: string;
+      leaseEpoch: number;
+      worktreePath: string | null;
+      branchName: string | null;
+      baseCommit: string | null;
+      priorAttemptId: string;
+      priorLeaseStatus: AttemptLease["status"];
+      provider?: string;
+      model?: string;
+    };
+    engine.registerLeaseRole(target.attemptId, acquiredConcurrencyKey!);
+    const dynamicSession = engine.leaseRegistry.getSessionByAgent(
+      target.agentRef,
+    );
+    if (dynamicSession && !dynamicSession.revoked) {
+      engine.leaseRegistry.bindLease(
+        target.agentRef,
+        {
+          attemptId: target.attemptId,
+          taskId: target.taskId,
+          leaseEpoch: target.leaseEpoch,
+          status: "active",
+        },
+        {
+          agentRef: target.agentRef,
+          cwd: target.worktreePath,
+          ...(target.provider !== undefined
+            ? { provider: target.provider }
+            : {}),
+          ...(target.model !== undefined ? { model: target.model } : {}),
+          lastTaskId: target.taskId,
+          idleSince: null,
+        },
+      );
+    }
+    const noteText =
+      `[lease_renewed] Task "${target.taskId}" lease renewed in place after prior attempt "${target.priorAttemptId}" (${target.priorLeaseStatus}). ` +
+      `Your new active attemptId="${target.attemptId}" has leaseEpoch=${target.leaseEpoch}; ` +
+      `worktreePath=${target.worktreePath ?? "none"}, branchName=${target.branchName ?? "none"}, baseCommit=${target.baseCommit ?? "unknown"} are preserved. ` +
+      `Keep your existing edits, verify them, then submit member_task(action="done") with the NEW attemptId "${target.attemptId}" (the old attemptId is no longer active).`;
+    let notified = false;
+    let notificationError: string | undefined;
+    try {
+      notified = await engine.deps.driver.sendMessage(
+        target.agentRef,
+        noteText,
+        {
+          queueIfBusy: true,
+          busyBehavior: "steer",
+          sourceAgentId: callerRef.agentId,
+        },
+      );
+    } catch (error) {
+      notificationError = errorMessage(error);
+    }
+    const baseData = (renewRes.data ?? {}) as Record<string, unknown>;
+    return successResult({
+      ...baseData,
+      notified,
+      ...(notificationError !== undefined ? { notificationError } : {}),
+    });
+  }
   const action = input.action;
   if (action === "reassign") {
     const preLoaded = await getAuthorized(engine, input.runId, callerRef);
@@ -1290,6 +1517,14 @@ async function handleTasks(
         },
       });
     }
+    if (reassignedTask) {
+      const l3Check = validateL3Phase2SmokeCommandsForRole(
+        preLoaded.state,
+        reassignedTask,
+        input.targetRole,
+      );
+      if (!l3Check.ok) return failResult(l3Check.error);
+    }
   }
   let revokedAgentRef: AgentRef | null = null;
   let revokedAttemptId: string | null = null;
@@ -1327,6 +1562,14 @@ async function handleTasks(
             },
           };
         }
+      }
+      if (action === "reassign") {
+        const l3Check = validateL3Phase2SmokeCommandsForRole(
+          state,
+          task,
+          input.targetRole,
+        );
+        if (!l3Check.ok) return { error: l3Check.error };
       }
       let next = state;
       const events: OrchEvent[] = [];
@@ -2031,6 +2274,7 @@ const CAPTAIN_ACTION_SIGNATURES: Readonly<
     resume_wake: '{ action:"resume_wake", runId, reason? }',
     close: '{ action:"close", runId, confirmDisband?:boolean, reason? }',
     set_merge_strategy: '{ action:"set_merge_strategy", runId, mergeStrategy:"rebase"|"merge" }',
+    set_integration_smoke_commands: '{ action:"set_integration_smoke_commands", runId, integrationSmokeCommands:string[] }',
   },
   orch_tasks: {
     add: '{ action:"add", runId, tasks:[{ kind, title, objective, role, grade?, after?, difficulty?, whyNotSplittable?, inScope?, acceptance?, verifyCommands?, isolation?, reviewedTaskId?, ... }] }',
@@ -2039,6 +2283,7 @@ const CAPTAIN_ACTION_SIGNATURES: Readonly<
     cancel: '{ action:"cancel", runId, taskId, reason }',
     park: '{ action:"park", runId, taskId, reason, waitingForTaskIds? }',
     unpark: '{ action:"unpark", runId, taskId, reason? }',
+    renew_lease: '{ action:"renew_lease", runId, taskId, reason? }',
     promote: '{ action:"promote", runId, taskId, inScope:string[], acceptance:string[], outOfScope?, verifyCommands?, isolation? }',
     list: '{ action:"list", runId, status?, role? }',
     detail: '{ action:"detail", runId, taskId, includeDiffLogs? }',
