@@ -93,6 +93,7 @@ function statusLabel(t: (key: I18nKey) => string, status: RunStatus): string {
   if (status === "awaiting_brief") return t("runs.statusAwaitingBrief");
   if (status === "active") return t("runs.statusActive");
   if (status === "paused") return t("runs.statusPaused");
+  if (status === "aborted") return t("runs.statusAborted");
   return t("runs.statusClosed");
 }
 
@@ -307,7 +308,8 @@ function RunPillView({
 }: RunPillViewProps) {
   const { t } = useTranslation(messages);
   const { run } = useWorkspaceRun(workspaceId);
-  const hasActiveRun = run !== undefined && run.status !== "closed";
+  const hasActiveRun =
+    run !== undefined && run.status !== "closed" && run.status !== "aborted";
   const standbyCaptain = useWorkspaceStandbyCaptain(
     workspaceId,
     agentId,
@@ -375,7 +377,7 @@ function RunPillView({
 
   if (!run) return null;
 
-  const closed = run.status === "closed";
+  const closed = run.status === "closed" || run.status === "aborted";
   const attention =
     run.status === "paused" ||
     run.status === "awaiting_brief" ||
@@ -658,12 +660,15 @@ export function CaptainStandbyFooterView({
     ? selectPreferredWorkspaceRun<RunSummary>(runs, workspaceRoots)
     : undefined;
   const hasActiveRunByWorkspace =
-    preferredWorkspaceRun !== undefined && preferredWorkspaceRun.status !== "closed";
+    preferredWorkspaceRun !== undefined &&
+    preferredWorkspaceRun.status !== "closed" &&
+    preferredWorkspaceRun.status !== "aborted";
   const hasActiveRunByCwd =
     (!workspaceRoots.ready || workspaceRoots.roots.length === 0) && remoteMatch?.cwd
       ? runs.some(
           (r) =>
             r.status !== "closed" &&
+            r.status !== "aborted" &&
             normalizeRoot(r.repoRoot) === normalizeRoot(remoteMatch.cwd!),
         )
       : false;
@@ -873,7 +878,7 @@ export function RunPillPopover({
 
   const detail = detailQuery.data?.run ?? null;
   const status = detail?.status ?? run?.status ?? "draft";
-  const closed = status === "closed";
+  const closed = status === "closed" || status === "aborted";
   const mode = detail?.mode ?? run?.mode ?? "none";
   const tierCode = tierCodeForMode(mode);
   const displayTitle =

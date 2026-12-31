@@ -10,12 +10,14 @@ import {
   type RecipeProviderCatalogEntry,
 } from "@baton/core";
 import {
+  isTerminalRunStatus,
   teamKey,
   validateTeamName,
   type ConfigPatchOp,
   type ConfigProposePatchInput,
   type DryRunValidation,
   type OrchEvent,
+  type ReviewPolicy,
   type RunState,
   type SemanticDiffEntry,
   type TeamTopology,
@@ -33,12 +35,16 @@ import {
 import {
   DEFAULT_LOGICAL_TEAMS,
   TeamsSettingsSchema,
+  parseWorkspaceReviewPolicyOverridesMetadata,
   parseWorkspaceTeamMetadata,
+  WORKSPACE_REVIEW_POLICY_OVERRIDES_METADATA_KEY,
   WORKSPACE_TEAM_METADATA_KEY,
   type TeamsSettings,
+  type WorkspaceReviewPolicyOverrides,
   type WorkspaceTeamReadResult,
   type WorkspaceTeamSaveResult,
 } from "../shared/settings.js";
+import { deriveStaticFinalReviewStatus } from "../shared/ui-contracts.js";
 import {
   CatalogProfileSchema,
   orchApprovalResolveRpc,
@@ -620,6 +626,10 @@ function summarizeRun(state: RunState) {
     pendingApprovalCount: Object.values(state.approvals).filter(
       (approval) => approval.status === "pending",
     ).length,
+    finalReviewStatus: deriveStaticFinalReviewStatus(state),
+    ...(state.reviewPolicy ? { reviewPolicy: state.reviewPolicy } : {}),
+    ...(state.closeReason ? { closeReason: state.closeReason } : {}),
+    ...(state.closeWarnings?.length ? { closeWarnings: state.closeWarnings } : {}),
     updatedAt: state.updatedAt,
   };
 }
@@ -1387,6 +1397,19 @@ export function registerOrchestratorRpcHandlers(
       workspaceTeam?.topology.defaultGate ??
       defaultTeam?.defaultGate ??
       "brief-confirm";
+    const wsMetaForPolicy = await readWorkspaceMetadataForRpc(paseo, workspace.id);
+    const wsPolicyOverrides = wsMetaForPolicy.available
+      ? parseWorkspaceReviewPolicyOverridesMetadata(wsMetaForPolicy.metadata)
+      : {};
+    const effectiveTeamId =
+      (selectedTeam ? teamKey(selectedTeam) : undefined) ??
+      (workspaceTeam ? teamKey(workspaceTeam.topology) : undefined) ??
+      teamName;
+    const effectiveReviewPolicy: ReviewPolicy | undefined =
+      input.reviewPolicy ??
+      (effectiveTeamId ? wsPolicyOverrides[effectiveTeamId] : undefined) ??
+      workspaceTeam?.topology.reviewPolicy ??
+      selectedTeam?.reviewPolicy;
     let title = input.title?.trim() || "";
     if (!title) {
       let existingAgents: ReadonlyArray<ExistingCaptainLike> = [];
@@ -1432,6 +1455,9 @@ export function registerOrchestratorRpcHandlers(
         ...(teamName ? { "orchestrator.team": teamName } : {}),
         "orchestrator.mode": mode,
         "orchestrator.gate": gate,
+        ...(effectiveReviewPolicy
+          ? { "orchestrator.reviewPolicy": effectiveReviewPolicy }
+          : {}),
         ...(captainProfileId ? { "orchestrator.captainProfileId": captainProfileId } : {}),
         ...(workspaceTeam
           ? { "orchestrator.teamConfigId": workspaceTeam.id }
@@ -1454,14 +1480,18 @@ export function registerOrchestratorRpcHandlers(
   server.handle(orchWorkspaceTeamReadRpc, async (input, context) => {
     capturing(context);
     try {
+      const authoritative = await readWorkspaceMetadataForRpc(
+        context.paseo,
+        input.workspaceId,
+      );
+      const reviewPolicyOverrides: WorkspaceReviewPolicyOverrides =
+        authoritative.available
+          ? parseWorkspaceReviewPolicyOverridesMetadata(authoritative.metadata)
+          : {};
       let result: WorkspaceTeamReadResult;
       if (deps.loadWorkspaceTeam) {
         result = await deps.loadWorkspaceTeam(input.workspaceId, context.paseo);
       } else {
-        const authoritative = await readWorkspaceMetadataForRpc(
-          context.paseo,
-          input.workspaceId,
-        );
         const config = authoritative.available
           ? parseWorkspaceTeamMetadata(authoritative.metadata)
           : null;
@@ -1474,6 +1504,9 @@ export function registerOrchestratorRpcHandlers(
         workspaceId: input.workspaceId,
         config: result.config,
         revision: result.revision,
+        ...(Object.keys(reviewPolicyOverrides).length > 0
+          ? { reviewPolicyOverrides }
+          : {}),
       };
     } catch (error) {
       rethrowAsRpcError(error);
@@ -1496,10 +1529,24 @@ export function registerOrchestratorRpcHandlers(
             input.config,
             input.revision,
           );
+      if (input.reviewPolicyOverrides !== undefined) {
+        const handle = context.paseo?.workspaces?.ref?.(input.workspaceId);
+        if (handle && typeof handle.setMetadata === "function") {
+          await handle.setMetadata({
+            [WORKSPACE_REVIEW_POLICY_OVERRIDES_METADATA_KEY]:
+              Object.keys(input.reviewPolicyOverrides).length > 0
+                ? input.reviewPolicyOverrides
+                : null,
+          } as never);
+        }
+      }
       return {
         workspaceId: input.workspaceId,
         config: saved.config,
         revision: saved.revision,
+        ...(input.reviewPolicyOverrides !== undefined
+          ? { reviewPolicyOverrides: input.reviewPolicyOverrides }
+          : {}),
         saved: true,
       };
     } catch (error) {
@@ -1512,7 +1559,7 @@ export function registerOrchestratorRpcHandlers(
     const runs = await engine.listRuns();
     return {
       runs: runs
-        .filter((run) => input.includeClosed === true || run.status !== "closed")
+        .filter((run) => input.includeClosed === true || !isTerminalRunStatus(run.status))
         .map(summarizeRun),
     };
   });
@@ -1551,23 +1598,143 @@ export function registerOrchestratorRpcHandlers(
         throw rpcError("ERR_NOT_FOUND", `Run "${input.runId}" not found`);
       }
       return {
+        ok: true as const,
         action: input.action,
         run: resumed.state ?? (await requireRun(engine, input.runId)),
       };
     }
+    if (input.action === "kickoff") {
+      const confirmed = await engine.confirmRunBriefFromUi(input.runId, {
+        ...(input.userConfirmation !== undefined
+          ? { userConfirmation: input.userConfirmation }
+          : {}),
+      });
+      if (!confirmed.ok) {
+        const hint =
+          confirmed.code === "ERR_BRIEF_UNCONFIRMED"
+            ? "Wait for Captain to submit a run brief, or open Captain chat to review it."
+            : confirmed.code === "ERR_INVALID_STATE"
+              ? "Refresh the panel to inspect the latest run status."
+              : "Check Baton server logs or open Captain chat to continue.";
+        return {
+          ok: false as const,
+          action: input.action,
+          ...(confirmed.code ? { code: confirmed.code } : {}),
+          message:
+            confirmed.message ?? `Failed to confirm brief for run "${input.runId}"`,
+          hint,
+        };
+      }
+      return {
+        ok: true as const,
+        action: input.action,
+        run: confirmed.state ?? (await requireRun(engine, input.runId)),
+      };
+    }
+    if (input.action === "set_gate") {
+      const switched = await engine.setRunGateFromUi(input.runId, input.gate, {
+        ...(input.reason !== undefined ? { reason: input.reason } : {}),
+      });
+      if (!switched.ok) {
+        const hint =
+          switched.code === "ERR_CONTRACT_VIOLATION"
+            ? "L1 Delegation runs are locked to Auto gate."
+            : "Refresh the panel and retry if the run is still active.";
+        return {
+          ok: false as const,
+          action: input.action,
+          ...(switched.code ? { code: switched.code } : {}),
+          message:
+            switched.message ??
+            `Failed to switch gate mode for run "${input.runId}"`,
+          hint,
+        };
+      }
+      return {
+        ok: true as const,
+        action: input.action,
+        run: switched.state ?? (await requireRun(engine, input.runId)),
+      };
+    }
+    if (input.action === "set_review_policy") {
+      const updated = await engine.setReviewPolicyFromUi(
+        input.runId,
+        input.reviewPolicy,
+        {
+          ...(input.reason !== undefined ? { reason: input.reason } : {}),
+        },
+      );
+      if (!updated.ok) {
+        return {
+          ok: false as const,
+          action: input.action,
+          ...(updated.code ? { code: updated.code } : {}),
+          message:
+            updated.message ??
+            `Failed to update review policy for run "${input.runId}"`,
+          hint: "Ensure allowedRoles is non-empty and total enabled role concurrency satisfies the selected quorum.",
+        };
+      }
+      return {
+        ok: true as const,
+        action: input.action,
+        run: updated.state ?? (await requireRun(engine, input.runId)),
+        finalGateReleased: updated.finalGateReleased,
+        addedAllowedRoles: updated.addedAllowedRoles,
+      };
+    }
+    if (input.action === "complete") {
+      const completed = await engine.completeRun(input.runId, {
+        ...(input.reason !== undefined ? { reason: input.reason } : {}),
+      });
+      if (!completed.ok) {
+        return {
+          ok: false as const,
+          action: input.action,
+          ...(completed.code ? { code: completed.code } : {}),
+          message: completed.message ?? `Cannot complete run "${input.runId}"`,
+          ...(completed.hint ? { hint: completed.hint } : {}),
+          ...(completed.nextSteps ? { nextSteps: completed.nextSteps } : {}),
+        };
+      }
+      return {
+        ok: true as const,
+        action: input.action,
+        run: completed.state ?? (await requireRun(engine, input.runId)),
+      };
+    }
+    if (input.action === "close" || input.action === "force_close") {
+      const closed = await engine.abortOrCloseRun(input.runId, {
+        ...(input.reason !== undefined ? { reason: input.reason } : {}),
+        force: input.action === "force_close" || input.force === true,
+      });
+      if (!closed.ok) {
+        return {
+          ok: false as const,
+          action: input.action,
+          ...(closed.code ? { code: closed.code } : {}),
+          message: closed.message ?? `Failed to close run "${input.runId}"`,
+          hint: "Refresh the panel and retry if the run is still active.",
+        };
+      }
+      return {
+        ok: true as const,
+        action: input.action,
+        run: closed.state ?? (await requireRun(engine, input.runId)),
+        ...(closed.forced ? { forced: true } : {}),
+        ...(closed.warnings && closed.warnings.length > 0
+          ? { warnings: closed.warnings }
+          : {}),
+      };
+    }
     if (input.action !== "gc") {
-      // Explicit human UI close automatically confirms disbandment.
-      const toolInput =
-        input.action === "close"
-          ? { ...input, confirmDisband: true }
-          : input;
-      await callCaptainTool(engine, input.runId, "orch_run", toolInput);
-      return { action: input.action, run: await requireRun(engine, input.runId) };
+      await callCaptainTool(engine, input.runId, "orch_run", input);
+      return { ok: true as const, action: input.action, run: await requireRun(engine, input.runId) };
     }
     let targetRoot: string | null = null;
     if (input.runId !== undefined) {
       const target = await requireRun(engine, input.runId);
-      if (target.status !== "closed") {
+      if (!isTerminalRunStatus(target.status)) {
         throw rpcError(
           "ERR_INVALID_STATE",
           `Run "${input.runId}" is ${target.status}; worktree GC is only allowed for closed runs`,
@@ -1578,7 +1745,7 @@ export function registerOrchestratorRpcHandlers(
     const runs = await engine.listRuns();
     const activeRunIds = new Set(
       runs
-        .filter((run) => run.status !== "closed")
+        .filter((run) => !isTerminalRunStatus(run.status))
         .map((run) => run.runId),
     );
     const roots = targetRoot

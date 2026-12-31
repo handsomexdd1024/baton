@@ -1144,9 +1144,12 @@ export function finalizeNonTerminalLeases(
     const lease = state.leases[attemptId];
     if (!lease || !isNonTerminalLeaseStatus(lease.status)) continue;
     leaseIds.push(attemptId);
+    const nextEpoch =
+      options.target === "revoked" ? lease.leaseEpoch + 1 : lease.leaseEpoch;
     if (!nextLeases) nextLeases = { ...state.leases };
     nextLeases[attemptId] = {
       ...lease,
+      leaseEpoch: nextEpoch,
       status: options.target,
       lastActivityAt: now,
     };
@@ -1175,7 +1178,7 @@ export function finalizeNonTerminalLeases(
         type: "lease.revoked",
         taskId: lease.taskId,
         attemptId,
-        leaseEpoch: lease.leaseEpoch,
+        leaseEpoch: nextEpoch,
         reason: options.reason,
       });
     }

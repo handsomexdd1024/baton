@@ -122,6 +122,247 @@ export function validateTeamName(raw: string): TeamNameValidationResult {
 export const RolePermissionsSchema = z.enum(["read-only", "write"]);
 export type RolePermissions = z.infer<typeof RolePermissionsSchema>;
 
+export const ReviewQuorumPolicySchema = z.union([
+  z.literal(0),
+  z.literal(1),
+  z.literal(2),
+]);
+export type ReviewQuorumPolicy = z.infer<typeof ReviewQuorumPolicySchema>;
+
+export const SliceReviewScopeSchema = z.enum(["off", "high-risk", "all"]);
+export type SliceReviewScope = z.infer<typeof SliceReviewScopeSchema>;
+
+export const FinalReviewGatePolicySchema = z
+  .object({
+    quorum: ReviewQuorumPolicySchema,
+    allowedRoles: z.array(z.string().min(1)),
+  })
+  .strict();
+export type FinalReviewGatePolicy = z.infer<typeof FinalReviewGatePolicySchema>;
+
+export const SliceReviewGatePolicySchema = z
+  .object({
+    scope: SliceReviewScopeSchema,
+    quorum: z.union([z.literal(1), z.literal(2)]),
+    allowedRoles: z.array(z.string().min(1)),
+  })
+  .strict();
+export type SliceReviewGatePolicy = z.infer<typeof SliceReviewGatePolicySchema>;
+
+export const ReviewPolicySchema = z
+  .object({
+    l2: z
+      .object({
+        finalReview: FinalReviewGatePolicySchema,
+      })
+      .strict(),
+    l3: z
+      .object({
+        sliceReview: SliceReviewGatePolicySchema,
+        finalReview: FinalReviewGatePolicySchema,
+      })
+      .strict(),
+  })
+  .strict();
+export type ReviewPolicy = z.infer<typeof ReviewPolicySchema>;
+
+export const DEFAULT_REVIEW_ALLOWED_ROLES = [
+  "reviewer",
+  "specialist",
+  "tech-lead",
+] as const;
+
+export function buildDefaultReviewPolicy(
+  roles?: readonly Pick<TeamRole, "id">[],
+): ReviewPolicy {
+  const defaultAllowed =
+    !roles || roles.length === 0
+      ? [...DEFAULT_REVIEW_ALLOWED_ROLES]
+      : (() => {
+          const existing = new Set(
+            roles.map((role) => role.id.trim()).filter(Boolean),
+          );
+          const matched: string[] = DEFAULT_REVIEW_ALLOWED_ROLES.filter((id) =>
+            existing.has(id),
+          );
+          for (const role of roles) {
+            const id = role.id.trim();
+            if (
+              id &&
+              /^reviewer[-_]/i.test(id) &&
+              !matched.includes(id)
+            ) {
+              matched.push(id);
+            }
+          }
+          return matched;
+        })();
+  const hasDefaultRoles = defaultAllowed.length > 0;
+  return {
+    l2: {
+      finalReview: {
+        quorum: hasDefaultRoles ? 1 : 0,
+        allowedRoles: [...defaultAllowed],
+      },
+    },
+    l3: {
+      sliceReview: {
+        scope: hasDefaultRoles ? "high-risk" : "off",
+        quorum: 1,
+        allowedRoles: [...defaultAllowed],
+      },
+      finalReview: {
+        quorum: hasDefaultRoles ? 1 : 0,
+        allowedRoles: [...defaultAllowed],
+      },
+    },
+  };
+}
+
+export function resolveEffectiveReviewPolicy(
+  policy: ReviewPolicy | undefined,
+  roles?: readonly Pick<TeamRole, "id">[],
+): ReviewPolicy {
+  if (!policy) {
+    return buildDefaultReviewPolicy(roles);
+  }
+  const dedupe = (ids: readonly string[]): string[] => [
+    ...new Set(ids.map((id) => id.trim()).filter((id) => id.length > 0)),
+  ];
+  return {
+    l2: {
+      finalReview: {
+        quorum: policy.l2.finalReview.quorum,
+        allowedRoles: dedupe(policy.l2.finalReview.allowedRoles),
+      },
+    },
+    l3: {
+      sliceReview: {
+        scope: policy.l3.sliceReview.scope,
+        quorum: policy.l3.sliceReview.quorum,
+        allowedRoles: dedupe(policy.l3.sliceReview.allowedRoles),
+      },
+      finalReview: {
+        quorum: policy.l3.finalReview.quorum,
+        allowedRoles: dedupe(policy.l3.finalReview.allowedRoles),
+      },
+    },
+  };
+}
+
+export type ReviewPolicyGateKey =
+  | "l2.finalReview"
+  | "l3.sliceReview"
+  | "l3.finalReview";
+
+export type ReviewPolicyValidationCode =
+  | "allowed_roles_empty"
+  | "insufficient_capacity";
+
+export interface ReviewPolicyValidationIssue {
+  readonly gate: ReviewPolicyGateKey;
+  readonly mode: "team" | "contract";
+  readonly code: ReviewPolicyValidationCode;
+  readonly required: number;
+  readonly available: number;
+}
+
+export function computeReviewGateCapacity(
+  allowedRoles: readonly string[],
+  roles: readonly Pick<TeamRole, "id" | "maxConcurrency" | "enabledInModes">[],
+  mode: "team" | "contract",
+  enabledRolesMask?: readonly string[],
+): number {
+  const allowedSet = new Set(allowedRoles.map((id) => id.trim()).filter(Boolean));
+  const maskSet =
+    enabledRolesMask && enabledRolesMask.length > 0
+      ? new Set(enabledRolesMask.map((id) => id.trim()).filter(Boolean))
+      : null;
+  let total = 0;
+  for (const role of roles) {
+    if (!allowedSet.has(role.id)) continue;
+    if (maskSet !== null) {
+      if (!maskSet.has(role.id)) continue;
+    } else if (!role.enabledInModes.includes(mode)) {
+      continue;
+    }
+    if (Number.isInteger(role.maxConcurrency) && role.maxConcurrency > 0) {
+      total += role.maxConcurrency;
+    }
+  }
+  return total;
+}
+
+export function validateReviewPolicyForTopology(
+  policy: ReviewPolicy,
+  topology: Pick<TeamTopology, "roles">,
+  options?: {
+    readonly modes?: readonly ("team" | "contract")[];
+    readonly enabledRolesMask?: readonly string[];
+  },
+): ReviewPolicyValidationIssue[] {
+  const issues: ReviewPolicyValidationIssue[] = [];
+  const checkMode = (mode: "team" | "contract"): boolean =>
+    !options?.modes || options.modes.includes(mode);
+
+  const checkGate = (
+    gate: ReviewPolicyGateKey,
+    mode: "team" | "contract",
+    quorum: 0 | 1 | 2,
+    allowedRoles: readonly string[],
+  ): void => {
+    if (!checkMode(mode) || quorum === 0) return;
+    const cleaned = [...new Set(allowedRoles.map((id) => id.trim()).filter(Boolean))];
+    if (cleaned.length === 0) {
+      issues.push({
+        gate,
+        mode,
+        code: "allowed_roles_empty",
+        required: quorum,
+        available: 0,
+      });
+      return;
+    }
+    const available = computeReviewGateCapacity(
+      cleaned,
+      topology.roles,
+      mode,
+      options?.enabledRolesMask,
+    );
+    if (available < quorum) {
+      issues.push({
+        gate,
+        mode,
+        code: "insufficient_capacity",
+        required: quorum,
+        available,
+      });
+    }
+  };
+
+  checkGate(
+    "l2.finalReview",
+    "team",
+    policy.l2.finalReview.quorum,
+    policy.l2.finalReview.allowedRoles,
+  );
+  if (policy.l3.sliceReview.scope !== "off") {
+    checkGate(
+      "l3.sliceReview",
+      "contract",
+      policy.l3.sliceReview.quorum,
+      policy.l3.sliceReview.allowedRoles,
+    );
+  }
+  checkGate(
+    "l3.finalReview",
+    "contract",
+    policy.l3.finalReview.quorum,
+    policy.l3.finalReview.allowedRoles,
+  );
+  return issues;
+}
+
 /**
  * Flat, self-contained team role. A native Paseo `profileId` resolves launch
  * settings on its host; otherwise provider/model are required. There is no
@@ -174,6 +415,7 @@ export const TeamTopologySchema = z
     language: PromptLanguageSchema.default("zh"),
     maxActiveMembers: z.number().int().positive().default(10),
     defaultCaptainProfileId: z.string().min(1).optional(),
+    reviewPolicy: ReviewPolicySchema.optional(),
     roles: z.array(TeamRoleSchema).min(1),
   })
   .strict()

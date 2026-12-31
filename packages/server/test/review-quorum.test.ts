@@ -165,7 +165,7 @@ describe("server reviewQuorum dual-review join barrier", () => {
       baseBranch: "main",
       teamName: "default-dev",
       mode,
-      gate: "auto",
+      gate: "brief-confirm",
       language: "en",
       captainRef: CAPTAIN_REF,
       testAuthorExempt: true,

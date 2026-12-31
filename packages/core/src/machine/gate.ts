@@ -1,12 +1,15 @@
 import {
   err,
+  isTerminalRunStatus,
   ok,
   type ApprovalKind,
   type ApprovalRequest,
+  type HumanGate,
   type KernelResult,
   type OrchEvent,
   type RunBrief,
   type RunState,
+  type TaskContract,
 } from "@baton/protocol";
 import { MODE_POLICY_TABLE } from "./mode.js";
 import { deriveRunDisplayName, normalizeCustomDisplayName } from "./naming.js";
@@ -38,7 +41,7 @@ export function submitRunBrief(
   now: number,
   options?: { displayName?: string },
 ): KernelResult<{ state: RunState; events: OrchEvent[] }> {
-  if (state.status === "closed") {
+  if (isTerminalRunStatus(state.status)) {
     return err("ERR_INVALID_STATE", `Cannot submit a brief for closed run "${state.runId}"`, { runId: state.runId });
   }
   if (state.status === "paused") {
@@ -70,19 +73,39 @@ export function submitRunBrief(
           });
   const nextCustomDisplayName = explicitDisplayName !== null || preserveExistingCustom;
   const policy = MODE_POLICY_TABLE[state.mode];
-  if (policy.skipBriefAndKickoff) {
-    // L0/L1 skip RunBrief confirmation gates; keep run active without reverting to awaiting_brief.
+  if (policy.skipBriefAndKickoff || state.gate === "auto") {
+    // L0/L1 and gate="auto" skip RunBrief confirmation gates; keep/activate run without pausing at awaiting_brief.
     let seq = state.eventSeq;
+    const userConfirmation = policy.skipBriefAndKickoff
+      ? "auto-skip-tier"
+      : "auto-kickoff";
     const confirmedBrief: RunBrief = {
       ...nextBrief,
       confirmedAt: now,
-      userConfirmation: "auto-skip-tier",
+      userConfirmation,
     };
     const events: OrchEvent[] = [
       { seq: ++seq, runId: state.runId, at: now, type: "brief.submitted", title: confirmedBrief.title },
     ];
+    if (!policy.skipBriefAndKickoff) {
+      events.push({
+        seq: ++seq,
+        runId: state.runId,
+        at: now,
+        type: "brief.confirmed",
+        userConfirmation,
+      });
+    }
     if (state.status !== "active") {
-      events.push({ seq: ++seq, runId: state.runId, at: now, type: "run.state_changed", from: state.status, to: "active", reason: "tier-auto-active" });
+      events.push({
+        seq: ++seq,
+        runId: state.runId,
+        at: now,
+        type: "run.state_changed",
+        from: state.status,
+        to: "active",
+        reason: policy.skipBriefAndKickoff ? "tier-auto-active" : "auto-gate-kickoff",
+      });
     }
     const nextState: RunState = {
       ...state,
@@ -116,15 +139,19 @@ export function submitRunBrief(
 
 export function confirmBriefAndKickoff(
   state: RunState,
-  params: { userConfirmation?: string; recentUserMessages: { text: string; at: number }[] },
+  params: {
+    userConfirmation?: string;
+    recentUserMessages: { text: string; at: number }[];
+    confirmedByUi?: boolean;
+  },
   now: number,
 ): KernelResult<{ state: RunState; events: OrchEvent[] }> {
-  if (state.status === "closed") {
+  if (isTerminalRunStatus(state.status)) {
     return err("ERR_INVALID_STATE", `Cannot kick off closed run "${state.runId}"`, { runId: state.runId });
   }
   const policy = MODE_POLICY_TABLE[state.mode];
-  if (policy.skipBriefAndKickoff) {
-    // L0/L1 skip RunBrief & kickoff validation altogether.
+  if (policy.skipBriefAndKickoff || state.gate === "auto") {
+    // L0/L1 and gate="auto" skip RunBrief & kickoff confirmation gates.
     if (state.status === "active") {
       return ok({ state, events: [] });
     }
@@ -132,12 +159,36 @@ export function confirmBriefAndKickoff(
       return err("ERR_INVALID_STATE", `Cannot kick off run "${state.runId}" in status "${state.status}"`, { runId: state.runId, status: state.status });
     }
     let seq = state.eventSeq;
-    const events: OrchEvent[] = [
-      { seq: ++seq, runId: state.runId, at: now, type: "run.state_changed", from: state.status, to: "active", reason: "tier-auto-kickoff" },
-    ];
+    const confirmation =
+      params.userConfirmation?.trim() ||
+      state.brief?.userConfirmation ||
+      "auto-kickoff";
+    const events: OrchEvent[] = [];
     const nextBrief: RunBrief | null = state.brief
-      ? { ...state.brief, confirmedAt: now, userConfirmation: state.brief.userConfirmation ?? "auto-kickoff" }
+      ? {
+          ...state.brief,
+          confirmedAt: state.brief.confirmedAt ?? now,
+          userConfirmation: state.brief.userConfirmation ?? confirmation,
+        }
       : null;
+    if (state.brief && state.brief.confirmedAt === undefined) {
+      events.push({
+        seq: ++seq,
+        runId: state.runId,
+        at: now,
+        type: "brief.confirmed",
+        userConfirmation: nextBrief!.userConfirmation!,
+      });
+    }
+    events.push({
+      seq: ++seq,
+      runId: state.runId,
+      at: now,
+      type: "run.state_changed",
+      from: state.status,
+      to: "active",
+      reason: policy.skipBriefAndKickoff ? "tier-auto-kickoff" : "auto-gate-kickoff",
+    });
     const nextState: RunState = { ...state, brief: nextBrief, status: "active", eventSeq: seq, updatedAt: now };
     return ok({ state: nextState, events });
   }
@@ -153,28 +204,33 @@ export function confirmBriefAndKickoff(
     .sort((a, b) => a.at - b.at);
   let confirmation: string;
   if (state.gate === "brief-confirm") {
-    // Anti self-talk guard: require a real user reply after the brief was pinned.
-    if (afterBrief.length === 0) {
-      return err("ERR_BRIEF_UNCONFIRMED", "No user message found in the timeline after brief submission", { runId: state.runId, briefSubmittedAt: brief.submittedAt });
-    }
-    const explicit = params.userConfirmation;
-    if (explicit !== undefined) {
-      if (!hasSubstantiveContent(explicit)) {
-        return err("ERR_BRIEF_UNCONFIRMED", "userConfirmation is empty or only repeats quoted lines from the brief", { runId: state.runId });
-      }
-      if (!afterBrief.some((m) => confirmationMatchesMessage(explicit, m.text))) {
-        return err("ERR_BRIEF_UNCONFIRMED", "userConfirmation does not match any user message after brief submission", { runId: state.runId });
-      }
-      confirmation = explicit.trim();
+    if (params.confirmedByUi === true) {
+      const explicit = params.userConfirmation?.trim();
+      confirmation = explicit && explicit.length > 0 ? explicit : "confirmed-via-ui";
     } else {
-      const latest = afterBrief[afterBrief.length - 1]!;
-      if (!hasSubstantiveContent(latest.text)) {
-        return err("ERR_BRIEF_UNCONFIRMED", "Latest user message after brief submission is empty or only quoted lines", { runId: state.runId });
+      // Anti self-talk guard: require a real user reply after the brief was pinned.
+      if (afterBrief.length === 0) {
+        return err("ERR_BRIEF_UNCONFIRMED", "No user message found in the timeline after brief submission", { runId: state.runId, briefSubmittedAt: brief.submittedAt });
       }
-      confirmation = latest.text.trim();
+      const explicit = params.userConfirmation;
+      if (explicit !== undefined) {
+        if (!hasSubstantiveContent(explicit)) {
+          return err("ERR_BRIEF_UNCONFIRMED", "userConfirmation is empty or only repeats quoted lines from the brief", { runId: state.runId });
+        }
+        if (!afterBrief.some((m) => confirmationMatchesMessage(explicit, m.text))) {
+          return err("ERR_BRIEF_UNCONFIRMED", "userConfirmation does not match any user message after brief submission", { runId: state.runId });
+        }
+        confirmation = explicit.trim();
+      } else {
+        const latest = afterBrief[afterBrief.length - 1]!;
+        if (!hasSubstantiveContent(latest.text)) {
+          return err("ERR_BRIEF_UNCONFIRMED", "Latest user message after brief submission is empty or only quoted lines", { runId: state.runId });
+        }
+        confirmation = latest.text.trim();
+      }
     }
   } else {
-    // auto / risk-gate: routine kickoff proceeds without user confirmation.
+    // risk-gate: routine kickoff proceeds without user confirmation.
     const explicit = params.userConfirmation?.trim();
     const latest = afterBrief[afterBrief.length - 1];
     confirmation = explicit && explicit.length > 0 ? explicit : latest ? latest.text.trim() : "auto-kickoff";
@@ -183,10 +239,153 @@ export function confirmBriefAndKickoff(
   let seq = state.eventSeq;
   const events: OrchEvent[] = [
     { seq: ++seq, runId: state.runId, at: now, type: "brief.confirmed", userConfirmation: confirmation },
-    { seq: ++seq, runId: state.runId, at: now, type: "run.state_changed", from: state.status, to: "active", reason: "brief-confirmed" },
+    {
+      seq: ++seq,
+      runId: state.runId,
+      at: now,
+      type: "run.state_changed",
+      from: state.status,
+      to: "active",
+      reason: params.confirmedByUi === true ? "brief-confirmed-ui" : "brief-confirmed",
+    },
   ];
   const nextState: RunState = { ...state, brief: nextBrief, status: "active", eventSeq: seq, updatedAt: now };
   return ok({ state: nextState, events });
+}
+
+export function setRunGate(
+  state: RunState,
+  nextGate: HumanGate,
+  now: number,
+  options?: { reason?: string },
+): KernelResult<{ state: RunState; events: OrchEvent[]; releasedGate: boolean }> {
+  if (isTerminalRunStatus(state.status)) {
+    return err("ERR_INVALID_STATE", `Cannot change gate for closed run "${state.runId}"`, {
+      runId: state.runId,
+      status: state.status,
+    });
+  }
+  const policy = MODE_POLICY_TABLE[state.mode];
+  if (policy.lockedGate !== null && nextGate !== policy.lockedGate) {
+    return err(
+      "ERR_CONTRACT_VIOLATION",
+      `Mode "${state.mode}" locks gate to "${policy.lockedGate}" and cannot switch to "${nextGate}"`,
+      {
+        runId: state.runId,
+        mode: state.mode,
+        lockedGate: policy.lockedGate,
+        requestedGate: nextGate,
+      },
+    );
+  }
+  let seq = state.eventSeq;
+  const events: OrchEvent[] = [];
+  let nextStatus = state.status;
+  let nextBrief = state.brief;
+  let nextApprovals = state.approvals;
+  let nextTasks = state.tasks;
+  let releasedGate = false;
+
+  if (state.gate !== nextGate) {
+    events.push({
+      seq: ++seq,
+      runId: state.runId,
+      at: now,
+      type: "run.gate_changed",
+      from: state.gate,
+      to: nextGate,
+      ...(options?.reason ? { reason: options.reason } : {}),
+    });
+  }
+
+  if (nextGate === "auto") {
+    if (nextStatus === "awaiting_brief" || nextStatus === "draft") {
+      if (nextBrief && nextBrief.confirmedAt === undefined) {
+        nextBrief = {
+          ...nextBrief,
+          confirmedAt: now,
+          userConfirmation: "auto-gate-switch",
+        };
+        events.push({
+          seq: ++seq,
+          runId: state.runId,
+          at: now,
+          type: "brief.confirmed",
+          userConfirmation: "auto-gate-switch",
+        });
+      }
+      events.push({
+        seq: ++seq,
+        runId: state.runId,
+        at: now,
+        type: "run.state_changed",
+        from: nextStatus,
+        to: "active",
+        reason: options?.reason ?? "gate-switched-to-auto",
+      });
+      nextStatus = "active";
+      releasedGate = true;
+    }
+
+    const pendingApprovals = Object.values(nextApprovals).filter(
+      (approval) => approval.status === "pending",
+    );
+    if (pendingApprovals.length > 0) {
+      const updatedApprovals: Record<string, ApprovalRequest> = { ...nextApprovals };
+      let updatedTasks: Record<string, TaskContract> | null = null;
+      for (const approval of pendingApprovals) {
+        updatedApprovals[approval.id] = {
+          ...approval,
+          status: "approved",
+          feedback: "auto-gate-switch",
+          resolvedAt: now,
+        };
+        events.push({
+          seq: ++seq,
+          runId: state.runId,
+          at: now,
+          type: "approval.resolved",
+          approvalId: approval.id,
+          status: "approved",
+        });
+        if (approval.kind === "plan" && approval.taskId) {
+          const task = (updatedTasks ?? nextTasks)[approval.taskId];
+          if (task?.plan && task.plan.status === "pending") {
+            if (!updatedTasks) updatedTasks = { ...nextTasks };
+            updatedTasks[approval.taskId] = {
+              ...task,
+              plan: {
+                ...task.plan,
+                status: "approved",
+                feedback: "auto-gate-switch",
+                decidedAt: now,
+              },
+              updatedAt: now,
+            };
+          }
+        }
+      }
+      nextApprovals = updatedApprovals;
+      if (updatedTasks) nextTasks = updatedTasks;
+      releasedGate = true;
+    }
+  }
+
+  if (events.length === 0) {
+    return ok({ state, events: [], releasedGate: false });
+  }
+
+  const nextState: RunState = {
+    ...state,
+    gate: nextGate,
+    status: nextStatus,
+    brief: nextBrief,
+    approvals: nextApprovals,
+    tasks: nextTasks,
+    eventSeq: seq,
+    updatedAt: now,
+  };
+  return ok({ state: nextState, events, releasedGate });
 }
 
 function nextApprovalId(approvals: Record<string, ApprovalRequest>): string {

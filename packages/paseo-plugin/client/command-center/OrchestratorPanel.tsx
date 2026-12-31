@@ -217,9 +217,11 @@ export function OrchestratorPanel({
             layout={layout}
             teams={vm.availableTeams}
             profiles={vm.availableProfiles}
+            workspaceId={vm.workspaceId}
             standbyCaptain={vm.standbyCaptain ?? null}
             initialTeamId={vm.workspaceTeam?.logicalTeamId}
             initialMode={vm.workspaceTeam?.defaultMode}
+            workspaceReviewPolicyOverrides={state.workspaceReviewPolicyOverrides}
             recentClosedRuns={vm.recentClosedRuns}
             launching={state.launching}
             errorMessage={state.actionError?.scope === "wizard" ? state.actionError.message : null}
@@ -229,6 +231,7 @@ export function OrchestratorPanel({
                 navigation.openAgent({ agentId });
               }
             }}
+            onSaveWorkspaceReviewPolicyOverride={state.saveWorkspaceReviewPolicyOverride}
             onOpenStandbyCaptain={
               navigation
                 ? (agentId) => {
@@ -250,6 +253,24 @@ export function OrchestratorPanel({
               onPauseRun={state.pauseRun}
               onCloseRun={state.closeRun}
               onResumeCaptainWake={state.resumeCaptainWake}
+              onSetGate={state.setRunGate}
+              onSetReviewPolicy={state.setReviewPolicy}
+              onReassignTask={state.reassignTask}
+              failedReviewTasks={vm.taskGroups.attention
+                .filter((task) => task.kind === "review")
+                .map((task) => ({
+                  id: task.id,
+                  title: task.title,
+                  role: task.role,
+                  reviewScope: task.reviewScope,
+                }))}
+              activeTaskCount={
+                vm.taskGroups.active.length +
+                vm.taskGroups.attention.length +
+                (vm.taskGroups.waiting?.length ?? 0) +
+                vm.taskGroups.queued.length
+              }
+              aheadCommits={vm.deliverState.aheadCommits}
             />
 
             <NextActionBanner
@@ -257,7 +278,7 @@ export function OrchestratorPanel({
               layout={layout}
               descriptor={vm.nextAction}
               locale={vm.locale}
-              busy={state.delivering || state.launching}
+              busy={state.delivering || state.launching || state.controlBusy}
               brief={
                 vm.activeRun.brief ??
                 (vm.activeRun.briefTitle || vm.activeRun.briefGoal
@@ -273,6 +294,14 @@ export function OrchestratorPanel({
               onPrimaryAction={
                 vm.nextAction.primaryCta
                   ? () => state.executeNextAction(vm.nextAction.primaryCta!.action)
+                  : undefined
+              }
+              onSwitchToAutoGate={
+                vm.activeRun.mode !== "delegation" &&
+                vm.activeRun.gate !== "auto" &&
+                (vm.nextAction.kind === "confirm_brief" ||
+                  vm.nextAction.kind === "approve_gate")
+                  ? () => state.setRunGate("auto", "ui_banner_switch_auto")
                   : undefined
               }
             />

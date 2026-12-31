@@ -11,11 +11,14 @@ import {
   agentRefEquals,
   CAPTAIN_TOOL_NAMES,
   ConfigProposePatchInputSchema,
+  isTerminalRunStatus,
+  ReviewPolicySchema,
   TeamTopologySchema,
   type AgentRef,
   type ConfigProposePatchInput,
   type OrchEvent,
   type PromptLanguage,
+  type ReviewPolicy,
   type RunState,
   type TeamRole,
   type TeamTopology,
@@ -228,12 +231,21 @@ export function buildSessionBindingNote(
     typeof metadata["orchestrator.gate"] === "string"
       ? (metadata["orchestrator.gate"] as string).trim()
       : "";
+  const parsedPolicy = ReviewPolicySchema.safeParse(
+    metadata["orchestrator.reviewPolicy"],
+  );
+  let reviewPolicy: ReviewPolicy | undefined = parsedPolicy.success
+    ? parsedPolicy.data
+    : undefined;
   if (workspaceTeam && (!team || team === workspaceTeam.topology.name)) {
     if (!team) team = workspaceTeam.topology.name;
     if (!mode) mode = workspaceTeam.topology.defaultMode;
     if (!gate) gate = workspaceTeam.topology.defaultGate;
+    if (!reviewPolicy && workspaceTeam.topology.reviewPolicy) {
+      reviewPolicy = workspaceTeam.topology.reviewPolicy;
+    }
   }
-  if (!team && !mode && !gate) return null;
+  if (!team && !mode && !gate && !reviewPolicy) return null;
 
   const exampleArgs = [
     'action="create"',
@@ -242,6 +254,18 @@ export function buildSessionBindingNote(
     ...(gate ? [`gate=${JSON.stringify(gate)}`] : []),
   ].join(", ");
 
+  const policySummaryLine = reviewPolicy
+    ? mode === "team"
+      ? lang === "zh"
+        ? `- 审查门禁 (reviewPolicy): L2 收尾复审 ${reviewPolicy.l2.finalReview.quorum} 人 (${reviewPolicy.l2.finalReview.allowedRoles.join(", ") || "无"})`
+        : `- reviewPolicy: L2 finalReview quorum=${reviewPolicy.l2.finalReview.quorum} (${reviewPolicy.l2.finalReview.allowedRoles.join(", ") || "none"})`
+      : mode === "contract"
+        ? lang === "zh"
+          ? `- 审查门禁 (reviewPolicy): L3 切片审 ${reviewPolicy.l3.sliceReview.scope}/${reviewPolicy.l3.sliceReview.quorum} 人 (${reviewPolicy.l3.sliceReview.allowedRoles.join(", ") || "无"})；交付终审 ${reviewPolicy.l3.finalReview.quorum} 人 (${reviewPolicy.l3.finalReview.allowedRoles.join(", ") || "无"})`
+          : `- reviewPolicy: L3 sliceReview=${reviewPolicy.l3.sliceReview.scope}/${reviewPolicy.l3.sliceReview.quorum} (${reviewPolicy.l3.sliceReview.allowedRoles.join(", ") || "none"}); finalReview quorum=${reviewPolicy.l3.finalReview.quorum} (${reviewPolicy.l3.finalReview.allowedRoles.join(", ") || "none"})`
+        : null
+    : null;
+
   if (lang === "zh") {
     const lines = [
       "[会话预设绑定]",
@@ -249,6 +273,7 @@ export function buildSessionBindingNote(
       ...(team ? [`- 团队模板 (teamName): "${team}"`] : []),
       ...(mode ? [`- 协作策略 (mode): "${mode}"`] : []),
       ...(gate ? [`- 验收门禁 (gate): "${gate}"`] : []),
+      ...(policySummaryLine ? [policySummaryLine] : []),
       `调用 \`orch_run(${exampleArgs})\` 建队时，除非用户在对话中明确改口，否则必须直接使用上述参数。`,
     ];
     return lines.join("\n");
@@ -259,6 +284,7 @@ export function buildSessionBindingNote(
     ...(team ? [`- teamName: "${team}"`] : []),
     ...(mode ? [`- mode: "${mode}"`] : []),
     ...(gate ? [`- gate: "${gate}"`] : []),
+    ...(policySummaryLine ? [policySummaryLine] : []),
     `When calling \`orch_run(${exampleArgs})\`, use these exact parameters unless the user overrides them in conversation.`,
   ];
   return lines.join("\n");
@@ -399,7 +425,7 @@ function buildArchiveWarnings(
 ): PluginArchiveWarning[] {
   const warnings: PluginArchiveWarning[] = [];
   for (const run of runs) {
-    if (run.status === "closed") continue;
+    if (isTerminalRunStatus(run.status)) continue;
 
     const repoMatches =
       isSameOrInsidePath(run.repoRoot, workspaceCwd) ||
@@ -1165,7 +1191,7 @@ export function registerOrchestratorHooks(
           await deps.engine.deps.store
             .withRunLock(runId, async () => {
               const state = await deps.engine.deps.store.loadSnapshot(runId);
-              if (!state || state.status === "closed") return;
+              if (!state || isTerminalRunStatus(state.status)) return;
               const member = Object.values(state.members).find((entry) =>
                 agentRefEquals(entry.agentRef, agentRef),
               );

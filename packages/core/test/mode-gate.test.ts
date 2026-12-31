@@ -12,6 +12,7 @@ import {
   resolveApproval,
   resolveDefaultIsolation,
   resolveEffectiveReviewQuorum,
+  setRunGate,
   submitRunBrief,
   summarizeTierPolicy,
   transitionRunMode,
@@ -994,5 +995,122 @@ describe("core/machine/gate", () => {
       },
     };
     expect(hasIndependentReviewPass(withThirdNeedsRev, withThirdNeedsRev.tasks.CX!)).toBe(false);
+  });
+
+  it("auto-confirms brief and activates L2/L3 runs immediately under gate=auto", () => {
+    for (const mode of ["team", "contract"] as const) {
+      const draft = makeRunState({ mode, gate: "auto", status: "draft" });
+      const submitted = submitRunBrief(
+        draft,
+        {
+          title: `Auto ${mode}`,
+          goal: "Run without waiting for manual brief confirmation",
+          acceptance: ["done"],
+        },
+        NOW,
+      );
+      expect(submitted.ok).toBe(true);
+      if (!submitted.ok) continue;
+      expect(submitted.value.state.status).toBe("active");
+      expect(submitted.value.state.brief?.confirmedAt).toBe(NOW);
+      expect(submitted.value.state.brief?.userConfirmation).toBe("auto-kickoff");
+      expect(submitted.value.events.map((e) => e.type)).toEqual([
+        "brief.submitted",
+        "brief.confirmed",
+        "run.state_changed",
+      ]);
+
+      // Subsequent kickoff call is idempotent on already-active gate=auto runs.
+      const kickoff = confirmBriefAndKickoff(
+        submitted.value.state,
+        { recentUserMessages: [] },
+        NOW + 1,
+      );
+      expect(kickoff.ok).toBe(true);
+      if (!kickoff.ok) continue;
+      expect(kickoff.value.state.status).toBe("active");
+      expect(kickoff.value.events).toHaveLength(0);
+    }
+  });
+
+  it("allows trusted UI brief confirmation without chat reply while preserving Captain MCP anti-self-talk guard", () => {
+    const draft = makeRunState({ mode: "contract", gate: "brief-confirm", status: "draft" });
+    const submitted = submitRunBrief(
+      draft,
+      { title: "Brief UI confirm", goal: "Confirm via UI button", acceptance: ["ok"] },
+      NOW,
+    );
+    expect(submitted.ok).toBe(true);
+    if (!submitted.ok) return;
+    expect(submitted.value.state.status).toBe("awaiting_brief");
+
+    // Captain MCP call without recent user message is still rejected.
+    const blocked = confirmBriefAndKickoff(
+      submitted.value.state,
+      { recentUserMessages: [] },
+      NOW + 1,
+    );
+    expect(blocked.ok).toBe(false);
+    if (!blocked.ok) expect(blocked.error.code).toBe("ERR_BRIEF_UNCONFIRMED");
+
+    // Trusted UI confirmation succeeds immediately.
+    const confirmed = confirmBriefAndKickoff(
+      submitted.value.state,
+      { recentUserMessages: [], confirmedByUi: true },
+      NOW + 2,
+    );
+    expect(confirmed.ok).toBe(true);
+    if (!confirmed.ok) return;
+    expect(confirmed.value.state.status).toBe("active");
+    expect(confirmed.value.state.brief?.confirmedAt).toBe(NOW + 2);
+    expect(confirmed.value.state.brief?.userConfirmation).toBe("confirmed-via-ui");
+    expect(confirmed.value.events.map((e) => e.type)).toEqual([
+      "brief.confirmed",
+      "run.state_changed",
+    ]);
+  });
+
+  it("setRunGate switches to auto, releases awaiting brief/approvals, and enforces L1 auto lock", () => {
+    const draft = makeRunState({ mode: "contract", gate: "brief-confirm", status: "draft" });
+    const submitted = submitRunBrief(
+      draft,
+      { title: "Switch gate", goal: "Release gate", acceptance: ["ok"] },
+      NOW,
+    );
+    expect(submitted.ok).toBe(true);
+    if (!submitted.ok) return;
+    const withApproval = requestApproval(
+      submitted.value.state,
+      {
+        id: "apr-1",
+        kind: "risk",
+        title: "Risk check",
+        summary: "Pending approval",
+      },
+      NOW + 1,
+    );
+
+    const switched = setRunGate(withApproval.state, "auto", NOW + 2, {
+      reason: "ui_switch",
+    });
+    expect(switched.ok).toBe(true);
+    if (!switched.ok) return;
+    expect(switched.value.releasedGate).toBe(true);
+    expect(switched.value.state.gate).toBe("auto");
+    expect(switched.value.state.status).toBe("active");
+    expect(switched.value.state.brief?.confirmedAt).toBe(NOW + 2);
+    expect(switched.value.state.approvals["apr-1"]?.status).toBe("approved");
+    expect(switched.value.events.map((e) => e.type)).toEqual([
+      "run.gate_changed",
+      "brief.confirmed",
+      "run.state_changed",
+      "approval.resolved",
+    ]);
+
+    // L1 delegation locks gate to auto.
+    const l1 = makeRunState({ mode: "delegation", gate: "auto", status: "active" });
+    const locked = setRunGate(l1, "brief-confirm", NOW + 3);
+    expect(locked.ok).toBe(false);
+    if (!locked.ok) expect(locked.error.code).toBe("ERR_CONTRACT_VIOLATION");
   });
 });

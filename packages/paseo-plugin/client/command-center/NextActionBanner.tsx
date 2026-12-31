@@ -22,6 +22,7 @@ export interface NextActionBannerProps {
   readonly brief?: RunBriefPreview | null;
   readonly onOpenCaptain?: () => void;
   readonly onPrimaryAction?: () => void | Promise<void>;
+  readonly onSwitchToAutoGate?: () => void | Promise<void>;
 }
 
 function toneBorder(theme: UiTheme, tone: NextActionDescriptor["tone"]): string {
@@ -41,6 +42,7 @@ export function NextActionBanner({
   brief = null,
   onOpenCaptain,
   onPrimaryAction,
+  onSwitchToAutoGate,
 }: NextActionBannerProps) {
   useTranslation(messages);
   const [briefOpen, setBriefOpen] = useState(true);
@@ -170,38 +172,87 @@ export function NextActionBanner({
             </Text>
           ) : null}
         </View>
-        {cta && ctaLabel && onPrimaryAction ? (
-          <Pressable
-            testID={cta.testID}
-            accessibilityRole="button"
-            accessibilityLabel={ctaLabel}
-            accessibilityState={{ disabled: busy, busy }}
-            disabled={busy}
-            onPress={() => {
-              void onPrimaryAction();
+        {(cta && ctaLabel && onPrimaryAction) || onSwitchToAutoGate ? (
+          <View
+            style={{
+              flexDirection: compact ? "column" : "row",
+              alignItems: compact ? "stretch" : "center",
+              gap: 8,
+              flexShrink: 0,
             }}
-            style={({ pressed }) => ({
-              minHeight: 44,
-              paddingHorizontal: 14,
-              paddingVertical: 10,
-              borderRadius: 8,
-              backgroundColor: accent,
-              alignItems: "center",
-              justifyContent: "center",
-              alignSelf: compact ? "stretch" : "center",
-              opacity: busy ? 0.5 : pressed ? 0.8 : 1,
-            })}
           >
-            <Text
-              style={{
-                color: ctaForeground,
-                fontSize: fontBase,
-                fontWeight: "600",
-              }}
-            >
-              {ctaLabel}
-            </Text>
-          </Pressable>
+            {onSwitchToAutoGate ? (
+              <Pressable
+                testID="orch-next-action-auto-gate-btn"
+                accessibilityRole="button"
+                accessibilityLabel={tKey(locale, "banner.switchToAutoGateCta")}
+                accessibilityState={{ disabled: busy, busy }}
+                disabled={busy}
+                onPress={() => {
+                  void onSwitchToAutoGate();
+                }}
+                style={({ pressed }) => ({
+                  minHeight: 44,
+                  paddingHorizontal: 12,
+                  paddingVertical: 10,
+                  borderRadius: 8,
+                  borderWidth: 1,
+                  borderColor: theme.colors.border,
+                  backgroundColor: theme.colors.surface1,
+                  alignItems: "center",
+                  justifyContent: "center",
+                  alignSelf: compact ? "stretch" : "center",
+                  opacity: busy ? 0.5 : pressed ? 0.8 : 1,
+                })}
+              >
+                <Text
+                  style={{
+                    color: resolveReadableTextOnSurface(
+                      theme.colors.foreground,
+                      theme.colors.surface1,
+                    ),
+                    fontSize: fontSm,
+                    fontWeight: "600",
+                  }}
+                >
+                  {tKey(locale, "banner.switchToAutoGateCta")}
+                </Text>
+              </Pressable>
+            ) : null}
+            {cta && ctaLabel && onPrimaryAction ? (
+              <Pressable
+                testID={cta.testID}
+                accessibilityRole="button"
+                accessibilityLabel={ctaLabel}
+                accessibilityState={{ disabled: busy, busy }}
+                disabled={busy}
+                onPress={() => {
+                  void onPrimaryAction();
+                }}
+                style={({ pressed }) => ({
+                  minHeight: 44,
+                  paddingHorizontal: 14,
+                  paddingVertical: 10,
+                  borderRadius: 8,
+                  backgroundColor: accent,
+                  alignItems: "center",
+                  justifyContent: "center",
+                  alignSelf: compact ? "stretch" : "center",
+                  opacity: busy ? 0.5 : pressed ? 0.8 : 1,
+                })}
+              >
+                <Text
+                  style={{
+                    color: ctaForeground,
+                    fontSize: fontBase,
+                    fontWeight: "600",
+                  }}
+                >
+                  {ctaLabel}
+                </Text>
+              </Pressable>
+            ) : null}
+          </View>
         ) : null}
       </View>
 

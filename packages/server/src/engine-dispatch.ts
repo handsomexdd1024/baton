@@ -26,6 +26,7 @@ import {
   resolveTeamRole,
   resolveEffectiveMaxConcurrentWriters,
   resolveEffectiveReviewQuorum,
+  resolveFinalReviewQuorum,
   type RoleRouteEndpoint,
   revokeActiveLease,
   scopesOverlap,
@@ -35,6 +36,7 @@ import {
 import {
   agentRefEquals,
   err,
+  isTerminalRunStatus,
   ok,
   type AgentRef,
   type ArtifactEntry,
@@ -310,7 +312,7 @@ export async function collectOtherActiveSharedSoftScopes(
   const allRuns = await engine.listRuns().catch(() => [] as RunState[]);
   for (const run of allRuns) {
     if (currentRunState && run.runId === currentRunState.runId) continue;
-    if (run.status === "closed") continue;
+    if (isTerminalRunStatus(run.status)) continue;
     addFromState(run, false);
   }
   return [...scopes];
@@ -1936,7 +1938,7 @@ export async function dispatchReadyTasks(
       }
       if (
         reviewed &&
-        resolveEffectiveReviewQuorum(snapshot.mode, reviewed, snapshot.runOverlay) === 2
+        resolveEffectiveReviewQuorum(snapshot.mode, reviewed, snapshot.runOverlay, snapshot.reviewPolicy) === 2
       ) {
         const conflictingSibling = Object.values(snapshot.tasks).find(
           (candidate) => {
@@ -2230,7 +2232,41 @@ export async function dispatchReadyTasks(
         reuseCheck.eligible &&
         existingMember !== undefined &&
         preProvisionTask.testAuthor !== true &&
-        !hasAgentServedTestAuthor(preProvisionSnap, existingMember.agentRef);
+        !hasAgentServedTestAuthor(preProvisionSnap, existingMember.agentRef) &&
+        !(
+          preProvisionTask.kind === "review" &&
+          (preProvisionTask.reviewScope === "run" ||
+            preProvisionTask.reviewScope === "delivery") &&
+          resolveFinalReviewQuorum(preProvisionSnap, preProvisionTask.reviewScope) === 2 &&
+          Object.values(preProvisionSnap.tasks).some((candidate) => {
+            if (candidate.id === taskId) return false;
+            if (candidate.kind !== "review") return false;
+            if (candidate.reviewScope !== preProvisionTask.reviewScope) return false;
+            if (candidate.status === "cancelled") return false;
+            if (
+              candidate.reviewTargetHead &&
+              preProvisionTask.reviewTargetHead &&
+              candidate.reviewTargetHead !== preProvisionTask.reviewTargetHead
+            ) {
+              return false;
+            }
+            if (candidate.status === "done" && candidate.verdict) {
+              return agentRefEquals(
+                candidate.verdict.reviewerRef,
+                existingMember.agentRef,
+              );
+            }
+            if (candidate.activeAttemptId) {
+              const sibLease = preProvisionSnap.leases[candidate.activeAttemptId];
+              return Boolean(
+                sibLease &&
+                  sibLease.status !== "revoked" &&
+                  agentRefEquals(sibLease.agentRef, existingMember.agentRef),
+              );
+            }
+            return false;
+          })
+        );
       if (existingMember && !reuseCheck.eligible) {
         engine.logger.debug(
           "dispatch",
@@ -3759,6 +3795,7 @@ export async function verifyAndCompleteTask(
       current.mode,
       doneTaskCandidate,
       current.runOverlay,
+      current.reviewPolicy,
     );
     const requiresIndependentReview = effectiveQuorum > 0;
     const reviewSatisfied =
@@ -3866,7 +3903,7 @@ export async function verifyAndCompleteTask(
       const otherRuns = await engine.listRuns().catch(() => [] as RunState[]);
       for (const r of otherRuns) {
         if (r.runId === runId) continue;
-        if (r.status === "closed") continue;
+        if (isTerminalRunStatus(r.status)) continue;
         if (normalizeRepoRootKey(r.repoRoot) !== targetRepo) continue;
         runsToPatch.push(r);
       }
@@ -4099,6 +4136,7 @@ function reopenMergeFailureUnderDebugger(params: {
     state.mode,
     recovered,
     state.runOverlay,
+    state.reviewPolicy,
   );
   const spawnedReviewIds: string[] = [];
   for (let seat = 0; seat < effectiveQuorum; seat++) {

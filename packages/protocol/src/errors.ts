@@ -17,6 +17,8 @@ export const OrchErrorCodeSchema = z.enum([
   "ERR_PERMISSION_DENIED",
   "ERR_INVALID_STATE",
   "ERR_CONTRACT_VIOLATION",
+  "ERR_REVIEW_GATE_PENDING",
+  "ERR_ROLE_NOT_ALLOWED_FOR_REVIEW",
   "ERR_NOT_FOUND",
 ]);
 export type OrchErrorCode = z.infer<typeof OrchErrorCodeSchema>;
@@ -195,6 +197,22 @@ const DEFAULT_ERROR_REMEDIATION_TABLE: Record<
       "Fix every field issue or limit listed in message/details.",
       "Retry once with corrected input; never resend the identical failing payload.",
       "Check supported tools/actions and artifact or note size limits.",
+    ],
+  },
+  ERR_REVIEW_GATE_PENDING: {
+    hint: "The required review gate has not passed yet; complete the required review(s) or ask the human to adjust ReviewPolicy.",
+    nextSteps: [
+      "Dispatch or complete the required review task(s) from allowedRoles against the current target HEAD/treeHash.",
+      "Do not attempt to force-close or bypass the review gate as Captain.",
+      "If the human wants to relax or disable the gate, they can update ReviewPolicy or close the run from the UI.",
+    ],
+  },
+  ERR_ROLE_NOT_ALLOWED_FOR_REVIEW: {
+    hint: "The target role is not in the active review gate's allowedRoles list.",
+    nextSteps: [
+      "Choose a role listed in details.allowedRoles that is enabled in this run.",
+      "Do not retry assigning or reassigning the review task to a disallowed role.",
+      "If another role should review, ask the human to add it to allowedRoles via ReviewPolicy.",
     ],
   },
   ERR_NOT_FOUND: {

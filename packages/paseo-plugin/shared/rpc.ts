@@ -9,6 +9,7 @@ import {
   HumanGateSchema,
   MergeStrategySchema,
   OrchEventSchema,
+  ReviewPolicySchema,
   RunModeSchema,
   RunStateSchema,
   RunStatusSchema,
@@ -24,6 +25,20 @@ import {
 const RunIdSchema = z.string().min(1);
 
 // Shared UI-facing projections (kept wire-compatible with protocol entities)
+
+export const RunFinalReviewStatusSchema = z.enum([
+  "not_required",
+  "pending",
+  "passed",
+]);
+
+export const FinalReviewBlockerReasonSchema = z.enum([
+  "implementation_incomplete",
+  "final_review_required",
+  "final_review_quorum_incomplete",
+  "final_review_stale_or_not_passed",
+  "final_review_target_unavailable",
+]);
 
 /** Compact run row used by the Runs screen and wake responses. */
 export const RunSummarySchema = z.object({
@@ -46,6 +61,10 @@ export const RunSummarySchema = z.object({
   waitingTaskCount: z.number().int().nonnegative().default(0),
   activeMemberCount: z.number().int().nonnegative(),
   pendingApprovalCount: z.number().int().nonnegative(),
+  finalReviewStatus: RunFinalReviewStatusSchema.optional(),
+  reviewPolicy: ReviewPolicySchema.optional(),
+  closeReason: z.string().optional(),
+  closeWarnings: z.array(z.string()).optional(),
   updatedAt: EpochMsSchema,
 });
 
@@ -236,13 +255,18 @@ export const orchRunDetailRpc = defineRpc({
   output: OrchRunDetailOutputSchema,
 });
 
-// orch.run.control — pause | resume | resume_captain_wake | close | set_merge_strategy | gc
+// orch.run.control — pause | resume | resume_captain_wake | kickoff | set_gate | close | set_merge_strategy | gc
 
 const RunControlStateActionSchema = z.enum([
   "pause",
   "resume",
   "resume_captain_wake",
+  "kickoff",
+  "set_gate",
+  "set_review_policy",
+  "complete",
   "close",
+  "force_close",
   "set_merge_strategy",
 ]);
 
@@ -263,7 +287,35 @@ export const OrchRunControlInputSchema = z.discriminatedUnion("action", [
     reason: z.string().optional(),
   }),
   z.object({
+    action: z.literal("kickoff"),
+    runId: RunIdSchema,
+    userConfirmation: z.string().optional(),
+  }),
+  z.object({
+    action: z.literal("set_gate"),
+    runId: RunIdSchema,
+    gate: HumanGateSchema,
+    reason: z.string().optional(),
+  }),
+  z.object({
+    action: z.literal("set_review_policy"),
+    runId: RunIdSchema,
+    reviewPolicy: ReviewPolicySchema,
+    reason: z.string().optional(),
+  }),
+  z.object({
+    action: z.literal("complete"),
+    runId: RunIdSchema,
+    reason: z.string().optional(),
+  }),
+  z.object({
     action: z.literal("close"),
+    runId: RunIdSchema,
+    reason: z.string().optional(),
+    force: z.boolean().optional(),
+  }),
+  z.object({
+    action: z.literal("force_close"),
     runId: RunIdSchema,
     reason: z.string().optional(),
   }),
@@ -280,8 +332,23 @@ export const OrchRunControlInputSchema = z.discriminatedUnion("action", [
 
 export const OrchRunControlOutputSchema = z.union([
   z.object({
+    ok: z.literal(true).optional(),
     action: RunControlStateActionSchema,
     run: RunStateSchema,
+    forced: z.boolean().optional(),
+    warnings: z.array(z.string()).optional(),
+    finalGateReleased: z.boolean().optional(),
+    addedAllowedRoles: z.array(z.string()).optional(),
+  }),
+  z.object({
+    ok: z.literal(false),
+    action: RunControlStateActionSchema,
+    code: z.string().optional(),
+    message: z.string(),
+    hint: z.string().optional(),
+    nextSteps: z.array(z.string()).optional(),
+    requiresForce: z.boolean().optional(),
+    finalReviewReason: FinalReviewBlockerReasonSchema.optional(),
   }),
   z.object({
     action: z.literal("gc"),
@@ -557,6 +624,7 @@ export const OrchCaptainCreateInputSchema = z.object({
   teamName: z.string().min(1).optional(),
   mode: RunModeSchema.optional(),
   gate: HumanGateSchema.optional(),
+  reviewPolicy: ReviewPolicySchema.optional(),
   profileId: z.string().min(1).optional(),
   provider: z.string().min(1).optional(),
   model: z.string().min(1).optional(),
@@ -588,6 +656,7 @@ export const OrchWorkspaceTeamReadOutputSchema = z.object({
   workspaceId: z.string().min(1),
   config: WorkspaceTeamConfigSchema.nullable(),
   revision: z.string().min(1).nullable(),
+  reviewPolicyOverrides: z.record(z.string().min(1), ReviewPolicySchema).optional(),
 });
 export const orchWorkspaceTeamReadRpc = defineRpc({
   name: "orch.workspace-team.read",
@@ -599,11 +668,13 @@ export const OrchWorkspaceTeamSaveInputSchema = z.object({
   workspaceId: z.string().min(1),
   config: WorkspaceTeamConfigSchema.nullable(),
   revision: z.string().min(1).nullable().optional(),
+  reviewPolicyOverrides: z.record(z.string().min(1), ReviewPolicySchema).optional(),
 });
 export const OrchWorkspaceTeamSaveOutputSchema = z.object({
   workspaceId: z.string().min(1),
   config: WorkspaceTeamConfigSchema.nullable(),
   revision: z.string().min(1).nullable(),
+  reviewPolicyOverrides: z.record(z.string().min(1), ReviewPolicySchema).optional(),
   saved: z.boolean(),
 });
 export const orchWorkspaceTeamSaveRpc = defineRpc({

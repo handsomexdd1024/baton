@@ -1,10 +1,19 @@
 import { useState } from "react";
 import { Pressable, Text, View } from "react-native";
+import { Modal } from "@getpaseo/plugin/client/ui";
 import { useTranslation } from "@getpaseo/plugin/client";
+import {
+  isTerminalRunStatus,
+  resolveEffectiveReviewPolicy,
+  validateReviewPolicyForTopology,
+  type ReviewPolicy,
+} from "../../shared/contracts.js";
 import type { CompactTeamHeaderProps } from "../../shared/ui-contracts.js";
 import { ConfirmModal } from "../components/ConfirmModal.js";
+import { ReviewPolicyEditor } from "./ReviewPolicyEditor.js";
 import { messages } from "../i18n.js";
 import {
+  ActionButton,
   resolveReadableTextOnSurface,
   resolveSolidButtonForeground,
 } from "../ui-kit.js";
@@ -21,6 +30,12 @@ type CompactTeamHeaderViewProps = Pick<
   | "onPauseRun"
   | "onCloseRun"
   | "onResumeCaptainWake"
+  | "onSetGate"
+  | "onSetReviewPolicy"
+  | "onReassignTask"
+  | "failedReviewTasks"
+  | "activeTaskCount"
+  | "aheadCommits"
 >;
 
 /**
@@ -40,11 +55,21 @@ export function CompactTeamHeader({
   onPauseRun,
   onCloseRun,
   onResumeCaptainWake,
+  onSetGate,
+  onSetReviewPolicy,
+  onReassignTask,
+  failedReviewTasks = [],
+  activeTaskCount = 0,
+  aheadCommits = 0,
 }: CompactTeamHeaderViewProps) {
   const { t } = useTranslation(messages);
   const compact = layout.compact;
   const [menuOpen, setMenuOpen] = useState(false);
   const [closeConfirmOpen, setCloseConfirmOpen] = useState(false);
+  const [closeForceChecked, setCloseForceChecked] = useState(false);
+  const [reviewPolicyModalOpen, setReviewPolicyModalOpen] = useState(false);
+  const [draftReviewPolicy, setDraftReviewPolicy] = useState<ReviewPolicy | null>(null);
+  const [policyError, setPolicyError] = useState<string | null>(null);
 
   const accentOnSurface2 = resolveReadableTextOnSurface(
     theme.colors.accent,
@@ -67,7 +92,37 @@ export function CompactTeamHeader({
       : 0;
   const smallFs = theme.fontSize?.sm ?? 12;
   const baseFs = theme.fontSize?.base ?? 14;
-  const showClose = activeRun.status !== "closed" && onCloseRun !== undefined;
+  const normalizedLayout = {
+    compact: layout.compact,
+    platform:
+      (layout as { platform?: "ios" | "android" | "web" }).platform ?? "web",
+  } as const;
+  const runIsTerminal = isTerminalRunStatus(activeRun.status);
+  const showClose = !runIsTerminal && onCloseRun !== undefined;
+  const supportsReviewPolicy =
+    !runIsTerminal &&
+    (activeRun.mode === "team" || activeRun.mode === "contract") &&
+    onSetReviewPolicy !== undefined;
+  const topologyRoles = activeRun.teamTopology?.roles ?? [];
+  const currentReviewPolicy = resolveEffectiveReviewPolicy(
+    activeRun.reviewPolicy ?? activeRun.teamTopology?.reviewPolicy,
+    topologyRoles,
+  );
+  const openReviewPolicyModal = () => {
+    setMenuOpen(false);
+    setPolicyError(null);
+    setDraftReviewPolicy(currentReviewPolicy);
+    setReviewPolicyModalOpen(true);
+  };
+  const openCloseModal = () => {
+    setMenuOpen(false);
+    const hasRisk =
+      activeTaskCount > 0 ||
+      aheadCommits > 0 ||
+      activeRun.finalReviewStatus === "pending";
+    setCloseForceChecked(hasRisk);
+    setCloseConfirmOpen(true);
+  };
 
   const menuItems: Array<{
     testID: string;
@@ -94,6 +149,28 @@ export function CompactTeamHeader({
       },
     });
   }
+  if (
+    !runIsTerminal &&
+    activeRun.mode !== "delegation" &&
+    activeRun.gate !== "auto" &&
+    onSetGate
+  ) {
+    menuItems.push({
+      testID: "orch-header-switch-auto-gate-btn",
+      label: t("header.switchToAutoGateBtn"),
+      onPress: () => {
+        setMenuOpen(false);
+        void onSetGate("auto", "ui_header_switch_auto");
+      },
+    });
+  }
+  if (supportsReviewPolicy) {
+    menuItems.push({
+      testID: "orch-header-review-policy-btn",
+      label: t("header.reviewPolicyBtn"),
+      onPress: openReviewPolicyModal,
+    });
+  }
   if (activeRun.status === "active" && onPauseRun) {
     menuItems.push({
       testID: "orch-header-pause-btn",
@@ -108,10 +185,7 @@ export function CompactTeamHeader({
     menuItems.push({
       testID: "orch-header-close-btn",
       label: t("header.closeRunBtn"),
-      onPress: () => {
-        setMenuOpen(false);
-        setCloseConfirmOpen(true);
-      },
+      onPress: openCloseModal,
     });
   }
 
@@ -230,7 +304,7 @@ export function CompactTeamHeader({
               backgroundColor:
                 activeRun.status === "paused"
                   ? theme.colors.statusWarning
-                  : activeRun.status === "closed"
+                  : runIsTerminal
                     ? theme.colors.foregroundMuted
                     : theme.colors.accent,
             }}
@@ -266,6 +340,42 @@ export function CompactTeamHeader({
           </Text>
         ) : null}
       </View>
+
+      {!runIsTerminal && failedReviewTasks.length > 0 && (supportsReviewPolicy || showClose) ? (
+        <View
+          testID="orch-header-review-blocked-strip"
+          style={{
+            flexDirection: "row",
+            flexWrap: "wrap",
+            alignItems: "center",
+            gap: 6,
+            paddingTop: 2,
+          }}
+        >
+          {supportsReviewPolicy ? (
+            <ActionButton
+              theme={theme}
+              layout={normalizedLayout}
+              testID="orch-header-review-blocked-policy-btn"
+              label={t("header.reviewPolicyBtn")}
+              variant="secondary"
+              disabled={controlBusy}
+              onPress={openReviewPolicyModal}
+            />
+          ) : null}
+          {showClose ? (
+            <ActionButton
+              theme={theme}
+              layout={normalizedLayout}
+              testID="orch-header-review-blocked-close-btn"
+              label={t("header.closeRunBtn")}
+              variant="danger"
+              disabled={controlBusy}
+              onPress={openCloseModal}
+            />
+          ) : null}
+        </View>
+      ) : null}
 
       {/* Secondary actions menu anchored to the top-right [⋯] button (no extra row) */}
       {menuOpen ? (
@@ -337,16 +447,104 @@ export function CompactTeamHeader({
               "web",
           }}
           open={true}
-          title={t("header.closeRunConfirmTitle")}
-          message={t("header.closeRunConfirmMessage")}
+          title={
+            closeForceChecked
+              ? t("header.forceCloseRunConfirmTitle")
+              : t("header.closeRunConfirmTitle")
+          }
+          message={
+            closeForceChecked
+              ? t("header.forceCloseRunConfirmMessage", {
+                  mode:
+                    activeRun.mode === "team"
+                      ? t("teamWorkbench.modeLabelTeam")
+                      : t("teamWorkbench.modeLabelContract"),
+                })
+              : t("header.closeRunConfirmMessage")
+          }
           detailLines={[
             `${activeRun.displayName || activeRun.teamName} (${activeRun.runId})`,
+            ...(activeTaskCount > 0
+              ? [t("header.closeInFlightWarning", { count: activeTaskCount })]
+              : []),
+            ...(aheadCommits > 0
+              ? [t("header.closeAheadCommitsWarning", { count: aheadCommits })]
+              : []),
+            ...(activeRun.finalReviewStatus === "pending"
+              ? [t("header.forceCloseRunWarningDetail")]
+              : []),
             t("header.memberSummary", {
               active: activeRun.activeMemberCount,
               total: activeRun.memberCount,
             }),
           ]}
-          confirmLabel={t("header.closeRunConfirmBtn")}
+          extraContent={
+            <Pressable
+              testID="orch-header-close-force-toggle"
+              accessibilityRole="checkbox"
+              accessibilityState={{ checked: closeForceChecked }}
+              accessibilityLabel={t("header.closeForceCheckbox")}
+              onPress={() => setCloseForceChecked((v) => !v)}
+              style={{
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 8,
+                minHeight: 40,
+                paddingHorizontal: 10,
+                paddingVertical: 6,
+                borderRadius: 8,
+                borderWidth: 1,
+                borderColor: closeForceChecked
+                  ? theme.colors.statusDanger
+                  : theme.colors.border,
+                backgroundColor: theme.colors.surface2,
+              }}
+            >
+              <View
+                style={{
+                  width: 18,
+                  height: 18,
+                  borderRadius: 4,
+                  borderWidth: 1.5,
+                  borderColor: closeForceChecked
+                    ? theme.colors.statusDanger
+                    : theme.colors.border,
+                  backgroundColor: closeForceChecked
+                    ? theme.colors.statusDanger
+                    : "transparent",
+                  alignItems: "center",
+                  justifyContent: "center",
+                }}
+              >
+                {closeForceChecked ? (
+                  <Text
+                    style={{
+                      color: resolveSolidButtonForeground(theme.colors.statusDanger),
+                      fontSize: 11,
+                      fontWeight: "700",
+                    }}
+                  >
+                    ✓
+                  </Text>
+                ) : null}
+              </View>
+              <Text
+                style={{
+                  color: theme.colors.foreground,
+                  fontSize: smallFs,
+                  fontWeight: "600",
+                  flex: 1,
+                }}
+              >
+                {t("header.closeForceCheckbox")}
+              </Text>
+            </Pressable>
+          }
+          confirmLabel={
+            closeForceChecked
+              ? t("header.forceCloseRunConfirmBtn")
+              : t("header.closeRunConfirmBtn")
+          }
           cancelLabel={t("common.cancel")}
           tone="danger"
           busy={controlBusy}
@@ -356,12 +554,163 @@ export function CompactTeamHeader({
           onCancel={() => setCloseConfirmOpen(false)}
           onConfirm={async () => {
             try {
-              await onCloseRun();
+              await onCloseRun({ force: closeForceChecked });
             } finally {
               setCloseConfirmOpen(false);
             }
           }}
         />
+      ) : null}
+
+      {supportsReviewPolicy && reviewPolicyModalOpen && draftReviewPolicy ? (
+        <Modal
+          title={t("header.reviewPolicyModalTitle")}
+          open={true}
+          onOpenChange={(nextOpen) => {
+            if (!nextOpen && !controlBusy) {
+              setReviewPolicyModalOpen(false);
+            }
+          }}
+        >
+          <Modal.Content contentContainerStyle={{ gap: 12, padding: compact ? 16 : 20 }}>
+            <View testID="orch-review-policy-modal" style={{ gap: 12 }}>
+              <ReviewPolicyEditor
+                theme={theme}
+                layout={normalizedLayout}
+                roles={topologyRoles}
+                value={draftReviewPolicy}
+                modeScope={activeRun.mode === "team" ? "team" : "contract"}
+                testIDPrefix="orch-run-review-policy"
+                onChange={(next) => {
+                  setDraftReviewPolicy(next);
+                  setPolicyError(null);
+                }}
+              />
+              {policyError ? (
+                <Text
+                  testID="orch-review-policy-error"
+                  accessibilityRole="alert"
+                  style={{
+                    color: resolveReadableTextOnSurface(
+                      theme.colors.statusDanger,
+                      theme.colors.surface0,
+                    ),
+                    fontSize: smallFs,
+                    fontWeight: "600",
+                  }}
+                >
+                  {policyError}
+                </Text>
+              ) : null}
+              {failedReviewTasks.length > 0 && onReassignTask ? (
+                <View
+                  testID="orch-review-policy-quick-reassign"
+                  style={{
+                    gap: 6,
+                    paddingTop: 8,
+                    borderTopWidth: 1,
+                    borderTopColor: theme.colors.border,
+                  }}
+                >
+                  <Text
+                    style={{
+                      color: theme.colors.foreground,
+                      fontSize: smallFs,
+                      fontWeight: "600",
+                    }}
+                  >
+                    {t("header.reviewPolicyQuickReassignTitle")}
+                  </Text>
+                  {failedReviewTasks.map((task) => {
+                    const gateAllowed =
+                      activeRun.mode === "team"
+                        ? draftReviewPolicy.l2.finalReview.allowedRoles
+                        : task.reviewScope === "delivery"
+                          ? draftReviewPolicy.l3.finalReview.allowedRoles
+                          : draftReviewPolicy.l3.sliceReview.allowedRoles;
+                    const candidates = gateAllowed.filter((r) => r !== task.role);
+                    return (
+                      <View key={task.id} style={{ gap: 4 }}>
+                        <Text
+                          numberOfLines={1}
+                          style={{
+                            color: mutedFg,
+                            fontSize: smallFs,
+                          }}
+                        >
+                          {task.title}
+                        </Text>
+                        <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+                          {candidates.map((roleId) => (
+                            <ActionButton
+                              key={`${task.id}-${roleId}`}
+                              theme={theme}
+                              layout={normalizedLayout}
+                              testID={`orch-review-policy-reassign-${task.id}-${roleId}`}
+                              label={t("header.reviewPolicyReassignTo", { role: roleId })}
+                              variant="secondary"
+                              disabled={controlBusy}
+                              onPress={async () => {
+                                await onReassignTask(task.id, roleId);
+                                setReviewPolicyModalOpen(false);
+                              }}
+                            />
+                          ))}
+                        </View>
+                      </View>
+                    );
+                  })}
+                </View>
+              ) : null}
+              <View
+                style={{
+                  flexDirection: "row",
+                  justifyContent: "flex-end",
+                  gap: 8,
+                  paddingTop: 4,
+                }}
+              >
+                <ActionButton
+                  theme={theme}
+                  layout={normalizedLayout}
+                  testID="orch-review-policy-cancel-btn"
+                  label={t("common.cancel")}
+                  variant="secondary"
+                  disabled={controlBusy}
+                  onPress={() => setReviewPolicyModalOpen(false)}
+                />
+                <ActionButton
+                  theme={theme}
+                  layout={normalizedLayout}
+                  testID="orch-review-policy-save-btn"
+                  label={t("header.reviewPolicySaveBtn")}
+                  variant="primary"
+                  disabled={
+                    controlBusy ||
+                    validateReviewPolicyForTopology(
+                      draftReviewPolicy,
+                      { roles: topologyRoles },
+                      { modes: [activeRun.mode === "team" ? "team" : "contract"] },
+                    ).length > 0
+                  }
+                  onPress={async () => {
+                    const outcome = await onSetReviewPolicy(
+                      draftReviewPolicy,
+                      "ui_header_review_policy",
+                    );
+                    if (outcome && outcome.ok === false) {
+                      setPolicyError(
+                        outcome.message || t("reviewPolicy.errAllowedRolesEmpty"),
+                      );
+                      return;
+                    }
+                    setReviewPolicyModalOpen(false);
+                  }}
+                />
+              </View>
+            </View>
+          </Modal.Content>
+        </Modal>
       ) : null}
     </View>
   );

@@ -24,6 +24,7 @@ import {
 } from "../ui-kit.js";
 import { ConfirmModal } from "../components/ConfirmModal.js";
 import { DraftNumericInput } from "../components/DraftNumericInput.js";
+import { ReviewPolicyEditor } from "../command-center/ReviewPolicyEditor.js";
 import { messages, resolveUiLocale, tKey } from "../i18n.js";
 import {
   orchCatalogRpc,
@@ -33,13 +34,20 @@ import {
   orchTeamsReadRpc,
   orchTeamsSaveRpc,
 } from "../../shared/rpc.js";
-import type {
-  HumanGate,
-  MergeStrategy,
-  PromptLanguage,
-  RunMode,
-  TeamRole,
-  TeamTopology,
+import {
+  ReviewPolicySchema,
+  TEAM_NAME_MAX_LENGTH,
+  resolveEffectiveReviewPolicy,
+  teamKey,
+  validateReviewPolicyForTopology,
+  validateTeamName,
+  type HumanGate,
+  type MergeStrategy,
+  type PromptLanguage,
+  type ReviewPolicy,
+  type RunMode,
+  type TeamRole,
+  type TeamTopology,
 } from "../../shared/contracts.js";
 import { DEFAULT_LOGICAL_TEAMS } from "../../shared/settings.js";
 import { catalogKey, teamsKey } from "../query-keys.js";
@@ -124,6 +132,7 @@ export interface CatalogView {
 
 export type ValidationField =
   | "team"
+  | "teamName"
   | "roles"
   | "catalog"
   | "id"
@@ -132,10 +141,16 @@ export type ValidationField =
   | "host"
   | "provider"
   | "model"
-  | "maxConcurrency";
+  | "maxConcurrency"
+  | "reviewPolicy";
 
 export type ValidationIssueKey =
   | "teamWorkbench.catalogUnavailable"
+  | "teamWorkbench.validationTeamNameEmpty"
+  | "teamWorkbench.validationTeamNameTooLong"
+  | "teamWorkbench.validationTeamNameInvalidChars"
+  | "teamWorkbench.validationTeamNameReserved"
+  | "teamWorkbench.validationTeamNameDuplicate"
   | "teamWorkbench.validationRolesEmpty"
   | "teamWorkbench.validationRoleIdEmpty"
   | "teamWorkbench.validationRoleIdDuplicate"
@@ -150,7 +165,9 @@ export type ValidationIssueKey =
   | "teamWorkbench.validationProviderMissing"
   | "teamWorkbench.validationProviderNotReady"
   | "teamWorkbench.validationModelsEmpty"
-  | "teamWorkbench.validationModelUnavailable";
+  | "teamWorkbench.validationModelUnavailable"
+  | "reviewPolicy.errAllowedRolesEmpty"
+  | "reviewPolicy.errInsufficientCapacity";
 
 export interface WorkbenchValidationIssue {
   readonly teamIndex: number;
@@ -242,6 +259,7 @@ export function normalizeWorkbenchTeams(raw: unknown): TeamTopology[] {
           ...(thinking ? { thinking } : {}),
         };
       });
+    const parsedReviewPolicy = ReviewPolicySchema.safeParse(obj.reviewPolicy);
     out.push({
       id,
       name,
@@ -253,6 +271,9 @@ export function normalizeWorkbenchTeams(raw: unknown): TeamTopology[] {
       maxActiveMembers,
       ...(rawDefaultCaptainProfileId
         ? { defaultCaptainProfileId: rawDefaultCaptainProfileId }
+        : {}),
+      ...(parsedReviewPolicy.success
+        ? { reviewPolicy: parsedReviewPolicy.data }
         : {}),
       roles,
     });
@@ -346,6 +367,43 @@ export function validateWorkbenchTeams(
     });
   }
   teams.forEach((team, teamIndex) => {
+    const nameValidation = validateTeamName(team.name);
+    if (!nameValidation.ok) {
+      const key: ValidationIssueKey =
+        nameValidation.code === "ERR_TEAM_NAME_EMPTY"
+          ? "teamWorkbench.validationTeamNameEmpty"
+          : nameValidation.code === "ERR_TEAM_NAME_TOO_LONG"
+            ? "teamWorkbench.validationTeamNameTooLong"
+            : nameValidation.code === "ERR_TEAM_NAME_RESERVED"
+              ? "teamWorkbench.validationTeamNameReserved"
+              : "teamWorkbench.validationTeamNameInvalidChars";
+      issues.push({
+        teamIndex,
+        roleIndex: null,
+        field: "teamName",
+        key,
+        ...(nameValidation.code === "ERR_TEAM_NAME_TOO_LONG"
+          ? { vars: { max: TEAM_NAME_MAX_LENGTH } }
+          : {}),
+      });
+    } else {
+      const normalizedName = nameValidation.name;
+      const hasConflict = teams.some(
+        (other, otherIndex) =>
+          otherIndex !== teamIndex &&
+          (other.name.trim() === normalizedName ||
+            teamKey(other) === normalizedName),
+      );
+      if (hasConflict) {
+        issues.push({
+          teamIndex,
+          roleIndex: null,
+          field: "teamName",
+          key: "teamWorkbench.validationTeamNameDuplicate",
+          vars: { name: normalizedName },
+        });
+      }
+    }
     if (team.roles.length === 0) {
       issues.push({
         teamIndex,
@@ -529,6 +587,28 @@ export function validateWorkbenchTeams(
         }
       }
     });
+    if (team.reviewPolicy) {
+      const rpIssues = validateReviewPolicyForTopology(team.reviewPolicy, team);
+      for (const issue of rpIssues) {
+        issues.push({
+          teamIndex,
+          roleIndex: null,
+          field: "reviewPolicy",
+          key:
+            issue.code === "allowed_roles_empty"
+              ? "reviewPolicy.errAllowedRolesEmpty"
+              : "reviewPolicy.errInsufficientCapacity",
+          ...(issue.code === "insufficient_capacity"
+            ? {
+                vars: {
+                  required: issue.required,
+                  available: issue.available,
+                },
+              }
+            : {}),
+        });
+      }
+    }
   });
   return issues;
 }
@@ -782,6 +862,20 @@ export function TeamsScreen({ theme, layout }: PluginScreenProps) {
     switch (issue.key) {
       case "teamWorkbench.catalogUnavailable":
         return t("teamWorkbench.catalogUnavailable");
+      case "teamWorkbench.validationTeamNameEmpty":
+        return t("teamWorkbench.validationTeamNameEmpty");
+      case "teamWorkbench.validationTeamNameTooLong":
+        return t("teamWorkbench.validationTeamNameTooLong", {
+          max: issue.vars?.max ?? TEAM_NAME_MAX_LENGTH,
+        });
+      case "teamWorkbench.validationTeamNameInvalidChars":
+        return t("teamWorkbench.validationTeamNameInvalidChars");
+      case "teamWorkbench.validationTeamNameReserved":
+        return t("teamWorkbench.validationTeamNameReserved");
+      case "teamWorkbench.validationTeamNameDuplicate":
+        return t("teamWorkbench.validationTeamNameDuplicate", {
+          name: issue.vars?.name ?? "",
+        });
       case "teamWorkbench.validationRolesEmpty":
         return t("teamWorkbench.validationRolesEmpty");
       case "teamWorkbench.validationRoleIdEmpty":
@@ -835,6 +929,13 @@ export function TeamsScreen({ theme, layout }: PluginScreenProps) {
           provider: issue.vars?.provider ?? "",
           model: issue.vars?.model ?? "",
         });
+      case "reviewPolicy.errAllowedRolesEmpty":
+        return t("reviewPolicy.errAllowedRolesEmpty");
+      case "reviewPolicy.errInsufficientCapacity":
+        return t("reviewPolicy.errInsufficientCapacity", {
+          required: issue.vars?.required ?? 2,
+          available: issue.vars?.available ?? 0,
+        });
     }
   };
   const queryClient = useQueryClient();
@@ -870,6 +971,7 @@ export function TeamsScreen({ theme, layout }: PluginScreenProps) {
   const [teamsDraft, setTeamsDraft] = useState<TeamTopology[] | null>(null);
   const [selectedTeamIndex, setSelectedTeamIndex] = useState(0);
   const [selectedRoleIndex, setSelectedRoleIndex] = useState(0);
+  const [activeDetailView, setActiveDetailView] = useState<"role" | "team">("role");
   const [customModelOpen, setCustomModelOpen] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
   const [autoSaveStatus, setAutoSaveStatus] = useState<AutoSaveStatus>({
@@ -936,8 +1038,13 @@ export function TeamsScreen({ theme, layout }: PluginScreenProps) {
       saveTimerRef.current = null;
     }
     if (teamsDraft === null || lastSavedRef.current === null) return;
-    const raw = JSON.stringify(teamsDraft);
-    if (raw === lastSavedRef.current) {
+    const teamsToSave = teamsDraft.map((team) => ({
+      ...team,
+      name: team.name.trim(),
+    }));
+    const rawDraft = JSON.stringify(teamsDraft);
+    const rawToSave = JSON.stringify(teamsToSave);
+    if (rawToSave === lastSavedRef.current) {
       setAutoSaveStatus((previous) =>
         previous.kind === "idle" || previous.kind === "saved"
           ? previous
@@ -959,7 +1066,7 @@ export function TeamsScreen({ theme, layout }: PluginScreenProps) {
       return;
     }
     setAutoSaveStatus({ kind: "saving" });
-    const draftSnapshot = teamsDraft;
+    const draftSnapshot = teamsToSave;
     const timer = setTimeout(() => {
       saveTimerRef.current = null;
       const previous = saveInFlightRef.current ?? Promise.resolve();
@@ -988,7 +1095,7 @@ export function TeamsScreen({ theme, layout }: PluginScreenProps) {
             setAutoSaveStatus({ kind: "conflict" });
             return;
           }
-          if (JSON.stringify(savedTeams) !== raw) {
+          if (JSON.stringify(savedTeams) !== rawDraft) {
             setTeamsDraft(savedTeams);
           }
           setAutoSaveStatus({ kind: "saved" });
@@ -1178,6 +1285,7 @@ export function TeamsScreen({ theme, layout }: PluginScreenProps) {
 
   const selectRole = (index: number) => {
     setSelectedRoleIndex(index);
+    setActiveDetailView("role");
     setCustomModelOpen(false);
   };
 
@@ -1234,17 +1342,20 @@ export function TeamsScreen({ theme, layout }: PluginScreenProps) {
           ),
     );
     setSelectedRoleIndex(nextRoles.length - 1);
+    setActiveDetailView("role");
     setCustomModelOpen(false);
   };
 
   const handleAddTeam = () => {
     const nativeTeams = normalizeWorkbenchTeams(DEFAULT_LOGICAL_TEAMS);
     if (nativeTeams.length === 0) return;
-    const usedIds = new Set(teams.map((team) => team.id).filter(Boolean));
+    const usedKeys = new Set(
+      teams.flatMap((team) => [team.id.trim(), team.name.trim()]).filter(Boolean),
+    );
     const base = nativeTeams[0]!;
     let id = "custom-team";
     let suffix = 2;
-    while (usedIds.has(id)) {
+    while (usedKeys.has(id)) {
       id = `custom-team-${suffix}`;
       suffix += 1;
     }
@@ -1267,11 +1378,13 @@ export function TeamsScreen({ theme, layout }: PluginScreenProps) {
 
   const handleCloneTeam = () => {
     if (!currentTeam) return;
-    const usedIds = new Set(teams.map((team) => team.id).filter(Boolean));
+    const usedKeys = new Set(
+      teams.flatMap((team) => [team.id.trim(), team.name.trim()]).filter(Boolean),
+    );
     const baseId = currentTeam.id.trim() || "team";
     let id = `${baseId}-copy`;
     let suffix = 2;
-    while (usedIds.has(id)) {
+    while (usedKeys.has(id)) {
       id = `${baseId}-copy-${suffix}`;
       suffix += 1;
     }
@@ -1542,6 +1655,17 @@ export function TeamsScreen({ theme, layout }: PluginScreenProps) {
     theme.colors.statusDanger,
     theme.colors.surface1,
   );
+  const dangerTextOnSurface2 = resolveReadableTextOnSurface(
+    theme.colors.statusDanger,
+    theme.colors.surface2,
+  );
+  const teamDefaultsSelected = activeDetailView === "team";
+  const teamDefaultsForeground = teamDefaultsSelected
+    ? resolveSolidButtonForeground(
+        theme.colors.accent,
+        theme.colors.accentForeground,
+      )
+    : theme.colors.foreground;
   const inputStyle: TextStyle = {
     minWidth: 0,
     width: "100%",
@@ -1656,9 +1780,43 @@ export function TeamsScreen({ theme, layout }: PluginScreenProps) {
         issue.roleIndex === selectedRoleIndex &&
         issue.field === field,
     );
+  const teamFieldIssues = (field: ValidationField) =>
+    validationIssues.filter(
+      (issue) =>
+        issue.teamIndex === selectedTeamIndex &&
+        issue.roleIndex === null &&
+        issue.field === field,
+    );
   const globalIssues = validationIssues.filter(
-    (issue) => issue.roleIndex === null,
+    (issue) =>
+      issue.roleIndex === null &&
+      !(issue.teamIndex === selectedTeamIndex && issue.field === "teamName"),
   );
+
+  const renderTeamFieldErrors = (field: ValidationField) => {
+    const issues = teamFieldIssues(field);
+    if (issues.length === 0) return null;
+    return (
+      <View
+        testID={`teams-validation-${field}`}
+        style={{ gap: 2, minWidth: 0 }}
+      >
+        {issues.map((issue, index) => (
+          <Text
+            key={`${issue.key}-${index}`}
+            style={{
+              color: dangerTextOnSurface2,
+              fontSize: smallFont,
+              lineHeight: smallFont * 1.35,
+              flexShrink: 1,
+            }}
+          >
+            {translateIssue(issue)}
+          </Text>
+        ))}
+      </View>
+    );
+  };
 
   const renderFieldErrors = (field: ValidationField) => {
     const issues = fieldIssues(field);
@@ -1686,7 +1844,8 @@ export function TeamsScreen({ theme, layout }: PluginScreenProps) {
   };
 
   const renderRoleRow = (role: TeamRole, roleIndex: number) => {
-    const selected = roleIndex === selectedRoleIndex;
+    const selected =
+      activeDetailView === "role" && roleIndex === selectedRoleIndex;
     const hostLabel = role.host ? role.host : t("teamWorkbench.hostLocal");
     const thinkingSuffix = role.thinking ? ` (${role.thinking})` : "";
     const profile =
@@ -2151,7 +2310,7 @@ export function TeamsScreen({ theme, layout }: PluginScreenProps) {
                       flexShrink: 1,
                     }}
                   >
-                    {team.name || team.id}
+                    {team.name.trim() || team.id}
                   </Text>
                 </Pressable>
               );
@@ -2230,7 +2389,7 @@ export function TeamsScreen({ theme, layout }: PluginScreenProps) {
                   setMenuOpen(false);
                   setConfirmState({
                     kind: "delete-team",
-                    name: currentTeam.name || currentTeam.id,
+                    name: currentTeam.name.trim() || currentTeam.id,
                   });
                 }}
                 variant="danger"
@@ -2275,6 +2434,66 @@ export function TeamsScreen({ theme, layout }: PluginScreenProps) {
             overflow: "hidden",
           }}
         >
+          {currentTeam !== null ? (
+            <View
+              testID="teams-team-defaults-bar"
+              style={{
+                flexShrink: 0,
+                paddingHorizontal: compact ? 8 : 12,
+                paddingTop: compact ? 8 : 12,
+                paddingBottom: compact ? 4 : 6,
+                minWidth: 0,
+              }}
+            >
+              <Pressable
+                testID="teams-team-defaults-entry"
+                accessibilityRole="button"
+                accessibilityLabel={t("teamWorkbench.teamDefaultsEntry")}
+                accessibilityState={{ selected: teamDefaultsSelected }}
+                onPress={() => setActiveDetailView("team")}
+                style={{
+                  width: "100%",
+                  minHeight: compact ? 44 : 32,
+                  flexDirection: "row",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 6,
+                  paddingHorizontal: compact ? 8 : 10,
+                  paddingVertical: compact ? 4 : 6,
+                  borderRadius: 8,
+                  borderWidth: 1,
+                  borderColor: teamDefaultsSelected
+                    ? theme.colors.accent
+                    : theme.colors.border,
+                  backgroundColor: teamDefaultsSelected
+                    ? theme.colors.accent
+                    : theme.colors.surface2,
+                }}
+              >
+                <Text
+                  style={{
+                    color: teamDefaultsForeground,
+                    fontSize: smallFont,
+                    fontWeight: "600",
+                    flexShrink: 1,
+                  }}
+                >
+                  {t("teamWorkbench.teamDefaultsEntry")}
+                </Text>
+                <Text
+                  style={{
+                    color: teamDefaultsSelected
+                      ? teamDefaultsForeground
+                      : mutedText,
+                    fontSize: smallFont,
+                    fontWeight: "600",
+                  }}
+                >
+                  {teamDefaultsSelected ? "✓" : "›"}
+                </Text>
+              </Pressable>
+            </View>
+          ) : null}
           <ScrollView
             testID="teams-roles-scroll"
             style={{ ...scrollStyle, width: leftWidth }}
@@ -2433,9 +2652,57 @@ export function TeamsScreen({ theme, layout }: PluginScreenProps) {
                 ))}
               </View>
             ) : null}
-            {currentTeam !== null ? (
+            {currentTeam !== null && activeDetailView === "team" ? (
               <View
-                testID="teams-default-captain-section"
+                testID="teams-team-config-page"
+                style={{ gap: compact ? 10 : 12, minWidth: 0 }}
+              >
+                <Text
+                  testID="teams-team-config-heading"
+                  style={{
+                    color: theme.colors.foreground,
+                    fontSize: largeFont,
+                    fontWeight: "700",
+                    flexShrink: 1,
+                  }}
+                >
+                  {t("teamWorkbench.teamConfigHeading")}
+                </Text>
+                <View
+                  testID="teams-team-name-section"
+                style={{
+                  gap: 6,
+                  minWidth: 0,
+                  padding: compact ? 8 : 10,
+                  borderRadius: 8,
+                  borderWidth: 1,
+                  borderColor: theme.colors.border,
+                  backgroundColor: theme.colors.surface2,
+                }}
+              >
+                <Text style={fieldLabelStyle}>
+                  {t("teamWorkbench.teamNameLabel")}
+                </Text>
+                <TextInput
+                  testID="teams-team-name-input"
+                  accessibilityLabel={t("teamWorkbench.teamNameLabel")}
+                  value={currentTeam.name}
+                  onChangeText={(value) => updateCurrentTeam({ name: value })}
+                  onBlur={() => {
+                    const trimmed = currentTeam.name.trim();
+                    if (trimmed !== currentTeam.name) {
+                      updateCurrentTeam({ name: trimmed });
+                    }
+                  }}
+                  placeholder={t("teamWorkbench.teamNamePlaceholder")}
+                  autoCapitalize="none"
+                  autoCorrect={false}
+                  style={inputStyle}
+                />
+                {renderTeamFieldErrors("teamName")}
+                </View>
+                <View
+                  testID="teams-default-captain-section"
                 style={{
                   gap: 6,
                   minWidth: 0,
@@ -2514,9 +2781,127 @@ export function TeamsScreen({ theme, layout }: PluginScreenProps) {
                     {t("teamWorkbench.noProfilesAvailable")}
                   </Text>
                 ) : null}
+                </View>
+                <View
+                  testID="teams-default-gate-section"
+                style={{
+                  gap: 6,
+                  minWidth: 0,
+                  padding: compact ? 8 : 10,
+                  borderRadius: 8,
+                  borderWidth: 1,
+                  borderColor: theme.colors.border,
+                  backgroundColor: theme.colors.surface2,
+                }}
+              >
+                <Text style={fieldLabelStyle}>
+                  {t("teamWorkbench.defaultGateLabel")}
+                </Text>
+                <View
+                  accessibilityRole="radiogroup"
+                  accessibilityLabel={t("teamWorkbench.defaultGateLabel")}
+                  style={chipRowStyle}
+                >
+                  {(
+                    [
+                      { id: "auto", labelKey: "gate.auto" },
+                      { id: "brief-confirm", labelKey: "gate.briefConfirm" },
+                      { id: "risk-gate", labelKey: "gate.riskGate" },
+                    ] as const
+                  ).map((option) => (
+                    <TierChip
+                      key={option.id}
+                      theme={theme}
+                      layout={layout}
+                      testID={`teams-default-gate-${option.id}`}
+                      label={t(option.labelKey)}
+                      selected={currentTeam.defaultGate === option.id}
+                      onPress={() =>
+                        updateCurrentTeam({ defaultGate: option.id })
+                      }
+                      style={chipStyle}
+                    />
+                  ))}
+                </View>
+                <Text
+                  testID="teams-default-gate-desc"
+                  style={{
+                    color: mutedText,
+                    fontSize: smallFont,
+                    lineHeight: smallFont * 1.35,
+                    flexShrink: 1,
+                    minWidth: 0,
+                  }}
+                >
+                  {currentTeam.defaultGate === "auto"
+                    ? t("gateDesc.auto")
+                    : currentTeam.defaultGate === "risk-gate"
+                      ? t("gateDesc.riskGate")
+                      : t("gateDesc.briefConfirm")}
+                </Text>
+                <Text
+                  testID="teams-default-gate-hint"
+                  style={{
+                    color: mutedText,
+                    fontSize: smallFont,
+                    lineHeight: smallFont * 1.35,
+                    flexShrink: 1,
+                    minWidth: 0,
+                  }}
+                >
+                  {t("teamWorkbench.defaultGateHint")}
+                </Text>
+                </View>
+                <View
+                  testID="teams-review-policy-section"
+                style={{
+                  gap: 6,
+                  padding: 12,
+                  borderRadius: 10,
+                  borderWidth: 1,
+                  borderColor: theme.colors.border,
+                  backgroundColor: theme.colors.surface2,
+                }}
+              >
+                <Text
+                  style={{
+                    color: theme.colors.foreground,
+                    fontSize: smallFont,
+                    fontWeight: "600",
+                  }}
+                >
+                  {t("reviewPolicy.sectionTitle")}
+                </Text>
+                <Text
+                  style={{
+                    color: mutedText,
+                    fontSize: smallFont,
+                    lineHeight: smallFont * 1.35,
+                    flexShrink: 1,
+                    minWidth: 0,
+                  }}
+                >
+                  {t("reviewPolicy.sectionHint")}
+                </Text>
+                <ReviewPolicyEditor
+                  theme={theme}
+                  layout={layout}
+                  roles={currentTeam.roles}
+                  value={resolveEffectiveReviewPolicy(
+                    currentTeam.reviewPolicy,
+                    currentTeam.roles,
+                  )}
+                  modeScope="all"
+                  testIDPrefix="teams-review-policy"
+                  onChange={(next: ReviewPolicy) =>
+                    updateCurrentTeam({ reviewPolicy: next })
+                  }
+                />
+                </View>
               </View>
             ) : null}
-            {selectedRole === null ? (
+            {activeDetailView === "role" ? (
+              selectedRole === null ? (
               <Text
                 testID="teams-editor-hint"
                 style={{
@@ -2529,7 +2914,7 @@ export function TeamsScreen({ theme, layout }: PluginScreenProps) {
                   ? t("teamWorkbench.noRoles")
                   : t("teamWorkbench.selectRole")}
               </Text>
-            ) : (
+              ) : (
               <View
                 testID="teams-role-editor"
                 style={{ gap: compact ? 10 : 12, minWidth: 0 }}
@@ -3022,7 +3407,8 @@ export function TeamsScreen({ theme, layout }: PluginScreenProps) {
                   />
                 ) : null}
               </View>
-            )}
+              )
+            ) : null}
           </ScrollView>
         </View>
       </View>

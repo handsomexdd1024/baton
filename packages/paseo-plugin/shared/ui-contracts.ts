@@ -1,20 +1,27 @@
 import type { PluginTheme } from "@getpaseo/plugin";
-import type {
-  ApprovalKind,
-  HumanGate,
-  MemberState,
-  MergeQueueStatus,
-  ReviewVerdict,
-  RunMode,
-  RunStatus,
-  TaskIsolation,
-  TaskKind,
-  TaskStatus,
-  TeamRole,
-  TeamTopology,
-  TransportMode,
-  VerificationEvidence,
+import {
+  formatAgentRef,
+  isTerminalRunStatus,
+  resolveEffectiveReviewPolicy,
+  type ApprovalKind,
+  type HumanGate,
+  type MemberState,
+  type MergeQueueStatus,
+  type ReviewPolicy,
+  type ReviewVerdict,
+  type RunMode,
+  type RunState,
+  type RunStatus,
+  type TaskIsolation,
+  type TaskKind,
+  type TaskStatus,
+  type TeamRole,
+  type TeamTopology,
+  type TransportMode,
+  type VerificationEvidence,
 } from "./contracts.js";
+
+export type { HumanGate };
 
 /**
  * M2 unified OrchestratorPanel view models, component Props contracts,
@@ -60,8 +67,10 @@ export type NextActionCommand =
       readonly type: "start_captain";
       readonly teamId: string;
       readonly mode: SelectableEscalatorMode;
+      readonly gate?: HumanGate;
     }
   | { readonly type: "kickoff_run"; readonly runId: string }
+  | { readonly type: "set_gate"; readonly runId: string; readonly gate: HumanGate }
   | { readonly type: "open_approval"; readonly approvalId: string }
   | { readonly type: "resume_run"; readonly runId: string }
   | { readonly type: "focus_tab"; readonly tab: OrchestratorTabId }
@@ -92,6 +101,7 @@ export interface LogicalTeamSummary {
   readonly description: string;
   readonly defaultMode: SelectableEscalatorMode;
   readonly defaultGate: HumanGate;
+  readonly reviewPolicy?: ReviewPolicy;
   readonly roleIds: ReadonlyArray<string>;
   /** Actual flat role definitions; no profile or tier projection. */
   readonly roles: ReadonlyArray<TeamRole>;
@@ -141,6 +151,112 @@ export interface StandbyCaptainInfo {
   readonly status?: "initializing" | "idle" | "running" | "error";
 }
 
+export type RunFinalReviewStatus = "not_required" | "pending" | "passed";
+
+export type FinalReviewBlockerReason =
+  | "implementation_incomplete"
+  | "final_review_required"
+  | "final_review_quorum_incomplete"
+  | "final_review_stale_or_not_passed"
+  | "final_review_target_unavailable";
+
+export interface CloseRunOptions {
+  readonly reason?: string;
+  readonly force?: boolean;
+}
+
+export interface CloseRunOutcome {
+  readonly ok: boolean;
+  readonly requiresForce?: boolean;
+  readonly finalReviewReason?: FinalReviewBlockerReason;
+  readonly message?: string;
+  readonly warnings?: ReadonlyArray<string>;
+}
+
+export interface UpdateReviewPolicyOutcome {
+  readonly ok: boolean;
+  readonly finalGateReleased?: boolean;
+  readonly addedAllowedRoles?: ReadonlyArray<string>;
+  readonly message?: string;
+}
+
+/**
+ * Pure snapshot-level final-review check shared by server run summaries and
+ * client run snapshots. Git tree freshness is still verified on the server
+ * when completing or delivering.
+ */
+export function deriveStaticFinalReviewStatus(
+  run: Pick<RunState, "mode" | "tasks"> & {
+    readonly reviewPolicy?: ReviewPolicy;
+    readonly teamTopology?: Pick<TeamTopology, "roles">;
+  },
+): RunFinalReviewStatus {
+  const scope =
+    run.mode === "team"
+      ? "run"
+      : run.mode === "contract"
+        ? "delivery"
+        : null;
+  if (!scope) return "not_required";
+  const policy = resolveEffectiveReviewPolicy(
+    run.reviewPolicy,
+    run.teamTopology?.roles ?? [],
+  );
+  const gate = scope === "run" ? policy.l2.finalReview : policy.l3.finalReview;
+  if (gate.quorum === 0) return "not_required";
+  const allowedSet = new Set(gate.allowedRoles);
+  const tasks = Object.values(run.tasks ?? {});
+  const writeTasks = tasks.filter(
+    (task) =>
+      task.kind !== "review" &&
+      task.kind !== "research" &&
+      task.kind !== "architecture",
+  );
+  if (writeTasks.length === 0) return "not_required";
+  const hasIncompleteWrite = writeTasks.some(
+    (task) => task.status !== "done" && task.status !== "cancelled",
+  );
+  if (hasIncompleteWrite) return "pending";
+  const finalReviews = tasks
+    .filter(
+      (task) =>
+        task.kind === "review" &&
+        (allowedSet.size === 0 || allowedSet.has(task.role)) &&
+        (task.reviewScope === scope ||
+          (task.reviewScope === undefined &&
+            task.reviewedTaskId === undefined)),
+    )
+    .sort(
+      (a, b) =>
+        (a.createdAt ?? 0) - (b.createdAt ?? 0) || a.id.localeCompare(b.id),
+    );
+  const latest = finalReviews.at(-1);
+  if (!latest) return "pending";
+  const targetHead = latest.reviewTargetHead;
+  const distinctPasses = new Set<string>();
+  for (const candidate of finalReviews) {
+    if (candidate.status !== "done" || !candidate.verdict) continue;
+    if (targetHead && candidate.reviewTargetHead && candidate.reviewTargetHead !== targetHead) {
+      continue;
+    }
+    if (candidate.verdict.verdict === "reject" || candidate.verdict.verdict === "needs_revision") {
+      if (candidate.id === latest.id) return "pending";
+      continue;
+    }
+    if (candidate.verdict.verdict === "pass") {
+      const reviewerRole = candidate.verdict.reviewerRole ?? candidate.role;
+      if (allowedSet.size > 0 && !allowedSet.has(reviewerRole)) {
+        continue;
+      }
+      const reviewerKey = candidate.verdict.reviewerRef
+        ? formatAgentRef(candidate.verdict.reviewerRef)
+        : `${reviewerRole}:${candidate.id}`;
+      distinctPasses.add(reviewerKey);
+    }
+  }
+  return distinctPasses.size >= gate.quorum ? "passed" : "pending";
+}
+
 export interface RunSnapshotSummary {
   readonly runId: string;
   readonly teamName: string;
@@ -167,6 +283,10 @@ export interface RunSnapshotSummary {
   readonly briefConfirmed: boolean;
   readonly captainAgentId: string;
   readonly captainWakePaused: boolean;
+  readonly finalReviewStatus?: RunFinalReviewStatus;
+  readonly reviewPolicy?: ReviewPolicy;
+  readonly closeReason?: string;
+  readonly closeWarnings?: ReadonlyArray<string>;
   readonly updatedAt: number;
   readonly teamTopology?: TeamTopology;
 }
@@ -373,8 +493,27 @@ export interface CompactTeamHeaderProps {
   readonly onOpenCaptain?: () => void;
   readonly onPauseRun?: (reason?: string) => void | Promise<void>;
   readonly onResumeRun?: (reason?: string) => void | Promise<void>;
-  readonly onCloseRun?: (reason?: string) => void | Promise<void>;
+  readonly onCloseRun?: (
+    options?: string | CloseRunOptions,
+  ) => void | CloseRunOutcome | Promise<void | CloseRunOutcome>;
   readonly onResumeCaptainWake?: (reason?: string) => void | Promise<void>;
+  readonly onSetGate?: (gate: HumanGate, reason?: string) => void | Promise<void>;
+  readonly onSetReviewPolicy?: (
+    policy: ReviewPolicy,
+    reason?: string,
+  ) => Promise<UpdateReviewPolicyOutcome>;
+  readonly onReassignTask?: (
+    taskId: string,
+    targetRole: string,
+  ) => Promise<void>;
+  readonly failedReviewTasks?: ReadonlyArray<{
+    readonly id: string;
+    readonly title: string;
+    readonly role: string;
+    readonly reviewScope?: "task" | "run" | "delivery";
+  }>;
+  readonly activeTaskCount?: number;
+  readonly aheadCommits?: number;
 }
 
 /** Slice A: TasksView.tsx */
@@ -568,8 +707,8 @@ export function deriveNextAction(
     };
   }
 
-  // Terminal closed runs never expose mutating CTAs.
-  if (activeRun.status === "closed") {
+  // Terminal closed/aborted runs never expose mutating CTAs.
+  if (isTerminalRunStatus(activeRun.status)) {
     return {
       kind: "none",
       tone: "neutral",

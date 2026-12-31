@@ -6,6 +6,7 @@ import {
   MergeStrategySchema,
   PromptLanguageSchema,
   ReasoningEffortSchema,
+  ReviewPolicySchema,
   RunModeSchema,
   RunOverlaySchema,
   TeamTopologySchema,
@@ -61,8 +62,13 @@ export const RunStatusSchema = z.enum([
   "active",
   "paused",
   "closed",
+  "aborted",
 ]);
 export type RunStatus = z.infer<typeof RunStatusSchema>;
+
+export function isTerminalRunStatus(status: RunStatus | string): boolean {
+  return status === "closed" || status === "aborted";
+}
 
 export const RunBriefSchema = z.object({
   title: z.string().min(1),
@@ -190,8 +196,11 @@ export const RunStateSchema = z.object({
   runBaseSnapshotCommit: z.string().min(1).nullable().default(null).optional(),
   runBaseDirty: z.record(z.string(), z.string()).default({}),
   gate: HumanGateSchema,
+  reviewPolicy: ReviewPolicySchema.optional(),
   mergeStrategy: MergeStrategySchema.default("rebase"),
   status: RunStatusSchema,
+  closeReason: z.string().min(1).optional(),
+  closeWarnings: z.array(z.string()).optional(),
   language: PromptLanguageSchema,
   captainRef: AgentRefSchema,
   brief: RunBriefSchema.nullable().default(null),

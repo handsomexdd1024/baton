@@ -697,6 +697,10 @@ describe("TeamsScreen workbench layout and role list", () => {
       const leftWidth = styleOf(app.tree, "teams-roles-scroll").width as number;
       expect(leftWidth).toBeGreaterThanOrEqual(260);
       expect(leftWidth).toBeLessThanOrEqual(320);
+      expect(findOne(app.tree, "teams-team-defaults-bar")).toBeDefined();
+      expect(findOne(app.tree, "teams-team-defaults-entry").props.accessibilityState).toEqual({
+        selected: false,
+      });
 
       for (const legacy of [
         "teams-screen-tabs",
@@ -718,6 +722,62 @@ describe("TeamsScreen workbench layout and role list", () => {
     }
   });
 
+  it("opens the team configuration page from the small team-defaults entry above the role list and keeps team settings out of the role editor", () => {
+    const app = mount();
+    try {
+      for (const section of [
+        "teams-team-name-section",
+        "teams-default-captain-section",
+        "teams-default-gate-section",
+        "teams-review-policy-section",
+      ]) {
+        expect(findAll(app.tree, section)).toHaveLength(0);
+      }
+      expect(findAll(app.tree, "teams-role-editor")).toHaveLength(1);
+      expect(textOf(findOne(app.tree, "teams-team-defaults-entry"))).toContain(
+        tKey("en", "teamWorkbench.teamDefaultsEntry"),
+      );
+
+      findOne(app.tree, "teams-team-defaults-entry").props.onPress();
+      app.render();
+      expect(findOne(app.tree, "teams-team-config-page")).toBeDefined();
+      expect(textOf(findOne(app.tree, "teams-team-config-heading"))).toContain(
+        tKey("en", "teamWorkbench.teamConfigHeading"),
+      );
+      for (const section of [
+        "teams-team-name-section",
+        "teams-default-captain-section",
+        "teams-default-gate-section",
+        "teams-review-policy-section",
+      ]) {
+        expect(findOne(app.tree, section)).toBeDefined();
+      }
+      expect(findAll(app.tree, "teams-role-editor")).toHaveLength(0);
+      expect(findOne(app.tree, "teams-team-defaults-entry").props.accessibilityState).toEqual({
+        selected: true,
+      });
+      expect(findOne(app.tree, "teams-role-option-researcher").props.accessibilityState).toEqual({
+        selected: false,
+      });
+
+      findOne(app.tree, "teams-role-option-engineer").props.onPress();
+      app.render();
+      expect(findAll(app.tree, "teams-team-config-page")).toHaveLength(0);
+      expect(findOne(app.tree, "teams-role-editor")).toBeDefined();
+      expect(
+        (findOne(app.tree, "teams-role-id-input").props as Record<string, unknown>).value,
+      ).toBe("engineer");
+      expect(findOne(app.tree, "teams-role-option-engineer").props.accessibilityState).toEqual({
+        selected: true,
+      });
+      expect(findOne(app.tree, "teams-team-defaults-entry").props.accessibilityState).toEqual({
+        selected: false,
+      });
+    } finally {
+      app.dispose();
+    }
+  });
+
   it("fits 390x844 with a 160-190px left column and non-crushing right editor", () => {
     mockWindowDimensions.width = 390;
     mockWindowDimensions.height = 844;
@@ -731,6 +791,7 @@ describe("TeamsScreen workbench layout and role list", () => {
       expect(leftWidth).toBeGreaterThanOrEqual(160);
       expect(leftWidth).toBeLessThanOrEqual(190);
       expect(styleOf(app.tree, "teams-roles-column").width).toBe(leftWidth);
+      expect(styleOf(app.tree, "teams-team-defaults-entry").minHeight).toBe(44);
       const rightStyle = styleOf(app.tree, "teams-role-editor-scroll");
       expect(rightStyle.maxWidth).toBe(680);
       expect(rightStyle.minWidth).toBe(0);
@@ -810,6 +871,95 @@ describe("TeamsScreen workbench layout and role list", () => {
       expect(findOne(app.tree, "teams-team-option-team-beta-copy")).toBeDefined();
       expect(findOne(app.tree, "teams-team-option-team-beta-copy").props.accessibilityState).toEqual({ selected: true });
       expect(findOne(app.tree, "teams-role-option-planner")).toBeDefined();
+    } finally {
+      app.dispose();
+    }
+  });
+
+  it("renames the current team in place, preserves stable team id, trims on autosave, and validates invalid/duplicate names", async () => {
+    vi.useFakeTimers();
+    const save = defaultSaveHandler();
+    const app = mount();
+    try {
+      findOne(app.tree, "teams-team-defaults-entry").props.onPress();
+      app.render();
+      expect(findOne(app.tree, "teams-team-config-page")).toBeDefined();
+      expect(findAll(app.tree, "teams-role-editor")).toHaveLength(0);
+      const nameInput = findOne(app.tree, "teams-team-name-input");
+      expect((nameInput.props as Record<string, unknown>).value).toBe("Alpha Team");
+      expect((nameInput.props as Record<string, unknown>).multiline ?? false).toBe(false);
+
+      // Empty/whitespace name shows inline validation, keeps topbar pill non-empty, and blocks autosave.
+      (nameInput.props as { onChangeText?: (value: string) => void }).onChangeText?.("   ");
+      app.render();
+      app.render();
+      expect(textOf(findOne(app.tree, "teams-team-option-team-alpha"))).toBe("team-alpha");
+      expect(textOf(findOne(app.tree, "teams-validation-teamName"))).toContain(
+        tKey("en", "teamWorkbench.validationTeamNameEmpty"),
+      );
+      expect(findAll(app.tree, "teams-editor-validation")).toHaveLength(0);
+      await vi.advanceTimersByTimeAsync(500);
+      expect(save).not.toHaveBeenCalled();
+
+      // Invalid chars, reserved name, too long, and duplicate/id conflict are all blocked inline.
+      (findOne(app.tree, "teams-team-name-input").props as { onChangeText?: (value: string) => void }).onChangeText?.("bad/name");
+      app.render();
+      expect(textOf(findOne(app.tree, "teams-validation-teamName"))).toContain(
+        tKey("en", "teamWorkbench.validationTeamNameInvalidChars"),
+      );
+
+      (findOne(app.tree, "teams-team-name-input").props as { onChangeText?: (value: string) => void }).onChangeText?.("__proto__");
+      app.render();
+      expect(textOf(findOne(app.tree, "teams-validation-teamName"))).toContain(
+        tKey("en", "teamWorkbench.validationTeamNameReserved"),
+      );
+
+      (findOne(app.tree, "teams-team-name-input").props as { onChangeText?: (value: string) => void }).onChangeText?.("a".repeat(65));
+      app.render();
+      expect(textOf(findOne(app.tree, "teams-validation-teamName"))).toContain(
+        tKey("en", "teamWorkbench.validationTeamNameTooLong", { max: 64 }),
+      );
+
+      (findOne(app.tree, "teams-team-name-input").props as { onChangeText?: (value: string) => void }).onChangeText?.("Beta Team");
+      app.render();
+      expect(textOf(findOne(app.tree, "teams-validation-teamName"))).toContain(
+        tKey("en", "teamWorkbench.validationTeamNameDuplicate", { name: "Beta Team" }),
+      );
+
+      (findOne(app.tree, "teams-team-name-input").props as { onChangeText?: (value: string) => void }).onChangeText?.("team-beta");
+      app.render();
+      expect(textOf(findOne(app.tree, "teams-validation-teamName"))).toContain(
+        tKey("en", "teamWorkbench.validationTeamNameDuplicate", { name: "team-beta" }),
+      );
+      await vi.advanceTimersByTimeAsync(500);
+      expect(save).not.toHaveBeenCalled();
+
+      // Valid rename updates topbar pill immediately, preserves id, and persists trimmed name via autosave.
+      (findOne(app.tree, "teams-team-name-input").props as { onChangeText?: (value: string) => void }).onChangeText?.("  Alpha Renamed  ");
+      app.render();
+      app.render();
+      expect(findAll(app.tree, "teams-validation-teamName")).toHaveLength(0);
+      expect(textOf(findOne(app.tree, "teams-team-option-team-alpha"))).toBe("Alpha Renamed");
+      expect(findOne(app.tree, "teams-team-option-team-alpha").props.accessibilityState).toEqual({ selected: true });
+
+      await vi.advanceTimersByTimeAsync(460);
+      await flushPromises();
+      app.render();
+      expect(save).toHaveBeenCalledTimes(1);
+      const savedInput = save.mock.calls[0]![0] as {
+        teams: Array<{ id: string; name: string }>;
+        revision: string | null;
+      };
+      expect(savedInput.teams[0]).toMatchObject({
+        id: "team-alpha",
+        name: "Alpha Renamed",
+      });
+      expect((findOne(app.tree, "teams-team-name-input").props as Record<string, unknown>).value).toBe("Alpha Renamed");
+
+      // Switching teams reflects the newly selected team's name.
+      findOne(app.tree, "teams-team-option-team-beta").props.onPress();
+      app.render();
+      expect((findOne(app.tree, "teams-team-name-input").props as Record<string, unknown>).value).toBe("Beta Team");
     } finally {
       app.dispose();
     }
@@ -1462,7 +1612,12 @@ describe("TeamsScreen helpers and i18n", () => {
   it("uses en/zh teamWorkbench keys for all visible labels", () => {
     for (const key of [
       "teamWorkbench.title",
+      "teamWorkbench.teamNameLabel",
+      "teamWorkbench.validationTeamNameEmpty",
+      "teamWorkbench.validationTeamNameDuplicate",
       "teamWorkbench.roleEditorHeading",
+      "teamWorkbench.teamDefaultsEntry",
+      "teamWorkbench.teamConfigHeading",
       "teamWorkbench.permissionReadOnly",
       "teamWorkbench.thinkingXHighHint",
       "teamWorkbench.assistApplyFailed",
@@ -1487,6 +1642,45 @@ describe("TeamsScreen helpers and i18n", () => {
       expect(rowText).toContain(tKey("zh", "teamWorkbench.permissionWrite"));
     } finally {
       app.dispose();
+    }
+  });
+
+  it("restores 3-tier defaultGate selector without variable name suffix and persists changes via autosave", async () => {
+    vi.useFakeTimers();
+    const save = vi.fn(async (input: unknown) => ({
+      teams: (input as { teams: unknown }).teams,
+      saved: true,
+      revision: "rev-2",
+    }));
+      rpcHandlers["orch.teams.save"] = save;
+    const app = mount();
+    try {
+      findOne(app.tree, "teams-team-defaults-entry").props.onPress();
+      app.render();
+      const gateSection = findOne(app.tree, "teams-default-gate-section");
+      const sectionText = textOf(gateSection);
+      expect(sectionText).toContain(tKey("en", "teamWorkbench.defaultGateLabel"));
+      expect(sectionText).not.toContain("(defaultGate)");
+      expect(findOne(app.tree, "teams-default-gate-auto")).toBeDefined();
+      expect(findOne(app.tree, "teams-default-gate-brief-confirm")).toBeDefined();
+      expect(findOne(app.tree, "teams-default-gate-risk-gate")).toBeDefined();
+
+      findOne(app.tree, "teams-default-gate-auto").props.onPress();
+      app.render();
+      await vi.advanceTimersByTimeAsync(500);
+      await flushPromises();
+
+      expect(save).toHaveBeenCalledTimes(1);
+      const savedTeams = (save.mock.calls[0]![0] as {
+        teams: Array<{ id: string; defaultGate: string }>;
+      }).teams;
+      expect(savedTeams[0]!.defaultGate).toBe("auto");
+
+      // Also verify Chinese label never appends (defaultGate).
+      expect(tKey("zh", "teamWorkbench.defaultGateLabel")).not.toContain("defaultGate");
+    } finally {
+      app.dispose();
+      vi.useRealTimers();
     }
   });
 });

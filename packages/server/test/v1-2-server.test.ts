@@ -1418,7 +1418,7 @@ describe("Baton v1.2 Stage 2B — @baton/server", () => {
         baseBranch: "main",
         teamName: topology.name,
         mode: "team",
-        gate: "auto",
+        gate: "brief-confirm",
         mergeStrategy: "merge",
         language: "zh",
         captainRef: CAPTAIN_REF,

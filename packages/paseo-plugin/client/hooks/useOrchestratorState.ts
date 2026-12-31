@@ -7,9 +7,12 @@ import {
 } from "@getpaseo/plugin/client";
 import type { PluginWorkspaceSnapshot } from "@getpaseo/plugin";
 import {
+  isTerminalRunStatus,
   teamKey,
+  type HumanGate,
   type MergeQueueEntry,
   type OrchEvent,
+  type ReviewPolicy,
   type RunState,
   type TaskContract,
   type TeamRole,
@@ -35,11 +38,14 @@ import {
 import { DEFAULT_LOGICAL_TEAMS } from "../../shared/settings.js";
 import {
   deriveNextAction,
+  deriveStaticFinalReviewStatus,
   isOccConflictError,
   toSelectableEscalatorMode,
   type ActivitySeverity,
   type ActivityTimelineItem,
   type CaptainCardSummary,
+  type CloseRunOptions,
+  type CloseRunOutcome,
   type ClosedRunDigest,
   type DeliverErrorState,
   type HostAgentProfileSummary,
@@ -59,6 +65,7 @@ import {
   type StandbyCaptainInfo,
   type TaskCardGroup,
   type TaskCardItem,
+  type UpdateReviewPolicyOutcome,
   type WorkspaceBindingDraft,
 } from "../../shared/ui-contracts.js";
 import { messages, resolveUiLocale, tKey } from "../i18n.js";
@@ -624,6 +631,7 @@ function buildTeamSummary(topology: TeamTopology): LogicalTeamSummary {
     description: topology.description,
     defaultMode: toSelectableEscalatorMode(topology.defaultMode),
     defaultGate: topology.defaultGate,
+    ...(topology.reviewPolicy ? { reviewPolicy: topology.reviewPolicy } : {}),
     roleIds,
     // Pass through flat TeamRole values untouched (no legacy tier/profile reshaping).
     roles: topology.roles,
@@ -721,6 +729,12 @@ function buildRunSnapshot(run: RunState): RunSnapshotSummary {
     briefConfirmed: Boolean(run.brief?.confirmedAt),
     captainAgentId: run.captainRef.agentId,
     captainWakePaused: run.captainWakePaused,
+    finalReviewStatus: deriveStaticFinalReviewStatus(run),
+    ...(run.reviewPolicy ? { reviewPolicy: run.reviewPolicy } : {}),
+    ...(run.closeReason ? { closeReason: run.closeReason } : {}),
+    ...(run.closeWarnings && run.closeWarnings.length > 0
+      ? { closeWarnings: run.closeWarnings }
+      : {}),
     updatedAt: run.updatedAt,
     teamTopology: run.teamTopology,
   };
@@ -1051,6 +1065,9 @@ export function formatOrchEvent(evt: OrchEvent): FormattedOrchEvent {
     case "run.state_changed":
       body = `${evt.from} -> ${evt.to}${evt.reason ? `: ${evt.reason}` : ""}`;
       break;
+    case "run.review_policy_changed":
+      body = `review policy updated${evt.reason ? `: ${evt.reason}` : ""}`;
+      break;
     case "brief.submitted":
       body = evt.title;
       break;
@@ -1177,12 +1194,35 @@ export interface UseOrchestratorStateResult {
   readonly startCaptain: (input: {
     teamId: string;
     mode: SelectableEscalatorMode;
+    gate?: HumanGate;
+    captainProfileId?: string;
+    reviewPolicy?: ReviewPolicy;
   }) => Promise<string | null>;
+  readonly workspaceReviewPolicyOverrides: Readonly<Record<string, ReviewPolicy>>;
+  readonly saveWorkspaceReviewPolicyOverride: (
+    teamId: string,
+    policy: ReviewPolicy | null,
+  ) => Promise<void>;
+  readonly setReviewPolicy: (
+    reviewPolicy: ReviewPolicy,
+    reason?: string,
+  ) => Promise<UpdateReviewPolicyOutcome>;
   readonly executeNextAction: (command: NextActionCommand) => Promise<void>;
   readonly pauseRun: (reason?: string) => Promise<void>;
   readonly resumeRun: (reason?: string) => Promise<void>;
-  readonly closeRun: (reason?: string) => Promise<void>;
+  readonly closeRun: (
+    options?: string | CloseRunOptions,
+  ) => Promise<CloseRunOutcome>;
   readonly resumeCaptainWake: (reason?: string) => Promise<void>;
+  readonly confirmRunBrief: (
+    runIdOverride?: string,
+    userConfirmation?: string,
+  ) => Promise<void>;
+  readonly setRunGate: (
+    gate: HumanGate,
+    reason?: string,
+    runIdOverride?: string,
+  ) => Promise<void>;
   readonly approveTaskPlan: (
     taskId: string,
     approved: boolean,
@@ -1315,7 +1355,7 @@ export function useOrchestratorState({
       if (explicit) return explicit;
     }
     const preferred = selectPreferredWorkspaceRun(runsQuery.data?.runs ?? [], workspaceRoots);
-    if (preferred && preferred.status !== "closed") return preferred;
+    if (preferred && !isTerminalRunStatus(preferred.status)) return preferred;
     return undefined;
   }, [params?.runId, runsQuery.data?.runs, workspaceRoots]);
 
@@ -1455,7 +1495,7 @@ export function useOrchestratorState({
   const recentClosedRuns: ReadonlyArray<ClosedRunDigest> = useMemo(
     () =>
       workspaceRuns
-        .filter((r) => r.status === "closed")
+        .filter((r) => isTerminalRunStatus(r.status))
         .sort((a, b) => b.updatedAt - a.updatedAt)
         .slice(0, 5)
         .map((r) => ({
@@ -1771,18 +1811,58 @@ export function useOrchestratorState({
     [activeRunId, queryClient, readNoteRpc],
   );
 
+  const workspaceReviewPolicyOverrides = useMemo<Readonly<Record<string, ReviewPolicy>>>(
+    () => workspaceTeamQuery.data?.reviewPolicyOverrides ?? {},
+    [workspaceTeamQuery.data?.reviewPolicyOverrides],
+  );
+
+  const saveWorkspaceReviewPolicyOverride = useCallback(
+    async (teamId: string, policy: ReviewPolicy | null) => {
+      if (!workspaceId || !teamId) return;
+      const nextOverrides: Record<string, ReviewPolicy> = {
+        ...(workspaceTeamQuery.data?.reviewPolicyOverrides ?? {}),
+      };
+      if (policy === null) {
+        delete nextOverrides[teamId];
+      } else {
+        nextOverrides[teamId] = policy;
+      }
+      try {
+        await saveWorkspaceTeam({
+          workspaceId,
+          config: workspaceTeamQuery.data?.config ?? null,
+          revision: workspaceTeamQuery.data?.revision ?? null,
+          reviewPolicyOverrides: nextOverrides,
+        });
+        await queryClient.invalidateQueries({
+          queryKey: workspaceTeamKey(workspaceId),
+        });
+      } catch {
+        // Local persistence in LaunchWizardCard still keeps the preference alive.
+      }
+    },
+    [workspaceId, workspaceTeamQuery.data, saveWorkspaceTeam, queryClient],
+  );
+
   const launchMutation = useMutation({
-    mutationFn: async (input: { teamId: string; mode: SelectableEscalatorMode; captainProfileId?: string }) => {
+    mutationFn: async (input: {
+      teamId: string;
+      mode: SelectableEscalatorMode;
+      gate?: HumanGate;
+      captainProfileId?: string;
+      reviewPolicy?: ReviewPolicy;
+    }) => {
       const selectedTeam = availableTeams.find((t) => t.id === input.teamId);
-      const gate =
+      const gate: HumanGate =
         input.mode === "delegation"
           ? "auto"
-          : (selectedTeam?.defaultGate ?? "brief-confirm");
+          : (input.gate ?? selectedTeam?.defaultGate ?? "brief-confirm");
       const created = await createCaptain({
         workspaceId,
         teamName: input.teamId || undefined,
         mode: input.mode,
         gate,
+        ...(input.reviewPolicy ? { reviewPolicy: input.reviewPolicy } : {}),
         ...(input.captainProfileId ? { profileId: input.captainProfileId } : {}),
       });
       const cachedStandby: StandbyCaptainInfo = {
@@ -1805,7 +1885,13 @@ export function useOrchestratorState({
   });
 
   const startCaptain = useCallback(
-    async (input: { teamId: string; mode: SelectableEscalatorMode; captainProfileId?: string }): Promise<string | null> => {
+    async (input: {
+      teamId: string;
+      mode: SelectableEscalatorMode;
+      gate?: HumanGate;
+      captainProfileId?: string;
+      reviewPolicy?: ReviewPolicy;
+    }): Promise<string | null> => {
       setActionError(null);
       try {
         return await launchMutation.mutateAsync(input);
@@ -1998,21 +2084,52 @@ export function useOrchestratorState({
     [activeRunId, mergeAction, invalidateRunQueries],
   );
 
+  const applyControlResult = useCallback(
+    async (
+      result: Awaited<ReturnType<typeof controlRun>>,
+      fallbackRunId?: string,
+    ): Promise<boolean> => {
+      if (result && "ok" in result && result.ok === false) {
+        setActionError({
+          scope: "header",
+          code: result.code ?? "ERR_RUN_CONTROL_FAILED",
+          message: result.message,
+          ...(result.hint ? { hint: result.hint } : {}),
+        });
+        return false;
+      }
+      if (result && "run" in result && result.run) {
+        queryClient.setQueryData(runDetailKey(result.run.runId), {
+          run: result.run,
+        });
+      } else if (fallbackRunId) {
+        await queryClient.invalidateQueries({
+          queryKey: runDetailKey(fallbackRunId),
+        });
+      }
+      await invalidateRunQueries();
+      return true;
+    },
+    [queryClient, invalidateRunQueries],
+  );
+
   const runLifecycleControl = useCallback(
     async (
       action: "pause" | "resume" | "close" | "resume_captain_wake",
       reason?: string,
+      runIdOverride?: string,
     ) => {
-      if (!activeRunId) return;
+      const targetRunId = runIdOverride ?? activeRunId;
+      if (!targetRunId) return;
       setControlBusy(true);
       setActionError(null);
       try {
-        await controlRun({
+        const result = await controlRun({
           action,
-          runId: activeRunId,
+          runId: targetRunId,
           ...(reason ? { reason } : {}),
         });
-        await invalidateRunQueries();
+        await applyControlResult(result, targetRunId);
       } catch (error) {
         const info = extractErrorInfo(error);
         setActionError({
@@ -2025,7 +2142,116 @@ export function useOrchestratorState({
         setControlBusy(false);
       }
     },
-    [activeRunId, controlRun, invalidateRunQueries],
+    [activeRunId, controlRun, applyControlResult],
+  );
+
+  const confirmRunBrief = useCallback(
+    async (runIdOverride?: string, userConfirmation?: string) => {
+      const targetRunId = runIdOverride ?? activeRunId;
+      if (!targetRunId) return;
+      setControlBusy(true);
+      setActionError(null);
+      try {
+        const result = await controlRun({
+          action: "kickoff",
+          runId: targetRunId,
+          ...(userConfirmation ? { userConfirmation } : {}),
+        });
+        await applyControlResult(result, targetRunId);
+      } catch (error) {
+        const info = extractErrorInfo(error);
+        setActionError({
+          scope: "header",
+          code: info.code,
+          message: info.message,
+          hint: info.hint,
+        });
+      } finally {
+        setControlBusy(false);
+      }
+    },
+    [activeRunId, controlRun, applyControlResult],
+  );
+
+  const setRunGate = useCallback(
+    async (gate: HumanGate, reason?: string, runIdOverride?: string) => {
+      const targetRunId = runIdOverride ?? activeRunId;
+      if (!targetRunId) return;
+      setControlBusy(true);
+      setActionError(null);
+      try {
+        const result = await controlRun({
+          action: "set_gate",
+          runId: targetRunId,
+          gate,
+          ...(reason ? { reason } : {}),
+        });
+        await applyControlResult(result, targetRunId);
+      } catch (error) {
+        const info = extractErrorInfo(error);
+        setActionError({
+          scope: "header",
+          code: info.code,
+          message: info.message,
+          hint: info.hint,
+        });
+      } finally {
+        setControlBusy(false);
+      }
+    },
+    [activeRunId, controlRun, applyControlResult],
+  );
+
+  const setReviewPolicy = useCallback(
+    async (
+      reviewPolicy: ReviewPolicy,
+      reason?: string,
+      runIdOverride?: string,
+    ): Promise<UpdateReviewPolicyOutcome> => {
+      const targetRunId = runIdOverride ?? activeRunId;
+      if (!targetRunId) return { ok: false, message: "No active run" };
+      setControlBusy(true);
+      setActionError(null);
+      try {
+        const result = await controlRun({
+          action: "set_review_policy",
+          runId: targetRunId,
+          reviewPolicy,
+          ...(reason ? { reason } : {}),
+        });
+        const ok = await applyControlResult(result, targetRunId);
+        if (!ok) {
+          return {
+            ok: false,
+            message:
+              result && "message" in result && typeof result.message === "string"
+                ? result.message
+                : "Failed to update review policy",
+          };
+        }
+        return {
+          ok: true,
+          ...(result && "finalGateReleased" in result && typeof result.finalGateReleased === "boolean"
+            ? { finalGateReleased: result.finalGateReleased }
+            : {}),
+          ...(result && "addedAllowedRoles" in result && Array.isArray(result.addedAllowedRoles)
+            ? { addedAllowedRoles: result.addedAllowedRoles }
+            : {}),
+        };
+      } catch (error) {
+        const info = extractErrorInfo(error);
+        setActionError({
+          scope: "header",
+          code: info.code,
+          message: info.message,
+          hint: info.hint,
+        });
+        return { ok: false, message: info.message };
+      } finally {
+        setControlBusy(false);
+      }
+    },
+    [activeRunId, controlRun, applyControlResult],
   );
 
   const pauseRun = useCallback(
@@ -2037,8 +2263,49 @@ export function useOrchestratorState({
     [runLifecycleControl],
   );
   const closeRun = useCallback(
-    (reason?: string) => runLifecycleControl("close", reason),
-    [runLifecycleControl],
+    async (
+      options?: string | CloseRunOptions,
+    ): Promise<CloseRunOutcome> => {
+      const normalized =
+        typeof options === "string" ? { reason: options } : options ?? {};
+      if (!activeRunId) return { ok: false };
+      setControlBusy(true);
+      setActionError(null);
+      try {
+        const result = await controlRun(
+          normalized.force
+            ? {
+                action: "force_close",
+                runId: activeRunId,
+                ...(normalized.reason ? { reason: normalized.reason } : {}),
+              }
+            : {
+                action: "close",
+                runId: activeRunId,
+                ...(normalized.reason ? { reason: normalized.reason } : {}),
+              },
+        );
+        const ok = await applyControlResult(result, activeRunId);
+        return {
+          ok,
+          ...(result && "warnings" in result && Array.isArray(result.warnings)
+            ? { warnings: result.warnings }
+            : {}),
+        };
+      } catch (error) {
+        const info = extractErrorInfo(error);
+        setActionError({
+          scope: "header",
+          code: info.code,
+          message: info.message,
+          hint: info.hint,
+        });
+        return { ok: false, message: info.message };
+      } finally {
+        setControlBusy(false);
+      }
+    },
+    [activeRunId, controlRun, applyControlResult],
   );
   const resumeCaptainWake = useCallback(
     (reason?: string) => runLifecycleControl("resume_captain_wake", reason),
@@ -2049,28 +2316,23 @@ export function useOrchestratorState({
     async (command: NextActionCommand) => {
       try {
         if (command.type === "start_captain") {
-          await startCaptain({ teamId: command.teamId, mode: command.mode });
+          await startCaptain({
+            teamId: command.teamId,
+            mode: command.mode,
+            ...(command.gate ? { gate: command.gate } : {}),
+          });
           return;
         }
         if (command.type === "resume_run") {
-          setActionError(null);
-          await controlRun({ action: "resume", runId: command.runId });
-          await invalidateRunQueries();
+          await runLifecycleControl("resume", undefined, command.runId);
           return;
         }
         if (command.type === "kickoff_run") {
-          // `confirmBriefAndKickoff` requires a real user reply in the Captain
-          // timeline after brief submission; route the CTA to Captain.
-          setActionError(null);
-          if (onOpenCaptain) {
-            onOpenCaptain();
-          } else {
-            setActionError({
-              scope: "header",
-              code: "ERR_CAPTAIN_NAV_UNAVAILABLE",
-              message: tKey(locale, "errors.captainNavUnavailable"),
-            });
-          }
+          await confirmRunBrief(command.runId);
+          return;
+        }
+        if (command.type === "set_gate") {
+          await setRunGate(command.gate, undefined, command.runId);
           return;
         }
         if (command.type === "open_approval") {
@@ -2095,7 +2357,13 @@ export function useOrchestratorState({
         });
       }
     },
-    [startCaptain, controlRun, invalidateRunQueries, deliverToTargetBranch, onOpenCaptain, locale],
+    [
+      startCaptain,
+      runLifecycleControl,
+      confirmRunBrief,
+      setRunGate,
+      deliverToTargetBranch,
+    ],
   );
 
   const inspectActivityForTask = useCallback((taskId: string) => {
@@ -2159,12 +2427,17 @@ export function useOrchestratorState({
     refreshAll,
     reloadWorkspaceTeam,
     readNote,
+    workspaceReviewPolicyOverrides,
+    saveWorkspaceReviewPolicyOverride,
     startCaptain,
     executeNextAction,
     pauseRun,
     resumeRun,
     closeRun,
     resumeCaptainWake,
+    confirmRunBrief,
+    setRunGate,
+    setReviewPolicy,
     approveTaskPlan,
     resolvePendingApproval,
     retryTask,

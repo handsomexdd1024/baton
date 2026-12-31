@@ -9,6 +9,7 @@ import {
   SHARED_NOTE_MAX_BYTES,
   SharedNoteKeySchema,
   err,
+  isTerminalRunStatus,
   ok,
   type CaptainOutboxItem,
   type CaptainOutboxSource,
@@ -433,7 +434,7 @@ export function enqueueCaptainOutbox(
   now: number,
   policy?: Partial<CaptainOutboxPolicy>,
 ): EnqueueCaptainOutboxResult {
-  if (state.status === "closed") {
+  if (isTerminalRunStatus(state.status)) {
     return { enqueued: false, reason: "run_closed", state };
   }
 
@@ -619,7 +620,7 @@ export function prepareCaptainOutboxBatch(
   remainingCount: number;
   shouldSend: boolean;
 } {
-  if (state.status === "closed" || state.captainWakePaused) {
+  if (isTerminalRunStatus(state.status) || state.captainWakePaused) {
     return {
       state,
       batchItems: [],

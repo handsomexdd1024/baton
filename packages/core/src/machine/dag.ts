@@ -22,10 +22,12 @@ import { pruneStaleMemberDeliveries } from "./comm.js";
 import {
   MODE_POLICY_TABLE,
   hasIndependentReviewPass,
+  isRoleAllowedForReview,
   isRoleEnabledForRun,
   isPhase2WriteKind,
   isReadOnlyTaskKind,
   isWorkspaceWriterKind,
+  resolveAllowedReviewRoles,
   resolveRoleFamily,
   resolveTeamRole,
   resolveDefaultIsolation,
@@ -1196,13 +1198,18 @@ export function addTasksToRun(
       verifyCommands: [...input.verifyCommands],
       isolation: resolvedIsolation,
       reviewedTaskId: input.reviewedTaskId,
-      reviewQuorum: resolveEffectiveReviewQuorum(state.mode, {
-        kind: input.kind,
-        difficulty: input.difficulty,
-        reviewQuorum: input.reviewQuorum,
-        riskGate: input.riskGate,
-        testAuthor: input.testAuthor,
-      }),
+      reviewQuorum: resolveEffectiveReviewQuorum(
+        state.mode,
+        {
+          kind: input.kind,
+          difficulty: input.difficulty,
+          reviewQuorum: input.reviewQuorum,
+          riskGate: input.riskGate,
+          testAuthor: input.testAuthor,
+        },
+        state.runOverlay,
+        state.reviewPolicy,
+      ),
       reviewScope: input.reviewScope ?? "task",
       reviewTargetHead: input.reviewTargetHead ?? null,
       testAuthor: input.testAuthor ?? false,
@@ -1949,13 +1956,15 @@ function resolveRereviewRoles(params: {
     }
   }
 
-  // Flat roles: dual quorum may only add a distinct mode-enabled read-only
-  // role (for example `specialist`) or another instance of a multi-instance
-  // role. Singleton role ids must never be fabricated as `id-2`.
+  // Flat roles: dual quorum draws from allowedRoles enabled in this run
+  // (e.g. reviewer, specialist, tech-lead) or multi-instance siblings.
+  // Singleton role ids must never be fabricated as `id-2`.
+  const allowedReviewSet = new Set(resolveAllowedReviewRoles(state, "task"));
   const reviewRoleCandidates = (state.teamTopology?.roles ?? [])
     .filter(
       (entry) =>
-        entry.permissions === "read-only" &&
+        (allowedReviewSet.has(entry.id) ||
+          isRoleAllowedForReview(state, entry.id, "task")) &&
         entry.enabledInModes.includes(state.mode) &&
         !roles.includes(entry.id) &&
         isDistinctFromAuthor(entry.id) &&
@@ -2009,6 +2018,7 @@ export function findExpiredTrailingReviewQuorums(
       state.mode,
       reviewedTask,
       state.runOverlay,
+      state.reviewPolicy,
     );
     if (effectiveQuorum < 2) continue;
 
@@ -2183,7 +2193,12 @@ export function applyReviewVerdict(
   // A zero-quorum task may still have an explicitly created advisory review;
   // process such a verdict through the existing single-review lifecycle.
   const effectiveQuorum: 1 | 2 =
-    resolveEffectiveReviewQuorum(state.mode, reviewedTask, state.runOverlay) === 2
+    resolveEffectiveReviewQuorum(
+      state.mode,
+      reviewedTask,
+      state.runOverlay,
+      state.reviewPolicy,
+    ) === 2
       ? 2
       : 1;
 

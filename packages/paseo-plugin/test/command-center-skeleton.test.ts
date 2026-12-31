@@ -8,6 +8,7 @@ import { promisify } from "node:util";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   deriveNextAction,
+  deriveStaticFinalReviewStatus,
   isOccConflictError,
   type DeriveNextActionInput,
   type MergeQueueCardItem,
@@ -2454,5 +2455,262 @@ describe("M2 command-center skeleton component contracts", () => {
     );
     expect(bannerTexts.join(" ")).toContain("feat/local-done");
     expect(bannerTexts.join(" ")).toContain("3");
+  });
+
+  it("LaunchWizardCard exposes 3-tier GateMode selector for L2/L3 defaulting to team.defaultGate and locks L1 to auto", () => {
+    const launched: Array<{ teamId: string; mode: string; gate?: string }> = [];
+    const teams: LogicalTeamSummary[] = [
+      {
+        id: "alpha-team",
+        name: "Alpha Team",
+        description: "Auto team",
+        defaultMode: "team",
+        defaultGate: "risk-gate",
+        roles: [
+          {
+            id: "engineer-1",
+            title: "Engineer",
+            provider: "claude",
+            model: "claude-sonnet-4",
+            hostId: "local",
+            permissions: "write",
+            enabledInModes: ["delegation", "team", "contract"],
+          },
+        ],
+      },
+    ];
+
+    clearHooks();
+    const renderWizard = () =>
+      renderStateful(() =>
+        LaunchWizardCard({
+          theme,
+          layout: compactLayout,
+          teams,
+          selectedTeamId: "alpha-team",
+          selectedMode: "team",
+          launching: false,
+          recentRuns: [],
+          onLaunch: (input) => {
+            launched.push(input);
+          },
+        }),
+      );
+
+    // L2 (team): gate selector visible, defaults to team.defaultGate ("risk-gate").
+    let tree = renderWizard();
+    expect(findByTestId(tree, "orch-wizard-gate-selector")).toHaveLength(1);
+    expect(findByTestId(tree, "orch-wizard-gate-risk-gate")[0]!.props.accessibilityState).toEqual({
+      checked: true,
+    });
+
+    // Switch gate to "auto" and launch -> passes gate: "auto".
+    findByTestId(tree, "orch-wizard-gate-auto")[0]!.props.onPress();
+    tree = renderWizard();
+    expect(findByTestId(tree, "orch-wizard-gate-auto")[0]!.props.accessibilityState).toEqual({
+      checked: true,
+    });
+    findByTestId(tree, "orch-wizard-launch-btn")[0]!.props.onPress();
+    expect(launched.at(-1)).toMatchObject({
+      teamId: "alpha-team",
+      mode: "team",
+      gate: "auto",
+    });
+
+    // Switch mode to L1 (delegation) -> gate selector hidden & launch forces gate: "auto".
+    findByTestId(tree, "orch-wizard-tier-delegation")[0]!.props.onPress();
+    tree = renderWizard();
+    expect(findByTestId(tree, "orch-wizard-gate-selector")).toHaveLength(0);
+    findByTestId(tree, "orch-wizard-launch-btn")[0]!.props.onPress();
+    expect(launched.at(-1)).toMatchObject({
+      teamId: "alpha-team",
+      mode: "delegation",
+      gate: "auto",
+    });
+  });
+
+  it("NextActionBanner and CompactTeamHeader expose switch-to-auto gate controls on non-auto active runs", () => {
+    const autoCalls: string[] = [];
+    const descriptor = deriveNextAction(
+      makeBaseInput({
+        activeRun: makeRun({
+          runId: "run-brief-ui",
+          status: "awaiting_brief",
+          mode: "contract",
+          gate: "brief-confirm",
+          briefConfirmed: false,
+          brief: {
+            title: "Brief",
+            goal: "Confirm",
+            acceptance: ["ok"],
+            estimatedRoles: [],
+            risks: [],
+          },
+        }),
+      }),
+    );
+    expect(descriptor.kind).toBe("confirm_brief");
+    expect(descriptor.primaryCta?.action).toEqual({
+      type: "kickoff_run",
+      runId: "run-brief-ui",
+    });
+
+    const banner = renderStateful(() =>
+      NextActionBanner({
+        theme,
+        layout: compactLayout,
+        descriptor,
+        onPrimaryAction: () => autoCalls.push("confirm"),
+        onSwitchToAutoGate: () => autoCalls.push("banner-auto"),
+      }),
+    );
+    const primaryBtn = findByTestId(banner, "orch-next-action-primary-cta")[0]!;
+    const autoBtn = findByTestId(banner, "orch-next-action-auto-gate-btn")[0]!;
+    primaryBtn.props.onPress();
+    autoBtn.props.onPress();
+    expect(autoCalls).toEqual(["confirm", "banner-auto"]);
+
+    clearHooks();
+    const renderHeader = (gate: "auto" | "brief-confirm", mode: "delegation" | "contract") =>
+      renderStateful(() =>
+        CompactTeamHeader({
+          theme,
+          layout: compactLayout,
+          activeRun: makeRun({
+            teamName: "standard-team",
+            mode,
+            gate,
+            status: "awaiting_brief",
+            completedTaskCount: 0,
+            taskCount: 1,
+            activeMemberCount: 0,
+            memberCount: 2,
+          }),
+          waitingCount: 1,
+          onSetGate: (nextGate) => autoCalls.push(`header-${nextGate}`),
+        }),
+      );
+
+    let headerTree = renderHeader("brief-confirm", "contract");
+    findByTestId(headerTree, "orch-header-more-btn")[0]!.props.onPress();
+    headerTree = renderHeader("brief-confirm", "contract");
+    const menuSwitchBtn = findByTestId(headerTree, "orch-header-switch-auto-gate-btn")[0]!;
+    menuSwitchBtn.props.onPress();
+    expect(autoCalls).toContain("header-auto");
+
+    // Already auto -> switch-to-auto option is hidden.
+    clearHooks();
+    let autoHeader = renderHeader("auto", "contract");
+    findByTestId(autoHeader, "orch-header-more-btn")[0]!.props.onPress();
+    autoHeader = renderHeader("auto", "contract");
+    expect(findByTestId(autoHeader, "orch-header-switch-auto-gate-btn")).toHaveLength(0);
+  });
+
+  it("CompactTeamHeader prompts force close for L2/L3 without full review and upgrades stale review responses", async () => {
+    const { CompactTeamHeader } = await import("../client/command-center/CompactTeamHeader.js");
+
+    // Pure snapshot status derivation across L1, L2, and L3.
+    const baseTask = {
+      id: "t-impl",
+      kind: "implementation" as const,
+      role: "engineer",
+      status: "done" as const,
+      createdAt: 100,
+    };
+    expect(
+      deriveStaticFinalReviewStatus({ mode: "delegation", tasks: { "t-impl": baseTask as never } }),
+    ).toBe("not_required");
+    expect(
+      deriveStaticFinalReviewStatus({ mode: "team", tasks: {} }),
+    ).toBe("not_required");
+    expect(
+      deriveStaticFinalReviewStatus({ mode: "team", tasks: { "t-impl": baseTask as never } }),
+    ).toBe("pending");
+    expect(
+      deriveStaticFinalReviewStatus({
+        mode: "contract",
+        tasks: {
+          "t-impl": baseTask as never,
+          "r-task": {
+            id: "r-task",
+            kind: "review",
+            role: "reviewer",
+            reviewScope: "task",
+            reviewedTaskId: "t-impl",
+            status: "done",
+            verdict: { verdict: "pass" },
+            createdAt: 200,
+          } as never,
+        },
+      }),
+    ).toBe("pending");
+    expect(
+      deriveStaticFinalReviewStatus({
+        mode: "contract",
+        tasks: {
+          "t-impl": baseTask as never,
+          "r-delivery": {
+            id: "r-delivery",
+            kind: "review",
+            role: "reviewer",
+            reviewScope: "delivery",
+            status: "done",
+            verdict: { verdict: "pass" },
+            createdAt: 300,
+          } as never,
+        },
+      }),
+    ).toBe("passed");
+
+    // 1) L2 and L3 with finalReviewStatus="pending" open the force-close warning modal immediately.
+    for (const mode of ["team", "contract"] as const) {
+      clearHooks();
+      const onCloseRun = vi.fn(async () => ({ ok: true }));
+      const props = {
+        theme,
+        layout: compactLayout,
+        activeRun: makeRun({ mode, status: "active", finalReviewStatus: "pending" }),
+        onCloseRun,
+      };
+      let tree = renderStateful(() => CompactTeamHeader(props));
+      findByTestId(tree, "orch-header-more-btn")[0]!.props.onPress();
+      tree = renderStateful(() => CompactTeamHeader(props));
+      findByTestId(tree, "orch-header-close-btn")[0]!.props.onPress();
+      tree = renderStateful(() => CompactTeamHeader(props));
+
+      const modal = findByTestId(tree, "orch-header-close-confirm-modal")[0]!;
+      expect(modal).toBeDefined();
+      expect(modal.props.title).toBe("Force close and unlock run?");
+      expect(modal.props.message).toContain("unfinished work or pending review");
+      expect(modal.props.confirmLabel).toBe("Force Close & Unlock");
+      expect(modal.props.detailLines).toContain(
+        "Warning: changes in this run have not passed full-scope review.",
+      );
+
+      await (modal.props.onConfirm as () => Promise<void>)();
+      expect(onCloseRun).toHaveBeenCalledWith({ force: true });
+    }
+
+    // 2) Normal close modal allows toggling force close and closes unconditionally without gate lock.
+    clearHooks();
+    const onCloseRunNormal = vi.fn().mockResolvedValueOnce({ ok: true });
+    const normalProps = {
+      theme,
+      layout: compactLayout,
+      activeRun: makeRun({ mode: "team", status: "active", finalReviewStatus: "passed" }),
+      onCloseRun: onCloseRunNormal,
+    };
+    let normalTree = renderStateful(() => CompactTeamHeader(normalProps));
+    findByTestId(normalTree, "orch-header-more-btn")[0]!.props.onPress();
+    normalTree = renderStateful(() => CompactTeamHeader(normalProps));
+    findByTestId(normalTree, "orch-header-close-btn")[0]!.props.onPress();
+    normalTree = renderStateful(() => CompactTeamHeader(normalProps));
+
+    const normalModal = findByTestId(normalTree, "orch-header-close-confirm-modal")[0]!;
+    expect(normalModal.props.title).toBe("Close this run?");
+    await (normalModal.props.onConfirm as () => Promise<void>)();
+    expect(onCloseRunNormal).toHaveBeenNthCalledWith(1, { force: false });
+    normalTree = renderStateful(() => CompactTeamHeader(normalProps));
+    expect(findByTestId(normalTree, "orch-header-close-confirm-modal")).toHaveLength(0);
   });
 });

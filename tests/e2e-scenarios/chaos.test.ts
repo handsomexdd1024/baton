@@ -491,7 +491,8 @@ describe("5 Chaos Scenarios E2E (MockHostDriver + real git/FsStore)", () => {
     expect(s1Done.enqueuedMerge).toBe(false);
 
     // Self-review must be rejected
-    await router.callCaptainTool(
+    // 1) Assigning a review task to a role outside allowedRoles is blocked at dispatch time.
+    const disallowedAdd = await router.callCaptainTool(
       "orch_tasks",
       {
         action: "add",
@@ -510,6 +511,43 @@ describe("5 Chaos Scenarios E2E (MockHostDriver + real git/FsStore)", () => {
       },
       CAPTAIN_REF,
     );
+    expect(disallowedAdd.isError).toBe(true);
+    expect(disallowedAdd.text).toContain("ERR_ROLE_NOT_ALLOWED_FOR_REVIEW");
+
+    // 2) Even if engineer-1 is explicitly authorized in ReviewPolicy, self-review is still forbidden on claim.
+    const currentBeforePolicy = (await engine.getRun(run.runId))!;
+    await engine.setReviewPolicyFromUi(run.runId, {
+      l2: { finalReview: { quorum: 1, allowedRoles: ["reviewer", "engineer-1"] } },
+      l3: {
+        sliceReview: {
+          scope: "high-risk",
+          quorum: 1,
+          allowedRoles: ["reviewer", "tech-lead", "engineer-1"],
+        },
+        finalReview: { quorum: 1, allowedRoles: ["reviewer", "tech-lead"] },
+      },
+    });
+    expect(currentBeforePolicy.runId).toBe(run.runId);
+    const allowedAdd = await router.callCaptainTool(
+      "orch_tasks",
+      {
+        action: "add",
+        runId: run.runId,
+        tasks: [
+          makeTaskInput({
+            id: "rev-self",
+            kind: "review",
+            title: "Self review attempt",
+            role: "engineer-1",
+            reviewedTaskId: "s1",
+            isolation: "read-only",
+            after: ["s1"],
+          }),
+        ],
+      },
+      CAPTAIN_REF,
+    );
+    expect(allowedAdd.isError).toBeFalsy();
     const selfClaim = await router.callMemberTool(
       "member_task",
       { action: "claim", runId: run.runId, taskId: "rev-self" },

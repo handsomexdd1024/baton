@@ -15,6 +15,7 @@ import {
   CAPTAIN_OUTBOX_KEEPALIVE_ENDED_MS,
   CAPTAIN_OUTBOX_KEEPALIVE_STARTED_MS,
   CAPTAIN_OUTBOX_WATCHDOG_MS,
+  isTerminalRunStatus,
   type AgentRef,
   type RunState,
 } from "@baton/protocol";
@@ -286,7 +287,7 @@ export class CaptainOutboxScheduler {
    */
   syncRunState(state: RunState, now: number = this.engine.now()): void {
     if (this.disposed) return;
-    if (state.status === "closed") {
+    if (isTerminalRunStatus(state.status)) {
       this.cancelAllTimers(state.runId);
       this.timings.delete(state.runId);
       this.flushRetrigger.delete(state.runId);
@@ -461,7 +462,7 @@ export class CaptainOutboxScheduler {
       }
       if (
         !snapshot ||
-        snapshot.status === "closed" ||
+        isTerminalRunStatus(snapshot.status) ||
         snapshot.status === "paused" ||
         snapshot.captainWakePaused
       ) {
@@ -492,7 +493,7 @@ export class CaptainOutboxScheduler {
       const state = await this.engine.deps.store.loadSnapshot(runId);
       if (
         !state ||
-        state.status === "closed" ||
+        isTerminalRunStatus(state.status) ||
         state.status === "paused" ||
         state.captainWakePaused
       ) {
@@ -651,7 +652,7 @@ export class CaptainOutboxScheduler {
     }
     if (
       !state ||
-      state.status === "closed" ||
+      isTerminalRunStatus(state.status) ||
       state.status === "paused" ||
       state.captainWakePaused
     ) {
@@ -823,7 +824,7 @@ export class CaptainOutboxScheduler {
     const eligible = isCaptainKeepaliveEligible(state);
     timing.keepaliveEligible = eligible;
     if (!eligible) {
-      if (state.status === "closed" || state.status === "paused") {
+      if (isTerminalRunStatus(state.status) || state.status === "paused") {
         this.syncRunState(state, now);
       } else {
         this.cancelKeepaliveTimer(runId);
@@ -1113,7 +1114,7 @@ export class CaptainOutboxScheduler {
     await this.engine.deps.store.withRunLock(runId, async () => {
       const state = await this.engine.deps.store.loadSnapshot(runId);
       const lockNow = this.engine.now();
-      if (!state || state.status === "closed" || state.captainWakePaused) {
+      if (!state || isTerminalRunStatus(state.status) || state.captainWakePaused) {
         if (state) this.syncRunState(state, lockNow);
         return;
       }
@@ -1432,7 +1433,7 @@ export class CaptainOutboxScheduler {
     const bufferLimit = computePiggybackBufferLimit(state, this.policy);
     const bufferFull = pendingPiggybackCount >= bufferLimit;
     const suppressed =
-      state.status === "closed" ||
+      isTerminalRunStatus(state.status) ||
       state.status === "paused" ||
       state.captainWakePaused;
     const hasWake = !suppressed && (hasWakeItem || bufferFull);

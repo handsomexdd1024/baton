@@ -6,6 +6,7 @@ import { lstat } from "node:fs/promises";
 import http from "node:http";
 import { homedir } from "node:os";
 import path from "node:path";
+import { isTerminalRunStatus } from "@baton/protocol";
 import { fileURLToPath } from "node:url";
 import { FsStore, loadTeamsConfig, resumePausedRun } from "@baton/core";
 import { teamKey, type RunState, type TeamTopology } from "@baton/protocol";
@@ -365,7 +366,7 @@ export async function runCli(argv: readonly string[]): Promise<number> {
     if (command === "serve") return await serveCommand(opts, repoRoot);
     if (command === "gc-worktrees") {
       const runs = await readAllRuns(store);
-      const activeRunIds = new Set(runs.filter((run) => run.status !== "closed").map((run) => run.runId));
+      const activeRunIds = new Set(runs.filter((run) => !isTerminalRunStatus(run.status)).map((run) => run.runId));
       const removed = await new WorktreeManager(new GitExec(), repoRoot).gcStaleWorktrees(activeRunIds);
       printJson({ ok: true, activeRunIds: [...activeRunIds].sort(), ...removed });
       return 0;

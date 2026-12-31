@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useRef, useState, type ReactNode } from "react";
 import { ActivityIndicator, Pressable, Text, View } from "react-native";
 import { useTranslation } from "@getpaseo/plugin/client";
 import { Icon, Modal } from "@getpaseo/plugin/client/ui";
@@ -19,6 +19,7 @@ export interface ConfirmModalProps {
   readonly title: string;
   readonly message: string;
   readonly detailLines?: ReadonlyArray<string>;
+  readonly extraContent?: ReactNode;
   readonly confirmLabel?: string;
   readonly cancelLabel?: string;
   readonly tone?: ConfirmModalTone;
@@ -44,6 +45,7 @@ export function ConfirmModal({
   title,
   message,
   detailLines,
+  extraContent,
   confirmLabel,
   cancelLabel,
   tone = "danger",
@@ -163,6 +165,8 @@ export function ConfirmModal({
               ))}
             </View>
           ) : null}
+
+          {extraContent ?? null}
 
           <View
             style={{

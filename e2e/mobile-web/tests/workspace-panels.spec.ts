@@ -777,5 +777,106 @@ test.describe("M2 unified OrchestratorPanel at 390x844 (light/dark dual theme)",
       label: "Brief workspace NextActionBanner",
     });
     await attachScreenshot(page, testInfo, "seeded-brief-banner");
+
+    // Click the real "Confirm & Kickoff" button and assert the awaiting_brief banner
+    // disappears without errors as the run advances to active execution state.
+    await briefCta.click();
+    await expect(briefDeck.getByTestId("orch-header-error-banner")).toHaveCount(0);
+    await expect(briefCta).toHaveCount(0, { timeout: 15_000 });
+    await expect(briefBanner).not.toContainText("Run brief awaiting confirmation", {
+      timeout: 15_000,
+    });
+    await expect(briefBanner).toHaveAttribute("role", "region", { timeout: 15_000 });
+    await expect(briefBanner).toContainText("Run in progress", { timeout: 15_000 });
+    await attachScreenshot(page, testInfo, "seeded-brief-confirmed");
+
+    // Runtime ReviewPolicy hot-update modal & unconditional force-close unlock
+    const briefMoreBtn = briefDeck.getByTestId("orch-header-more-btn");
+    await briefMoreBtn.click();
+    await expect(briefDeck.getByTestId("orch-header-more-menu")).toBeVisible();
+    const policyBtn = briefDeck.getByTestId("orch-header-review-policy-btn");
+    await expect(policyBtn).toBeVisible();
+    await policyBtn.click();
+    await expect(page.getByTestId("orch-review-policy-modal")).toBeVisible({
+      timeout: 10_000,
+    });
+    await expect(
+      page.getByTestId("orch-run-review-policy-editor"),
+    ).toBeVisible();
+    await page.getByTestId("orch-review-policy-cancel-btn").click();
+    await expect(page.getByTestId("orch-review-policy-modal")).toHaveCount(0);
+
+    // Unconditional human close / force-close unlocks the workspace even while active without review
+    await briefMoreBtn.click();
+    await expect(briefDeck.getByTestId("orch-header-more-menu")).toBeVisible();
+    await briefDeck.getByTestId("orch-header-close-btn").click();
+    await expect(
+      page.getByTestId("orch-header-close-confirm-modal"),
+    ).toBeVisible({ timeout: 10_000 });
+    const forceToggle = page.getByTestId("orch-header-close-force-toggle");
+    await expect(forceToggle).toBeVisible();
+    await page.getByTestId("orch-header-close-confirm-btn").click();
+    await expect(
+      page.getByTestId("orch-header-close-confirm-modal"),
+    ).toHaveCount(0, { timeout: 15_000 });
+    await expect(briefDeck.getByTestId("orch-wizard-card")).toBeVisible({
+      timeout: 15_000,
+    });
+    await attachScreenshot(page, testInfo, "seeded-brief-force-closed-unlocked");
+  });
+
+  test("LaunchWizardCard expands custom ReviewPolicy override and resets to team default", async ({
+    page,
+    daemon,
+    workspace,
+  }, testInfo) => {
+    const scheme = resolveExpectedScheme(testInfo.project.use.colorScheme);
+    await openApp(page, daemon);
+    await openWorkspace(page, workspace);
+    await openOrchestratorPanelFromMobileHeader(page, workspace);
+    const deck = workspaceDeck(page, workspace);
+    const wizardCard = deck.getByTestId("orch-wizard-card");
+    await expect(wizardCard).toBeVisible({ timeout: 15_000 });
+
+    // Select L2 Team mode to surface ReviewPolicy summary bar
+    await deck.getByTestId("orch-wizard-tier-team").click();
+    const policyBar = deck.getByTestId("orch-wizard-review-policy-bar");
+    await expect(policyBar).toBeVisible();
+
+    const toggleBtn = deck.getByTestId("orch-wizard-review-policy-toggle");
+    await expect(toggleBtn).toBeVisible();
+    await toggleBtn.click();
+
+    const editor = deck.getByTestId("orch-wizard-review-policy-editor");
+    await expect(editor).toBeVisible();
+    await expect(
+      deck.getByTestId("orch-wizard-review-policy-customized"),
+    ).toHaveCount(0);
+
+    // Customize L2 finalReview quorum -> 0
+    await deck
+      .getByTestId("orch-wizard-review-policy-l2-final-quorum-0")
+      .click();
+    await expect(
+      deck.getByTestId("orch-wizard-review-policy-customized"),
+    ).toBeVisible();
+    const resetBtn = deck.getByTestId("orch-wizard-review-policy-reset");
+    await expect(resetBtn).toBeVisible();
+    await expectContainerNoHorizontalOverflow(
+      page,
+      wizardCard,
+      "LaunchWizardCard with custom ReviewPolicy expanded",
+    );
+    await expectThemeReadable(page, wizardCard, scheme, {
+      label: "LaunchWizardCard custom ReviewPolicy",
+    });
+    await attachScreenshot(page, testInfo, "wizard-review-policy-custom");
+
+    // Reset back to team default
+    await resetBtn.click();
+    await expect(
+      deck.getByTestId("orch-wizard-review-policy-customized"),
+    ).toHaveCount(0);
+    await expect(resetBtn).toHaveCount(0);
   });
 });

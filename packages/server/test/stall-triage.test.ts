@@ -1332,7 +1332,7 @@ describe("Wave 2C: Server Layer 1 funnel, Phase 1 async annotation, and Phase 2 
         objective: "Audit diff",
         kind: "review",
         difficulty: "M",
-        role: "engineer-2",
+        role: "reviewer",
         dependsOn: [],
         isolation: "read-only",
         inScope: [],

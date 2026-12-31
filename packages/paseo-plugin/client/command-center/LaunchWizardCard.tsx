@@ -1,16 +1,27 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { ActivityIndicator, Pressable, Text, View } from "react-native";
 import { useTranslation } from "@getpaseo/plugin/client";
 import { ScrollView } from "@getpaseo/plugin/client/ui";
+import {
+  resolveEffectiveReviewPolicy,
+  validateReviewPolicyForTopology,
+  type ReviewPolicy,
+} from "../../shared/contracts.js";
 import type {
   ClosedRunDigest,
   HostAgentProfileSummary,
+  HumanGate,
   LogicalTeamSummary,
   SelectableEscalatorMode,
   StandbyCaptainInfo,
 } from "../../shared/ui-contracts.js";
 import { messages } from "../i18n.js";
 import { resolveLaunchRolePreset, ROLE_PRESET_MODES } from "../role-presets.js";
+import {
+  areReviewPoliciesEqual,
+  formatReviewPolicySummary,
+  ReviewPolicyEditor,
+} from "./ReviewPolicyEditor.js";
 import {
   resolveReadableTextOnSurface,
   resolveSolidButtonForeground,
@@ -19,24 +30,73 @@ import {
   type UiTheme,
 } from "../ui-kit.js";
 
+const workspaceReviewPolicyMemoryCache = new Map<string, ReviewPolicy>();
+
+function reviewPolicyStorageKey(workspaceId: string, teamId: string): string {
+  return `${workspaceId}::${teamId}`;
+}
+
+function readLocalWorkspaceReviewPolicy(
+  workspaceId: string | undefined,
+  teamId: string,
+): ReviewPolicy | null {
+  if (!workspaceId || !teamId) return null;
+  return workspaceReviewPolicyMemoryCache.get(reviewPolicyStorageKey(workspaceId, teamId)) ?? null;
+}
+
+function writeLocalWorkspaceReviewPolicy(
+  workspaceId: string | undefined,
+  teamId: string,
+  policy: ReviewPolicy | null,
+): void {
+  if (!workspaceId || !teamId) return;
+  const key = reviewPolicyStorageKey(workspaceId, teamId);
+  if (policy === null) {
+    workspaceReviewPolicyMemoryCache.delete(key);
+  } else {
+    workspaceReviewPolicyMemoryCache.set(key, policy);
+  }
+}
+
 const TIER_ORDER: readonly SelectableEscalatorMode[] = ROLE_PRESET_MODES;
+const GATE_ORDER: readonly HumanGate[] = ["auto", "brief-confirm", "risk-gate"];
+
+function gateLabelKey(gate: HumanGate): "gate.auto" | "gate.briefConfirm" | "gate.riskGate" {
+  if (gate === "auto") return "gate.auto";
+  if (gate === "risk-gate") return "gate.riskGate";
+  return "gate.briefConfirm";
+}
+
+function gateDescKey(gate: HumanGate): "gateDesc.auto" | "gateDesc.briefConfirm" | "gateDesc.riskGate" {
+  if (gate === "auto") return "gateDesc.auto";
+  if (gate === "risk-gate") return "gateDesc.riskGate";
+  return "gateDesc.briefConfirm";
+}
 
 export interface LaunchWizardCardProps {
   readonly theme: UiTheme;
   readonly layout: UiLayout;
+  readonly workspaceId?: string;
   readonly teams: ReadonlyArray<LogicalTeamSummary>;
   readonly profiles?: ReadonlyArray<HostAgentProfileSummary>;
   readonly standbyCaptain?: StandbyCaptainInfo | null;
   readonly initialTeamId?: string;
   readonly initialMode?: SelectableEscalatorMode;
+  readonly workspaceReviewPolicyOverrides?: Readonly<Record<string, ReviewPolicy>>;
   readonly recentClosedRuns?: ReadonlyArray<ClosedRunDigest>;
   readonly launching?: boolean;
   readonly errorMessage?: string | null;
   readonly onLaunch: (input: {
     teamId: string;
     mode: SelectableEscalatorMode;
+    gate?: HumanGate;
     captainProfileId?: string;
+    reviewPolicy?: ReviewPolicy;
   }) => void | Promise<unknown>;
+  readonly onSaveWorkspaceReviewPolicyOverride?: (
+    teamId: string,
+    policy: ReviewPolicy | null,
+  ) => void | Promise<unknown>;
   readonly onOpenStandbyCaptain?: (agentId: string) => void;
   readonly onOpenGlobalTeams?: () => void;
   readonly onOpenClosedRun?: (runId: string) => void;
@@ -45,15 +105,18 @@ export interface LaunchWizardCardProps {
 export function LaunchWizardCard({
   theme,
   layout,
+  workspaceId,
   teams,
   profiles = [],
   standbyCaptain = null,
   initialTeamId,
   initialMode,
+  workspaceReviewPolicyOverrides,
   recentClosedRuns = [],
   launching = false,
   errorMessage = null,
   onLaunch,
+  onSaveWorkspaceReviewPolicyOverride,
   onOpenStandbyCaptain,
   onOpenGlobalTeams,
   onOpenClosedRun,
@@ -75,6 +138,14 @@ export function LaunchWizardCard({
   const [containerWidth, setContainerWidth] = useState<number | null>(null);
   const [selectedProfileId, setSelectedProfileId] = useState<string>("");
   const [profileTouched, setProfileTouched] = useState(false);
+  const [selectedGate, setSelectedGate] = useState<HumanGate>(
+    teams[0]?.defaultGate ?? "brief-confirm",
+  );
+  const [gateTouched, setGateTouched] = useState(false);
+  const [reviewPolicyExpanded, setReviewPolicyExpanded] = useState(false);
+  const [localReviewPolicyOverrides, setLocalReviewPolicyOverrides] = useState<
+    Record<string, ReviewPolicy | null>
+  >({});
   const stackTiers = compact || (containerWidth !== null && containerWidth < 520);
 
   // Reset override whenever a different standby Captain session becomes active.
@@ -110,6 +181,76 @@ export function LaunchWizardCard({
       setSelectedProfileId(teamDefaultCaptainProfileId);
     }
   }, [profileTouched, effectiveTeamId, teamDefaultCaptainProfileId]);
+  const teamDefaultGate: HumanGate = selectedTeam?.defaultGate ?? "brief-confirm";
+  useEffect(() => {
+    if (!gateTouched) {
+      setSelectedGate(teamDefaultGate);
+    }
+  }, [gateTouched, effectiveTeamId, teamDefaultGate]);
+  const showGateSelector = selectedMode === "team" || selectedMode === "contract";
+  const effectiveGate: HumanGate =
+    selectedMode === "delegation" ? "auto" : selectedGate;
+  const selectedTeamRoles = selectedTeam?.roles ?? [];
+  const teamDefaultReviewPolicy = useMemo(
+    () => resolveEffectiveReviewPolicy(selectedTeam?.reviewPolicy, selectedTeamRoles),
+    [selectedTeam?.reviewPolicy, selectedTeamRoles],
+  );
+  const storedReviewPolicyOverride = useMemo(() => {
+    if (!effectiveTeamId) return null;
+    if (Object.prototype.hasOwnProperty.call(localReviewPolicyOverrides, effectiveTeamId)) {
+      return localReviewPolicyOverrides[effectiveTeamId] ?? null;
+    }
+    const serverOverride = workspaceReviewPolicyOverrides?.[effectiveTeamId];
+    if (serverOverride) return serverOverride;
+    return readLocalWorkspaceReviewPolicy(workspaceId, effectiveTeamId);
+  }, [
+    effectiveTeamId,
+    localReviewPolicyOverrides,
+    workspaceReviewPolicyOverrides,
+    workspaceId,
+  ]);
+  const effectiveReviewPolicy = useMemo(
+    () =>
+      resolveEffectiveReviewPolicy(
+        storedReviewPolicyOverride ?? teamDefaultReviewPolicy,
+        selectedTeamRoles,
+      ),
+    [storedReviewPolicyOverride, teamDefaultReviewPolicy, selectedTeamRoles],
+  );
+  const isReviewPolicyCustomized = useMemo(
+    () =>
+      storedReviewPolicyOverride !== null &&
+      !areReviewPoliciesEqual(effectiveReviewPolicy, teamDefaultReviewPolicy),
+    [storedReviewPolicyOverride, effectiveReviewPolicy, teamDefaultReviewPolicy],
+  );
+  const reviewPolicyIssues = useMemo(() => {
+    if (!showGateSelector || !selectedTeam) return [];
+    return validateReviewPolicyForTopology(
+      effectiveReviewPolicy,
+      { roles: [...selectedTeamRoles] },
+      { modes: [selectedMode === "team" ? "team" : "contract"] },
+    );
+  }, [showGateSelector, selectedTeam, effectiveReviewPolicy, selectedTeamRoles, selectedMode]);
+  const handleReviewPolicyChange = (next: ReviewPolicy) => {
+    if (!effectiveTeamId) return;
+    const isSameAsDefault = areReviewPoliciesEqual(next, teamDefaultReviewPolicy);
+    const overrideValue = isSameAsDefault ? null : next;
+    setLocalReviewPolicyOverrides((prev) => ({
+      ...prev,
+      [effectiveTeamId]: overrideValue,
+    }));
+    writeLocalWorkspaceReviewPolicy(workspaceId, effectiveTeamId, overrideValue);
+    void onSaveWorkspaceReviewPolicyOverride?.(effectiveTeamId, overrideValue);
+  };
+  const handleResetReviewPolicy = () => {
+    if (!effectiveTeamId) return;
+    setLocalReviewPolicyOverrides((prev) => ({
+      ...prev,
+      [effectiveTeamId]: null,
+    }));
+    writeLocalWorkspaceReviewPolicy(workspaceId, effectiveTeamId, null);
+    void onSaveWorkspaceReviewPolicyOverride?.(effectiveTeamId, null);
+  };
   const selectedProfile =
     selectedProfileId.length > 0
       ? (profiles.find((profile) => profile.id === selectedProfileId) ?? null)
@@ -119,7 +260,8 @@ export function LaunchWizardCard({
   const launchRolePreset = selectedTeam
     ? resolveLaunchRolePreset(selectedTeam, selectedMode)
     : null;
-  const launchDisabled = launching || teams.length === 0;
+  const launchDisabled =
+    launching || teams.length === 0 || reviewPolicyIssues.length > 0;
 
   const selectedTierTextColor = resolveReadableTextOnSurface(
     theme.colors.accent,
@@ -555,6 +697,8 @@ export function LaunchWizardCard({
                     setModeTouched(true);
                     setSelectedTeamId(team.id);
                     setSelectedMode(team.defaultMode);
+                    setSelectedGate(team.defaultGate);
+                    setGateTouched(false);
                     setSelectedProfileId(
                       (() => {
                         const raw = (
@@ -923,6 +1067,240 @@ export function LaunchWizardCard({
         </View>
       ) : null}
 
+      {showGateSelector ? (
+        <View
+          testID="orch-wizard-gate-selector"
+          style={{
+            gap: 6,
+            padding: 10,
+            borderRadius: 8,
+            borderWidth: 1,
+            borderColor: theme.colors.border,
+            backgroundColor: theme.colors.surface2,
+          }}
+        >
+          <Text
+            style={{
+              color: theme.colors.foreground,
+              fontSize: theme.fontSize?.sm ?? 12,
+              fontWeight: "600",
+            }}
+          >
+            {t("wizard.gateLabel")}
+          </Text>
+          <View
+            accessibilityRole="radiogroup"
+            accessibilityLabel={t("wizard.gateLabel")}
+            style={{
+              flexDirection: "row",
+              flexWrap: "wrap",
+              gap: 6,
+            }}
+          >
+            {GATE_ORDER.map((gate) => {
+              const selected = selectedGate === gate;
+              const label = t(gateLabelKey(gate));
+              return (
+                <Pressable
+                  key={gate}
+                  testID={`orch-wizard-gate-${gate}`}
+                  accessibilityRole="radio"
+                  accessibilityLabel={label}
+                  accessibilityState={{ checked: selected }}
+                  onPress={() => {
+                    setSelectedGate(gate);
+                    setGateTouched(true);
+                  }}
+                  style={({ pressed }) => ({
+                    flex: 1,
+                    minWidth: 92,
+                    minHeight: 44,
+                    paddingHorizontal: 10,
+                    paddingVertical: 8,
+                    borderRadius: 8,
+                    borderWidth: selected ? 2 : 1,
+                    borderColor: selected
+                      ? theme.colors.accent
+                      : theme.colors.border,
+                    backgroundColor: selected
+                      ? theme.colors.surface1
+                      : theme.colors.surface2,
+                    alignItems: "center",
+                    justifyContent: "center",
+                    opacity: pressed ? 0.85 : 1,
+                  })}
+                >
+                  <Text
+                    numberOfLines={1}
+                    style={{
+                      color: selected
+                        ? selectedTierTextColor
+                        : theme.colors.foreground,
+                      fontSize: theme.fontSize?.sm ?? 12,
+                      fontWeight: selected ? "700" : "500",
+                    }}
+                  >
+                    {label}
+                  </Text>
+                </Pressable>
+              );
+            })}
+          </View>
+          <Text
+            testID="orch-wizard-gate-desc"
+            style={{
+              color: mutedOnSurface2,
+              fontSize: theme.fontSize?.sm ?? 12,
+              lineHeight: (theme.fontSize?.sm ?? 12) * 1.35,
+            }}
+          >
+            {selectedGate === "auto"
+              ? t("wizard.gateAutoHint")
+              : t(gateDescKey(selectedGate))}
+          </Text>
+        </View>
+      ) : null}
+
+      {showGateSelector && selectedTeam ? (
+        <View
+          testID="orch-wizard-review-policy-bar"
+          style={{
+            gap: 8,
+            padding: 10,
+            borderRadius: 8,
+            borderWidth: 1,
+            borderColor: theme.colors.border,
+            backgroundColor: theme.colors.surface2,
+          }}
+        >
+          <View
+            style={{
+              flexDirection: "row",
+              alignItems: "center",
+              flexWrap: "wrap",
+              justifyContent: "space-between",
+              gap: 6,
+            }}
+          >
+            <View
+              style={{
+                flexDirection: "row",
+                alignItems: "center",
+                flexWrap: "wrap",
+                gap: 6,
+                flex: 1,
+                minWidth: 0,
+              }}
+            >
+              <Text
+                testID="orch-wizard-review-policy-summary"
+                style={{
+                  color: theme.colors.foreground,
+                  fontSize: theme.fontSize?.sm ?? 12,
+                  fontWeight: "600",
+                  flexShrink: 1,
+                }}
+              >
+                {t("reviewPolicy.summaryPrefix", {
+                  summary: formatReviewPolicySummary(
+                    effectiveReviewPolicy,
+                    selectedMode === "team" ? "team" : "contract",
+                    t as (key: string, vars?: Record<string, string | number>) => string,
+                  ),
+                })}
+              </Text>
+              {isReviewPolicyCustomized ? (
+                <StatusBadge
+                  theme={theme}
+                  layout={layout}
+                  tone="info"
+                  testID="orch-wizard-review-policy-customized"
+                  label={t("reviewPolicy.workspaceCustomizedBadge")}
+                />
+              ) : null}
+            </View>
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+              {isReviewPolicyCustomized ? (
+                <Pressable
+                  testID="orch-wizard-review-policy-reset"
+                  accessibilityRole="button"
+                  accessibilityLabel={t("reviewPolicy.resetToTeamDefaultBtn")}
+                  onPress={handleResetReviewPolicy}
+                  style={({ pressed }) => ({
+                    minHeight: 36,
+                    paddingHorizontal: 8,
+                    paddingVertical: 4,
+                    borderRadius: 6,
+                    borderWidth: 1,
+                    borderColor: theme.colors.border,
+                    backgroundColor: theme.colors.surface1,
+                    justifyContent: "center",
+                    opacity: pressed ? 0.8 : 1,
+                  })}
+                >
+                  <Text
+                    style={{
+                      color: mutedOnSurface2,
+                      fontSize: theme.fontSize?.sm ?? 12,
+                      fontWeight: "600",
+                    }}
+                  >
+                    {t("reviewPolicy.resetToTeamDefaultBtn")}
+                  </Text>
+                </Pressable>
+              ) : null}
+              <Pressable
+                testID="orch-wizard-review-policy-toggle"
+                accessibilityRole="button"
+                accessibilityLabel={
+                  reviewPolicyExpanded
+                    ? t("reviewPolicy.collapseBtn")
+                    : t("reviewPolicy.customizeBtn")
+                }
+                accessibilityState={{ expanded: reviewPolicyExpanded }}
+                onPress={() => setReviewPolicyExpanded((open) => !open)}
+                style={({ pressed }) => ({
+                  minHeight: 36,
+                  paddingHorizontal: 10,
+                  paddingVertical: 4,
+                  borderRadius: 6,
+                  borderWidth: 1,
+                  borderColor: theme.colors.border,
+                  backgroundColor: theme.colors.surface1,
+                  justifyContent: "center",
+                  opacity: pressed ? 0.8 : 1,
+                })}
+              >
+                <Text
+                  style={{
+                    color: selectedTierTextColor,
+                    fontSize: theme.fontSize?.sm ?? 12,
+                    fontWeight: "600",
+                  }}
+                >
+                  {reviewPolicyExpanded
+                    ? t("reviewPolicy.collapseBtn")
+                    : t("reviewPolicy.customizeBtn")}
+                </Text>
+              </Pressable>
+            </View>
+          </View>
+          {reviewPolicyExpanded ? (
+            <View testID="orch-wizard-review-policy-panel">
+              <ReviewPolicyEditor
+                theme={theme}
+                layout={layout}
+                roles={selectedTeamRoles}
+                value={effectiveReviewPolicy}
+                modeScope={selectedMode === "team" ? "team" : "contract"}
+                testIDPrefix="orch-wizard-review-policy"
+                onChange={handleReviewPolicyChange}
+              />
+            </View>
+          ) : null}
+        </View>
+      ) : null}
+
       <View
         style={{
           flexDirection: compact ? "column" : "row",
@@ -940,6 +1318,8 @@ export function LaunchWizardCard({
             void onLaunch({
               teamId: effectiveTeamId,
               mode: selectedMode,
+              gate: effectiveGate,
+              ...(showGateSelector ? { reviewPolicy: effectiveReviewPolicy } : {}),
               ...(effectiveProfileId
                 ? { captainProfileId: effectiveProfileId }
                 : {}),

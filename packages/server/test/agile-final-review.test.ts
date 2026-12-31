@@ -226,7 +226,7 @@ describe("agile final review tool integration", () => {
     const missing = await closeRun(rig);
     expect(missing.isError).toBe(true);
     expect(resultData(missing)).toMatchObject({
-      code: "ERR_CONTRACT_VIOLATION",
+      code: "ERR_REVIEW_GATE_PENDING",
       details: { reason: "final_review_required", scope: "run" },
     });
     expect((await rig.store.loadSnapshot(rig.run.runId))?.status).toBe("active");
@@ -250,7 +250,7 @@ describe("agile final review tool integration", () => {
     const blocked = await closeRun(rig);
     expect(blocked.isError).toBe(true);
     expect(resultData(blocked)).toMatchObject({
-      code: "ERR_CONTRACT_VIOLATION",
+      code: "ERR_REVIEW_GATE_PENDING",
       details: { reason: "final_review_stale_or_not_passed", scope: "run" },
     });
     expect((await rig.store.loadSnapshot(rig.run.runId))?.status).toBe("active");
@@ -320,11 +320,72 @@ describe("agile final review tool integration", () => {
       targetTreeHash: target.treeHash,
     });
     expect(blocker).toMatchObject({
-      code: "ERR_CONTRACT_VIOLATION",
+      code: "ERR_REVIEW_GATE_PENDING",
       details: {
         reason: "final_review_stale_or_not_passed",
         latestReviewTaskId: task.id,
       },
     });
+  });
+
+  it.each([
+    { mode: "team" as const, scope: "run" as const },
+    { mode: "contract" as const, scope: "delivery" as const },
+  ])("completeRun enforces final review gate while closeRunFromUi/abortOrCloseRun always unlocks $mode unconditionally", async ({ mode, scope }) => {
+    const rig = await setup(mode);
+
+    // Normal completion path strictly enforces the final review gate.
+    const blockedComplete = await rig.engine.completeRun(rig.run.runId, {
+      reason: "captain_complete_probe",
+    });
+    expect(blockedComplete.ok).toBe(false);
+    expect(blockedComplete.code).toBe("ERR_REVIEW_GATE_PENDING");
+    expect((await rig.store.loadSnapshot(rig.run.runId))?.status).toBe("active");
+
+    // Human UI close unconditionally bypasses business review gates and releases the workspace slot.
+    const humanClose = await rig.engine.closeRunFromUi(rig.run.runId, {
+      reason: "ui_close_probe",
+    });
+    expect(humanClose.ok).toBe(true);
+    expect(humanClose.state?.status).toBe("closed");
+    const closedSnap = await rig.store.loadSnapshot(rig.run.runId);
+    expect(closedSnap?.status).toBe("closed");
+    expect(closedSnap?.closeReason).toBe("ui_close_probe");
+    expect(Object.values(closedSnap?.members ?? {}).every((m) => m.state === "retired")).toBe(true);
+
+    // Force close transitions to terminal "aborted" state even without review pass.
+    const rigForce = await setup(mode);
+    const forced = await rigForce.engine.abortOrCloseRun(rigForce.run.runId, {
+      reason: "ui_force_close",
+      force: true,
+    });
+    expect(forced.ok).toBe(true);
+    expect(forced.forced).toBe(true);
+    expect(forced.state?.status).toBe("aborted");
+
+    // Separate run that passed full review completes cleanly via completeRun.
+    const rigPassed = await setup(mode);
+    await saveScopedPass(rigPassed, scope);
+    const normalComplete = await rigPassed.engine.completeRun(rigPassed.run.runId, {
+      reason: "ui_normal_complete",
+    });
+    expect(normalComplete.ok).toBe(true);
+    expect(normalComplete.state?.status).toBe("closed");
+  });
+
+  it("abortOrCloseRun allows closing L3 even when integration branch is missing", async () => {
+    const rig = await setup("contract");
+    await rig.verifier.git.run(rig.repoRoot, ["branch", "-D", rig.run.integrationBranch]);
+
+    // completeRun fails because target branch is missing
+    const blocked = await rig.engine.completeRun(rig.run.runId);
+    expect(blocked.ok).toBe(false);
+    expect(blocked.code).toBe("ERR_REVIEW_GATE_PENDING");
+
+    // Human close unconditionally unlocks without needing the branch to exist
+    const closed = await rig.engine.closeRunFromUi(rig.run.runId, { force: true });
+    expect(closed.ok).toBe(true);
+    expect(closed.forced).toBe(true);
+    expect(closed.state?.status).toBe("aborted");
   });
 });

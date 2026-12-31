@@ -4,6 +4,7 @@ import {
   EpochMsSchema,
   HumanGateSchema,
   MergeStrategySchema,
+  ReviewPolicySchema,
   RunModeSchema,
 } from "./team.js";
 import { ReviewScopeSchema, VerdictValueSchema } from "./task.js";
@@ -32,6 +33,18 @@ export const OrchEventSchema = z.discriminatedUnion("type", [
     type: z.literal("run.mode_changed"),
     from: RunModeSchema,
     to: RunModeSchema,
+  }),
+  OrchEventBaseSchema.extend({
+    type: z.literal("run.gate_changed"),
+    from: HumanGateSchema,
+    to: HumanGateSchema,
+    reason: z.string().optional(),
+  }),
+  OrchEventBaseSchema.extend({
+    type: z.literal("run.review_policy_changed"),
+    from: ReviewPolicySchema,
+    to: ReviewPolicySchema,
+    reason: z.string().optional(),
   }),
   OrchEventBaseSchema.extend({
     type: z.literal("run.merge_strategy_changed"),

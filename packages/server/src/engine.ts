@@ -5,6 +5,7 @@ import {
   REVIEW_QUORUM_TRAILING_WINDOW_MS,
   applyReviewVerdict,
   clearCaptainDedupPrefix,
+  confirmBriefAndKickoff,
   createConcurrencyTracker,
   deriveRunDisplayName,
   enqueueCaptainOutbox,
@@ -20,9 +21,12 @@ import {
   recordCommLog,
   resetInflightCaptainOutbox,
   resolveHardZeroOutputWallMs,
+  resolveAllowedReviewRoles,
+  resolveRunReviewPolicy,
   restoreHostOnline,
   revokeActiveLease,
   setCaptainWakePaused,
+  setRunGate,
   type CaptainOutboxPolicy,
   type ConcurrencyTracker,
   type FsStore,
@@ -37,6 +41,10 @@ import {
 import {
   CAPTAIN_DEDUP_WINDOW_SIZE,
   agentRefEquals,
+  formatAgentRef,
+  isTerminalRunStatus,
+  resolveEffectiveReviewPolicy,
+  validateReviewPolicyForTopology,
   type AgentRef,
   type AttemptLease,
   type CaptainOutboxSource,
@@ -46,6 +54,7 @@ import {
   type MergeQueueEntry,
   type OrchEvent,
   type PromptLanguage,
+  type ReviewPolicy,
   type RunMode,
   type RunOverlay,
   type RunState,
@@ -55,6 +64,12 @@ import {
   type WorkspaceTeamConfig,
 } from "@baton/protocol";
 import { captureRunBaseSnapshot } from "./run-baseline.js";
+import {
+  evaluateFinalReviewGate,
+  finalReviewScopeForMode,
+  type FinalReviewBlocker,
+  type FinalReviewBlockerReason,
+} from "./run-review.js";
 import { CaptainOutboxScheduler } from "./captain-outbox.js";
 import type { HostAgentEvent, HostDriver } from "./driver.js";
 import {
@@ -321,6 +336,7 @@ export interface CreateRunInput {
   captainRef: AgentRef;
   budget?: RunState["budget"];
   runOverlay?: RunOverlay;
+  reviewPolicy?: ReviewPolicy;
   integrationSmokeCommands?: string[];
   enabledRoles?: string[];
   testAuthorExempt?: boolean;
@@ -540,6 +556,767 @@ export class OrchestratorEngine {
     return { ok: true, ...(latest ? { state: latest } : {}), flushed };
   }
 
+  /**
+   * Trusted human UI confirmation for a run awaiting brief approval.
+   * Transitions the run to `active`, clears any `captainWakePaused` latch,
+   * enqueues a wake-required readiness notice, flushes `CaptainOutbox`, and
+   * advances task dispatch immediately.
+   */
+  async confirmRunBriefFromUi(
+    runId: string,
+    options?: { userConfirmation?: string },
+  ): Promise<{
+    ok: boolean;
+    state?: RunState;
+    flushed: boolean;
+    code?: string;
+    message?: string;
+    details?: Record<string, unknown>;
+  }> {
+    let failure: { code: string; message: string; details?: Record<string, unknown> } | null = null;
+    let confirmedState: RunState | undefined;
+    let shouldNotify = false;
+
+    await this.deps.store.withRunLock(runId, async () => {
+      const state = await this.deps.store.loadSnapshot(runId);
+      if (!state) {
+        failure = { code: "ERR_NOT_FOUND", message: `Run "${runId}" not found` };
+        return;
+      }
+      const ts = this.now();
+      const res = confirmBriefAndKickoff(
+        state,
+        {
+          ...(options?.userConfirmation !== undefined
+            ? { userConfirmation: options.userConfirmation }
+            : {}),
+          recentUserMessages: [],
+          confirmedByUi: true,
+        },
+        ts,
+      );
+      if (!res.ok) {
+        failure = {
+          code: res.error.code,
+          message: res.error.message,
+          ...(res.error.details ? { details: res.error.details } : {}),
+        };
+        return;
+      }
+      let nextState = res.value.state;
+      const events: OrchEvent[] = [...res.value.events];
+      if (nextState.captainWakePaused) {
+        const wakeRes = setCaptainWakePaused(nextState, false, "brief_confirmed_ui", ts);
+        nextState = wakeRes.state;
+        events.push(...wakeRes.events);
+      }
+      if (events.length > 0) {
+        await this.persistAndEmit(nextState, events);
+      }
+      confirmedState = nextState;
+      shouldNotify = res.value.events.length > 0 || state.captainWakePaused;
+    });
+
+    if (failure) {
+      const errInfo = failure as { code: string; message: string; details?: Record<string, unknown> };
+      return { ok: false, flushed: false, ...errInfo };
+    }
+
+    this.captainOutbox.resetSendBackoff(runId);
+    let flushed = false;
+    if (shouldNotify && confirmedState) {
+      const titleSuffix = confirmedState.brief?.title
+        ? ` ("${confirmedState.brief.title}")`
+        : "";
+      const dedupStamp = confirmedState.brief?.confirmedAt ?? confirmedState.updatedAt;
+      await this.notifyCaptain(
+        runId,
+        `[brief_confirmed] User confirmed the run brief${titleSuffix} in Baton UI. Run "${runId}" is now active — proceed with dispatching tasks immediately.`,
+        `brief.confirmed:${runId}:${dedupStamp}`,
+        { kind: "brief_confirmed", wakeRequired: true, immediate: true },
+      );
+      flushed = await this.flushCaptainOutbox(runId);
+    } else {
+      flushed = await this.flushCaptainOutbox(runId);
+    }
+    await this.advanceRun(runId);
+    const latest = (await this.deps.store.loadSnapshot(runId)) ?? confirmedState;
+    return { ok: true, ...(latest ? { state: latest } : {}), flushed };
+  }
+
+  /**
+   * Trusted human UI action to switch `gateMode` on an active/draft/awaiting_brief run.
+   * When switching to `auto` while awaiting human confirmation, automatically
+   * releases the confirmation gate, clears `captainWakePaused`, wakes Captain via
+   * `CaptainOutbox`, and advances ready task dispatch.
+   */
+  async setRunGateFromUi(
+    runId: string,
+    gate: HumanGate,
+    options?: { reason?: string },
+  ): Promise<{
+    ok: boolean;
+    state?: RunState;
+    releasedGate: boolean;
+    flushed: boolean;
+    code?: string;
+    message?: string;
+    details?: Record<string, unknown>;
+  }> {
+    let failure: { code: string; message: string; details?: Record<string, unknown> } | null = null;
+    let updatedState: RunState | undefined;
+    let releasedGate = false;
+    let previousGate: HumanGate | null = null;
+    let changed = false;
+
+    await this.deps.store.withRunLock(runId, async () => {
+      const state = await this.deps.store.loadSnapshot(runId);
+      if (!state) {
+        failure = { code: "ERR_NOT_FOUND", message: `Run "${runId}" not found` };
+        return;
+      }
+      previousGate = state.gate;
+      const ts = this.now();
+      const res = setRunGate(state, gate, ts, options);
+      if (!res.ok) {
+        failure = {
+          code: res.error.code,
+          message: res.error.message,
+          ...(res.error.details ? { details: res.error.details } : {}),
+        };
+        return;
+      }
+      let nextState = res.value.state;
+      const events: OrchEvent[] = [...res.value.events];
+      releasedGate = res.value.releasedGate;
+      if ((releasedGate || gate === "auto") && nextState.captainWakePaused) {
+        const wakeRes = setCaptainWakePaused(nextState, false, "gate_switched_to_auto", ts);
+        nextState = wakeRes.state;
+        events.push(...wakeRes.events);
+      }
+      if (events.length > 0) {
+        await this.persistAndEmit(nextState, events);
+        changed = true;
+      }
+      updatedState = nextState;
+    });
+
+    if (failure) {
+      const errInfo = failure as { code: string; message: string; details?: Record<string, unknown> };
+      return { ok: false, releasedGate: false, flushed: false, ...errInfo };
+    }
+
+    let flushed = false;
+    if (releasedGate || (changed && gate === "auto")) {
+      this.captainOutbox.resetSendBackoff(runId);
+      const stamp = updatedState?.updatedAt ?? this.now();
+      const msg = releasedGate
+        ? `[gate_changed] User switched gate mode for run "${runId}" from "${previousGate ?? "brief-confirm"}" to "${gate}". Pending human confirmation gate has been released and run "${runId}" is now active — proceed with dispatching tasks immediately.`
+        : `[gate_changed] User switched gate mode for run "${runId}" from "${previousGate ?? "brief-confirm"}" to "${gate}". Routine confirmation gates are now automatic.`;
+      await this.notifyCaptain(
+        runId,
+        msg,
+        `run.gate_changed:${runId}:${gate}:${stamp}`,
+        { kind: "gate_changed", wakeRequired: true, immediate: true },
+      );
+      flushed = await this.flushCaptainOutbox(runId);
+      await this.advanceRun(runId);
+    }
+    const latest = (await this.deps.store.loadSnapshot(runId)) ?? updatedState;
+    return { ok: true, ...(latest ? { state: latest } : {}), releasedGate, flushed };
+  }
+
+  /**
+   * Normal completion / delivery exit (STRICT BUSINESS GATE).
+   * Enforces: all tasks terminal (done/cancelled), MergeQueue drained, and active ReviewPolicy gate passed.
+   * Used by Captain `orch_run(complete)` and UI "Deliver & Complete". Never accepts a force bypass.
+   */
+  async completeRun(
+    runId: string,
+    options?: { reason?: string },
+  ): Promise<{
+    ok: boolean;
+    state?: RunState;
+    code?: string;
+    message?: string;
+    hint?: string;
+    nextSteps?: string[];
+    details?: Record<string, unknown>;
+    revokedLeases?: number;
+    pendingOutboxCount?: number;
+  }> {
+    let failure: {
+      code: string;
+      message: string;
+      hint?: string;
+      nextSteps?: string[];
+      details?: Record<string, unknown>;
+    } | null = null;
+    let completedState: RunState | undefined;
+    let closedReason = "";
+    let revokedLeaseIds: string[] = [];
+    let attemptIdsToClear: string[] = [];
+    let pendingOutboxCount = 0;
+    const toArchive = new Map<string, AgentRef>();
+
+    await this.deps.store.withRunLock(runId, async () => {
+      toArchive.clear();
+      revokedLeaseIds = [];
+      attemptIdsToClear = [];
+      const state = await this.deps.store.loadSnapshot(runId);
+      if (!state) {
+        failure = { code: "ERR_NOT_FOUND", message: `Run "${runId}" not found` };
+        return;
+      }
+      if (isTerminalRunStatus(state.status)) {
+        failure = {
+          code: "ERR_INVALID_STATE",
+          message: `Run "${state.runId}" is already closed`,
+        };
+        return;
+      }
+
+      const unfinishedTasks = Object.values(state.tasks).filter(
+        (task) => task.status !== "done" && task.status !== "cancelled",
+      );
+      if (unfinishedTasks.length > 0) {
+        failure = {
+          code: "ERR_REVIEW_GATE_PENDING",
+          message: `Cannot complete run "${state.runId}" while ${unfinishedTasks.length} task(s) are unfinished`,
+          hint: "Complete or cancel all unfinished tasks before completing the run.",
+          nextSteps: [
+            `Unfinished tasks: ${unfinishedTasks.map((t) => `${t.id}(${t.status})`).join(", ")}.`,
+            "Finish or cancel remaining tasks, then retry orch_run(action=\"complete\").",
+          ],
+          details: {
+            reason: "tasks_incomplete",
+            taskIds: unfinishedTasks.map((t) => t.id),
+          },
+        };
+        return;
+      }
+
+      const activeMergeEntries = state.mergeQueue.filter(
+        (entry) => entry.status !== "merged" && entry.status !== "aborted",
+      );
+      if (activeMergeEntries.length > 0) {
+        failure = {
+          code: "ERR_REVIEW_GATE_PENDING",
+          message: `Cannot complete run "${state.runId}" while MergeQueue has ${activeMergeEntries.length} unmerged entry(s)`,
+          hint: "Drain or resolve all MergeQueue entries before completing the run.",
+          nextSteps: [
+            `Unmerged entries: ${activeMergeEntries.map((e) => `${e.id}(${e.status})`).join(", ")}.`,
+            "Resolve conflicts or wait for MergeQueue to finish, then retry.",
+          ],
+          details: {
+            reason: "merge_queue_not_empty",
+            entryIds: activeMergeEntries.map((e) => e.id),
+          },
+        };
+        return;
+      }
+
+      const reviewScope = finalReviewScopeForMode(state.mode);
+      if (reviewScope) {
+        const blocker = await evaluateFinalReviewGate(
+          this.deps.verifier,
+          state,
+          reviewScope,
+        );
+        if (blocker) {
+          failure = {
+            code: blocker.code,
+            message: blocker.message,
+            hint: blocker.hint,
+            nextSteps: blocker.nextSteps,
+            details: blocker.details,
+          };
+          return;
+        }
+      }
+
+      const reason = options?.reason?.trim() || "completed";
+      const ts = this.now();
+      const finalized = finalizeNonTerminalLeases(
+        state,
+        { reason: `run_completed:${reason}`, target: "revoked", retireMembers: true },
+        ts,
+      );
+      for (const leaseId of finalized.leaseIds) {
+        revokedLeaseIds.push(leaseId);
+        const lease = state.leases[leaseId];
+        if (lease) toArchive.set(formatAgentRef(lease.agentRef), lease.agentRef);
+      }
+      for (const member of Object.values(state.members)) {
+        if (member.state !== "retired") {
+          toArchive.set(formatAgentRef(member.agentRef), member.agentRef);
+        }
+      }
+      attemptIdsToClear = Object.keys(finalized.state.leases);
+      pendingOutboxCount = state.captainOutbox.filter(
+        (item) => item.status === "pending",
+      ).length;
+
+      const closeSeq = finalized.state.eventSeq + 1;
+      const closeEvent: OrchEvent = {
+        seq: closeSeq,
+        runId,
+        at: ts,
+        type: "run.state_changed",
+        from: state.status,
+        to: "closed",
+        reason,
+      };
+      const nextState: RunState = {
+        ...finalized.state,
+        status: "closed",
+        closeReason: reason,
+        eventSeq: closeSeq,
+        updatedAt: ts,
+      };
+      await this.persistAndEmit(nextState, [...finalized.events, closeEvent]);
+      completedState = nextState;
+      closedReason = reason;
+    });
+
+    if (failure) {
+      return { ok: false, ...(failure as object) } as {
+        ok: false;
+        code: string;
+        message: string;
+        hint?: string;
+        nextSteps?: string[];
+        details?: Record<string, unknown>;
+      };
+    }
+
+    for (const leaseId of revokedLeaseIds) {
+      this.releaseLeaseRole(leaseId);
+    }
+    this.leaseRegistry.revokeRun(runId, `run_completed:${closedReason}`, this.now());
+    this.captainOutbox.cancelTimer(runId);
+    for (const ref of toArchive.values()) {
+      this.leaseRegistry.revokeByAgent(
+        ref,
+        `run_completed:${closedReason}`,
+        this.now(),
+      );
+      await this.deps.driver.abortAgent(ref).catch(() => undefined);
+      await this.deps.driver.archiveAgent(ref).catch(() => undefined);
+    }
+    for (const attemptId of attemptIdsToClear) {
+      this.stallTriage.clearAttemptState(attemptId);
+    }
+
+    return {
+      ok: true,
+      ...(completedState ? { state: completedState } : {}),
+      revokedLeases: revokedLeaseIds.length,
+      pendingOutboxCount,
+    };
+  }
+
+  /**
+   * Unconditional human termination / close (BYPASSES ALL BUSINESS GATES).
+   * Crash-Only state unlock priority: inside the run lock, revokes all active AttemptLeases
+   * (incrementing leaseEpoch), cancels CaptainOutbox / keepalive timers, and persists terminal
+   * status (`closed` or `aborted`) BEFORE any external abortAgent / archiveAgent / worktree cleanup.
+   * Each cleanup step is isolated in its own try/catch so zombie sessions or git errors can NEVER
+   * leave a workspace locked.
+   */
+  async abortOrCloseRun(
+    runId: string,
+    options?: { reason?: string; force?: boolean; status?: "closed" | "aborted" },
+  ): Promise<{
+    ok: boolean;
+    state?: RunState;
+    forced?: boolean;
+    warnings?: string[];
+    code?: string;
+    message?: string;
+    details?: Record<string, unknown>;
+  }> {
+    let failure: {
+      code: string;
+      message: string;
+      details?: Record<string, unknown>;
+    } | null = null;
+    let closedState: RunState | undefined;
+    let closedReason = "";
+    const forced = options?.force === true;
+    let targetRepoRoot = "";
+    let worktreeTaskIds: string[] = [];
+    let revokedLeaseIds: string[] = [];
+    let attemptIdsToClear: string[] = [];
+    const toArchive = new Map<string, AgentRef>();
+
+    await this.deps.store.withRunLock(runId, async () => {
+      toArchive.clear();
+      revokedLeaseIds = [];
+      attemptIdsToClear = [];
+      worktreeTaskIds = [];
+      const state = await this.deps.store.loadSnapshot(runId);
+      if (!state) {
+        failure = { code: "ERR_NOT_FOUND", message: `Run "${runId}" not found` };
+        return;
+      }
+      if (isTerminalRunStatus(state.status)) {
+        if (forced) {
+          closedState = state;
+          closedReason = state.closeReason ?? "already_closed";
+          return;
+        }
+        failure = {
+          code: "ERR_INVALID_STATE",
+          message: `Run "${state.runId}" is already closed`,
+        };
+        return;
+      }
+
+      const baseReason =
+        options?.reason?.trim() || (forced ? "ui_force_close" : "ui_close");
+      const targetStatus: "closed" | "aborted" =
+        options?.status ?? (forced ? "aborted" : "closed");
+      const ts = this.now();
+
+      // 1. Revoke ALL active AttemptLeases (incrementing leaseEpoch) & retire members atomically.
+      const finalized = finalizeNonTerminalLeases(
+        state,
+        { reason: `run_${targetStatus}:${baseReason}`, target: "revoked", retireMembers: true },
+        ts,
+      );
+      for (const leaseId of finalized.leaseIds) {
+        revokedLeaseIds.push(leaseId);
+        const lease = state.leases[leaseId];
+        if (lease) toArchive.set(formatAgentRef(lease.agentRef), lease.agentRef);
+      }
+      for (const member of Object.values(state.members)) {
+        if (member.state !== "retired") {
+          toArchive.set(formatAgentRef(member.agentRef), member.agentRef);
+        }
+      }
+      attemptIdsToClear = Object.keys(finalized.state.leases);
+      targetRepoRoot = state.repoRoot;
+      worktreeTaskIds = Object.values(state.tasks)
+        .filter((task) => task.isolation === "worktree")
+        .map((task) => task.id);
+
+      // 2. Stop CaptainOutbox / keepalive timers immediately before persisting terminal state.
+      this.captainOutbox.cancelTimer(runId);
+
+      // 3. Persist terminal state FIRST so the workspace active-run slot is guaranteed released.
+      const closeSeq = finalized.state.eventSeq + 1;
+      const closeEvent: OrchEvent = {
+        seq: closeSeq,
+        runId,
+        at: ts,
+        type: "run.state_changed",
+        from: state.status,
+        to: targetStatus,
+        reason: baseReason,
+      };
+      const nextState: RunState = {
+        ...finalized.state,
+        status: targetStatus,
+        closeReason: baseReason,
+        closeWarnings: [],
+        eventSeq: closeSeq,
+        updatedAt: ts,
+      };
+
+      await this.persistAndEmit(nextState, [...finalized.events, closeEvent]);
+      closedState = nextState;
+      closedReason = baseReason;
+    });
+
+    if (failure) {
+      return { ok: false, ...(failure as object) } as {
+        ok: false;
+        code: string;
+        message: string;
+        details?: Record<string, unknown>;
+      };
+    }
+
+    const warnings: string[] = [];
+    for (const leaseId of revokedLeaseIds) {
+      try {
+        this.releaseLeaseRole(leaseId);
+      } catch (error) {
+        warnings.push(`releaseLeaseRole(${leaseId}): ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+    try {
+      this.leaseRegistry.revokeRun(runId, `run_closed:${closedReason}`, this.now());
+    } catch (error) {
+      warnings.push(`leaseRegistry.revokeRun: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    try {
+      this.captainOutbox.cancelTimer(runId);
+    } catch (error) {
+      warnings.push(`captainOutbox.cancelTimer: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    for (const ref of toArchive.values()) {
+      try {
+        this.leaseRegistry.revokeByAgent(ref, `run_closed:${closedReason}`, this.now());
+      } catch (error) {
+        warnings.push(`revokeByAgent(${formatAgentRef(ref)}): ${error instanceof Error ? error.message : String(error)}`);
+      }
+      try {
+        await this.deps.driver.abortAgent(ref);
+      } catch (error) {
+        warnings.push(`abortAgent(${formatAgentRef(ref)}): ${error instanceof Error ? error.message : String(error)}`);
+      }
+      try {
+        await this.deps.driver.archiveAgent(ref);
+      } catch (error) {
+        warnings.push(`archiveAgent(${formatAgentRef(ref)}): ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+    for (const attemptId of attemptIdsToClear) {
+      try {
+        this.stallTriage.clearAttemptState(attemptId);
+      } catch (error) {
+        warnings.push(`clearAttemptState(${attemptId}): ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+    if (targetRepoRoot && worktreeTaskIds.length > 0) {
+      const wt = this.worktreesFor(targetRepoRoot);
+      for (const taskId of worktreeTaskIds) {
+        try {
+          await wt.removeTaskWorktree(runId, taskId);
+        } catch (error) {
+          warnings.push(`removeTaskWorktree(${taskId}): ${error instanceof Error ? error.message : String(error)}`);
+        }
+      }
+    }
+
+    if (warnings.length > 0 && closedState) {
+      try {
+        await this.deps.store.withRunLock(runId, async () => {
+          const latest = await this.deps.store.loadSnapshot(runId);
+          if (!latest) return;
+          const patched: RunState = {
+            ...latest,
+            closeWarnings: [...(latest.closeWarnings ?? []), ...warnings],
+            updatedAt: this.now(),
+          };
+          await this.persistAndEmit(patched, []);
+          closedState = patched;
+        });
+      } catch {
+        // Best-effort warning persistence; terminal state is already on disk.
+      }
+    }
+
+    return {
+      ok: true,
+      ...(closedState ? { state: closedState } : {}),
+      forced,
+      ...(warnings.length > 0 ? { warnings } : {}),
+    };
+  }
+
+  /**
+   * Trusted human UI action to close/terminate a run unconditionally.
+   * Delegates directly to `abortOrCloseRun` so business review gates can never trap the human close button.
+   */
+  async closeRunFromUi(
+    runId: string,
+    options?: { reason?: string; force?: boolean; status?: "closed" | "aborted" },
+  ): Promise<{
+    ok: boolean;
+    state?: RunState;
+    forced?: boolean;
+    warnings?: string[];
+    code?: string;
+    message?: string;
+    details?: Record<string, unknown>;
+  }> {
+    return await this.abortOrCloseRun(runId, options);
+  }
+
+  /**
+   * Hot-update the active run's ReviewPolicy (escape hatch during an active run).
+   * If lowering quorum (e.g. to 0) or existing passes now satisfy the active gate, immediately
+   * wakes Captain to advance completion/delivery; if new allowedRoles were added, notifies Captain
+   * so failed/blocked review tasks can be reassigned immediately.
+   */
+  async setReviewPolicyFromUi(
+    runId: string,
+    reviewPolicy: ReviewPolicy,
+    options?: { reason?: string },
+  ): Promise<{
+    ok: boolean;
+    state?: RunState;
+    finalGateReleased: boolean;
+    addedAllowedRoles: string[];
+    flushed: boolean;
+    code?: string;
+    message?: string;
+    details?: Record<string, unknown>;
+  }> {
+    let failure: {
+      code: string;
+      message: string;
+      details?: Record<string, unknown>;
+    } | null = null;
+    let updatedState: RunState | undefined;
+    let finalGateReleased = false;
+    let addedAllowedRoles: string[] = [];
+    let prevPolicy: ReviewPolicy | null = null;
+    let nextPolicy: ReviewPolicy | null = null;
+
+    await this.deps.store.withRunLock(runId, async () => {
+      const state = await this.deps.store.loadSnapshot(runId);
+      if (!state) {
+        failure = { code: "ERR_NOT_FOUND", message: `Run "${runId}" not found` };
+        return;
+      }
+      if (isTerminalRunStatus(state.status)) {
+        failure = {
+          code: "ERR_INVALID_STATE",
+          message: `Cannot change review policy for closed run "${state.runId}"`,
+          details: { runId: state.runId, status: state.status },
+        };
+        return;
+      }
+      const topology = await this.resolveRunTopology(state);
+      const roles = topology?.roles ?? [];
+      const normalized = resolveEffectiveReviewPolicy(reviewPolicy, roles);
+      if (topology) {
+        const modesToValidate: Array<"team" | "contract"> =
+          state.mode === "team"
+            ? ["team"]
+            : state.mode === "contract"
+              ? ["contract"]
+              : [];
+        const validationErrors = validateReviewPolicyForTopology(
+          normalized,
+          topology,
+          {
+            modes: modesToValidate,
+            enabledRolesMask: state.enabledRoles,
+          },
+        );
+        if (validationErrors.length > 0) {
+          const describeIssue = (item: (typeof validationErrors)[number]): string =>
+            item.code === "allowed_roles_empty"
+              ? `${item.gate} requires at least one allowed review role when quorum=${item.required}`
+              : `${item.gate} requires total review concurrency >= ${item.required} in mode "${item.mode}" (available: ${item.available})`;
+          failure = {
+            code: "ERR_CONTRACT_VIOLATION",
+            message: validationErrors.map(describeIssue).join("; "),
+            details: {
+              runId: state.runId,
+              issues: validationErrors,
+            },
+          };
+          return;
+        }
+      }
+
+      prevPolicy = resolveRunReviewPolicy(state);
+      nextPolicy = normalized;
+
+      const scope = finalReviewScopeForMode(state.mode);
+      const prevAllowed = scope
+        ? new Set(resolveAllowedReviewRoles(state, scope))
+        : new Set<string>();
+      const prevBlocker = scope
+        ? await evaluateFinalReviewGate(this.deps.verifier, state, scope)
+        : null;
+
+      const ts = this.now();
+      const nextSeq = state.eventSeq + 1;
+      const ev: OrchEvent = {
+        seq: nextSeq,
+        runId,
+        at: ts,
+        type: "run.review_policy_changed",
+        from: prevPolicy,
+        to: nextPolicy,
+        ...(options?.reason ? { reason: options.reason } : {}),
+      };
+      const candidateState: RunState = {
+        ...state,
+        reviewPolicy: nextPolicy,
+        eventSeq: nextSeq,
+        updatedAt: ts,
+      };
+      const nextAllowed = scope
+        ? resolveAllowedReviewRoles(candidateState, scope)
+        : [];
+      addedAllowedRoles = nextAllowed.filter((r) => !prevAllowed.has(r));
+
+      const nextBlocker = scope
+        ? await evaluateFinalReviewGate(this.deps.verifier, candidateState, scope)
+        : null;
+      finalGateReleased = prevBlocker !== null && nextBlocker === null;
+
+      await this.persistAndEmit(candidateState, [ev]);
+      updatedState = candidateState;
+    });
+
+    if (failure !== null) {
+      const f = failure as {
+        code: string;
+        message: string;
+        details?: Record<string, unknown>;
+      };
+      return {
+        ok: false,
+        finalGateReleased: false,
+        addedAllowedRoles: [],
+        flushed: false,
+        code: f.code,
+        message: f.message,
+        ...(f.details !== undefined ? { details: f.details } : {}),
+      };
+    }
+
+    let flushed = false;
+    if (updatedState && nextPolicy) {
+      this.captainOutbox.resetSendBackoff(runId);
+      const stamp = updatedState.updatedAt;
+      const activeScope = finalReviewScopeForMode(updatedState.mode);
+      const summaryParts: string[] = [
+        `[review_policy_changed] User updated ReviewPolicy for run "${runId}".`,
+      ];
+      if (finalGateReleased) {
+        const nextAction =
+          updatedState.mode === "contract"
+            ? 'orch_merge(action="deliver") / orch_run(action="complete")'
+            : 'orch_run(action="complete")';
+        summaryParts.push(
+          `The active ${activeScope ?? "final"} review gate is now SATISFIED and released — proceed with ${nextAction} immediately.`,
+        );
+      }
+      if (addedAllowedRoles.length > 0) {
+        summaryParts.push(
+          `Newly authorized review role(s): [${addedAllowedRoles.join(", ")}]. You may reassign any blocked/failed review task to these roles via orch_tasks(action="reassign").`,
+        );
+      }
+      await this.notifyCaptain(
+        runId,
+        summaryParts.join(" "),
+        `run.review_policy_changed:${runId}:${stamp}`,
+        { kind: "review_policy_changed", wakeRequired: true, immediate: true },
+      );
+      flushed = await this.flushCaptainOutbox(runId);
+      await this.advanceRun(runId);
+    }
+
+    const latest = (await this.deps.store.loadSnapshot(runId)) ?? updatedState;
+    return {
+      ok: true,
+      ...(latest ? { state: latest } : {}),
+      finalGateReleased,
+      addedAllowedRoles,
+      flushed,
+    };
+  }
+
   async retryMemberPendingDeliveries(runId: string, role: string): Promise<number> {
     let targetRef: AgentRef | null = null;
     let sourceAgentId = "";
@@ -547,7 +1324,7 @@ export class OrchestratorEngine {
 
     await this.deps.store.withRunLock(runId, async () => {
       const state = await this.deps.store.loadSnapshot(runId);
-      if (!state || state.status === "closed") return;
+      if (!state || isTerminalRunStatus(state.status)) return;
       const member = state.members[role];
       if (!member || member.state === "retired" || member.pendingDeliveries.length === 0) {
         return;
@@ -1373,7 +2150,10 @@ export class OrchestratorEngine {
       input.gate ??
       input.teamTopology?.defaultGate ??
       modePolicy.defaultGate;
-    const effectiveStatus = modePolicy.skipBriefAndKickoff ? "active" : "draft";
+    const effectiveStatus =
+      modePolicy.skipBriefAndKickoff || effectiveGate === "auto"
+        ? "active"
+        : "draft";
     // Only L3 (allowMergeQueue === true) eagerly initializes orch/<runId>/main;
     // L1/L2 stay in-place on the user's working branch without creating a git branch.
     // Keep the schema-required placeholder string because RunStateSchema.integrationBranch
@@ -1440,6 +2220,36 @@ export class OrchestratorEngine {
           });
     const customDisplayName = explicitDisplayName !== null;
 
+    const effectiveReviewPolicy = resolveEffectiveReviewPolicy(
+      input.reviewPolicy ?? resolvedTopology.reviewPolicy,
+      resolvedTopology.roles,
+    );
+    const activeReviewModes: Array<"team" | "contract"> =
+      effectiveMode === "team"
+        ? ["team"]
+        : effectiveMode === "contract"
+          ? ["contract"]
+          : [];
+    if (activeReviewModes.length > 0 && input.reviewPolicy !== undefined) {
+        const policyIssues = validateReviewPolicyForTopology(
+          effectiveReviewPolicy,
+          resolvedTopology,
+          {
+            modes: activeReviewModes,
+            enabledRolesMask: enabledRoles,
+          },
+        );
+        if (policyIssues.length > 0) {
+          const describeIssue = (item: (typeof policyIssues)[number]): string =>
+            item.code === "allowed_roles_empty"
+              ? `${item.gate} requires at least one allowed review role when quorum=${item.required}`
+              : `${item.gate} requires total review concurrency >= ${item.required} in mode "${item.mode}" (available: ${item.available})`;
+          throw new Error(
+            `ERR_CONTRACT_VIOLATION: Invalid reviewPolicy for run (${effectiveMode}): ${policyIssues.map(describeIssue).join("; ")}`,
+          );
+        }
+    }
+
     const state: RunState = {
       runId,
       bootId: this.bootId,
@@ -1454,6 +2264,7 @@ export class OrchestratorEngine {
       mode: effectiveMode,
       modeLocked: true,
       enabledRoles,
+      reviewPolicy: effectiveReviewPolicy,
       ...(input.testAuthorExempt !== undefined
         ? { testAuthorExempt: input.testAuthorExempt }
         : {}),

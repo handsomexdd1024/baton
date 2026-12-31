@@ -26,7 +26,7 @@ export const CAPTAIN_TOOL_METADATA: Readonly<
   orch_run: {
     title: "Orchestrator Run Control / 运行控制",
     description:
-      "Create, submit/confirm brief, change merge strategy, pause, resume, resume_wake, or close an orchestrator run (mode and enabled roles are immutable after creation; keep the run active and reuse team members by default). 创建运行、提交/确认 Brief、修改合并策略、暂停、恢复、恢复自动唤醒或关闭运行（创建后模式与启用角色不可变更）。Actions: create{teamName,mode,gate?,mergeStrategy?,enabledRoles?,testAuthorExempt?} | brief{runId,title,goal,acceptance[]} | kickoff{runId} | pause|resume|resume_wake{runId,reason?} | set_merge_strategy{runId,mergeStrategy} | close{runId,confirmDisband?,reason?}.",
+      "Create, submit/confirm brief, change merge strategy, pause, resume, resume_wake, complete, or close an orchestrator run (mode and enabled roles are immutable after creation; keep the run active and reuse team members by default). 创建运行、提交/确认 Brief、修改合并策略、暂停、恢复、恢复自动唤醒、正常完结或关闭运行（创建后模式与启用角色不可变更）。Actions: create{teamName,mode,gate?,reviewPolicy?,mergeStrategy?,enabledRoles?,testAuthorExempt?} | brief{runId,title,goal,acceptance[]} | kickoff{runId} | pause|resume|resume_wake{runId,reason?} | set_merge_strategy{runId,mergeStrategy} | complete{runId,reason?} | close{runId,confirmDisband?,reason?}.",
   },
   orch_tasks: {
     title: "Orchestrator Task DAG / 任务编排",

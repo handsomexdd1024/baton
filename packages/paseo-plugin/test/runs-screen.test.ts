@@ -832,4 +832,128 @@ describe("RunsScreen regressions extracted from contracts.test.ts", () => {
       mockLocale = prevLocale;
     }
   });
+
+  it("RunsScreen shows force-close warning modal for L2/L3 runs without full review and upgrades stale review rejection", async () => {
+    const { RunsScreen } = await import("../client/screens/RunsScreen.js");
+    const controlMutate = vi.fn();
+    const l2PendingRun = {
+      runId: "run-l2-pending",
+      teamName: "standard-team",
+      displayName: "L2 Pending Review",
+      customDisplayName: false,
+      mode: "team" as const,
+      gate: "auto" as const,
+      mergeStrategy: "rebase" as const,
+      status: "active" as const,
+      repoRoot: "/repo",
+      baseBranch: "main",
+      integrationBranch: "orch/run-l2-pending/main",
+      taskCount: 2,
+      activeTaskCount: 0,
+      stalledTaskCount: 0,
+      waitingTaskCount: 0,
+      activeMemberCount: 1,
+      pendingApprovalCount: 0,
+      finalReviewStatus: "pending" as const,
+      updatedAt: 3000,
+    };
+    const l3StaleRun = {
+      ...l2PendingRun,
+      runId: "run-l3-stale",
+      displayName: "L3 Stale Review",
+      mode: "contract" as const,
+      finalReviewStatus: "passed" as const,
+      updatedAt: 2500,
+    };
+    mockUseSubscription.mockReturnValue({ status: "live" });
+    mockUseQuery.mockImplementation((opts) => {
+      const key = opts.queryKey as readonly unknown[];
+      if (key[1] === "runs") {
+        return {
+          data: { runs: [l2PendingRun, l3StaleRun] },
+          isPending: false,
+          isError: false,
+          refetch: async () => undefined,
+        };
+      }
+      if (key[1] === "catalog") {
+        return {
+          data: { workspaces: [], hosts: [], providers: [] },
+          isPending: false,
+          isError: false,
+          refetch: async () => undefined,
+        };
+      }
+      if (key[1] === "teams") {
+        return { data: { teams: [] }, isPending: false, isError: false, refetch: async () => undefined };
+      }
+      return { data: undefined, isPending: false, isError: false, refetch: async () => undefined };
+    });
+    mockUseMutation.mockImplementation(() => ({
+      mutate: controlMutate,
+      mutateAsync: async (arg: unknown) => controlMutate(arg),
+      isPending: false,
+    }));
+    const theme = {
+      colors: {
+        surface0: "#ffffff",
+        surface1: "#f4f6f5",
+        surface2: "#e8ecea",
+        border: "#cdd4d1",
+        foreground: "#171c1a",
+        foregroundMuted: "#55605c",
+        accent: "#20744a",
+        accentForeground: "#ffffff",
+        statusSuccess: "#1f7a4c",
+        statusWarning: "#9b6b00",
+        statusDanger: "#b42318",
+      },
+      fontSize: { sm: 12, base: 14, lg: 16, "2xl": 20, code: 12 },
+    };
+
+    const state: HookState = { slots: [], cursor: 0, effects: [] };
+    const props = {
+      theme: theme as never,
+      layout: { compact: false } as never,
+      params: {},
+      navigation: undefined,
+    };
+
+    // 1) L2 pending review -> immediate force-close warning modal + force_close payload
+    controlMutate.mockResolvedValueOnce({ ok: true, action: "force_close", forced: true, run: { ...l2PendingRun, status: "aborted" } });
+    const initial = renderWithState(() => RunsScreen(props as never), state);
+    (findByTestId(initial.tree, "run-close-btn-run-l2-pending")[0]!.props.onPress as () => void)();
+    const l2ModalTree = renderWithState(() => RunsScreen(props as never), state);
+    const l2ModalText = collectText(findByTestId(l2ModalTree.tree, "orch-confirm-modal")[0]!);
+    expect(l2ModalText).toContain("runsScreen.confirmForceCloseMessage");
+    expect(l2ModalText).toContain("runsScreen.confirmForceCloseWarningDetail");
+    expect(l2ModalText).toContain("runs.forceCloseConfirmBtn");
+    (findByTestId(l2ModalTree.tree, "orch-confirm-modal-confirm")[0]!.props.onPress as () => void)();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(controlMutate).toHaveBeenCalledWith({
+      action: "force_close",
+      runId: "run-l2-pending",
+      reason: "closed from Runs screen",
+    });
+
+    // 2) L3 passed review -> normal close modal closes unconditionally via action: "close"
+    controlMutate.mockClear();
+    controlMutate.mockResolvedValueOnce({
+      ok: true,
+      action: "close",
+      run: { ...l3StaleRun, status: "closed" },
+    });
+    const ready = renderWithState(() => RunsScreen(props as never), state);
+    (findByTestId(ready.tree, "run-close-btn-run-l3-stale")[0]!.props.onPress as () => void)();
+    const normalTree = renderWithState(() => RunsScreen(props as never), state);
+    const normalText = collectText(findByTestId(normalTree.tree, "orch-confirm-modal")[0]!);
+    expect(normalText).toContain("runsScreen.confirmCloseMessage");
+    (findByTestId(normalTree.tree, "orch-confirm-modal-confirm")[0]!.props.onPress as () => void)();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(controlMutate).toHaveBeenNthCalledWith(1, {
+      action: "close",
+      runId: "run-l3-stale",
+      reason: "closed from Runs screen",
+    });
+  });
 });

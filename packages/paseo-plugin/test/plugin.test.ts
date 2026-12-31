@@ -1146,6 +1146,172 @@ describe("Paseo plugin bridge, hooks, RPCs, manifest & boundary audits", () => {
     const strategyRun = (await engine.getRun(run.runId))!;
     expect(strategyRun.mergeStrategy).toBe("merge");
 
+    // Verify orch.run.control kickoff confirms awaiting_brief run, wakes Captain, and returns structured { ok: false } on invalid state.
+    const briefRun = await engine.createRun({
+      repoRoot,
+      baseBranch: "main",
+      teamName: run.teamName,
+      mode: "contract",
+      gate: "brief-confirm",
+      language: "en",
+      captainRef: { hostId: "local", workspaceId: "ws-plugin", agentId: "cap-brief" },
+    });
+    const briefSubmitted = await engine.deps.store.withRunLock(briefRun.runId, async () => {
+      const snap = (await engine.deps.store.loadSnapshot(briefRun.runId))!;
+      const next = {
+        ...snap,
+        status: "awaiting_brief" as const,
+        captainWakePaused: true,
+        brief: {
+          title: "Brief RPC confirm",
+          goal: "Verify kickoff RPC",
+          acceptance: ["confirmed"],
+          estimatedRoles: [],
+          risks: [],
+          submittedAt: Date.now() - 1_000,
+        },
+      };
+      await engine.persistAndEmit(next, []);
+      return next;
+    });
+    expect(briefSubmitted.status).toBe("awaiting_brief");
+
+    const kickoffRes = (await mock.handlers.get(orchRunControlRpc.name)!(
+      { action: "kickoff", runId: briefRun.runId },
+      { paseo: mock.paseo },
+    )) as { ok: boolean; action: string; run: { status: string; captainWakePaused: boolean; brief?: { confirmedAt?: number } } };
+    expect(kickoffRes.ok).toBe(true);
+    expect(kickoffRes.action).toBe("kickoff");
+    expect(kickoffRes.run.status).toBe("active");
+    expect(kickoffRes.run.captainWakePaused).toBe(false);
+    expect(kickoffRes.run.brief?.confirmedAt).toBeTypeOf("number");
+
+    const missingKickoffRes = (await mock.handlers.get(orchRunControlRpc.name)!(
+      { action: "kickoff", runId: "run-nonexistent" },
+      { paseo: mock.paseo },
+    )) as { ok: false; action: string; code?: string; message: string; hint?: string };
+    expect(missingKickoffRes.ok).toBe(false);
+    expect(missingKickoffRes.action).toBe("kickoff");
+    expect(missingKickoffRes.message.length).toBeGreaterThan(0);
+
+    // Verify set_gate switches run to auto and releases awaiting_brief gate.
+    const setGateRun = await engine.createRun({
+      repoRoot,
+      baseBranch: "main",
+      teamName: run.teamName,
+      mode: "team",
+      gate: "brief-confirm",
+      language: "en",
+      captainRef: { hostId: "local", workspaceId: "ws-plugin", agentId: "cap-gate" },
+    });
+    await engine.deps.store.withRunLock(setGateRun.runId, async () => {
+      const snap = (await engine.deps.store.loadSnapshot(setGateRun.runId))!;
+      await engine.persistAndEmit(
+        {
+          ...snap,
+          status: "awaiting_brief",
+          brief: {
+            title: "Switch gate RPC",
+            goal: "Switch to auto",
+            acceptance: ["auto"],
+            estimatedRoles: [],
+            risks: [],
+            submittedAt: Date.now() - 1_000,
+          },
+        },
+        [],
+      );
+    });
+    const setGateRes = (await mock.handlers.get(orchRunControlRpc.name)!(
+      { action: "set_gate", runId: setGateRun.runId, gate: "auto", reason: "ui_test" },
+      { paseo: mock.paseo },
+    )) as { ok: boolean; action: string; run: { gate: string; status: string } };
+    expect(setGateRes.ok).toBe(true);
+    expect(setGateRes.action).toBe("set_gate");
+    expect(setGateRes.run.gate).toBe("auto");
+    expect(setGateRes.run.status).toBe("active");
+
+    // Verify L2 and L3 runs without full review report finalReviewStatus="pending",
+    // require force confirmation via orch.run.control(close), and close when force=true.
+    for (const mode of ["team", "contract"] as const) {
+      const reviewGatedRun = await engine.createRun({
+        repoRoot,
+        baseBranch: "main",
+        teamName: run.teamName,
+        mode,
+        gate: "auto",
+        language: "en",
+        captainRef: { hostId: "local", workspaceId: "ws-plugin", agentId: `cap-close-${mode}` },
+      });
+      await engine.deps.store.withRunLock(reviewGatedRun.runId, async () => {
+        const snap = (await engine.deps.store.loadSnapshot(reviewGatedRun.runId))!;
+        await engine.persistAndEmit(
+          {
+            ...snap,
+            status: "active",
+            tasks: {
+              "t-impl": {
+                id: "t-impl",
+                grade: "contract",
+                kind: "implementation",
+                title: "Pending final review impl",
+                objective: "Edit file",
+                role: "engineer",
+                isolation: "shared-soft",
+                inScope: ["README.md"],
+                outOfScope: [],
+                acceptance: [],
+                verifyCommands: [],
+                dependsOn: [],
+                status: "done",
+                activeAttemptId: null,
+                reviewQuorum: 0,
+                reviewedTaskId: undefined,
+                reviewScope: "task",
+                reviewTargetHead: undefined,
+                verdict: undefined,
+                contractRevision: 1,
+                failureStreak: 0,
+                repairRound: 0,
+                maxRepairRounds: 2,
+                planApprovalRequired: false,
+                createdAt: Date.now() - 1_000,
+                updatedAt: Date.now() - 1_000,
+              },
+            },
+          },
+          [],
+        );
+      });
+
+      const listed = (await mock.handlers.get(orchRunsListRpc.name)!(
+        { includeClosed: false },
+        { paseo: mock.paseo },
+      )) as { runs: Array<{ runId: string; finalReviewStatus?: string }> };
+      expect(
+        listed.runs.find((item) => item.runId === reviewGatedRun.runId)?.finalReviewStatus,
+      ).toBe("pending");
+
+      // Normal completion is blocked when final review has not passed
+      const blockedComplete = (await mock.handlers.get(orchRunControlRpc.name)!(
+        { action: "complete", runId: reviewGatedRun.runId, reason: "ui_complete_test" },
+        { paseo: mock.paseo },
+      )) as { ok: boolean; action: string; code?: string };
+      expect(blockedComplete.ok).toBe(false);
+      expect(blockedComplete.action).toBe("complete");
+      expect(blockedComplete.code).toBe("ERR_REVIEW_GATE_PENDING");
+
+      // Human force_close unconditionally bypasses final review gate and unlocks the workspace
+      const forcedClose = (await mock.handlers.get(orchRunControlRpc.name)!(
+        { action: "force_close", runId: reviewGatedRun.runId, reason: "ui_close_test" },
+        { paseo: mock.paseo },
+      )) as { ok: boolean; action: string; forced?: boolean; run: { status: string } };
+      expect(forcedClose.ok).toBe(true);
+      expect(forcedClose.action).toBe("force_close");
+      expect(forcedClose.forced).toBe(true);
+      expect(forcedClose.run.status).toBe("aborted");
+    }
+
     await engine.stop();
   });
 

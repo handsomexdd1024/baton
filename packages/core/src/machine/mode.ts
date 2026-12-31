@@ -1,11 +1,16 @@
 import {
   agentRefEquals,
+  DEFAULT_REVIEW_ALLOWED_ROLES,
   err,
+  isTerminalRunStatus,
   ok,
+  resolveEffectiveReviewPolicy,
   type HumanGate,
   type KernelResult,
   type OrchEvent,
   type PromoteTaskInput,
+  type ReviewPolicy,
+  type ReviewScope,
   type RunMode,
   type RunOverlay,
   type RunState,
@@ -330,6 +335,88 @@ export function isRoleEnabledForRun(
   );
 }
 
+export function resolveRunReviewPolicy(
+  state: Pick<RunState, "reviewPolicy" | "teamTopology">,
+): ReviewPolicy {
+  if (state.reviewPolicy) {
+    return resolveEffectiveReviewPolicy(
+      state.reviewPolicy,
+      state.teamTopology?.roles ?? [],
+    );
+  }
+  if (state.teamTopology) {
+    return resolveEffectiveReviewPolicy(
+      state.teamTopology.reviewPolicy,
+      state.teamTopology.roles,
+    );
+  }
+  return {
+    l2: {
+      finalReview: {
+        quorum: 1,
+        allowedRoles: [...DEFAULT_REVIEW_ALLOWED_ROLES],
+      },
+    },
+    l3: {
+      sliceReview: {
+        scope: "high-risk",
+        quorum: 1,
+        allowedRoles: [...DEFAULT_REVIEW_ALLOWED_ROLES],
+      },
+      finalReview: {
+        quorum: 1,
+        allowedRoles: [...DEFAULT_REVIEW_ALLOWED_ROLES],
+      },
+    },
+  };
+}
+
+export function resolveAllowedReviewRoles(
+  state: Pick<RunState, "mode" | "reviewPolicy" | "teamTopology">,
+  scope: ReviewScope,
+): string[] {
+  const policy = resolveRunReviewPolicy(state);
+  if (scope === "run") {
+    return [...policy.l2.finalReview.allowedRoles];
+  }
+  if (scope === "delivery") {
+    return [...policy.l3.finalReview.allowedRoles];
+  }
+  return state.mode === "contract"
+    ? [...policy.l3.sliceReview.allowedRoles]
+    : [...policy.l2.finalReview.allowedRoles];
+}
+
+export function isRoleAllowedForReview(
+  state: Pick<RunState, "mode" | "reviewPolicy" | "teamTopology">,
+  role: string,
+  scope: ReviewScope,
+): boolean {
+  const trimmed = role.trim();
+  if (trimmed.length === 0) return false;
+  const allowed = resolveAllowedReviewRoles(state, scope);
+  if (allowed.length === 0) return false;
+  const family = resolveRoleFamily(trimmed, state.teamTopology);
+  return allowed.some((entry) => {
+    const clean = entry.trim();
+    return (
+      clean === trimmed ||
+      clean === family ||
+      resolveRoleFamily(clean, state.teamTopology) === family
+    );
+  });
+}
+
+export function resolveFinalReviewQuorum(
+  state: Pick<RunState, "reviewPolicy" | "teamTopology">,
+  scope: "run" | "delivery",
+): 0 | 1 | 2 {
+  const policy = resolveRunReviewPolicy(state);
+  return scope === "run"
+    ? policy.l2.finalReview.quorum
+    : policy.l3.finalReview.quorum;
+}
+
 export function resolveEffectiveReviewQuorum(
   mode: RunMode,
   task: Pick<
@@ -337,7 +424,32 @@ export function resolveEffectiveReviewQuorum(
     "reviewQuorum" | "difficulty" | "kind" | "riskGate" | "testAuthor"
   >,
   runOverlay?: Pick<RunOverlay, "reviewQuorum">,
+  reviewPolicy?: ReviewPolicy,
 ): 0 | 1 | 2 {
+  if (
+    reviewPolicy &&
+    mode === "contract" &&
+    (isPhase2WriteKind(task.kind) || task.testAuthor === true)
+  ) {
+    const slice = reviewPolicy.l3.sliceReview;
+    if (slice.scope === "off") {
+      return 0;
+    }
+    const qualifies =
+      slice.scope === "all" ||
+      task.riskGate === true ||
+      task.difficulty === "L" ||
+      task.difficulty === "X";
+    const taskExplicit: 0 | 1 | 2 =
+      task.reviewQuorum === 1 || task.reviewQuorum === 2 ? task.reviewQuorum : 0;
+    const policyBase: 0 | 1 | 2 = qualifies
+      ? (Math.max(slice.quorum, taskExplicit) as 1 | 2)
+      : taskExplicit;
+    return Math.min(
+      2,
+      Math.max(policyBase, runOverlay?.reviewQuorum ?? policyBase),
+    ) as 0 | 1 | 2;
+  }
   const baseQuorum: 0 | 1 | 2 =
     task.reviewQuorum === 1 || task.reviewQuorum === 2
       ? task.reviewQuorum
@@ -383,6 +495,7 @@ export function hasIndependentReviewPass(
     state.mode,
     task,
     state.runOverlay,
+    state.reviewPolicy,
   );
   if (required === 0) return true;
   const doneReviews = Object.values(state.tasks).filter((candidate) => {
@@ -390,6 +503,12 @@ export function hasIndependentReviewPass(
     if (candidate.reviewedTaskId !== task.id) return false;
     if (candidate.status !== "done") return false;
     if (!candidate.verdict) return false;
+    if (
+      !isRoleAllowedForReview(state, candidate.role, "task") ||
+      !isRoleAllowedForReview(state, candidate.verdict.reviewerRole, "task")
+    ) {
+      return false;
+    }
     if (
       task.evidence?.kind === "git-diff" &&
       candidate.verdict.verdictStartTreeHash !== task.evidence.resultTreeHash
@@ -713,7 +832,7 @@ export function transitionRunMode(
   targetMode: RunMode,
   _now: number,
 ): KernelResult<{ state: RunState; events: OrchEvent[] }> {
-  if (state.status === "closed") {
+  if (isTerminalRunStatus(state.status)) {
     return err(
       "ERR_INVALID_STATE",
       `Cannot change mode of closed run "${state.runId}"`,
@@ -750,7 +869,7 @@ export function promoteTaskToContract(
   _now: number,
   _hostIsRemote?: boolean,
 ): KernelResult<{ state: RunState; task: TaskContract; events: OrchEvent[] }> {
-  if (state.status === "closed") {
+  if (isTerminalRunStatus(state.status)) {
     return err(
       "ERR_INVALID_STATE",
       `Cannot promote tasks in closed run "${state.runId}"`,

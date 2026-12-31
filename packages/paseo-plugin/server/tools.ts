@@ -5,6 +5,7 @@ import {
   MEMBER_TOOL_METADATA,
   MEMBER_TOOL_NAMES,
   MEMBER_TOOL_SCHEMAS,
+  ReviewPolicySchema,
   type AgentRef,
   type CaptainToolName,
   type MemberToolName,
@@ -289,7 +290,11 @@ function buildAgentTool(
   name: string,
   meta: OrchestratorToolMetadata,
   input: (typeof CAPTAIN_TOOL_SCHEMAS)[CaptainToolName] | (typeof MEMBER_TOOL_SCHEMAS)[MemberToolName],
-  invoke: (rawInput: unknown, callerRef: AgentRef) => Promise<ToolCallResult>,
+  invoke: (
+    rawInput: unknown,
+    callerRef: AgentRef,
+    context: AgentToolContext,
+  ) => Promise<ToolCallResult>,
   options: OrchestratorToolFactoryOptions,
 ): AgentToolDefinition {
   const fallbackHostId = options.defaultHostId ?? "local";
@@ -302,7 +307,7 @@ function buildAgentTool(
       const callerRef = options.resolveCallerRef
         ? options.resolveCallerRef(context)
         : defaultCallerRef(context, fallbackHostId);
-      const result = await invoke(rawInput, callerRef);
+      const result = await invoke(rawInput, callerRef, context);
       return toAgentToolResult(result);
     },
   });
@@ -322,7 +327,33 @@ export function createCaptainAgentTools(
       name,
       CAPTAIN_TOOL_METADATA[name],
       CAPTAIN_TOOL_SCHEMAS[name],
-      (rawInput, callerRef) => router.callCaptainTool(name, rawInput, callerRef),
+      (rawInput, callerRef, context) => {
+        if (
+          name === "orch_run" &&
+          rawInput &&
+          typeof rawInput === "object" &&
+          (rawInput as Record<string, unknown>).action === "create" &&
+          (rawInput as Record<string, unknown>).reviewPolicy === undefined
+        ) {
+          const meta = context.agent.metadata as
+            | Record<string, unknown>
+            | undefined;
+          const parsedPolicy = ReviewPolicySchema.safeParse(
+            meta?.["orchestrator.reviewPolicy"],
+          );
+          if (parsedPolicy.success) {
+            return router.callCaptainTool(
+              name,
+              {
+                ...(rawInput as Record<string, unknown>),
+                reviewPolicy: parsedPolicy.data,
+              },
+              callerRef,
+            );
+          }
+        }
+        return router.callCaptainTool(name, rawInput, callerRef);
+      },
       options,
     ),
   );

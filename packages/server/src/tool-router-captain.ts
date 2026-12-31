@@ -11,6 +11,7 @@ import {
   finalizeNonTerminalLeases,
   hasAnyVerifyCommands,
   hasIndependentReviewPass,
+  isRoleAllowedForReview,
   isRoleEnabledForRun,
   isMergeableTaskKind,
   isWorkspaceWriterKind,
@@ -21,9 +22,11 @@ import {
   recordCommLog,
   recordSharedNoteMeta,
   requestApproval,
+  resolveAllowedReviewRoles,
   resolveApproval,
   resolveDefaultIsolation,
   resolveEffectiveReviewQuorum,
+  resolveFinalReviewQuorum,
   resolveTaskVerifyCommands,
   resolveRoleFamily,
   ROLE_UNRESOLVED_REASON,
@@ -43,6 +46,7 @@ import {
   agentRefEquals,
   buildErrorPayload,
   formatAgentRef,
+  isTerminalRunStatus,
   type AgentRef,
   type BusyDeliveryBehavior,
   type MemberRecord,
@@ -56,6 +60,7 @@ import {
   type OrchRunInput,
   type OrchStatusInput,
   type OrchTasksInput,
+  type ReviewScope,
   type RunState,
   type TaskContract,
   type TaskIsolation,
@@ -94,18 +99,39 @@ async function prepareFinalReviewTaskInputs(
   | { ok: false; error: ToolError }
 > {
   const prepared: NewTaskInput[] = [];
+  const batchScopeCounts = new Map<"run" | "delivery", number>();
   for (const task of tasks) {
+    if (task.kind === "review") {
+      const reviewScope: ReviewScope = task.reviewScope ?? "task";
+      if (!isRoleAllowedForReview(state, task.role, reviewScope)) {
+        const allowedRoles = resolveAllowedReviewRoles(state, reviewScope);
+        return {
+          ok: false,
+          error: {
+            code: "ERR_ROLE_NOT_ALLOWED_FOR_REVIEW",
+            message: `Role "${task.role}" is not allowed to perform ${reviewScope} review for task "${task.title}"`,
+            hint: "该角色不在当前门禁允许的审查角色列表中",
+            details: {
+              runId: state.runId,
+              role: task.role,
+              reviewScope,
+              allowedRoles,
+            },
+          },
+        };
+      }
+    }
     const scope = task.reviewScope;
     if (scope !== "run" && scope !== "delivery") {
       prepared.push(task);
       continue;
     }
-    if (task.kind !== "review" || task.role !== "reviewer") {
+    if (task.kind !== "review") {
       return {
         ok: false,
         error: {
           code: "ERR_CONTRACT_VIOLATION",
-          message: `Final review task "${task.title}" must have role="reviewer" and kind="review"`,
+          message: `Final review task "${task.title}" must have kind="review"`,
           details: { reviewScope: scope },
         },
       };
@@ -141,18 +167,30 @@ async function prepareFinalReviewTaskInputs(
         },
       };
     }
-    const pendingReview = Object.values(state.tasks).some(
+    const quorum = resolveFinalReviewQuorum(state, scope);
+    const maxConcurrentFinalReviews = Math.max(1, quorum);
+    const activeFinalReviews = Object.values(state.tasks).filter(
       (existing) => existing.reviewScope === scope && existing.status !== "done" && existing.status !== "cancelled",
-    );
-    if (pendingReview) {
+    ).length;
+    const nextBatchCount = (batchScopeCounts.get(scope) ?? 0) + 1;
+    if (activeFinalReviews + nextBatchCount > maxConcurrentFinalReviews) {
       return {
         ok: false,
         error: {
           code: "ERR_INVALID_STATE",
-          message: `A ${scope} final review is already active; wait for its verdict instead of duplicating it`,
+          message:
+            maxConcurrentFinalReviews > 1
+              ? `${activeFinalReviews} ${scope} final review(s) are already active (quorum=${quorum}); wait for verdicts instead of creating more than ${maxConcurrentFinalReviews}`
+              : `A ${scope} final review is already active; wait for its verdict instead of duplicating it`,
+          details: {
+            reviewScope: scope,
+            quorum,
+            activeFinalReviews,
+          },
         },
       };
     }
+    batchScopeCounts.set(scope, nextBatchCount);
     try {
       const target = await computeFinalReviewTarget(engine.deps.verifier, state, scope);
       if (!target.head) {
@@ -390,6 +428,7 @@ async function handleRun(engine: OrchestratorEngine, input: OrchRunInput, caller
         captainRef: callerRef,
         ...(input.budget !== undefined ? { budget: input.budget } : {}),
         ...(input.runOverlay !== undefined ? { runOverlay: input.runOverlay } : {}),
+        ...(input.reviewPolicy !== undefined ? { reviewPolicy: input.reviewPolicy } : {}),
         integrationSmokeCommands: input.integrationSmokeCommands,
         enabledRoles: input.enabledRoles,
         testAuthorExempt: input.testAuthorExempt,
@@ -431,6 +470,7 @@ async function handleRun(engine: OrchestratorEngine, input: OrchRunInput, caller
         return {
           state: res.value.state,
           events: res.value.events,
+          advance: res.value.state.status === "active",
           data: {
             runId: state.runId,
             status: res.value.state.status,
@@ -507,50 +547,82 @@ async function handleRun(engine: OrchestratorEngine, input: OrchRunInput, caller
         flushed: resumed.flushed,
       });
     }
+    case "complete": {
+      const loaded = await getAuthorized(engine, input.runId, callerRef);
+      if (loaded.failure || !loaded.state) {
+        return loaded.failure ?? failResult({ code: "ERR_NOT_FOUND", message: "Run not found" });
+      }
+      const completed = await engine.completeRun(input.runId, {
+        reason: input.reason ?? "captain_complete",
+      });
+      if (!completed.ok) {
+        return failResult({
+          code: completed.code ?? "ERR_REVIEW_GATE_PENDING",
+          message: completed.message ?? `Cannot complete run "${input.runId}"`,
+          ...(completed.hint !== undefined ? { hint: completed.hint } : {}),
+          ...(completed.nextSteps !== undefined ? { nextSteps: completed.nextSteps } : {}),
+          ...(completed.details !== undefined ? { details: completed.details } : {}),
+        });
+      }
+      return successResult({
+        runId: input.runId,
+        status: completed.state?.status ?? "closed",
+        reason: input.reason ?? "captain_complete",
+        revokedLeases: completed.revokedLeases ?? 0,
+        pendingOutboxCount: completed.pendingOutboxCount ?? 0,
+      });
+    }
     case "close": {
+      const loaded = await getAuthorized(engine, input.runId, callerRef);
+      if (loaded.failure || !loaded.state) {
+        return loaded.failure ?? failResult({ code: "ERR_NOT_FOUND", message: "Run not found" });
+      }
+      if (isTerminalRunStatus(loaded.state.status)) {
+        return failResult({
+          code: "ERR_INVALID_STATE",
+          message: `Run "${loaded.state.runId}" is already closed`,
+        });
+      }
+      if (input.confirmDisband !== true) {
+        return failResult({
+          code: "ERR_RISK_GATE_REQUIRED",
+          message: `Refusing to close run "${loaded.state.runId}" without confirmDisband: true. Keep the run active and reuse team members by default; only disband when the user explicitly requests disbanding or rebuilding the team.`,
+          details: {
+            action: "close",
+            requiresUserDisbandConfirmation: true,
+          },
+        });
+      }
+      if (loaded.state.mode === "team") {
+        const blocker = await (async () => {
+          try {
+            const target = await computeFinalReviewTarget(engine.deps.verifier, loaded.state!, "run");
+            return inspectFinalReviewGate({
+              state: loaded.state!,
+              scope: "run",
+              targetHead: target.head,
+              targetTreeHash: target.treeHash,
+            });
+          } catch (error) {
+            return {
+              code: "ERR_REVIEW_GATE_PENDING" as const,
+              message: errorMessage(error),
+              details: { runId: loaded.state!.runId, reason: "run_review_target_unavailable" },
+            };
+          }
+        })();
+        if (blocker) {
+          return failResult(blocker);
+        }
+      }
       const toArchive = new Map<string, AgentRef>();
       let revokedLeaseIds: string[] = [];
       let pendingOutboxCount = 0;
       const res = await mutate(engine, input.runId, callerRef, async (state, now) => {
         toArchive.clear();
         revokedLeaseIds = [];
-        if (state.status === "closed") return { error: { code: "ERR_INVALID_STATE", message: `Run "${state.runId}" is already closed` } };
-        if (input.confirmDisband !== true) {
-          return {
-            error: {
-              code: "ERR_RISK_GATE_REQUIRED",
-              message: `Refusing to close run "${state.runId}" without confirmDisband: true. Keep the run active and reuse team members by default; only disband when the user explicitly requests disbanding or rebuilding the team.`,
-              details: {
-                action: "close",
-                requiresUserDisbandConfirmation: true,
-              },
-            },
-          };
-        }
-        if (state.mode === "team") {
-          let target;
-          try {
-            target = await computeFinalReviewTarget(engine.deps.verifier, state, "run");
-          } catch (error) {
-            return {
-              error: {
-                code: "ERR_INVALID_STATE",
-                message: errorMessage(error),
-                details: { runId: state.runId, reason: "run_review_target_unavailable" },
-              },
-            };
-          }
-          const gate = inspectFinalReviewGate({
-            state,
-            scope: "run",
-            targetHead: target.head,
-            targetTreeHash: target.treeHash,
-          });
-          if (gate) return { error: gate };
-        }
+        if (isTerminalRunStatus(state.status)) return { error: { code: "ERR_INVALID_STATE", message: `Run "${state.runId}" is already closed` } };
         const reason = input.reason ?? "captain_close";
-        // AUD-22: finalize ALL non-terminal leases (active/stalled/interrupted/host_offline)
-        // and retire ALL members atomically.
         const finalized = finalizeNonTerminalLeases(
           state,
           { reason: `run_closed:${reason}`, target: "revoked", retireMembers: true },
@@ -570,7 +642,7 @@ async function handleRun(engine: OrchestratorEngine, input: OrchRunInput, caller
         const evt = appendEvent(finalized.state, now, { type: "run.state_changed", from: state.status, to: "closed", reason });
         const events = [...finalized.events, evt.event];
         return {
-          state: { ...evt.state, status: "closed" },
+          state: { ...evt.state, status: "closed", closeReason: reason },
           events,
           data: {
             runId: state.runId,
@@ -605,7 +677,7 @@ async function handleRun(engine: OrchestratorEngine, input: OrchRunInput, caller
     }
     case "set_merge_strategy":
       return await mutate(engine, input.runId, callerRef, (state, now) => {
-        if (state.status === "closed") {
+        if (isTerminalRunStatus(state.status)) {
           return { error: { code: "ERR_INVALID_STATE", message: `Cannot change merge strategy of closed run "${state.runId}"` } };
         }
         if (state.mergeStrategy === input.mergeStrategy) {
@@ -694,7 +766,7 @@ async function handleTasks(
       );
     }
     const pre = loaded.state;
-    if (pre.status === "closed") {
+    if (isTerminalRunStatus(pre.status)) {
       return failResult({
         code: "ERR_INVALID_STATE",
         message: `Run "${pre.runId}" is closed; cannot accept add action`,
@@ -1183,6 +1255,24 @@ async function handleTasks(
     const resolvedTarget = resolveDispatchRole(preLoaded.state, input.targetRole, topology);
     if (!resolvedTarget.ok) return failResult(resolvedTarget.error);
     const reassignedTask = preLoaded.state.tasks[input.taskId];
+    if (reassignedTask && reassignedTask.kind === "review") {
+      const reviewScope: ReviewScope = reassignedTask.reviewScope ?? "task";
+      if (!isRoleAllowedForReview(preLoaded.state, input.targetRole, reviewScope)) {
+        const allowedRoles = resolveAllowedReviewRoles(preLoaded.state, reviewScope);
+        return failResult({
+          code: "ERR_ROLE_NOT_ALLOWED_FOR_REVIEW",
+          message: `Cannot reassign review task "${input.taskId}" to role "${input.targetRole}": role is not in allowedRoles for ${reviewScope} review`,
+          hint: "该角色不在当前门禁允许的审查角色列表中",
+          details: {
+            runId: input.runId,
+            taskId: input.taskId,
+            targetRole: input.targetRole,
+            reviewScope,
+            allowedRoles,
+          },
+        });
+      }
+    }
     if (
       reassignedTask &&
       resolvedTarget.value.role.permissions !== "write" &&
@@ -1218,6 +1308,25 @@ async function handleTasks(
       }
       if (action === "reassign" && TERMINAL_TASK.has(task.status)) {
         return { error: { code: "ERR_INVALID_STATE", message: `Cannot reassign task in status "${task.status}"`, details: { status: task.status } } };
+      }
+      if (action === "reassign" && task.kind === "review") {
+        const reviewScope: ReviewScope = task.reviewScope ?? "task";
+        if (!isRoleAllowedForReview(state, input.targetRole, reviewScope)) {
+          return {
+            error: {
+              code: "ERR_ROLE_NOT_ALLOWED_FOR_REVIEW",
+              message: `Cannot reassign review task "${input.taskId}" to role "${input.targetRole}": role is not in allowedRoles for ${reviewScope} review`,
+              hint: "该角色不在当前门禁允许的审查角色列表中",
+              details: {
+                runId: state.runId,
+                taskId: input.taskId,
+                targetRole: input.targetRole,
+                reviewScope,
+                allowedRoles: resolveAllowedReviewRoles(state, reviewScope),
+              },
+            },
+          };
+        }
       }
       let next = state;
       const events: OrchEvent[] = [];
@@ -1511,7 +1620,7 @@ async function handleMessage(engine: OrchestratorEngine, input: OrchMessageInput
     const loaded = await getAuthorized(engine, input.runId, callerRef);
     if (loaded.failure || !loaded.state) return loaded.failure ?? failResult({ code: "ERR_NOT_FOUND", message: "Run not found" });
     const state = loaded.state;
-    if (state.status === "closed") {
+    if (isTerminalRunStatus(state.status)) {
       return failResult({ code: "ERR_INVALID_STATE", message: `Run "${state.runId}" is closed` });
     }
     const targetStates = input.targetStates ?? ["working"];
@@ -1651,7 +1760,7 @@ async function handleNote(engine: OrchestratorEngine, input: OrchNoteInput, call
         },
       };
     }
-    if (state.status === "closed") {
+    if (isTerminalRunStatus(state.status)) {
       return { error: { code: "ERR_INVALID_STATE", message: `Run "${state.runId}" is closed` } };
     }
     const metaRes = recordSharedNoteMeta(
@@ -1743,7 +1852,7 @@ async function handleMerge(engine: OrchestratorEngine, input: OrchMergeInput, ca
       }
       const task = state.tasks[input.taskId];
       if (!task) return { error: { code: "ERR_NOT_FOUND", message: `Task "${input.taskId}" not found` } };
-      const effectiveQuorum = resolveEffectiveReviewQuorum(state.mode, task, state.runOverlay);
+      const effectiveQuorum = resolveEffectiveReviewQuorum(state.mode, task, state.runOverlay, state.reviewPolicy);
       if (
         effectiveQuorum > 0 &&
         isMergeableTaskKind(task.kind) &&

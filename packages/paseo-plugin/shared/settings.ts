@@ -3,8 +3,10 @@ import { z } from "zod";
 import {
   DEFAULT_LOGICAL_TEAMS,
   DEFAULT_STANDARD_TEAM,
+  ReviewPolicySchema,
   TeamTopologySchema,
   WorkspaceTeamConfigSchema,
+  type ReviewPolicy,
   type TeamTopology,
   type WorkspaceTeamConfig,
 } from "./contracts.js";
@@ -30,6 +32,39 @@ export const teamsSettings = defineSettings({
 
 /** Paseo workspace metadata key storing the authoritative per-workspace team config. */
 export const WORKSPACE_TEAM_METADATA_KEY = "orchestrator.teamConfig";
+
+/** Paseo workspace metadata key storing per-team ReviewPolicy overrides without cloning global teams. */
+export const WORKSPACE_REVIEW_POLICY_OVERRIDES_METADATA_KEY =
+  "orchestrator.reviewPolicyOverrides";
+
+export const WorkspaceReviewPolicyOverridesSchema = z.record(
+  z.string().min(1),
+  ReviewPolicySchema,
+);
+export type WorkspaceReviewPolicyOverrides = z.infer<
+  typeof WorkspaceReviewPolicyOverridesSchema
+>;
+
+/** Safely parse per-team ReviewPolicy overrides from Paseo workspace metadata. */
+export function parseWorkspaceReviewPolicyOverridesMetadata(
+  metadata: unknown,
+): WorkspaceReviewPolicyOverrides {
+  if (metadata === null || typeof metadata !== "object") return {};
+  const raw = (metadata as Record<string, unknown>)[
+    WORKSPACE_REVIEW_POLICY_OVERRIDES_METADATA_KEY
+  ];
+  if (raw === null || raw === undefined || typeof raw !== "object") return {};
+  const out: WorkspaceReviewPolicyOverrides = {};
+  for (const [teamId, value] of Object.entries(raw as Record<string, unknown>)) {
+    const trimmed = teamId.trim();
+    if (!trimmed) continue;
+    const parsed = ReviewPolicySchema.safeParse(value);
+    if (parsed.success) {
+      out[trimmed] = parsed.data;
+    }
+  }
+  return out;
+}
 
 /** Local plugin cache file schema (`configDir/workspace-teams.json`). */
 export const WorkspaceTeamsCacheSchema = z.object({

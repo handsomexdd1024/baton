@@ -3,6 +3,7 @@ import {
   HumanGateSchema,
   MergeStrategySchema,
   PromptLanguageSchema,
+  ReviewPolicySchema,
   RunModeSchema,
   RunOverlaySchema,
   TaskIsolationSchema,
@@ -97,6 +98,7 @@ export const OrchRunInputSchema = z.discriminatedUnion("action", [
     displayName: z.string().min(1).optional(),
     mode: RunModeSchema,
     gate: HumanGateSchema.optional(),
+    reviewPolicy: ReviewPolicySchema.optional(),
     mergeStrategy: MergeStrategySchema.optional(),
     language: PromptLanguageSchema.optional(),
     repoRoot: z.string().min(1).optional(),
@@ -132,6 +134,13 @@ export const OrchRunInputSchema = z.discriminatedUnion("action", [
     runId: z.string().min(1),
     reason: z.string().optional(),
   }),
+  z.object({
+    action: z.literal("complete"),
+    runId: z.string().min(1),
+    reason: z.string().optional(),
+  }).describe(
+    "Complete and close the run only after all tasks settle, the active ReviewPolicy gate passes, and the merge queue is clean. 仅在全部任务完成、当前审查门禁通过且合入队列清空后正常完结运行。",
+  ),
   z.object({
     action: z.literal("close"),
     runId: z.string().min(1),

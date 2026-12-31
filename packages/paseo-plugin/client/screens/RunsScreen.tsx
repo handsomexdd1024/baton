@@ -59,7 +59,8 @@ type CaptainCreateInput = z.infer<typeof OrchCaptainCreateInputSchema>;
 type RunControlInput =
   | { action: "pause"; runId: string; reason?: string }
   | { action: "resume"; runId: string; reason?: string }
-  | { action: "close"; runId: string; reason?: string }
+  | { action: "close"; runId: string; reason?: string; force?: boolean }
+  | { action: "force_close"; runId: string; reason?: string }
   | { action: "gc"; runId?: string };
 
 interface Feedback {
@@ -76,12 +77,14 @@ const STATUS_KEY: Record<
   | "runs.statusActive"
   | "runs.statusPaused"
   | "runs.statusClosed"
+  | "runs.statusAborted"
 > = {
   draft: "runs.statusDraft",
   awaiting_brief: "runs.statusAwaitingBrief",
   active: "runs.statusActive",
   paused: "runs.statusPaused",
   closed: "runs.statusClosed",
+  aborted: "runs.statusAborted",
 };
 
 function toActivitySeverity(level: string): ActivitySeverity {
@@ -99,7 +102,7 @@ function safeTimestamp(ts: string): number {
 function statusTone(status: RunStatus): BadgeTone {
   if (status === "active") return "success";
   if (status === "paused") return "warning";
-  if (status === "closed") return "neutral";
+  if (status === "closed" || status === "aborted") return "neutral";
   return "info";
 }
 
@@ -117,7 +120,7 @@ function matchesFilter(run: RunSummary, filter: FilterId): boolean {
   if (filter === "all") return true;
   if (filter === "active") return run.status === "active";
   if (filter === "paused") return run.status === "paused";
-  if (filter === "closed") return run.status === "closed";
+  if (filter === "closed") return run.status === "closed" || run.status === "aborted";
   return run.status === "draft" || run.status === "awaiting_brief" || run.pendingApprovalCount > 0;
 }
 
@@ -209,7 +212,7 @@ export function RunsScreen({ theme, layout, params, navigation }: PluginScreenPr
       : null,
   );
   const [confirmAction, setConfirmAction] = useState<
-    | { kind: "close"; run: RunSummary }
+    | { kind: "close"; run: RunSummary; force: boolean }
     | { kind: "gc_global" }
     | { kind: "gc_run"; run: RunSummary }
     | null
@@ -342,6 +345,13 @@ export function RunsScreen({ theme, layout, params, navigation }: PluginScreenPr
             branches: result.removedBranches.length,
           }),
         });
+      } else if ("ok" in result && result.ok === false) {
+        if (!result.requiresForce) {
+          setFeedback({
+            ok: false,
+            text: t("runs.controlFailed", { error: result.message }),
+          });
+        }
       } else {
         const action =
           input.action === "pause"
@@ -839,7 +849,7 @@ export function RunsScreen({ theme, layout, params, navigation }: PluginScreenPr
                 onPress={() => controlRun.mutate({ action: "resume", runId: run.runId, reason: "resumed from Runs screen" })}
               />
             ) : null}
-            {run.status !== "closed" ? (
+            {run.status !== "closed" && run.status !== "aborted" ? (
               <ActionButton
                 theme={theme}
                 layout={layout}
@@ -847,10 +857,15 @@ export function RunsScreen({ theme, layout, params, navigation }: PluginScreenPr
                 variant="danger"
                 disabled={controlRun.isPending}
                 testID={`run-close-btn-${run.runId}`}
-                onPress={() => setConfirmAction({ kind: "close", run })}
+                onPress={() => {
+                  const force =
+                    (run.mode === "team" || run.mode === "contract") &&
+                    run.finalReviewStatus === "pending";
+                  setConfirmAction({ kind: "close", run, force });
+                }}
               />
             ) : null}
-            {run.status === "closed" ? (
+            {run.status === "closed" || run.status === "aborted" ? (
               <ActionButton
                 theme={theme}
                 layout={layout}
@@ -1017,20 +1032,35 @@ export function RunsScreen({ theme, layout, params, navigation }: PluginScreenPr
           busy={controlRun.isPending}
           title={
             confirmAction.kind === "close"
-              ? t("runsScreen.confirmCloseTitle")
+              ? confirmAction.force
+                ? t("runsScreen.confirmForceCloseTitle")
+                : t("runsScreen.confirmCloseTitle")
               : t("runsScreen.gcConfirmTitle")
           }
           message={
             confirmAction.kind === "close"
-              ? t("runsScreen.confirmCloseMessage")
+              ? confirmAction.force
+                ? t("runsScreen.confirmForceCloseMessage", {
+                    mode:
+                      confirmAction.run.mode === "team"
+                        ? t("teamWorkbench.modeLabelTeam")
+                        : t("teamWorkbench.modeLabelContract"),
+                  })
+                : t("runsScreen.confirmCloseMessage")
               : t("runsScreen.gcConfirmMessage")
           }
           detailLines={
             confirmAction.kind === "close"
-              ? [
-                  `${confirmAction.run.displayName || confirmAction.run.teamName} (${confirmAction.run.runId})`,
-                  `${t("runs.labelMembers")}: ${t("runs.membersValue", { active: confirmAction.run.activeMemberCount, pending: confirmAction.run.pendingApprovalCount })}`,
-                ]
+              ? confirmAction.force
+                ? [
+                    `${confirmAction.run.displayName || confirmAction.run.teamName} (${confirmAction.run.runId})`,
+                    t("runsScreen.confirmForceCloseWarningDetail"),
+                    `${t("runs.labelMembers")}: ${t("runs.membersValue", { active: confirmAction.run.activeMemberCount, pending: confirmAction.run.pendingApprovalCount })}`,
+                  ]
+                : [
+                    `${confirmAction.run.displayName || confirmAction.run.teamName} (${confirmAction.run.runId})`,
+                    `${t("runs.labelMembers")}: ${t("runs.membersValue", { active: confirmAction.run.activeMemberCount, pending: confirmAction.run.pendingApprovalCount })}`,
+                  ]
               : confirmAction.kind === "gc_run"
                 ? [
                     `${confirmAction.run.displayName || confirmAction.run.teamName} (${confirmAction.run.runId})`,
@@ -1039,7 +1069,9 @@ export function RunsScreen({ theme, layout, params, navigation }: PluginScreenPr
           }
           confirmLabel={
             confirmAction.kind === "close"
-              ? t("runs.closeConfirmBtn")
+              ? confirmAction.force
+                ? t("runs.forceCloseConfirmBtn")
+                : t("runs.closeConfirmBtn")
               : t("runs.gcConfirmBtn")
           }
           cancelLabel={t("common.cancel")}
@@ -1049,15 +1081,31 @@ export function RunsScreen({ theme, layout, params, navigation }: PluginScreenPr
           onConfirm={async () => {
             if (controlRun.isPending) return;
             const target = confirmAction;
+            if (target.kind === "close") {
+              try {
+                await controlRun.mutateAsync(
+                  target.force
+                    ? {
+                        action: "force_close",
+                        runId: target.run.runId,
+                        reason: "closed from Runs screen",
+                      }
+                    : {
+                        action: "close",
+                        runId: target.run.runId,
+                        reason: "closed from Runs screen",
+                      },
+                );
+                setConfirmAction(null);
+              } catch {
+                setConfirmAction(null);
+                // Error already surfaced via controlRun.onError feedback state.
+              }
+              return;
+            }
             setConfirmAction(null);
             try {
-              if (target.kind === "close") {
-                await controlRun.mutateAsync({
-                  action: "close",
-                  runId: target.run.runId,
-                  reason: "closed from Runs screen",
-                });
-              } else if (target.kind === "gc_run") {
+              if (target.kind === "gc_run") {
                 await controlRun.mutateAsync({ action: "gc", runId: target.run.runId });
               } else {
                 await controlRun.mutateAsync({ action: "gc" });

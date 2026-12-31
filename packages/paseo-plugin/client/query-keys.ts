@@ -119,8 +119,8 @@ export function sortRunsActiveFirst<T extends { status: string; updatedAt: numbe
   runs: readonly T[],
 ): T[] {
   return [...runs].sort((a, b) => {
-    const aClosed = a.status === "closed" ? 1 : 0;
-    const bClosed = b.status === "closed" ? 1 : 0;
+    const aClosed = a.status === "closed" || a.status === "aborted" ? 1 : 0;
+    const bClosed = b.status === "closed" || b.status === "aborted" ? 1 : 0;
     if (aClosed !== bClosed) return aClosed - bClosed;
     return b.updatedAt - a.updatedAt;
   });

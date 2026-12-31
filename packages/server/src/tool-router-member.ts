@@ -39,6 +39,7 @@ import {
   enqueueCaptainOutbox,
   hasIndependentReviewPass,
   isPhase2WriteKind,
+  isRoleAllowedForReview,
   isWorkspaceWriterKind,
   issueLease,
   recordCommLog,
@@ -46,8 +47,10 @@ import {
   redactLogString,
   releaseLease,
   requestApproval,
+  resolveAllowedReviewRoles,
   resolveEffectiveMaxConcurrentWriters,
   resolveEffectiveReviewQuorum,
+  resolveFinalReviewQuorum,
   resolveRoleFamily,
   resolveTeamRole,
   ROLE_UNRESOLVED_REASON,
@@ -773,7 +776,7 @@ async function handleClaim(
       }
       if (
         reviewed &&
-        resolveEffectiveReviewQuorum(state.mode, reviewed, state.runOverlay) === 2
+        resolveEffectiveReviewQuorum(state.mode, reviewed, state.runOverlay, state.reviewPolicy) === 2
       ) {
         const conflictingSibling = Object.values(state.tasks).find(
           (candidate) => {
@@ -2454,8 +2457,25 @@ async function handleVerdict(
     }
     const reviewScope = task.reviewScope ?? "task";
     if (reviewScope !== "task") {
-      if (task.kind !== "review" || task.role !== "reviewer") {
+      if (task.kind !== "review") {
         result = fail("ERR_INVALID_STATE", `Task "${input.taskId}" is not a scoped reviewer task`);
+        return;
+      }
+      if (
+        !isRoleAllowedForReview(state, task.role, reviewScope) ||
+        !isRoleAllowedForReview(state, role, reviewScope)
+      ) {
+        result = fail(
+          "ERR_ROLE_NOT_ALLOWED_FOR_REVIEW",
+          `Role "${role}" is not allowed to submit a ${reviewScope} review verdict`,
+          {
+            runId: input.runId,
+            taskId: task.id,
+            role,
+            reviewScope,
+            allowedRoles: resolveAllowedReviewRoles(state, reviewScope),
+          },
+        );
         return;
       }
       if (
@@ -2504,6 +2524,35 @@ async function handleVerdict(
           actualTargetHead: target.head,
         });
         return;
+      }
+      if (
+        input.verdict === "pass" &&
+        resolveFinalReviewQuorum(state, reviewScope) === 2
+      ) {
+        const duplicateMemberPass = Object.values(state.tasks).some(
+          (candidate) =>
+            candidate.id !== task.id &&
+            candidate.kind === "review" &&
+            candidate.reviewScope === reviewScope &&
+            candidate.status === "done" &&
+            candidate.verdict?.verdict === "pass" &&
+            candidate.reviewTargetHead === target.head &&
+            (target.treeHash === null ||
+              candidate.verdict.verdictStartTreeHash === target.treeHash) &&
+            agentRefEquals(candidate.verdict.reviewerRef, member.agentRef),
+        );
+        if (duplicateMemberPass) {
+          result = fail(
+            "ERR_SELF_REVIEW_FORBIDDEN",
+            "Duplicate final review pass from the same member session cannot satisfy dual quorum; a distinct reviewer instance must review",
+            {
+              reviewScope,
+              taskId: task.id,
+              role,
+            },
+          );
+          return;
+        }
       }
       const now = engine.now();
       const verdict: ReviewVerdict = {
@@ -2571,6 +2620,23 @@ async function handleVerdict(
         "ERR_INVALID_STATE",
         `Task "${input.taskId}" is not a review task`,
         { taskId: input.taskId },
+      );
+      return;
+    }
+    if (
+      !isRoleAllowedForReview(state, task.role, "task") ||
+      !isRoleAllowedForReview(state, role, "task")
+    ) {
+      result = fail(
+        "ERR_ROLE_NOT_ALLOWED_FOR_REVIEW",
+        `Role "${role}" is not allowed to submit a task review verdict`,
+        {
+          runId: input.runId,
+          taskId: task.id,
+          role,
+          reviewScope: "task",
+          allowedRoles: resolveAllowedReviewRoles(state, "task"),
+        },
       );
       return;
     }

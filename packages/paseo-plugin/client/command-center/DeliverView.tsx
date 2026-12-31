@@ -51,6 +51,7 @@ function localizedRunStatus(
   if (status === "paused") return tKey(locale, "runs.statusPaused");
   if (status === "awaiting_brief") return tKey(locale, "runs.statusAwaitingBrief");
   if (status === "closed") return tKey(locale, "runs.statusClosed");
+  if (status === "aborted") return tKey(locale, "runs.statusAborted");
   return tKey(locale, "runs.statusDraft");
 }
 
