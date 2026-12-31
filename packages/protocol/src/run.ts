@@ -99,6 +99,7 @@ export const MergeQueueEntrySchema = z.object({
   attemptId: z.string().min(1),
   branchName: z.string().min(1),
   resultTreeHash: z.string().min(1),
+  integrationCommit: z.string().min(1).optional(),
   mergeAfter: z.array(z.string().min(1)).default([]),
   smokeCommandsRun: z.array(CommandRunResultSchema).default([]).optional(),
   strategy: MergeStrategySchema.optional(),

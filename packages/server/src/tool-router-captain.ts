@@ -1530,12 +1530,14 @@ async function handleTasks(
   let revokedAttemptId: string | null = null;
   let revokedAt: number | null = null;
   let shouldAdvance = false;
+  let cancelReviewCleanup: { repoRoot: string; taskId: string } | null = null;
   const res = await engine.runWithAbortBarrier(input.runId, async () => {
     const mutRes = await mutate(engine, input.runId, callerRef, (state, now) => {
       revokedAgentRef = null;
       revokedAttemptId = null;
       revokedAt = null;
       shouldAdvance = false;
+      cancelReviewCleanup = null;
       const task = state.tasks[input.taskId];
       if (!task) return { error: { code: "ERR_NOT_FOUND", message: `Task "${input.taskId}" not found` } };
       if (action === "cancel" && (task.status === "done" || task.status === "cancelled")) {
@@ -1605,6 +1607,9 @@ async function handleTasks(
       events.push(evt.event);
       next = { ...evt.state, tasks: { ...evt.state.tasks, [updated.id]: updated } };
       shouldAdvance = true;
+      if (action === "cancel" && task.kind === "review") {
+        cancelReviewCleanup = { repoRoot: state.repoRoot, taskId: task.id };
+      }
       return {
         state: next, events, advance: false,
         data: action === "cancel"
@@ -1647,6 +1652,22 @@ async function handleTasks(
     }
     return mutRes;
   });
+  const pendingReviewCleanup = cancelReviewCleanup as {
+    repoRoot: string;
+    taskId: string;
+  } | null;
+  if (!res.isError && pendingReviewCleanup) {
+    try {
+      await engine
+        .worktreesFor(pendingReviewCleanup.repoRoot)
+        .removeDetachedReviewWorktree(
+          input.runId,
+          pendingReviewCleanup.taskId,
+        );
+    } catch {
+      // Best-effort detached review worktree cleanup on review task cancel.
+    }
+  }
   if (!res.isError && shouldAdvance) {
     await engine.advanceRun(input.runId);
   }

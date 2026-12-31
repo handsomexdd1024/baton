@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { mkdtemp, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -14,6 +15,7 @@ import {
   drainMemberPendingDeliveries,
   hasIndependentReviewPass,
   isFullRepoScope,
+  isMergeQueueEntryReady,
   isRoleEnabledForRun,
   isNonTerminalLeaseStatus,
   isPhase2WriteKind,
@@ -98,6 +100,63 @@ export interface ReviewTargetCoordinates {
   branchName: string | null;
   baseCommit: string | null;
   resultTreeHash: string | null;
+  mergedCommit?: string | null;
+  integrationBranch?: string | null;
+  detachedCheckout?: boolean;
+}
+
+export interface ReviewTargetOverrides {
+  overrideWorktreePath?: string | null;
+  detachedCheckout?: boolean;
+  overrideMergedCommit?: string | null;
+}
+
+/**
+ * Find the merged queue entry that integrated a reviewed task (or, when the
+ * reviewed task was superseded by a repair descendant, the latest merged
+ * entry in its task lineage). Prefers the entry matching the reviewed task's
+ * recorded evidence attempt so a stale earlier merged entry cannot shadow the
+ * final integrated tree.
+ */
+export function findMergedEntryForReviewedTask(
+  state: RunState,
+  reviewedTask: TaskContract,
+): MergeQueueEntry | null {
+  const mergedEntries = state.mergeQueue.filter((entry) => entry.status === "merged");
+  if (mergedEntries.length === 0) return null;
+  const latest = (entries: MergeQueueEntry[]): MergeQueueEntry | null => {
+    if (entries.length === 0) return null;
+    return (
+      [...entries].sort(
+        (a, b) =>
+          (b.updatedAt ?? b.enqueuedAt ?? 0) - (a.updatedAt ?? a.enqueuedAt ?? 0) ||
+          b.id.localeCompare(a.id),
+      )[0] ?? null
+    );
+  };
+  const evidenceAttemptId = reviewedTask.evidence?.attemptId;
+  const directMatches = mergedEntries.filter(
+    (entry) => entry.taskId === reviewedTask.id,
+  );
+  const preferredDirect = evidenceAttemptId
+    ? directMatches.filter((entry) => entry.attemptId === evidenceAttemptId)
+    : [];
+  const direct = latest(preferredDirect.length > 0 ? preferredDirect : directMatches);
+  if (direct) return direct;
+  const lineageRoot = reviewedTask.rootTaskId ?? reviewedTask.id;
+  const lineageTaskIds = new Set(
+    Object.values(state.tasks)
+      .filter(
+        (task) =>
+          task.id !== reviewedTask.id &&
+          task.kind !== "review" &&
+          (task.rootTaskId ?? task.id) === lineageRoot,
+      )
+      .map((task) => task.id),
+  );
+  return latest(
+    mergedEntries.filter((entry) => lineageTaskIds.has(entry.taskId)),
+  );
 }
 
 export type ReviewTargetContext =
@@ -128,6 +187,7 @@ function isRunStateContext(
 export function collectReviewTargetCoordinates(
   reviewedTask: TaskContract,
   context?: ReviewTargetContext,
+  overrides?: ReviewTargetOverrides,
 ): ReviewTargetCoordinates {
   const state = isRunStateContext(context)
     ? context
@@ -151,7 +211,9 @@ export function collectReviewTargetCoordinates(
   const latestWithBranch = leases.find((lease) => lease.branchName !== null);
   const latestWithBase = leases.find((lease) => lease.baseCommit !== null);
   const worktreePath =
-    evidenceLease?.worktreePath ?? latestWithWorktree?.worktreePath ?? null;
+    overrides?.overrideWorktreePath !== undefined
+      ? overrides.overrideWorktreePath
+      : evidenceLease?.worktreePath ?? latestWithWorktree?.worktreePath ?? null;
   const branchName =
     evidenceLease?.branchName ?? latestWithBranch?.branchName ?? null;
   const baseCommit =
@@ -161,28 +223,54 @@ export function collectReviewTargetCoordinates(
     null;
   const resultTreeHash =
     evidence?.kind === "git-diff" ? evidence.resultTreeHash : null;
+  const mergedEntry = state
+    ? findMergedEntryForReviewedTask(state, reviewedTask)
+    : null;
+  const mergedCommit =
+    overrides?.overrideMergedCommit !== undefined
+      ? overrides.overrideMergedCommit
+      : mergedEntry?.integrationCommit ?? null;
+  const integrationBranch = state ? `orch/${state.runId}/main` : null;
   return {
     reviewedTaskId: reviewedTask.id,
     worktreePath,
     branchName,
     baseCommit,
     resultTreeHash,
+    mergedCommit,
+    integrationBranch,
+    ...(overrides?.detachedCheckout !== undefined
+      ? { detachedCheckout: overrides.detachedCheckout }
+      : {}),
   };
 }
 
 export function buildReviewTargetBlock(
   coordinates: ReviewTargetCoordinates,
 ): string {
-  return [
+  const lines = [
     "<review_target>",
     `  <reviewedTaskId>${escapeXml(coordinates.reviewedTaskId)}</reviewedTaskId>`,
     `  <worktreePath>${escapeXml(coordinates.worktreePath ?? "unknown")}</worktreePath>`,
     `  <branchName>${escapeXml(coordinates.branchName ?? "unknown")}</branchName>`,
     `  <baseCommit>${escapeXml(coordinates.baseCommit ?? "unknown")}</baseCommit>`,
     `  <resultTreeHash>${escapeXml(coordinates.resultTreeHash ?? "unknown")}</resultTreeHash>`,
-    "  <instruction>Your cwd may be the main repo default branch, NOT the change under review. Inspect the files under worktreePath, or compare baseCommit..branchName with git diff; never mis-review old main-branch code.</instruction>",
-    "</review_target>",
-  ].join("\n");
+  ];
+  if (coordinates.mergedCommit) {
+    lines.push(`  <mergedCommit>${escapeXml(coordinates.mergedCommit)}</mergedCommit>`);
+  }
+  if (coordinates.integrationBranch) {
+    lines.push(
+      `  <integrationBranch>${escapeXml(coordinates.integrationBranch)}</integrationBranch>`,
+    );
+  }
+  lines.push(
+    coordinates.detachedCheckout === true
+      ? `  <instruction>The reviewed task has already merged and its old worktree/branch has been cleaned up. The kernel checked out a read-only detached snapshot at <worktreePath> (commit ${escapeXml(coordinates.mergedCommit ?? "unknown")}). Read the files directly under worktreePath for this review; do not expect the original branch or worktree to still exist.</instruction>`
+      : "  <instruction>Your cwd may be the main repo default branch, NOT the change under review. Inspect the files under worktreePath, or compare baseCommit..branchName with git diff; never mis-review old main-branch code.</instruction>",
+  );
+  lines.push("</review_target>");
+  return lines.join("\n");
 }
 
 /**
@@ -276,17 +364,22 @@ export function buildReviewCiAttestation(
   reviewedTask: TaskContract,
   diff?: CiAttestationDiff,
   reviewContext?: ReviewTargetContext,
+  targetOverrides?: ReviewTargetOverrides,
 ): string {
   const evidence = reviewedTask.evidence;
   if (!evidence) {
     return reviewContext
       ? buildReviewTargetBlock(
-          collectReviewTargetCoordinates(reviewedTask, reviewContext),
+          collectReviewTargetCoordinates(
+            reviewedTask,
+            reviewContext,
+            targetOverrides,
+          ),
         )
       : "";
   }
   const reviewTargetBlock = buildReviewTargetBlock(
-    collectReviewTargetCoordinates(reviewedTask, reviewContext),
+    collectReviewTargetCoordinates(reviewedTask, reviewContext, targetOverrides),
   );
   const commandLines = evidence.kind === "git-diff"
     ? evidence.commandsRun.map((run) =>
@@ -1805,7 +1898,41 @@ async function collectAttestationDiff(
   const paths = evidence.actualChangedPaths.filter((entry) => !isHardBlockedSecretPath(entry));
   if (paths.length === 0) return { stat: "No reviewable non-secret changed paths." };
   const evidenceLease = state.leases[evidence.attemptId];
-  const destination = endRef ?? evidenceLease?.branchName ?? "HEAD";
+  const branchName = evidenceLease?.branchName ?? null;
+  let destination: string;
+  if (endRef) {
+    destination = endRef;
+  } else {
+    let branchStillExists = false;
+    if (branchName) {
+      try {
+        const verify = await engine.deps.verifier.git.run(
+          state.repoRoot,
+          ["rev-parse", "--verify", `refs/heads/${branchName}`],
+          { maxOutputBytes: 4096 },
+        );
+        branchStillExists = verify.exitCode === 0;
+      } catch {
+        branchStillExists = false;
+      }
+    }
+    if (branchName && branchStillExists) {
+      destination = branchName;
+    } else {
+      const mergedEntry = findMergedEntryForReviewedTask(state, task);
+      const fallbackCandidates: Array<string | null | undefined> = [
+        mergedEntry?.integrationCommit,
+        evidence.resultTreeHash,
+        `refs/heads/orch/${state.runId}/main`,
+        "HEAD",
+      ];
+      destination =
+        fallbackCandidates.find(
+          (candidate): candidate is string =>
+            typeof candidate === "string" && candidate.length > 0,
+        ) ?? "HEAD";
+    }
+  }
   const commonArgs = [
     "-c", "core.quotepath=false",
     "diff",
@@ -1875,9 +2002,54 @@ async function buildTaskPacketWithExecutionEvidence(
   const reviewedTask = isReviewTask
     ? state.tasks[task.reviewedTaskId!]
     : undefined;
-  const reviewCoordinates = reviewedTask
+  const mergedEntry =
+    isReviewTask && reviewedTask
+      ? findMergedEntryForReviewedTask(state, reviewedTask)
+      : null;
+  let reviewTargetOverrides: ReviewTargetOverrides | undefined;
+  let reviewCoordinates = reviewedTask
     ? collectReviewTargetCoordinates(reviewedTask, state)
     : undefined;
+  if (
+    isReviewTask &&
+    reviewedTask &&
+    !scopedReviewExecutionPacket &&
+    reviewCoordinates &&
+    (!reviewCoordinates.worktreePath || !existsSync(reviewCoordinates.worktreePath)) &&
+    (mergedEntry !== null || reviewedTask.isolation === "worktree")
+  ) {
+    const candidateRefs = [
+      mergedEntry?.integrationCommit,
+      `refs/heads/orch/${state.runId}/main`,
+      reviewCoordinates.branchName,
+    ].filter(
+      (ref): ref is string => typeof ref === "string" && ref.length > 0,
+    );
+    for (const targetRef of candidateRefs) {
+      try {
+        const provisioned = await engine
+          .worktreesFor(state.repoRoot)
+          .provisionDetachedReviewWorktree(state.runId, task.id, targetRef);
+        reviewTargetOverrides = {
+          overrideWorktreePath: provisioned.worktreePath,
+          detachedCheckout: true,
+          overrideMergedCommit:
+            reviewCoordinates.mergedCommit ?? provisioned.commit,
+        };
+        reviewCoordinates = collectReviewTargetCoordinates(
+          reviewedTask,
+          state,
+          reviewTargetOverrides,
+        );
+        break;
+      } catch (error) {
+        console.warn(
+          `[orchestrator] dispatchReadyTasks(${state.runId}): failed to provision detached review worktree for review task "${task.id}" from ref "${targetRef}":`,
+          error instanceof Error ? error.message : String(error),
+        );
+      }
+    }
+  }
   const reviewTargetBlock = reviewCoordinates
     ? buildReviewTargetBlock(reviewCoordinates)
     : "";
@@ -1886,7 +2058,12 @@ async function buildTaskPacketWithExecutionEvidence(
     sections.push(scopedReviewExecutionPacket);
   } else if (isReviewTask && reviewedTask) {
     const diff = await collectAttestationDiff(engine, state, reviewedTask);
-    const attestation = buildReviewCiAttestation(reviewedTask, diff, state);
+    const attestation = buildReviewCiAttestation(
+      reviewedTask,
+      diff,
+      state,
+      reviewTargetOverrides,
+    );
     if (attestation) {
       sections.push(attestation);
     } else if (reviewTargetBlock) {
@@ -4352,21 +4529,7 @@ export function isMergeQueueEntryReadyForIntegration(
   state: RunState,
   entry: MergeQueueEntry,
 ): boolean {
-  if (entry.status !== "queued") return false;
-  const task = state.tasks[entry.taskId];
-  const mergeAfter = entry.mergeAfter ?? task?.mergeAfter ?? [];
-  for (const dependencyId of mergeAfter) {
-    const dependencyTask = state.tasks[dependencyId];
-    const requiredAttemptId = dependencyTask?.evidence?.attemptId;
-    if (!dependencyTask || requiredAttemptId === undefined) return false;
-    const foundCurrentMergedAttempt = state.mergeQueue.some((candidate) =>
-      candidate.taskId === dependencyId &&
-      candidate.attemptId === requiredAttemptId &&
-      candidate.status === "merged",
-    );
-    if (!foundCurrentMergedAttempt) return false;
-  }
-  return true;
+  return isMergeQueueEntryReady(state, entry);
 }
 
 function availableMergeRecoveryReviewId(
@@ -4647,6 +4810,7 @@ export async function processMergeQueueForRun(
         status: "merged",
         conflictFiles: [],
         smokeCommandsRun: [...(outcome.smokeCommandsRun ?? [])],
+        integrationCommit: outcome.integrationCommit,
         updatedAt: ts,
       };
       nextQueue[idx] = updated;

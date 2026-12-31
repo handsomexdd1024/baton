@@ -38,6 +38,8 @@ import {
   drainMemberPendingDeliveries,
   enqueueCaptainOutbox,
   hasIndependentReviewPass,
+  hasRunnableOrInFlightMerge,
+  isMergeQueueEntryReady,
   isPhase2WriteKind,
   isRoleAllowedForReview,
   isWorkspaceWriterKind,
@@ -2398,6 +2400,7 @@ async function handleVerdict(
   const cancelledSiblingAttemptIds: string[] = [];
   const terminalArchiveCandidates: AgentRef[] = [];
   let terminalReviewedTaskId: string | null = null;
+  let reviewCleanupRepoRoot: string | null = null;
   let verdictNotice: {
     message: string;
     dedupKey: string;
@@ -2414,6 +2417,7 @@ async function handleVerdict(
       result = fail("ERR_NOT_FOUND", `Run "${input.runId}" not found`);
       return;
     }
+    reviewCleanupRepoRoot = state.repoRoot;
     const inactive = requireActiveRun(
       state,
       `submit verdict for "${input.taskId}"`,
@@ -2932,36 +2936,67 @@ async function handleVerdict(
       quorumStatus === "pending" && !hasInFlightSiblingReview;
     const checkTerminal =
       !isQuorumPending && !isEscalated && effectiveVerdict === "pass";
+    const blockedQueuedMergeEntries = mergeEnqueued
+      ? nextState.mergeQueue.filter(
+          (candidate) =>
+            candidate.status === "queued" &&
+            !isMergeQueueEntryReady(nextState, candidate),
+        )
+      : [];
+    const mergeCanProgress = hasRunnableOrInFlightMerge(nextState);
+    const hasOtherActiveWork = Object.values(nextState.tasks).some(
+      (candidate) =>
+        candidate.id !== input.taskId &&
+        (candidate.status === "todo" || candidate.status === "doing"),
+    );
     const wakeRequired = isQuorumPending
       ? missingSiblingQuorum
       : isEscalated
         ? true
-        : !(effectiveVerdict === "pass" && mergeEnqueued);
+        : mergeEnqueued
+          ? !(
+              effectiveVerdict === "pass" &&
+              (mergeCanProgress || hasOtherActiveWork)
+            )
+          : true;
+    const blockedMergeDiagnostic =
+      wakeRequired &&
+      mergeEnqueued &&
+      !mergeCanProgress &&
+      blockedQueuedMergeEntries.length > 0
+        ? ` Blocked queued merge entries: ${blockedQueuedMergeEntries
+            .map(
+              (candidate) =>
+                `${candidate.id}(task=${candidate.taskId}, mergeAfter=[${(candidate.mergeAfter ?? []).join(",")}])`,
+            )
+            .join(", ")}.`
+        : "";
     verdictNotice = {
-      message: formatReviewVerdictNotice(
-        input.taskId,
-        reviewedTask.id,
-        reviewVerdict,
-        {
-          quorumStatus,
-          effectiveQuorum,
-          ...(missingSiblingQuorum ? { missingSibling: true } : {}),
-          ...(applied.value.mergedFindings !== undefined
-            ? { mergedFindings: applied.value.mergedFindings }
-            : {}),
-          ...(cancelledSiblingReviewIds.length > 0
-            ? { cancelledSiblingReviewIds }
-            : {}),
-          verdictOverride: effectiveVerdict,
-          escalated: isEscalated,
-          ...(aggregatedReviewerRoles !== undefined
-            ? { reviewerRoles: aggregatedReviewerRoles }
-            : {}),
-          ...(aggregatedSummary !== undefined
-            ? { mergedSummary: aggregatedSummary }
-            : {}),
-        },
-      ),
+      message:
+        formatReviewVerdictNotice(
+          input.taskId,
+          reviewedTask.id,
+          reviewVerdict,
+          {
+            quorumStatus,
+            effectiveQuorum,
+            ...(missingSiblingQuorum ? { missingSibling: true } : {}),
+            ...(applied.value.mergedFindings !== undefined
+              ? { mergedFindings: applied.value.mergedFindings }
+              : {}),
+            ...(cancelledSiblingReviewIds.length > 0
+              ? { cancelledSiblingReviewIds }
+              : {}),
+            verdictOverride: effectiveVerdict,
+            escalated: isEscalated,
+            ...(aggregatedReviewerRoles !== undefined
+              ? { reviewerRoles: aggregatedReviewerRoles }
+              : {}),
+            ...(aggregatedSummary !== undefined
+              ? { mergedSummary: aggregatedSummary }
+              : {}),
+          },
+        ) + blockedMergeDiagnostic,
       dedupKey: `review.verdict:${input.taskId}:${reviewedTask.id}:${isEscalated && effectiveVerdict !== "reject" ? "escalated" : effectiveVerdict}`,
       checkTerminal,
       reviewedTaskId: reviewedTask.id,
@@ -3050,6 +3085,15 @@ async function handleVerdict(
       }
     }
   });
+  if (reviewCleanupRepoRoot && result && !(result as ToolCallResult).isError) {
+    try {
+      await engine
+        .worktreesFor(reviewCleanupRepoRoot)
+        .removeDetachedReviewWorktree(input.runId, input.taskId);
+    } catch {
+      // Best-effort detached review worktree cleanup; never fail verdict submission.
+    }
+  }
   if (verdictNotice) {
     const notice: {
       message: string;

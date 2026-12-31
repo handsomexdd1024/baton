@@ -19,6 +19,7 @@ import {
   type CommLogEntry,
   type KernelResult,
   type MemberPendingDelivery,
+  type MergeQueueEntry,
   type OrchEvent,
   type RunState,
   type SharedNoteMeta,
@@ -314,6 +315,106 @@ export function isCaptainKeepaliveEligible(state: RunState): boolean {
   });
 }
 
+export type MergeDependencyStatus = "merged" | "pending" | "unresolvable";
+
+const PENDING_DEPENDENCY_TASK_STATUSES: ReadonlySet<TaskContract["status"]> = new Set([
+  "pending",
+  "waiting_dependency",
+  "todo",
+  "doing",
+]);
+
+/**
+ * Resolve whether a `mergeAfter` dependency has been integrated, is still in
+ * flight, or can never be satisfied. Follows the repair lineage of the
+ * dependency task so a merged repair derivative satisfies a dependency that
+ * names the original task.
+ */
+export function resolveMergeDependencyStatus(
+  state: RunState,
+  dependencyId: string,
+): MergeDependencyStatus {
+  const dependencyTask = state.tasks[dependencyId];
+  if (!dependencyTask) return "unresolvable";
+  const lineageRoot = dependencyTask.rootTaskId ?? dependencyTask.id;
+  const descendants = Object.values(state.tasks).filter(
+    (task) =>
+      task.id !== dependencyId &&
+      task.kind !== "review" &&
+      task.status !== "cancelled" &&
+      task.rootTaskId === lineageRoot,
+  );
+
+  let effectiveDep: TaskContract = dependencyTask;
+  if (descendants.length > 0) {
+    effectiveDep = [...descendants].sort((a, b) => {
+      if (b.repairRound !== a.repairRound) return b.repairRound - a.repairRound;
+      return b.id.localeCompare(a.id);
+    })[0]!;
+  }
+
+  const lineageTasks = [dependencyTask, ...descendants];
+  if (
+    lineageTasks.some(
+      (task) =>
+        task.kind !== "review" &&
+        task.status !== "cancelled" &&
+        PENDING_DEPENDENCY_TASK_STATUSES.has(task.status),
+    )
+  ) {
+    return "pending";
+  }
+
+  const evidenceAttemptId = effectiveDep.evidence?.attemptId;
+  if (
+    effectiveDep.status === "done" &&
+    evidenceAttemptId !== undefined &&
+    state.mergeQueue.some(
+      (entry) =>
+        entry.taskId === effectiveDep.id &&
+        entry.attemptId === evidenceAttemptId &&
+        entry.status === "merged",
+    )
+  ) {
+    return "merged";
+  }
+
+  const hasUnfinishedReview = Object.values(state.tasks).some(
+    (task) =>
+      task.kind === "review" &&
+      task.reviewedTaskId === effectiveDep.id &&
+      !TERMINAL_TASK_STATUSES.has(task.status),
+  );
+  if (hasUnfinishedReview) return "pending";
+
+  const hasPendingMerge = state.mergeQueue.some(
+    (entry) =>
+      entry.taskId === effectiveDep.id &&
+      (entry.status === "queued" || entry.status === "merging"),
+  );
+  if (hasPendingMerge) return "pending";
+
+  return "unresolvable";
+}
+
+export function isMergeQueueEntryReady(
+  state: RunState,
+  entry: MergeQueueEntry,
+): boolean {
+  if (entry.status !== "queued") return false;
+  const task = state.tasks[entry.taskId];
+  const mergeAfter = entry.mergeAfter ?? task?.mergeAfter ?? [];
+  return mergeAfter.every(
+    (depId) => resolveMergeDependencyStatus(state, depId) === "merged",
+  );
+}
+
+export function hasRunnableOrInFlightMerge(state: RunState): boolean {
+  return state.mergeQueue.some(
+    (entry) => entry.status === "merging" || isMergeQueueEntryReady(state, entry),
+  );
+}
+
 /**
  * Smart noise-reduction policy for task completions:
  * wake the captain immediately when:
@@ -338,10 +439,7 @@ export function shouldTaskCompletionWakeCaptain(
       (task.status === "todo" || task.status === "doing"),
   );
   if (hasOtherActiveTask) return false;
-  const hasPendingMerge = state.mergeQueue.some(
-    (entry) => entry.status === "queued" || entry.status === "merging",
-  );
-  return !hasPendingMerge;
+  return !hasRunnableOrInFlightMerge(state);
 }
 
 /**
@@ -372,10 +470,7 @@ export function shouldMergeSuccessWakeCaptain(
       (task.status === "todo" || task.status === "doing"),
   );
   if (hasOtherActiveTask) return false;
-  const hasPendingMerge = state.mergeQueue.some(
-    (entry) => entry.status === "queued" || entry.status === "merging",
-  );
-  return !hasPendingMerge;
+  return !hasRunnableOrInFlightMerge(state);
 }
 
 export function recordCommLog(

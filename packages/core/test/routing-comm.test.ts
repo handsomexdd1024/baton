@@ -13,8 +13,10 @@ import {
   enqueueMemberPendingDelivery,
   formatCaptainInboxBatch,
   formatCaptainKeepaliveInbox,
+  hasRunnableOrInFlightMerge,
   hasWaitingHumanCondition,
   isCaptainKeepaliveEligible,
+  isMergeQueueEntryReady,
   issueLease,
   negotiateCapabilities,
   prepareCaptainOutboxBatch,
@@ -23,6 +25,7 @@ import {
   recordSharedNoteMeta,
   resetInflightCaptainOutbox,
   resolveRole,
+  resolveMergeDependencyStatus,
   resolveRoleForTask,
   resolveRoleRouteEndpoint,
   roleInstanceName,
@@ -40,8 +43,10 @@ import {
   CAPTAIN_OUTBOX_MAX_BUFFER_CAPACITY,
   CAPTAIN_OUTBOX_MAX_TEXT_CHARS,
   CAPTAIN_OUTBOX_QUOTAS,
+  MergeQueueEntrySchema,
   SHARED_NOTE_MAX_BYTES,
 } from "@baton/protocol";
+import type { MergeQueueEntry, TaskContract } from "@baton/protocol";
 import {
   DEV_A_REF,
   DEV_B_REF,
@@ -1082,6 +1087,421 @@ describe("core/machine/comm", () => {
       ),
     ).toBe(true);
     expect(shouldMergeSuccessWakeCaptain({ ...allDone, mergeQueue: [] }, "T1")).toBe(true);
+  });
+
+  const makeCommTask = (
+    id: string,
+    overrides: Partial<TaskContract> = {},
+  ): TaskContract => ({
+    id,
+    grade: "contract",
+    kind: "implementation",
+    title: id,
+    objective: `Objective ${id}`,
+    role: "engineer-1",
+    after: [],
+    inScope: ["a.ts"],
+    outOfScope: [],
+    acceptance: [],
+    verifyCommands: [],
+    isolation: "worktree",
+    mergeAfter: [],
+    maxRepairRounds: 2,
+    repairRound: 0,
+    contractRevision: 1,
+    status: "pending",
+    planApprovalRequired: false,
+    plan: null,
+    activeAttemptId: null,
+    leaseEpoch: 0,
+    authorAgentRef: null,
+    authorRole: null,
+    evidence: null,
+    verdict: null,
+    summary: "",
+    failureStreak: 0,
+    verifyFailCount: 0,
+    debuggerVerifyAttempts: 0,
+    verificationFailures: [],
+    createdAt: NOW,
+    updatedAt: NOW,
+    ...overrides,
+  });
+
+  const diffEvidence = (attemptId: string) => ({
+    kind: "git-diff" as const,
+    attemptId,
+    baseCommit: "a".repeat(40),
+    resultTreeHash: "b".repeat(40),
+    actualChangedPaths: [],
+    outOfScopeViolations: [],
+    commandsRun: [],
+    allPassed: true,
+    verifiedAt: NOW,
+  });
+
+  const makeMergeQueueEntry = (
+    overrides: Partial<MergeQueueEntry> = {},
+  ): MergeQueueEntry => ({
+    id: "mq-1",
+    taskId: "T1",
+    attemptId: "att-1",
+    branchName: "orch/run-test-1/T1",
+    resultTreeHash: "b".repeat(40),
+    mergeAfter: [],
+    status: "queued",
+    conflictFiles: [],
+    enqueuedAt: NOW,
+    updatedAt: NOW,
+    ...overrides,
+  });
+
+  const stateWithTasks = (
+    tasks: TaskContract[],
+    mergeQueue: MergeQueueEntry[] = [],
+  ) => ({
+    ...makeRunState({ mode: "team" }),
+    tasks: Object.fromEntries(tasks.map((task) => [task.id, task])),
+    mergeQueue,
+  });
+
+  it("accepts optional integrationCommit on MergeQueueEntrySchema with backward compatibility", () => {
+    const baseEntry = {
+      id: "mq-1",
+      taskId: "T1",
+      attemptId: "att-1",
+      branchName: "orch/run-test-1/T1",
+      resultTreeHash: "abc",
+      status: "merged" as const,
+      enqueuedAt: NOW,
+      updatedAt: NOW,
+    };
+    const legacy = MergeQueueEntrySchema.parse(baseEntry);
+    expect(legacy.mergeAfter).toEqual([]);
+    expect(legacy.conflictFiles).toEqual([]);
+    expect(legacy.integrationCommit).toBeUndefined();
+
+    const withCommit = MergeQueueEntrySchema.parse({
+      ...baseEntry,
+      integrationCommit: "f".repeat(40),
+    });
+    expect(withCommit.integrationCommit).toBe("f".repeat(40));
+  });
+
+  it("resolves mergeAfter dependencies across repair lineages, multi-round repair, and merge recovery", () => {
+    const originalId = "ws3-impl-user-ipc";
+    const repairId = `${originalId}-repair-r1`;
+
+    // Original and -repair-r1 share repairRound=1; only repair merged => merged.
+    const original = makeCommTask(originalId, {
+      status: "done",
+      repairRound: 1,
+      evidence: null,
+    });
+    const repairDone = makeCommTask(repairId, {
+      status: "done",
+      rootTaskId: originalId,
+      repairRound: 1,
+      evidence: diffEvidence("att-repair-1"),
+    });
+    const repairMergedState = stateWithTasks([original, repairDone], [
+      makeMergeQueueEntry({
+        id: "mq-repair-1",
+        taskId: repairId,
+        attemptId: "att-repair-1",
+        status: "merged",
+      }),
+    ]);
+    expect(resolveMergeDependencyStatus(repairMergedState, originalId)).toBe("merged");
+
+    // Repair derivative still doing blocks even if an older merge entry exists.
+    const repairDoing = makeCommTask(repairId, {
+      status: "doing",
+      rootTaskId: originalId,
+      repairRound: 1,
+      evidence: null,
+    });
+    const originalMergedOld = makeCommTask(originalId, {
+      status: "done",
+      repairRound: 1,
+      evidence: diffEvidence("att-old"),
+    });
+    const repairDoingState = stateWithTasks([originalMergedOld, repairDoing], [
+      makeMergeQueueEntry({
+        id: "mq-old",
+        taskId: originalId,
+        attemptId: "att-old",
+        status: "merged",
+      }),
+    ]);
+    expect(resolveMergeDependencyStatus(repairDoingState, originalId)).toBe("pending");
+
+    // Multi-round repair: latest round merged satisfies; earlier merged round does not when latest is pending.
+    const repair2Id = `${originalId}-repair-r2`;
+    const repair2Done = makeCommTask(repair2Id, {
+      status: "done",
+      rootTaskId: originalId,
+      repairRound: 2,
+      evidence: diffEvidence("att-repair-2"),
+    });
+    const multiMerged = stateWithTasks([original, repairDone, repair2Done], [
+      makeMergeQueueEntry({
+        id: "mq-repair-1",
+        taskId: repairId,
+        attemptId: "att-repair-1",
+        status: "merged",
+      }),
+      makeMergeQueueEntry({
+        id: "mq-repair-2",
+        taskId: repair2Id,
+        attemptId: "att-repair-2",
+        status: "merged",
+      }),
+    ]);
+    expect(resolveMergeDependencyStatus(multiMerged, originalId)).toBe("merged");
+
+    const repair2Doing = makeCommTask(repair2Id, {
+      status: "doing",
+      rootTaskId: originalId,
+      repairRound: 2,
+      evidence: null,
+    });
+    const multiPending = stateWithTasks([original, repairDone, repair2Doing], [
+      makeMergeQueueEntry({
+        id: "mq-repair-1",
+        taskId: repairId,
+        attemptId: "att-repair-1",
+        status: "merged",
+      }),
+    ]);
+    expect(resolveMergeDependencyStatus(multiPending, originalId)).toBe("pending");
+
+    // Same-round tie-break: lexicographically greater id wins.
+    const tieA = makeCommTask("dep-repair-a", {
+      status: "done",
+      rootTaskId: "dep",
+      repairRound: 1,
+      evidence: diffEvidence("att-a"),
+    });
+    const tieB = makeCommTask("dep-repair-b", {
+      status: "done",
+      rootTaskId: "dep",
+      repairRound: 1,
+      evidence: diffEvidence("att-b"),
+    });
+    const tieBase = makeCommTask("dep", { status: "done" });
+    expect(
+      resolveMergeDependencyStatus(
+        stateWithTasks([tieBase, tieA, tieB], [
+          makeMergeQueueEntry({
+            id: "mq-a",
+            taskId: "dep-repair-a",
+            attemptId: "att-a",
+            status: "merged",
+          }),
+        ]),
+        "dep",
+      ),
+    ).toBe("unresolvable");
+    expect(
+      resolveMergeDependencyStatus(
+        stateWithTasks([tieBase, tieA, tieB], [
+          makeMergeQueueEntry({
+            id: "mq-b",
+            taskId: "dep-repair-b",
+            attemptId: "att-b",
+            status: "merged",
+          }),
+        ]),
+        "dep",
+      ),
+    ).toBe("merged");
+
+    // Merge recovery: original reverted to todo with null evidence stays pending.
+    const recovering = makeCommTask("recover-me", {
+      status: "todo",
+      evidence: null,
+    });
+    expect(
+      resolveMergeDependencyStatus(stateWithTasks([recovering]), "recover-me"),
+    ).toBe("pending");
+
+    // Effective task done but an unfinished review keeps dependency pending.
+    const reviewedTask = makeCommTask("reviewed", {
+      status: "done",
+      evidence: diffEvidence("att-rev"),
+    });
+    const activeReview = makeCommTask("review-of-reviewed", {
+      kind: "review",
+      reviewedTaskId: "reviewed",
+      status: "doing",
+    });
+    expect(
+      resolveMergeDependencyStatus(
+        stateWithTasks([reviewedTask, activeReview]),
+        "reviewed",
+      ),
+    ).toBe("pending");
+
+    // Effective task done with queued merge keeps dependency pending.
+    const queuedTask = makeCommTask("queued-dep", {
+      status: "done",
+      evidence: diffEvidence("att-q"),
+    });
+    expect(
+      resolveMergeDependencyStatus(
+        stateWithTasks([queuedTask], [
+          makeMergeQueueEntry({
+            id: "mq-q",
+            taskId: "queued-dep",
+            attemptId: "att-q",
+            status: "queued",
+          }),
+        ]),
+        "queued-dep",
+      ),
+    ).toBe("pending");
+
+    // Failed / done-without-merge / missing / mismatched attempt => unresolvable.
+    const failedTask = makeCommTask("failed-dep", { status: "failed" });
+    expect(
+      resolveMergeDependencyStatus(stateWithTasks([failedTask]), "failed-dep"),
+    ).toBe("unresolvable");
+    expect(
+      resolveMergeDependencyStatus(stateWithTasks([reviewedTask]), "reviewed"),
+    ).toBe("unresolvable");
+    expect(resolveMergeDependencyStatus(stateWithTasks([]), "ghost")).toBe(
+      "unresolvable",
+    );
+    expect(
+      resolveMergeDependencyStatus(
+        stateWithTasks([reviewedTask], [
+          makeMergeQueueEntry({
+            id: "mq-mismatch",
+            taskId: "reviewed",
+            attemptId: "att-other",
+            status: "merged",
+          }),
+        ]),
+        "reviewed",
+      ),
+    ).toBe("unresolvable");
+  });
+
+  it("gates merge readiness and wakes the captain when queued merges are blocked", () => {
+    const t1 = makeCommTask("T1", {
+      status: "done",
+      evidence: diffEvidence("att-1"),
+    });
+    const depFailed = makeCommTask("DEP", { status: "failed" });
+    const blockedEntry = makeMergeQueueEntry({
+      id: "mq-blocked",
+      taskId: "T1",
+      attemptId: "att-1",
+      mergeAfter: ["DEP"],
+      status: "queued",
+    });
+    const blockedState = stateWithTasks([t1, depFailed], [blockedEntry]);
+    expect(resolveMergeDependencyStatus(blockedState, "DEP")).toBe("unresolvable");
+    expect(isMergeQueueEntryReady(blockedState, blockedEntry)).toBe(false);
+    expect(hasRunnableOrInFlightMerge(blockedState)).toBe(false);
+    expect(shouldTaskCompletionWakeCaptain(blockedState, blockedState.tasks.T1!)).toBe(
+      true,
+    );
+    expect(shouldMergeSuccessWakeCaptain(blockedState, "T1")).toBe(true);
+
+    // A pending (waiting_dependency) dependency is not counted by the wake DAG check,
+    // yet still blocks the queued merge => captain must wake.
+    const waitingDep = makeCommTask("WAIT", { status: "waiting_dependency" });
+    const waitingBlocked = stateWithTasks(
+      [t1, waitingDep],
+      [
+        makeMergeQueueEntry({
+          id: "mq-wait-blocked",
+          taskId: "T1",
+          attemptId: "att-1",
+          mergeAfter: ["WAIT"],
+          status: "queued",
+        }),
+      ],
+    );
+    expect(hasRunnableOrInFlightMerge(waitingBlocked)).toBe(false);
+    expect(shouldTaskCompletionWakeCaptain(waitingBlocked, waitingBlocked.tasks.T1!)).toBe(
+      true,
+    );
+    expect(shouldMergeSuccessWakeCaptain(waitingBlocked, "T1")).toBe(true);
+
+    // Dependency satisfied through merged repair lineage => queued entry becomes runnable.
+    const depRepair = makeCommTask("DEP-repair-r1", {
+      status: "done",
+      rootTaskId: "DEP",
+      repairRound: 1,
+      evidence: diffEvidence("att-dep-r1"),
+    });
+    const readyState = stateWithTasks(
+      [t1, depFailed, depRepair],
+      [
+        makeMergeQueueEntry({
+          id: "mq-dep-repair",
+          taskId: "DEP-repair-r1",
+          attemptId: "att-dep-r1",
+          status: "merged",
+        }),
+        blockedEntry,
+      ],
+    );
+    expect(isMergeQueueEntryReady(readyState, blockedEntry)).toBe(true);
+    expect(hasRunnableOrInFlightMerge(readyState)).toBe(true);
+    expect(shouldTaskCompletionWakeCaptain(readyState, readyState.tasks.T1!)).toBe(false);
+    expect(shouldMergeSuccessWakeCaptain(readyState, "T1")).toBe(false);
+
+    // Non-queued entries are never "ready"; merging still counts as in-flight.
+    const mergingEntry = makeMergeQueueEntry({
+      id: "mq-merging",
+      taskId: "T1",
+      attemptId: "att-1",
+      mergeAfter: ["DEP"],
+      status: "merging",
+    });
+    const mergingState = stateWithTasks([t1, depFailed], [mergingEntry]);
+    expect(isMergeQueueEntryReady(mergingState, mergingEntry)).toBe(false);
+    expect(hasRunnableOrInFlightMerge(mergingState)).toBe(true);
+
+    // Entry without mergeAfter falls back to the task's mergeAfter.
+    const taskT2 = makeCommTask("T2", {
+      status: "done",
+      evidence: diffEvidence("att-2"),
+    });
+    const taskT3 = makeCommTask("T3", { status: "done", mergeAfter: ["T2"] });
+    const fallbackEntry = {
+      ...makeMergeQueueEntry({
+        id: "mq-t3",
+        taskId: "T3",
+        attemptId: "att-3",
+        status: "queued",
+      }),
+      mergeAfter: undefined,
+    } as unknown as MergeQueueEntry;
+    expect(
+      isMergeQueueEntryReady(stateWithTasks([taskT2, taskT3], [fallbackEntry]), fallbackEntry),
+    ).toBe(false);
+    expect(
+      isMergeQueueEntryReady(
+        stateWithTasks(
+          [taskT2, taskT3],
+          [
+            makeMergeQueueEntry({
+              id: "mq-t2",
+              taskId: "T2",
+              attemptId: "att-2",
+              status: "merged",
+            }),
+            fallbackEntry,
+          ],
+        ),
+        fallbackEntry,
+      ),
+    ).toBe(true);
   });
 
   it("prunes stale cold_boot_paused and run_paused notices when active and preserves them when paused", () => {

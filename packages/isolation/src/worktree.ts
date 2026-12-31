@@ -879,6 +879,69 @@ export class WorktreeManager {
     throw new Error(`Unsupported isolation strategy: ${String(isolation as unknown)}`);
   }
 
+  private reviewWorktreePath(runId: string, reviewTaskId: string): string {
+    assertSafeSegment(runId, "runId");
+    assertSafeTaskKey(reviewTaskId, "reviewTaskId");
+    return this.git.assertPathInsideRoot(
+      this.root,
+      path.join(this.wtRoot, runId, `_review-${reviewTaskId}`),
+    );
+  }
+
+  /**
+   * Provision a read-only detached worktree snapshot at `targetRef` for a
+   * review task whose original task worktree has already been removed after
+   * integration. The detached checkout never touches any working branch.
+   */
+  async provisionDetachedReviewWorktree(
+    runId: string,
+    reviewTaskId: string,
+    targetRef: string,
+  ): Promise<{ worktreePath: string; commit: string }> {
+    const wtPath = this.reviewWorktreePath(runId, reviewTaskId);
+    const commit = await this.revParse(this.root, targetRef);
+    if (!commit) {
+      throw new Error(`Cannot resolve review target ref: ${JSON.stringify(targetRef)}`);
+    }
+    await this.ensureOrchestratorIgnored();
+    let existing = null;
+    try {
+      existing = await fs.lstat(wtPath);
+    } catch (err) {
+      if (!isMissing(err)) throw err;
+    }
+    if (existing) await this.removeWorktreeDir(wtPath);
+    await fs.mkdir(path.dirname(wtPath), { recursive: true });
+    await this.git.run(this.root, ["worktree", "prune"]);
+    const res = await this.git.run(this.root, [
+      "worktree", "add", "--detach", wtPath, commit,
+    ]);
+    if (res.exitCode !== 0) {
+      await fs.rm(wtPath, { recursive: true, force: true }).catch(() => {});
+      this.fail(`git worktree add --detach ${wtPath}`, res);
+    }
+    return { worktreePath: wtPath, commit };
+  }
+
+  /**
+   * Best-effort cleanup of a detached review worktree created by
+   * `provisionDetachedReviewWorktree`. Silent when nothing exists.
+   */
+  async removeDetachedReviewWorktree(
+    runId: string,
+    reviewTaskId: string,
+  ): Promise<void> {
+    const wtPath = this.reviewWorktreePath(runId, reviewTaskId);
+    let existing = null;
+    try {
+      existing = await fs.lstat(wtPath);
+    } catch (err) {
+      if (!isMissing(err)) throw err;
+    }
+    if (existing) await this.removeWorktreeDir(wtPath);
+    await fs.rmdir(path.dirname(wtPath)).catch(() => {});
+  }
+
   /**
    * Freeze the complete pre-debugger tree without moving the task branch or
    * touching the engineer's real index/worktree. The detached checkpoint

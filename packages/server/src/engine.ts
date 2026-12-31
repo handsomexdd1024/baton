@@ -14,6 +14,8 @@ import {
   evaluateTurnFinished,
   finalizeNonTerminalLeases,
   findExpiredTrailingReviewQuorums,
+  hasRunnableOrInFlightMerge,
+  isMergeQueueEntryReady,
   isNonTerminalLeaseStatus,
   markLeaseHostOffline,
   noopLogger,
@@ -107,11 +109,6 @@ const TERMINAL_TASK_STATUSES: ReadonlySet<TaskContract["status"]> = new Set([
   "cancelled",
   "failed",
   "escalated",
-]);
-
-const ACTIVE_MERGE_STATUSES: ReadonlySet<MergeQueueEntry["status"]> = new Set([
-  "queued",
-  "merging",
 ]);
 
 export interface PauseRunOptions {
@@ -214,9 +211,7 @@ export function buildAllTasksTerminalNotice(
   const tasks = Object.values(state.tasks);
   if (tasks.length === 0) return null;
   if (tasks.some((t) => !TERMINAL_TASK_STATUSES.has(t.status))) return null;
-  if (state.mergeQueue.some((e) => ACTIVE_MERGE_STATUSES.has(e.status))) {
-    return null;
-  }
+  if (hasRunnableOrInFlightMerge(state)) return null;
 
   const taskSig = tasks
     .map((t) => `${t.id}:${t.status}`)
@@ -238,10 +233,23 @@ export function buildAllTasksTerminalNotice(
       e.status === "smoke_failed" ||
       e.status === "failed",
   );
-
+  const blockedQueuedMerges = state.mergeQueue.filter(
+    (e) => e.status === "queued" && !isMergeQueueEntryReady(state, e),
+  );
+  const mergeHintParts: string[] = [];
+  if (badMerges.length > 0) {
+    mergeHintParts.push(
+      ` Unresolved merge entries: ${badMerges.map((e) => `${e.id}(${e.status})`).join(", ")}.`,
+    );
+  }
+  if (blockedQueuedMerges.length > 0) {
+    mergeHintParts.push(
+      ` Blocked queued merge entries: ${blockedQueuedMerges.map((e) => `${e.id}(task=${e.taskId}, mergeAfter=[${(e.mergeAfter ?? []).join(",")}])`).join(", ")}.`,
+    );
+  }
   const mergeHint =
-    badMerges.length > 0
-      ? ` Unresolved merge entries: ${badMerges.map((e) => `${e.id}(${e.status})`).join(", ")}.`
+    mergeHintParts.length > 0
+      ? mergeHintParts.join("")
       : " Merge queue is clean and ready for delivery. Keep the run active and reuse current team members by default (do not call orch_run(close) unless the user explicitly requests disbanding or rebuilding the team).";
 
   const message =
@@ -956,6 +964,7 @@ export class OrchestratorEngine {
     const forced = options?.force === true;
     let targetRepoRoot = "";
     let worktreeTaskIds: string[] = [];
+    let reviewTaskIds: string[] = [];
     let revokedLeaseIds: string[] = [];
     let attemptIdsToClear: string[] = [];
     const toArchive = new Map<string, AgentRef>();
@@ -965,6 +974,7 @@ export class OrchestratorEngine {
       revokedLeaseIds = [];
       attemptIdsToClear = [];
       worktreeTaskIds = [];
+      reviewTaskIds = [];
       const state = await this.deps.store.loadSnapshot(runId);
       if (!state) {
         failure = { code: "ERR_NOT_FOUND", message: `Run "${runId}" not found` };
@@ -1009,6 +1019,9 @@ export class OrchestratorEngine {
       targetRepoRoot = state.repoRoot;
       worktreeTaskIds = Object.values(state.tasks)
         .filter((task) => task.isolation === "worktree")
+        .map((task) => task.id);
+      reviewTaskIds = Object.values(state.tasks)
+        .filter((task) => task.kind === "review")
         .map((task) => task.id);
 
       // 2. Stop CaptainOutbox / keepalive timers immediately before persisting terminal state.
@@ -1090,13 +1103,20 @@ export class OrchestratorEngine {
         warnings.push(`clearAttemptState(${attemptId}): ${error instanceof Error ? error.message : String(error)}`);
       }
     }
-    if (targetRepoRoot && worktreeTaskIds.length > 0) {
+    if (targetRepoRoot && (worktreeTaskIds.length > 0 || reviewTaskIds.length > 0)) {
       const wt = this.worktreesFor(targetRepoRoot);
       for (const taskId of worktreeTaskIds) {
         try {
           await wt.removeTaskWorktree(runId, taskId);
         } catch (error) {
           warnings.push(`removeTaskWorktree(${taskId}): ${error instanceof Error ? error.message : String(error)}`);
+        }
+      }
+      for (const reviewTaskId of reviewTaskIds) {
+        try {
+          await wt.removeDetachedReviewWorktree(runId, reviewTaskId);
+        } catch (error) {
+          warnings.push(`removeDetachedReviewWorktree(${reviewTaskId}): ${error instanceof Error ? error.message : String(error)}`);
         }
       }
     }

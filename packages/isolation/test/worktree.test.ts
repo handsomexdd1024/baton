@@ -1181,6 +1181,116 @@ describe("isolation/WorktreeManager", () => {
     }
   });
 
+  it("provisions a detached read-only review worktree and removes it cleanly", async () => {
+    const { repo, manager } = await setup();
+    const mergedCommit = await commitFile(
+      git,
+      repo,
+      "src/app.ts",
+      "export const v = 42;\n",
+      "merged integration commit",
+    );
+    const mainAdvanced = await commitFile(
+      git,
+      repo,
+      "src/app.ts",
+      "export const v = 99;\n",
+      "advance main after merge",
+    );
+    expect(mainAdvanced).not.toBe(mergedCommit);
+    const integrationBranch = "orch/run-rev/main";
+    await git.run(repo, ["branch", integrationBranch, mergedCommit]);
+
+    const provisioned = await manager.provisionDetachedReviewWorktree(
+      "run-rev",
+      "review-task",
+      integrationBranch,
+    );
+    const expectedPath = path.join(
+      repo,
+      ".orchestrator",
+      "wt",
+      "run-rev",
+      "_review-review-task",
+    );
+    expect(provisioned.worktreePath).toBe(expectedPath);
+    expect(provisioned.commit).toBe(mergedCommit);
+    await expect(pathExists(expectedPath)).resolves.toBe(true);
+    expect(await git.getHeadCommit(expectedPath)).toBe(mergedCommit);
+    expect(
+      await fs.readFile(path.join(expectedPath, "src", "app.ts"), "utf8"),
+    ).toBe("export const v = 42;\n");
+    const symbolic = await git.run(expectedPath, [
+      "symbolic-ref",
+      "--quiet",
+      "--short",
+      "HEAD",
+    ]);
+    expect(symbolic.exitCode).not.toBe(0);
+    const listBefore = await git.run(repo, ["worktree", "list", "--porcelain"]);
+    expect(listBefore.exitCode).toBe(0);
+    expect(listBefore.stdout).toContain(expectedPath);
+
+    await manager.removeDetachedReviewWorktree("run-rev", "review-task");
+    await expect(pathExists(expectedPath)).resolves.toBe(false);
+    const listAfter = await git.run(repo, ["worktree", "list", "--porcelain"]);
+    expect(listAfter.exitCode).toBe(0);
+    expect(listAfter.stdout).not.toContain(expectedPath);
+    // Removal is idempotent and never deletes the reviewed branch.
+    await expect(
+      manager.removeDetachedReviewWorktree("run-rev", "review-task"),
+    ).resolves.toBeUndefined();
+    expect(
+      await revParseOrNull(git, repo, `refs/heads/${integrationBranch}`),
+    ).toBe(mergedCommit);
+  });
+
+  it("rejects unsafe or unresolvable detached review worktree requests", async () => {
+    const { repo, manager } = await setup();
+
+    await expect(
+      manager.provisionDetachedReviewWorktree("run-rev", "../evil", "HEAD"),
+    ).rejects.toThrow(/Invalid reviewTaskId/);
+    await expect(
+      manager.provisionDetachedReviewWorktree("run-rev", "main", "HEAD"),
+    ).rejects.toThrow(/Invalid reviewTaskId/);
+    await expect(
+      manager.provisionDetachedReviewWorktree("run-rev", "rev-1", "refs/heads/missing-ref"),
+    ).rejects.toThrow(/Cannot resolve review target ref/);
+    await expect(
+      pathExists(path.join(repo, ".orchestrator", "wt", "run-rev", "_review-rev-1")),
+    ).resolves.toBe(false);
+
+    // remove is silent when nothing was provisioned.
+    await expect(
+      manager.removeDetachedReviewWorktree("run-rev", "rev-1"),
+    ).resolves.toBeUndefined();
+
+    // Reprovisioning over an existing detached review worktree replaces it cleanly.
+    const first = await manager.provisionDetachedReviewWorktree("run-rev", "rev-1", "HEAD");
+    expect(await git.getHeadCommit(first.worktreePath)).toBe(first.commit);
+    const newCommit = await commitFile(
+      git,
+      repo,
+      "src/app.ts",
+      "export const v = 7;\n",
+      "advance main for reprovision",
+    );
+    const second = await manager.provisionDetachedReviewWorktree(
+      "run-rev",
+      "rev-1",
+      newCommit,
+    );
+    expect(second.commit).toBe(newCommit);
+    expect(second.worktreePath).toBe(first.worktreePath);
+    expect(
+      await fs.readFile(path.join(second.worktreePath, "src", "app.ts"), "utf8"),
+    ).toBe("export const v = 7;\n");
+
+    await manager.removeDetachedReviewWorktree("run-rev", "rev-1");
+    await expect(pathExists(second.worktreePath)).resolves.toBe(false);
+  });
+
   it("allows .baton/verify.{yaml,yml} and .orchestrator/verify.{yaml,yml} in info/exclude while ignoring runtime files", async () => {
     const { repo, manager } = await setup();
     await manager.ensureIntegrationBranch("run-verify-exclude", "main");
