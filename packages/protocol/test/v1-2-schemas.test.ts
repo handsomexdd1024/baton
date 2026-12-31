@@ -22,8 +22,6 @@ import {
   StallTriagePatchSchema,
   TaskContractSchema,
   TeamFieldPatchSchema,
-  TierFieldPatchSchema,
-  TierRouteOverlaySchema,
   VerificationPolicySchema,
   VerifyCommandListSchema,
   VerifyConfigSchema,
@@ -183,62 +181,40 @@ describe("verify.ts schemas", () => {
 });
 
 describe("config-patch.ts schemas", () => {
-  it("validates all 7 strongly typed ConfigPatchOp variants", () => {
+  it("validates all 4 flat ConfigPatchOp variants", () => {
     const ops = [
       {
-        op: "set_tier_route",
-        tierId: "core-builder",
-        route: {
-          host: "local",
-          os: "linux",
-          transportMode: "direct-mcp",
-          primary: { provider: "openai", model: "gpt-5", reasoningEffort: "high" },
-          fallback: [{ provider: "anthropic", model: "claude", on: ["RATE_LIMIT"] }],
-          maxConcurrency: 2,
+        op: "upsert_role",
+        teamId: "default-dev",
+        role: {
+          id: "engineer",
+          permissions: "write",
+          allowBash: true,
+          maxConcurrency: 4,
+          enabledInModes: ["delegation", "team", "contract"],
+          provider: "deepseek-harness-native",
+          model: "byr/deepseek-flash-lb",
+          thinking: "high",
+          whenToUse: "Implements slices",
         },
       },
       {
-        op: "update_tier_field",
-        tierId: "fast-coder",
-        field: "primary.reasoningEffort",
+        op: "update_role_field",
+        teamId: "default-dev",
+        roleId: "engineer",
+        field: "thinking",
         value: "low",
       },
       {
-        op: "upsert_anchor",
-        teamName: "default-dev",
-        anchor: {
-          role: "architect",
-          tier: "architect-brain",
-          singleton: true,
-          isolation: "read-only",
-          toolPolicy: "read-only",
-        },
-      },
-      {
-        op: "upsert_dynamic_role",
-        teamName: "default-dev",
-        dynamicRole: {
-          pattern: "engineer-*",
-          tier: "fast-coder",
-          isolation: "worktree",
-          toolPolicy: "scoped-write",
-        },
-      },
-      {
         op: "remove_role",
-        teamName: "default-dev",
-        roleKind: "dynamic",
-        identifier: "engineer-*",
+        teamId: "default-dev",
+        roleId: "specialist",
       },
       {
         op: "set_team_field",
-        teamName: "default-dev",
+        teamId: "default-dev",
         field: "defaultMode",
         value: "contract",
-      },
-      {
-        op: "set_stall_triage",
-        patch: { enabled: true, reasoningEffort: "low" },
       },
     ];
 
@@ -250,28 +226,33 @@ describe("config-patch.ts schemas", () => {
       ops,
       rationale: "Tune team for cost savings",
     });
-    expect(proposal.ops).toHaveLength(7);
+    expect(proposal.ops).toHaveLength(4);
     expect(() => ConfigProposePatchInputSchema.parse({ ops: [] })).toThrow();
   });
 
-  it("validates every TierFieldPatch and TeamFieldPatch branch and rejects type mismatches", () => {
-    const tierPatches = [
-      { field: "host", value: "local" },
-      { field: "primary.provider", value: "anthropic" },
-      { field: "primary.model", value: "claude-sonnet" },
-      { field: "primary.reasoningEffort", value: null },
-      { field: "primary.reasoningEffort", value: "xhigh" },
-      {
-        field: "fallback",
-        value: [{ provider: "openai", model: "gpt-5", on: ["TIMEOUT"] }],
-      },
+  it("validates every RoleFieldPatch and TeamFieldPatch branch and rejects type mismatches", () => {
+    const rolePatches = [
+      { field: "permissions", value: "read-only" },
+      { field: "allowBash", value: null },
       { field: "maxConcurrency", value: 4 },
-      { field: "toolPolicy", value: null },
-      { field: "toolPolicy", value: "read-only" },
-      { field: "transportMode", value: "proxy-relay" },
+      { field: "enabledInModes", value: ["team", "contract"] },
+      { field: "host", value: null },
+      { field: "host", value: "exusiai" },
+      { field: "provider", value: "anthropic" },
+      { field: "model", value: "claude-sonnet" },
+      { field: "thinking", value: null },
+      { field: "thinking", value: "xhigh" },
+      { field: "whenToUse", value: "Handles escalations" },
     ];
-    for (const p of tierPatches) {
-      expect(TierFieldPatchSchema.parse(p)).toEqual(p);
+    for (const p of rolePatches) {
+      expect(
+        ConfigPatchOpSchema.parse({
+          op: "update_role_field",
+          teamId: "default-dev",
+          roleId: "engineer",
+          ...p,
+        }),
+      ).toMatchObject(p);
     }
 
     const teamPatches = [
@@ -280,7 +261,6 @@ describe("config-patch.ts schemas", () => {
       { field: "defaultGate", value: "brief-confirm" },
       { field: "mergeStrategy", value: "merge" },
       { field: "language", value: "en" },
-      { field: "orchestratorTier", value: "architect-brain" },
       { field: "maxActiveMembers", value: 8 },
     ];
     for (const p of teamPatches) {
@@ -290,24 +270,27 @@ describe("config-patch.ts schemas", () => {
     // Wrong field value types must fail strictly
     expect(() =>
       ConfigPatchOpSchema.parse({
-        op: "update_tier_field",
-        tierId: "fast-coder",
+        op: "update_role_field",
+        teamId: "default-dev",
+        roleId: "engineer",
         field: "maxConcurrency",
         value: 0,
       }),
     ).toThrow();
     expect(() =>
       ConfigPatchOpSchema.parse({
-        op: "update_tier_field",
-        tierId: "fast-coder",
-        field: "primary.reasoningEffort",
+        op: "update_role_field",
+        teamId: "default-dev",
+        roleId: "engineer",
+        field: "thinking",
         value: "turbo",
       }),
     ).toThrow();
     expect(() =>
       ConfigPatchOpSchema.parse({
-        op: "update_tier_field",
-        tierId: "fast-coder",
+        op: "update_role_field",
+        teamId: "default-dev",
+        roleId: "engineer",
         field: "unknownField",
         value: "x",
       }),
@@ -315,30 +298,34 @@ describe("config-patch.ts schemas", () => {
     expect(() =>
       ConfigPatchOpSchema.parse({
         op: "set_team_field",
-        teamName: "default-dev",
+        teamId: "default-dev",
         field: "defaultMode",
         value: "invalid-mode",
       }),
     ).toThrow();
     expect(() =>
       ConfigPatchOpSchema.parse({
-        op: "set_stall_triage",
-        patch: { timeoutMs: 1_000 },
+        op: "set_team_field",
+        teamId: "default-dev",
+        field: "orchestratorTier",
+        value: "architect-brain",
       }),
     ).toThrow();
-    const stallPatchOp = ConfigPatchOpSchema.parse({
-      op: "set_stall_triage",
-      patch: { reasoningEffort: "low" },
-    });
-    expect(stallPatchOp.op).toBe("set_stall_triage");
-    if (stallPatchOp.op === "set_stall_triage") {
-      expect(Object.keys(stallPatchOp.patch)).toEqual(["reasoningEffort"]);
-      expect(stallPatchOp.patch).toEqual({ reasoningEffort: "low" });
+    for (const legacyOp of [
+      "set_tier_route",
+      "update_tier_field",
+      "upsert_anchor",
+      "upsert_dynamic_role",
+      "set_stall_triage",
+    ]) {
+      expect(() =>
+        ConfigPatchOpSchema.parse({ op: legacyOp, teamName: "default-dev" }),
+      ).toThrow();
     }
     expect(Object.keys(StallTriagePatchSchema.parse({}))).toEqual([]);
-    expect(Object.keys(StallTriageConfigSchema.parse({}))).toHaveLength(20);
+    expect(Object.keys(StallTriageConfigSchema.parse({}))).toHaveLength(19);
     expect(() =>
-      ConfigPatchOpSchema.parse({ op: "delete_team", teamName: "default-dev" }),
+      ConfigPatchOpSchema.parse({ op: "delete_team", teamId: "default-dev" }),
     ).toThrow();
   });
 
@@ -351,13 +338,13 @@ describe("config-patch.ts schemas", () => {
     ]);
 
     const diff = SemanticDiffEntrySchema.parse({
-      scope: "tier",
-      target: "fast-coder",
-      field: "primary.reasoningEffort",
+      scope: "role",
+      target: "engineer",
+      field: "thinking",
       kind: "updated",
       before: "high",
       after: "low",
-      summary: "Lower reasoning effort for fast-coder",
+      summary: "Lower reasoning effort for engineer",
     });
     expect(diff.kind).toBe("updated");
     expect(() =>
@@ -388,17 +375,7 @@ describe("config-patch.ts schemas", () => {
 });
 
 describe("RunOverlaySchema & tool/event extensions", () => {
-  it("excludes toolPolicy from TierRouteOverlaySchema and validates RunOverlaySchema", () => {
-    expect("toolPolicy" in TierRouteOverlaySchema.shape).toBe(false);
-
-    const parsedTier = TierRouteOverlaySchema.parse({
-      host: "local",
-      primary: { model: "gpt-5" },
-      maxConcurrency: 3,
-      toolPolicy: "unrestricted",
-    });
-    expect("toolPolicy" in parsedTier).toBe(false);
-
+  it("validates RunOverlaySchema without tier/route fields", () => {
     const overlay = RunOverlaySchema.parse({
       tiers: {
         "core-builder": {
@@ -410,10 +387,12 @@ describe("RunOverlaySchema & tool/event extensions", () => {
       reviewQuorum: 2,
       stallTriage: { enabled: false },
     });
-    expect(overlay.reviewQuorum).toBe(2);
-    expect(overlay.maxConcurrentWriters).toBe(2);
-    expect(Object.keys(overlay.stallTriage ?? {})).toEqual(["enabled"]);
-    expect(overlay.stallTriage).toEqual({ enabled: false });
+    expect(overlay).toEqual({
+      maxConcurrentWriters: 2,
+      reviewQuorum: 2,
+      stallTriage: { enabled: false },
+    });
+    expect("tiers" in overlay).toBe(false);
 
     expect(() => RunOverlaySchema.parse({ reviewQuorum: 3 })).toThrow();
     expect(() => RunOverlaySchema.parse({ maxConcurrentWriters: 0 })).toThrow();

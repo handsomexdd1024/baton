@@ -24,7 +24,8 @@ test.describe("Teams and Runs screens on compact mobile layout", () => {
     seededMatrix,
   }, testInfo) => {
     const scheme = resolveExpectedScheme(testInfo.project.use.colorScheme);
-    await openApp(page, daemon);
+    try {
+      await openApp(page, daemon);
     await openSidebar(page);
 
     await page.getByTestId("plugin-sidebar-baton-sidebar-teams").click();
@@ -34,10 +35,14 @@ test.describe("Teams and Runs screens on compact mobile layout", () => {
     await waitForSidebarClosed(page);
     await expect(page.getByTestId("plugin-surface-title")).toBeVisible();
     await expect(page.getByTestId("teams-screen")).toBeVisible();
-    await expect(page.getByTestId("teams-screen-tabs")).toBeVisible();
-    await expect(page.getByTestId("teams-tab-add")).toBeVisible();
-    await expect(page.getByTestId("teams-tab-routes")).toBeVisible();
-    await expect(page.getByTestId("teams-sub-tabs")).toBeVisible();
+    await expect(page.getByTestId("teams-workbench")).toBeVisible();
+    await expect(page.getByTestId("teams-roles-column")).toBeVisible();
+    await expect(page.getByTestId("teams-roles-scroll")).toBeVisible();
+    await expect(page.getByTestId("teams-role-editor-column")).toBeVisible();
+    await expect(page.getByTestId("teams-role-editor-scroll")).toBeVisible();
+    await expect(page.getByTestId("teams-screen-tabs")).toHaveCount(0);
+    await expect(page.getByTestId("teams-tab-routes")).toHaveCount(0);
+    await expect(page.getByTestId("teams-sub-tabs")).toHaveCount(0);
     await expectElementFitsViewport(page, "teams-screen");
     await expectContainerNoHorizontalOverflow(
       page,
@@ -50,6 +55,8 @@ test.describe("Teams and Runs screens on compact mobile layout", () => {
     await attachScreenshot(page, testInfo, "teams-screen");
 
     // Stage 3B: AI drawer quick recipe -> semantic diff preview -> validation banner -> discard / apply loop.
+    await page.getByTestId("teams-more-btn").click();
+    await expect(page.getByTestId("teams-more-menu")).toBeVisible();
     const aiToggle = page.getByTestId("teams-assist-toggle-btn");
     await expectAccessibleButton(aiToggle, "Teams AI drawer toggle");
     await aiToggle.click();
@@ -67,15 +74,18 @@ test.describe("Teams and Runs screens on compact mobile layout", () => {
       );
     }
     await page.getByTestId("teams-assist-recipe-cost_saver").click();
-    await expect(page.getByTestId("teams-assist-validation-banner")).toBeVisible({
+    const previewBanner = page.getByTestId("teams-assist-validation-banner");
+    await expect(previewBanner).toBeVisible({
       timeout: 15_000,
     });
+    await expect(previewBanner).toContainText("Validation passed");
     await expect(page.getByTestId("teams-assist-diff-list")).toBeVisible();
     await expect(page.getByTestId("teams-assist-open-session-btn")).toHaveCount(0);
     await expectAccessibleButton(
       page.getByTestId("teams-assist-apply-btn"),
       "Assist apply button",
     );
+    await expect(page.getByTestId("teams-assist-apply-btn")).toBeEnabled();
     await expectAccessibleButton(
       page.getByTestId("teams-assist-discard-btn"),
       "Assist discard button",
@@ -94,12 +104,12 @@ test.describe("Teams and Runs screens on compact mobile layout", () => {
       enAssistText,
       `EN-US Teams AI drawer (${scheme}) must not contain CJK text`,
     ).not.toMatch(/[\u4e00-\u9fff]/);
-    const beforeDiffText = await page.getByTestId("teams-assist-diff-list").innerText();
-    const beforeChangeCountMatch = beforeDiffText.match(/Proposed Changes \((\d+)\)/);
-    const beforeChangeCount = beforeChangeCountMatch
-      ? Number.parseInt(beforeChangeCountMatch[1]!, 10)
-      : 0;
+    const assistDiffItems = assistCard.locator(
+      '[data-testid="teams-assist-diff-list"] [data-testid^="teams-assist-diff-"]',
+    );
+    const beforeChangeCount = await assistDiffItems.count();
     expect(beforeChangeCount).toBeGreaterThan(0);
+    await expect(assistCard).toContainText(`Proposed Changes (${beforeChangeCount})`);
     await attachScreenshot(page, testInfo, `teams-assist-diff-${scheme}`);
 
     // Discard clears pending preview without mutating config.
@@ -111,6 +121,7 @@ test.describe("Teams and Runs screens on compact mobile layout", () => {
     await expect(page.getByTestId("teams-assist-validation-banner")).toBeVisible({
       timeout: 15_000,
     });
+    await expect(previewBanner).toContainText("Validation passed");
     const applyBtn = page.getByTestId("teams-assist-apply-btn");
     await expect(applyBtn).toBeEnabled({ timeout: 10_000 });
     await applyBtn.click();
@@ -127,38 +138,42 @@ test.describe("Teams and Runs screens on compact mobile layout", () => {
     await page.getByTestId("teams-assist-close-btn").click();
     await expect(assistCard).toHaveCount(0);
 
-    await page.getByTestId("teams-tab-routes").click();
-    await expect(page.getByTestId("teams-tab-routes")).toBeVisible();
-    await expect(page.getByTestId("teams-sub-tabs")).toBeHidden();
+    await expect(page.getByTestId("teams-workbench")).toBeVisible();
+    await expect(page.getByTestId("teams-role-editor-scroll")).toBeVisible();
+    await expect(page.getByTestId("teams-role-id-input")).toBeVisible();
     await expectContainerNoHorizontalOverflow(
       page,
       "teams-screen",
-      "Teams routes tab",
+      "Teams workbench after assist apply",
     );
-    await attachScreenshot(page, testInfo, "teams-routes-tab");
+    await attachScreenshot(page, testInfo, "teams-workbench");
 
     await page.reload({ waitUntil: "domcontentloaded" });
     await expect(page.getByTestId("teams-screen")).toBeVisible({ timeout: 20_000 });
+    await expect(page.getByTestId("teams-workbench")).toBeVisible();
+    // Applied flat-role changes persist across reload: cost_saver moved the
+    // seeded researcher to the lower-cost e2e-fast model and low thinking.
+    await page.getByTestId("teams-role-option-researcher").click();
+    await expect(page.getByTestId("teams-role-id-input")).toHaveValue("researcher");
+    await expect(page.getByTestId("teams-model-choice-e2e-fast")).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+    await expect(page.getByTestId("teams-thinking-choice-low")).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+    await expect(page.getByTestId("teams-thinking-choice-medium")).toHaveAttribute(
+      "aria-pressed",
+      "false",
+    );
+    await page.getByTestId("teams-more-btn").click();
+    await expect(page.getByTestId("teams-more-menu")).toBeVisible();
     await page.getByTestId("teams-assist-toggle-btn").click();
     await expect(page.getByTestId("teams-assist-card")).toBeVisible();
-    await page.getByTestId("teams-assist-recipe-cost_saver").click();
-    await expect(page.getByTestId("teams-assist-validation-banner")).toBeVisible({
-      timeout: 15_000,
-    });
-    // Wait for diff list after reload and assert applied changes persisted (strictly fewer changes
-    // than before Apply; remaining ops are unconditional no-op `low -> low` / stallTriage echoes).
-    const afterDiffList = page.getByTestId("teams-assist-diff-list");
-    const afterDiffCount =
-      (await afterDiffList.count()) > 0
-        ? Number.parseInt(
-            (await afterDiffList.innerText()).match(/Proposed Changes \((\d+)\)/)?.[1] ?? "0",
-            10,
-          )
-        : 0;
-    expect(
-      afterDiffCount,
-      `Expected persisted cost_saver reload diff (${afterDiffCount}) < initial (${beforeChangeCount})`,
-    ).toBeLessThan(beforeChangeCount);
+    // Applied diff stays hidden; the persisted values above are the proof that
+    // apply saved, not a stale pending preview.
+    await expect(page.getByTestId("teams-assist-diff-list")).toHaveCount(0);
     await page.getByTestId("teams-assist-close-btn").click();
     await expect(page.getByTestId("teams-assist-card")).toHaveCount(0);
 
@@ -230,5 +245,10 @@ test.describe("Teams and Runs screens on compact mobile layout", () => {
     ).toHaveCount(0);
     await expectNoHorizontalOverflow(page, "Runs active filter");
     await attachScreenshot(page, testInfo, "runs-screen-active-filter");
+    } finally {
+      // Restore the worker-shared seeded teams after this test applies the
+      // `cost_saver` recipe, so subsequent specs start from the clean baseline.
+      await daemon.restoreSeededTeams(seededMatrix);
+    }
   });
 });

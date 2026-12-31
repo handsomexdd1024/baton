@@ -10,6 +10,8 @@ import type {
   TaskIsolation,
   TaskKind,
   TaskStatus,
+  TeamRole,
+  TeamTopology,
   TransportMode,
   VerificationEvidence,
 } from "./contracts.js";
@@ -91,6 +93,8 @@ export interface LogicalTeamSummary {
   readonly defaultMode: SelectableEscalatorMode;
   readonly defaultGate: HumanGate;
   readonly roleIds: ReadonlyArray<string>;
+  /** Actual flat role definitions; no profile or tier projection. */
+  readonly roles: ReadonlyArray<TeamRole>;
 }
 
 export interface HostAgentProfileSummary {
@@ -105,8 +109,6 @@ export interface HostAgentProfileSummary {
 export interface WorkspaceBindingDraft {
   readonly logicalTeamId: string;
   readonly defaultMode: SelectableEscalatorMode;
-  /** roleId -> Paseo Agent Profile ID */
-  readonly roleBindings: Readonly<Record<string, string>>;
   /**
    * Optimistic concurrency revision from `orch.workspace-team.read` / `save`.
    * Matches the real server RPC contract (`string | null`, SHA-256 content hash).
@@ -145,6 +147,8 @@ export interface RunSnapshotSummary {
   readonly displayName?: string;
   readonly customDisplayName?: boolean;
   readonly mode: RunMode;
+  /** Optional here so older tests and externally supplied snapshots remain renderable. */
+  readonly modeLocked?: boolean;
   readonly gate: HumanGate;
   readonly status: RunStatus;
   readonly repoRoot: string;
@@ -164,6 +168,7 @@ export interface RunSnapshotSummary {
   readonly captainAgentId: string;
   readonly captainWakePaused: boolean;
   readonly updatedAt: number;
+  readonly teamTopology?: TeamTopology;
 }
 
 export interface ClosedRunDigest {
@@ -201,6 +206,11 @@ export interface TaskCardItem {
   readonly repairRound: number;
   readonly maxRepairRounds: number;
   readonly updatedAt: number;
+  readonly objective?: string;
+  readonly reviewScope?: "task" | "run" | "delivery";
+  readonly riskGate?: boolean;
+  readonly model?: string | null;
+  readonly thinking?: TeamRole["thinking"] | null;
 }
 
 export interface MergeQueueCardItem {
@@ -242,8 +252,6 @@ export interface MemberTaskBrief {
 
 export interface MemberCardItem {
   readonly role: string;
-  readonly tier: string;
-  readonly tierSummary: string;
   readonly roleInstructionsHeadline: string;
   readonly state: MemberState;
   readonly provider?: string;
@@ -255,15 +263,12 @@ export interface MemberCardItem {
   readonly transportMode: TransportMode;
   readonly agentId: string;
   readonly degradedCapabilities: ReadonlyArray<string>;
-  readonly lastFallbackNote?: string;
   readonly activeTasks: ReadonlyArray<MemberTaskBrief>;
   readonly pendingTasks: ReadonlyArray<MemberTaskBrief>;
   readonly completedTaskCount: number;
   readonly lastSeenAt: number;
   readonly hasOpenTasks: boolean;
   readonly isRetired: boolean;
-  /** False when topology defines no higher upgrade tier for this member. */
-  readonly canUpgrade?: boolean;
 }
 
 export interface MemberGroups {
@@ -275,7 +280,6 @@ export interface CaptainCardSummary {
   readonly agentId: string;
   readonly hostId: string;
   readonly hostLabel: string;
-  readonly tier: string;
   readonly provider?: string;
   readonly model?: string;
   readonly wakePaused: boolean;
@@ -365,7 +369,6 @@ export interface CompactTeamHeaderProps {
   readonly occConflictDetected: boolean;
   readonly saving?: boolean;
   readonly controlBusy?: boolean;
-  readonly onRebindRoleProfile: (roleId: string, profileId: string) => void | Promise<void>;
   readonly onReloadWorkspaceTeam: () => void | Promise<void>;
   readonly onOpenCaptain?: () => void;
   readonly onPauseRun?: (reason?: string) => void | Promise<void>;
@@ -403,9 +406,11 @@ export interface TasksViewProps {
     approved: boolean,
     feedback?: string,
   ) => Promise<void>;
-  readonly onRetryOrUpgradeTask: (
+  readonly onRetryTask: (taskId: string) => Promise<void>;
+  readonly roleOptions?: ReadonlyArray<Pick<TeamRole, "id">>;
+  readonly onReassignTask?: (
     taskId: string,
-    upgradeTier?: boolean,
+    targetRole: string,
   ) => Promise<void>;
   readonly onCancelTask: (taskId: string) => Promise<void>;
   readonly onInspectActivityForTask: (taskId: string) => void;
@@ -427,7 +432,6 @@ export interface MembersViewProps {
   readonly onOpenSession?: (agentId: string, hostId: string) => void;
   readonly onJumpToTask?: (taskId: string) => void;
   readonly onFilterTasksByRole?: (role: string) => void;
-  readonly onUpgradeMember?: (role: string, sampleTaskId: string) => Promise<void>;
   readonly onResumeCaptainWake?: () => void | Promise<void>;
 }
 

@@ -12,6 +12,7 @@ import {
   CAPTAIN_OUTBOX_WATCHDOG_MS,
   type AgentRef,
   type NewTaskInput,
+  TaskContractSchema,
 } from "@baton/protocol";
 import {
   DEFAULT_CAPTAIN_DEBOUNCE_MS,
@@ -28,8 +29,9 @@ import {
   ToolRouter,
   processMergeQueueForRun,
 } from "@baton/server";
-import { makeRouteProfile, makeTopology } from "../../core/test/fixtures.js";
+import { makeTeamRole, makeTopology } from "../../core/test/fixtures.js";
 import { dispatchReadyTasks } from "../src/engine-dispatch.js";
+import { computeFinalReviewTarget } from "../src/run-review.js";
 
 const realDateNow = Date.now.bind(Date);
 const realSetTimeout = globalThis.setTimeout.bind(globalThis);
@@ -58,6 +60,7 @@ function makeTaskInput(
     acceptance: ["passes checks"],
     verifyCommands: [],
     isolation: "worktree",
+    reviewQuorum: 1,
     maxRepairRounds: 2,
     planApprovalRequired: false,
     ...overrides,
@@ -127,7 +130,7 @@ describe("CaptainOutbox hybrid scheduler & Prefix Cache keepalive", () => {
       workspaceId: "ws-ka",
       title: "captain",
       cwd: null,
-      endpoint: { provider: "openai", model: "gpt-5" },
+      endpoint: { host: "local", provider: "openai", model: "gpt-5" },
       systemPrompt: "captain",
       initialPrompt: "",
       env: {},
@@ -136,35 +139,24 @@ describe("CaptainOutbox hybrid scheduler & Prefix Cache keepalive", () => {
     });
     const captainRef: AgentRef = captainSpawn.agentRef;
 
+    const baseTopology = makeTopology();
     const topology = makeTopology({
       name: "default-dev",
-      tiers: {
-        lead: { summary: "lead" },
-        dev: { summary: "dev" },
-        reviewer: { summary: "reviewer" },
-      },
-      dynamicRoles: [
-        {
-          pattern: "engineer-*",
-          tier: "dev",
-          upgradeTiers: ["lead"],
-          maxInstances: 4,
-          isolation: "worktree",
-          toolPolicy: "scoped-writer",
-          instructions: "Flush incrementally to disk.",
-        },
-        {
-          pattern: "reviewer-*",
-          tier: "reviewer",
-          upgradeTiers: [],
-          maxInstances: 2,
-          isolation: "read-only",
-          toolPolicy: "read-only",
-          instructions: "Independent review via member_verdict.",
-        },
+      roles: [
+        ...baseTopology.roles.filter((role) => role.id !== "reviewer"),
+        makeTeamRole({
+          id: "reviewer",
+          permissions: "read-only",
+          allowBash: false,
+          maxConcurrency: 2,
+          enabledInModes: ["delegation", "team", "contract"],
+          provider: "google",
+          model: "gemini-helium",
+          thinking: "high",
+          whenToUse: "Independent review via member_verdict.",
+        }),
       ],
     });
-    const routes = makeRouteProfile();
 
     const engine = new OrchestratorEngine({
       store,
@@ -173,7 +165,6 @@ describe("CaptainOutbox hybrid scheduler & Prefix Cache keepalive", () => {
       verifier,
       mergeQueue,
       loadTeams: async () => ({ "default-dev": topology }),
-      loadRoutes: async () => routes,
       sweepIntervalMs: opts?.sweepIntervalMs ?? 0,
       ...(opts?.captainDebounceMs !== undefined ? { captainDebounceMs: opts.captainDebounceMs } : {}),
       ...(opts?.captainMaxWaitMs !== undefined ? { captainMaxWaitMs: opts.captainMaxWaitMs } : {}),
@@ -202,6 +193,7 @@ describe("CaptainOutbox hybrid scheduler & Prefix Cache keepalive", () => {
       mode: "contract",
       gate: "risk-gate",
       captainRef,
+      testAuthorExempt: true,
       integrationSmokeCommands: [],
     });
     await router.callCaptainTool(
@@ -221,7 +213,7 @@ describe("CaptainOutbox hybrid scheduler & Prefix Cache keepalive", () => {
       captainRef,
     );
 
-    return { repoRoot, store, worktrees, driver, engine, router, captainRef, runId: run.runId };
+    return { repoRoot, store, worktrees, driver, engine, router, captainRef, runId: run.runId, verifier };
   }
 
   async function addActiveTask(rig: Awaited<ReturnType<typeof createRig>>, taskId = "T1") {
@@ -245,6 +237,47 @@ describe("CaptainOutbox hybrid scheduler & Prefix Cache keepalive", () => {
     return rig.driver.calls
       .slice(fromIndex)
       .filter((c) => c.method === "sendMessage" && c.agentRef.agentId === rig.captainRef.agentId);
+  }
+
+  async function seedCurrentDeliveryPass(rig: Awaited<ReturnType<typeof createRig>>): Promise<void> {
+    const current = (await rig.store.loadSnapshot(rig.runId))!;
+    const target = await computeFinalReviewTarget(rig.verifier, current, "delivery");
+    const reviewCount = Object.values(current.tasks).filter((task) => task.reviewScope === "delivery").length;
+    const now = Date.now();
+    const review = TaskContractSchema.parse({
+      id: `T-delivery-review-${reviewCount + 1}`,
+      grade: "contract",
+      kind: "review",
+      title: "Approve current delivery target",
+      objective: "Review the committed integration target before delivery",
+      role: "reviewer",
+      isolation: "read-only",
+      reviewScope: "delivery",
+      reviewTargetHead: target.head,
+      status: "done",
+      verdict: {
+        verdict: "pass",
+        verdictStartTreeHash: target.treeHash,
+        reviewerRef: {
+          hostId: "local",
+          workspaceId: "ws-ka",
+          agentId: "outbox-final-reviewer",
+        },
+        reviewerRole: "reviewer",
+        summary: "Current delivery target approved",
+        findings: [],
+        submittedAt: now,
+      },
+      createdAt: now + reviewCount,
+      updatedAt: now + reviewCount,
+    });
+    await rig.store.withRunLock(rig.runId, async () => {
+      const state = (await rig.store.loadSnapshot(rig.runId))!;
+      await rig.store.saveSnapshotAtomic({
+        ...state,
+        tasks: { ...state.tasks, [review.id]: review },
+      });
+    });
   }
 
   it("exports canonical hybrid outbox timing constants and wires them as scheduler defaults", async () => {
@@ -2021,7 +2054,57 @@ describe("CaptainOutbox hybrid scheduler & Prefix Cache keepalive", () => {
       });
       expect(httpResumeResp.status).toBe(200);
 
-      // 3a. Captain orch_merge(deliver) suppresses [merge_delivered] self-echo.
+      // 3a. Settle the first L3 implementation and its independent review before delivery.
+      const addSelfReview = parseData(await rig.router.callCaptainTool(
+        "orch_tasks",
+        {
+          action: "add",
+          runId: rig.runId,
+          tasks: [makeTaskInput({
+            id: "T-self-1-rev",
+            kind: "review",
+            title: "Review self echo implementation",
+            role: "reviewer-1",
+            reviewedTaskId: "T-self-1",
+            after: ["T-self-1"],
+            isolation: "read-only",
+            inScope: [],
+          })],
+        },
+        rig.captainRef,
+      ));
+      expect(addSelfReview.ok, JSON.stringify(addSelfReview)).toBe(true);
+      const sTeam = (await rig.engine.getRun(rig.runId))!;
+      const engRefTeam = sTeam.members["engineer-1"]!.agentRef;
+      const attTeam = sTeam.tasks["T-self-1"]!.activeAttemptId!;
+      const wtTeam = sTeam.leases[attTeam]!.worktreePath!;
+      await fs.writeFile(path.join(wtTeam, "src", "app.ts"), "export const v = 3;\n", "utf8");
+      const doneRes = parseData(
+        await rig.router.callMemberTool(
+          "member_task",
+          { action: "done", runId: rig.runId, taskId: "T-self-1", attemptId: attTeam, summary: "ready" },
+          engRefTeam,
+        ),
+      );
+      expect(doneRes.ok, JSON.stringify(doneRes)).toBe(true);
+      await rig.engine.advanceRun(rig.runId);
+      const sSelfReview = (await rig.engine.getRun(rig.runId))!;
+      const selfReviewPass = parseData(await rig.router.callMemberTool(
+        "member_verdict",
+        {
+          runId: rig.runId,
+          taskId: "T-self-1-rev",
+          attemptId: sSelfReview.tasks["T-self-1-rev"]!.activeAttemptId!,
+          verdict: "pass",
+          summary: "self echo implementation approved",
+        },
+        sSelfReview.members["reviewer-1"]!.agentRef,
+      ));
+      expect(selfReviewPass.ok, JSON.stringify(selfReviewPass)).toBe(true);
+      await processMergeQueueForRun(rig.engine, rig.runId);
+      await seedCurrentDeliveryPass(rig);
+
+      // Captain orch_merge(deliver) suppresses [merge_delivered] self-echo.
       const logBeforeCapDeliver = rig.driver.calls.length;
       const capDeliver = parseData(
         await rig.router.callCaptainTool(
@@ -2038,27 +2121,70 @@ describe("CaptainOutbox hybrid scheduler & Prefix Cache keepalive", () => {
         ),
       ).toHaveLength(0);
 
-      // 3b. External HTTP IPC deliver STILL notifies Captain with [merge_delivered].
-      // Complete T-self-1 via team mode so integration branch advances with a real commit to deliver.
-      await rig.router.callCaptainTool(
-        "orch_run",
-        { action: "set_mode", runId: rig.runId, mode: "team" },
+      // 3b. Settle a second L3 task and current delivery review, then verify external HTTP still echoes.
+      const addHttpTask = parseData(await rig.router.callCaptainTool(
+        "orch_tasks",
+        {
+          action: "add",
+          runId: rig.runId,
+          tasks: [
+            makeTaskInput({
+              id: "T-http-delivery",
+              title: "External delivery implementation",
+              role: "engineer-1",
+              isolation: "worktree",
+              inScope: ["src/http-delivery.ts"],
+            }),
+            makeTaskInput({
+              id: "T-http-delivery-rev",
+              kind: "review",
+              title: "Review external delivery implementation",
+              role: "reviewer-1",
+              reviewedTaskId: "T-http-delivery",
+              after: ["T-http-delivery"],
+              isolation: "read-only",
+              inScope: [],
+            }),
+          ],
+        },
         rig.captainRef,
+      ));
+      expect(addHttpTask.ok, JSON.stringify(addHttpTask)).toBe(true);
+      const beforeHttpDone = (await rig.engine.getRun(rig.runId))!;
+      const httpTaskAtt = beforeHttpDone.tasks["T-http-delivery"]!.activeAttemptId!;
+      await fs.writeFile(
+        path.join(beforeHttpDone.leases[httpTaskAtt]!.worktreePath!, "src", "http-delivery.ts"),
+        "export const httpDelivery = true;\n",
+        "utf8",
       );
-      const sTeam = (await rig.engine.getRun(rig.runId))!;
-      const engRefTeam = sTeam.members["engineer-1"]!.agentRef;
-      const attTeam = sTeam.tasks["T-self-1"]!.activeAttemptId!;
-      const wtTeam = sTeam.leases[attTeam]!.worktreePath!;
-      await fs.writeFile(path.join(wtTeam, "src", "app.ts"), "export const v = 3;\n", "utf8");
-      const doneRes = parseData(
-        await rig.router.callMemberTool(
-          "member_task",
-          { action: "done", runId: rig.runId, taskId: "T-self-1", attemptId: attTeam, summary: "ready" },
-          engRefTeam,
-        ),
-      );
-      expect(doneRes.ok, JSON.stringify(doneRes)).toBe(true);
+      const httpDone = parseData(await rig.router.callMemberTool(
+        "member_task",
+        {
+          action: "done",
+          runId: rig.runId,
+          taskId: "T-http-delivery",
+          attemptId: httpTaskAtt,
+          summary: "HTTP delivery implementation complete",
+        },
+        beforeHttpDone.members["engineer-1"]!.agentRef,
+      ));
+      expect(httpDone.ok, JSON.stringify(httpDone)).toBe(true);
       await rig.engine.advanceRun(rig.runId);
+      const sHttpReview = (await rig.engine.getRun(rig.runId))!;
+      const httpReviewPass = parseData(await rig.router.callMemberTool(
+        "member_verdict",
+        {
+          runId: rig.runId,
+          taskId: "T-http-delivery-rev",
+          attemptId: sHttpReview.tasks["T-http-delivery-rev"]!.activeAttemptId!,
+          verdict: "pass",
+          summary: "HTTP delivery implementation approved",
+        },
+        sHttpReview.members["reviewer-1"]!.agentRef,
+      ));
+      expect(httpReviewPass.ok, JSON.stringify(httpReviewPass)).toBe(true);
+      await processMergeQueueForRun(rig.engine, rig.runId);
+      await seedCurrentDeliveryPass(rig);
 
       const logBeforeHttpDeliver = rig.driver.calls.length;
       const httpDeliverResp = await fetch(`${handle.url}/runs/${rig.runId}/merge`, {
@@ -2673,15 +2799,37 @@ describe("CaptainOutbox hybrid scheduler & Prefix Cache keepalive", () => {
   it("Stage 2.4: idle member agent_closed downgrades to wakeRequired=false while active member agent_closed still wakes Captain", async () => {
     const rig = await createRig({ captainDebounceMs: 0, captainKeepaliveEndedMs: 0 });
     await addActiveTask(rig, "T-active-close");
-    // Spawn an idle member with no active task/attempt.
-    const spawnIdle = parseData(
+    // Spawn engineer-2 through task dispatch, then cancel the task to leave it idle.
+    const addIdle = parseData(
       await rig.router.callCaptainTool(
-        "orch_role",
-        { action: "spawn", runId: rig.runId, role: "engineer-2" },
+        "orch_tasks",
+        {
+          action: "add",
+          runId: rig.runId,
+          tasks: [
+            makeTaskInput({
+              id: "t-idle-spawn",
+              kind: "research",
+              title: "Idle member warmup",
+              role: "engineer-2",
+              isolation: "read-only",
+              inScope: [],
+              verifyCommands: [],
+            }),
+          ],
+        },
         rig.captainRef,
       ),
     );
-    expect(spawnIdle.ok).toBe(true);
+    expect(addIdle.ok).toBe(true);
+    const cancelIdle = parseData(
+      await rig.router.callCaptainTool(
+        "orch_tasks",
+        { action: "cancel", runId: rig.runId, taskId: "t-idle-spawn", reason: "leave member idle" },
+        rig.captainRef,
+      ),
+    );
+    expect(cancelIdle.ok).toBe(true);
 
     const s0 = (await rig.engine.getRun(rig.runId))!;
     const activeRef = s0.members["engineer-1"]!.agentRef;

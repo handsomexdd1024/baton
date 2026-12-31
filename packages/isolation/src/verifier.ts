@@ -30,6 +30,24 @@ const DEFAULT_COMMAND_TIMEOUT_MS = 120_000;
 const TAIL_CHAR_LIMIT = 4_096;
 const KILL_GRACE_MS = 1_500;
 
+/** Read-only inputs for a future post-evidence verification extension. */
+export interface KernelVerificationExtensionContext {
+  readonly task: TaskContract;
+  readonly lease: AttemptLease;
+  readonly worktreePath: string;
+  readonly evidence: VerificationEvidence & { kind: "git-diff" };
+}
+
+/**
+ * Round-3 extension contract only. There is intentionally no registry or
+ * constructor injection yet, so this interface cannot alter verification,
+ * inspect source/tests, rewrite CI, or introduce another write-time gate.
+ */
+export interface KernelVerificationExtension {
+  readonly id: string;
+  afterEvidence(context: KernelVerificationExtensionContext): void | Promise<void>;
+}
+
 export interface CommandOutputBudget {
   /** pass 时 stdout/stderr 摘要最大 UTF-16 字符数，默认 240 */
   passMaxChars?: number;

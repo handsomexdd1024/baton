@@ -8,7 +8,7 @@ import {
   type PluginComposerPillItemProps,
   type PluginComposerPillPopoverProps,
 } from "@getpaseo/plugin/client";
-import { ComposerPill } from "@getpaseo/plugin/client/ui";
+import { ComposerPill, Icon } from "@getpaseo/plugin/client/ui";
 import {
   resolveReadableTextOnSurface,
   resolveSolidButtonForeground,
@@ -61,6 +61,7 @@ import {
 } from "../query-keys.js";
 
 type RunSummary = z.infer<typeof RunSummarySchema>;
+type RunSummaryWithModeLock = RunSummary & { readonly modeLocked?: boolean };
 
 const MERGE_STRATEGY_LABEL = {
   rebase: "Rebase",
@@ -194,6 +195,7 @@ function useWorkspaceRun(workspaceId: string) {
 }
 
 type RunControlInput =
+  | { action: "pause"; runId: string; reason?: string }
   | { action: "resume"; runId: string; reason?: string }
   | { action: "resume_captain_wake"; runId: string; reason?: string };
 
@@ -381,10 +383,14 @@ function RunPillView({
     run.stalledTaskCount > 0;
   const currentStatusLabel = statusLabel(t, run.status);
   const currentModeLabel = modeLabel(t, run.mode);
+  const runModeLocked = (run as RunSummaryWithModeLock).modeLocked === true;
+  const lockedModeLabel = runModeLocked
+    ? t("mode.locked", { mode: currentModeLabel })
+    : currentModeLabel;
   const strategyLabel = MERGE_STRATEGY_LABEL[run.mergeStrategy ?? "rebase"];
 
   const parts = [
-    currentModeLabel,
+    lockedModeLabel,
     t("pill.subagentsShort", {
       members: run.activeMemberCount,
     }),
@@ -404,8 +410,8 @@ function RunPillView({
     );
   }
   const label = `${attention ? "● " : ""}${parts.join(" · ")}`;
-  const title = `${t("pills.runLabel", { status: currentStatusLabel })} · ${run.runId} · ${run.teamName} · ${strategyLabel}`;
-  const a11yLabel = t("pills.runA11y", { status: currentStatusLabel });
+  const title = `${t("pills.runLabel", { status: currentStatusLabel })} · ${run.runId} · ${run.teamName} · ${lockedModeLabel} · ${strategyLabel}`;
+  const a11yLabel = `${t("pills.runA11y", { status: currentStatusLabel })} · ${lockedModeLabel}`;
 
   const popoverComponent: ComponentType<PluginComposerPillPopoverProps> =
     popover ??
@@ -800,12 +806,28 @@ const MEMBER_SORT_PRIORITY: Record<string, number> = {
   idle: 4,
 };
 
+function formatElapsedDuration(
+  tr: (key: string, vars?: Readonly<Record<string, string | number>>) => string,
+  startedAt: number | undefined,
+  now: number = Date.now(),
+): string {
+  if (startedAt === undefined || startedAt <= 0) return tr("taskView.emptyValue");
+  const elapsedMs = Math.max(0, now - startedAt);
+  const seconds = Math.floor(elapsedMs / 1000);
+  if (seconds < 60) return tr("runPill.elapsedSeconds", { seconds });
+  const minutes = Math.floor(seconds / 60);
+  if (minutes < 60) return tr("runPill.elapsedMinutes", { minutes });
+  return tr("runPill.elapsedHours", { hours: Math.floor(minutes / 60) });
+}
+
 /**
- * Strict 4-row Quick Peek popover (280–320px wide, <=220px tall, zero scroll, zero forms):
- * - Row 1: Run title + tier badge (L1/L2/L3) + status dot
- * - Row 2: Compact progress bar + done/total + up to 2 active role capsules
- * - Row 3 (conditional): Hidden when healthy; 1-line blocker summary + at most 1 inline rescue button
- * - Row 4: [Go to Captain chat] (hidden when already in Captain chat) + [Open command center ->]
+ * Compact cockpit popover:
+ * - Single top row: run title + mode badge (L2/L3) + status dot + compact
+ *   pause/resume controls + cockpit (command center) icon button.
+ * - Body: single-column active members/tasks rows. Every row shows the full
+ *   role-instance, task title/objective and elapsed duration with normal
+ *   wrapping (no one-line actor truncation, no giant pause banner, no
+ *   full-width footer buttons).
  */
 export function RunPillPopover({
   theme,
@@ -817,6 +839,10 @@ export function RunPillPopover({
   actions,
 }: PluginComposerPillPopoverProps & { actions?: RunPillActions }) {
   const { t } = useTranslation(messages);
+  const tr = t as unknown as (
+    key: string,
+    vars?: Readonly<Record<string, string | number>>,
+  ) => string;
   const [feedback, setFeedback] = useState<{ ok: boolean; text: string } | null>(
     null,
   );
@@ -852,62 +878,9 @@ export function RunPillPopover({
   const tierCode = tierCodeForMode(mode);
   const displayTitle =
     detail?.displayName || run?.displayName || run?.teamName || t("pill.run");
-
-  const approvals: ApprovalRequest[] = detail
-    ? Object.values(detail.approvals)
-        .filter((approval) => approval.status === "pending")
-        .sort((a, b) => a.createdAt - b.createdAt)
-    : [];
-  const pendingCount = detail ? approvals.length : (run?.pendingApprovalCount ?? 0);
-  const stalledCount = detail
-    ? Object.values(detail.leases).filter(
-        (lease) => lease.status === "stalled" || lease.status === "host_offline",
-      ).length
-    : (run?.stalledTaskCount ?? 0);
   const wakePaused = detail?.captainWakePaused === true;
-  const mergeIssueCount = detail
-    ? detail.mergeQueue.filter(
-        (item) =>
-          item.status === "conflict" ||
-          item.status === "smoke_failed" ||
-          item.status === "failed",
-      ).length
-    : 0;
-  const hasActiveMergeItem = detail
-    ? detail.mergeQueue.some(
-        (item) => item.status === "queued" || item.status === "merging",
-      )
-    : false;
-  const latestDeliveredAt = (detailQuery.data?.events ?? []).reduce(
-    (latest, evt) =>
-      evt.type === "merge.delivered" ? Math.max(latest, evt.at) : latest,
-    0,
-  );
-  const aheadCommits = detail
-    ? detail.mergeQueue.filter(
-        (item) => item.status === "merged" && item.updatedAt > latestDeliveredAt,
-      ).length
-    : 0;
   const tasksList = detail ? Object.values(detail.tasks) : [];
-  const totalTasks = detail ? tasksList.length : (run?.taskCount ?? 0);
-  const doneTasks = detail
-    ? tasksList.filter((task) => task.status === "done").length
-    : 0;
-  const allTasksDone =
-    tasksList.length > 0 &&
-    tasksList.every((task) => task.status === "done" || task.status === "cancelled");
-  const isDeliverMode =
-    mode === "contract" || (detail ? detail.mergeQueue.length > 0 : false);
-  const readyToDeliver =
-    status === "active" &&
-    isDeliverMode &&
-    !hasActiveMergeItem &&
-    mergeIssueCount === 0 &&
-    allTasksDone &&
-    aheadCommits > 0;
 
-  // Distinguish kernel parkLease expected waiting_dependency ("attention" with all active tasks waiting)
-  // from true anomalies requiring user attention.
   const isParkedMember = (member: { role: string; state: string }): boolean => {
     if (member.state !== "attention") return false;
     const activeTasks = tasksList.filter(
@@ -929,39 +902,79 @@ export function RunPillPopover({
     return 5;
   };
 
-  const offlineOrAttentionMemberCount = detail
-    ? Object.values(detail.members).filter((member) => {
-        if (member.state === "offline" || member.state === "stalled") return true;
-        if (member.state === "attention") return !isParkedMember(member);
-        return false;
-      }).length
-    : 0;
-
-  const unreadErrorCount =
-    (detailQuery.data?.events ?? []).reduce((count, evt) => {
-      const formatted = formatOrchEvent(evt);
-      return formatted.severity === "error" ? count + 1 : count;
-    }, 0) +
-    (detailQuery.data?.commLog ?? []).filter(
-      (comm) => comm.deliveryStatus === "dropped" || comm.deliveryStatus === "stale",
-    ).length;
-
-  const activeRoleCapsules = detail
-    ? Object.values(detail.members)
-        .filter((member) => member.state !== "retired")
-        .sort((a, b) => memberSortRank(a) - memberSortRank(b))
-        .slice(0, 2)
-    : [];
+  const activeRows: Array<{
+    key: string;
+    testID: string;
+    text: string;
+  }> = [];
+  if (detail) {
+    const members = Object.values(detail.members)
+      .filter((member) => member.state !== "retired")
+      .sort((a, b) => memberSortRank(a) - memberSortRank(b));
+    for (const member of members) {
+      const memberTask =
+        (member.activeTaskId ? detail.tasks[member.activeTaskId] : undefined) ??
+        tasksList.find(
+          (task) =>
+            task.role === member.role &&
+            (task.status === "doing" ||
+              task.status === "waiting_dependency" ||
+              task.status === "escalated"),
+        );
+      const lease =
+        (member.activeAttemptId ? detail.leases[member.activeAttemptId] : undefined) ??
+        (memberTask?.activeAttemptId
+          ? detail.leases[memberTask.activeAttemptId]
+          : undefined);
+      const startedAt = lease?.startedAt ?? member.spawnedAt;
+      const taskLabel = memberTask
+        ? memberTask.objective || memberTask.title
+        : tr("runPill.noTaskLabel");
+      const duration = formatElapsedDuration(tr, startedAt);
+      activeRows.push({
+        key: member.role,
+        testID: `run-pill-member-row-${member.role}`,
+        text: `${member.role} · ${taskLabel} · ${duration}`,
+      });
+    }
+    if (activeRows.length === 0) {
+      const activeTasks = tasksList.filter(
+        (task) =>
+          task.status === "doing" ||
+          task.status === "waiting_dependency" ||
+          task.status === "escalated",
+      );
+      for (const task of activeTasks) {
+        const lease = task.activeAttemptId
+          ? detail.leases[task.activeAttemptId]
+          : undefined;
+        const startedAt = lease?.startedAt ?? task.updatedAt;
+        const duration = formatElapsedDuration(tr, startedAt);
+        const taskLabel = task.objective || task.title;
+        activeRows.push({
+          key: `task-${task.id}`,
+          testID: `run-pill-task-row-${task.id}`,
+          text: `${task.role} · ${taskLabel} · ${duration}`,
+        });
+      }
+    }
+  }
 
   const deliverContext: RunPillDeliverContext | undefined = detail
     ? {
-        readyToDeliver,
-        mergeIssueCount,
-        offlineOrAttentionMemberCount,
-        unreadErrorCount,
+        readyToDeliver: false,
+        mergeIssueCount: detail.mergeQueue.filter(
+          (item) =>
+            item.status === "conflict" ||
+            item.status === "smoke_failed" ||
+            item.status === "failed",
+        ).length,
+        offlineOrAttentionMemberCount: Object.values(detail.members).filter(
+          (member) => member.state === "offline" || member.state === "stalled",
+        ).length,
+        unreadErrorCount: 0,
       }
     : undefined;
-
   const resolvedTargetTab: OrchestratorTabId =
     !closed && run ? resolveRunPillTargetTab(run, deliverContext) : "tasks";
 
@@ -1004,98 +1017,6 @@ export function RunPillPopover({
     });
   };
 
-  // Row 3 conditional blocker descriptor (strictly null when healthy or closed)
-  type BlockerSlot = {
-    summary: string;
-    actionLabel: string;
-    actionTestID: string;
-    tone: "warning" | "danger" | "accent";
-    onAction: () => void;
-    disabled?: boolean;
-  };
-  let blocker: BlockerSlot | null = null;
-  if (feedback && !feedback.ok) {
-    blocker = {
-      summary: feedback.text,
-      actionLabel: t("common.dismiss"),
-      actionTestID: "run-pill-blocker-action",
-      tone: "danger",
-      onAction: () => setFeedback(null),
-    };
-  } else if (runId && !closed) {
-    if (pendingCount > 0) {
-      const firstKind = approvals[0]?.kind;
-      const kindSuffix = firstKind ? ` · ${approvalKindLabel(t, firstKind)}` : "";
-      blocker = {
-        summary: `${t("runPill.pendingApprovalAlert", { count: pendingCount })}${kindSuffix}`,
-        actionLabel: t("runPill.reviewNowBtn"),
-        actionTestID: "run-pill-blocker-action",
-        tone: "warning",
-        onAction: () => openPanelAt("tasks"),
-      };
-    } else if (wakePaused) {
-      blocker = {
-        summary: t("live.wakePaused"),
-        actionLabel: t("live.resumeWake"),
-        actionTestID: "run-pill-resume-wake",
-        tone: "warning",
-        disabled: controlRun.isPending,
-        onAction: () =>
-          controlRun.mutate({
-            action: "resume_captain_wake",
-            runId,
-            reason: "resumed from RunPill",
-          }),
-      };
-    } else if (status === "awaiting_brief") {
-      blocker = {
-        summary: t("runPill.awaitingBriefBadge"),
-        actionLabel: t("runPill.reviewNowBtn"),
-        actionTestID: "run-pill-blocker-action",
-        tone: "warning",
-        onAction: () => openPanelAt("tasks"),
-      };
-    } else if (status === "paused") {
-      blocker = {
-        summary: t("runPill.pausedBadge"),
-        actionLabel: t("runPill.resumeBtn"),
-        actionTestID: "run-pill-resume",
-        tone: "warning",
-        disabled: controlRun.isPending,
-        onAction: () =>
-          controlRun.mutate({
-            action: "resume",
-            runId,
-            reason: "resumed from RunPill",
-          }),
-      };
-    } else if (mergeIssueCount > 0) {
-      blocker = {
-        summary: t("runPill.conflictAlert", { count: mergeIssueCount }),
-        actionLabel: t("runPill.reviewNowBtn"),
-        actionTestID: "run-pill-blocker-action",
-        tone: "danger",
-        onAction: () => openPanelAt("deliver"),
-      };
-    } else if (stalledCount > 0) {
-      blocker = {
-        summary: t("runPill.stalledAlert", { count: stalledCount }),
-        actionLabel: t("runPill.reviewNowBtn"),
-        actionTestID: "run-pill-blocker-action",
-        tone: "danger",
-        onAction: () => openPanelAt("tasks"),
-      };
-    } else if (readyToDeliver) {
-      blocker = {
-        summary: t("runPill.readyToDeliverAlert"),
-        actionLabel: t("runPill.deliverBtn"),
-        actionTestID: "run-pill-blocker-action",
-        tone: "accent",
-        onAction: () => openPanelAt("deliver"),
-      };
-    }
-  }
-
   const smallFs = fs(theme, "sm", 12);
   const baseFs = fs(theme, "base", 14);
   const titleFg = resolveReadableTextOnSurface(
@@ -1110,33 +1031,32 @@ export function RunPillPopover({
     theme.colors.accent,
     theme.colors.surface2,
   );
-  const capsuleFg = resolveReadableTextOnSurface(
+  const iconFg = resolveReadableTextOnSurface(
     theme.colors.foreground,
     theme.colors.surface2,
   );
-  const primaryFg = resolveSolidButtonForeground(
-    theme.colors.accent,
-    theme.colors.accentForeground,
-  );
-  const secondaryFg = resolveReadableTextOnSurface(
-    theme.colors.foreground,
-    theme.colors.surface2,
-  );
-  const progressPct =
-    totalTasks > 0 ? Math.min(100, Math.round((doneTasks / totalTasks) * 100)) : 0;
-
-  const blockerColorRaw =
-    blocker?.tone === "danger"
-      ? theme.colors.statusDanger
-      : blocker?.tone === "warning"
-        ? theme.colors.statusWarning
-        : theme.colors.accent;
-  const blockerTextFg = resolveReadableTextOnSurface(
-    blockerColorRaw,
-    theme.colors.surface1,
-  );
-  const blockerBtnFg = resolveSolidButtonForeground(blockerColorRaw);
   const currentStatusText = statusLabel(t, status);
+  const resumeDisabled = controlRun?.isPending === true;
+
+  const iconButtonStyle = {
+    width: layout.compact ? 44 : 40,
+    height: layout.compact ? 44 : 40,
+    borderRadius: 8,
+    backgroundColor: theme.colors.surface2,
+    alignItems: "center" as const,
+    justifyContent: "center" as const,
+    flexShrink: 0,
+  };
+
+  const mutateRun = (action: "pause" | "resume" | "resume_captain_wake"): void => {
+    if (!runId) return;
+    controlRun?.mutate({
+      action,
+      runId,
+      reason:
+        action === "pause" ? "paused from RunPill" : "resumed from RunPill",
+    });
+  };
 
   return (
     <View
@@ -1145,8 +1065,7 @@ export function RunPillPopover({
         width: compact ? "100%" : 304,
         ...(compact ? {} : { minWidth: 280 }),
         maxWidth: 320,
-        maxHeight: 220,
-        overflow: "hidden",
+        maxHeight: 320,
         backgroundColor: theme.colors.surface0,
         borderRadius: 10,
         paddingHorizontal: 12,
@@ -1154,14 +1073,14 @@ export function RunPillPopover({
         gap: 8,
       }}
     >
-      {/* Row 1: Title + Tier badge (L1/L2/L3) + Status dot */}
+      {/* Single top bar: title + tier badge + status dot + compact pause/resume + cockpit */}
       <View
         testID="run-pill-row-1"
         style={{
           flexDirection: "row",
           alignItems: "center",
           gap: 6,
-          minHeight: 24,
+          minHeight: 32,
         }}
       >
         <Text
@@ -1215,198 +1134,70 @@ export function RunPillPopover({
             }}
           />
         ) : null}
-      </View>
-
-      {/* Row 2: Compact progress bar + done/total + up to 2 active role capsules */}
-      <View
-        testID="run-pill-row-2"
-        style={{
-          flexDirection: "row",
-          alignItems: "center",
-          gap: 6,
-          minHeight: 22,
-        }}
-      >
-        {!runId ? (
-          <Text
-            numberOfLines={1}
-            style={{ flex: 1, color: mutedFg, fontSize: smallFs }}
-          >
-            {runsQuery.isPending || !workspaceRoots.ready
-              ? t("runs.loadingList")
-              : runsQuery.isError
-                ? t("runs.errorRuns")
-                : t("runs.emptyAllTitle")}
-          </Text>
-        ) : (
-          <>
-            <View
-              testID="run-pill-progress-bar"
-              style={{
-                flex: 1,
-                minWidth: 36,
-                height: 6,
-                borderRadius: 3,
-                backgroundColor: theme.colors.surface2,
-                overflow: "hidden",
-              }}
-            >
-              <View
-                style={{
-                  width: `${progressPct}%`,
-                  height: 6,
-                  borderRadius: 3,
-                  backgroundColor: closed
-                    ? theme.colors.foregroundMuted
-                    : theme.colors.accent,
-                }}
-              />
-            </View>
-            <Text
-              testID="run-pill-progress-count"
-              numberOfLines={1}
-              style={{
-                color: mutedFg,
-                fontSize: smallFs,
-                fontWeight: "600",
-                flexShrink: 0,
-              }}
-            >
-              {t("runPill.progressSummary", { done: doneTasks, total: totalTasks })}
-            </Text>
-            {activeRoleCapsules.map((member) => (
-              <View
-                key={member.role}
-                testID={`run-pill-role-capsule-${member.role}`}
-                style={{
-                  maxWidth: 74,
-                  paddingHorizontal: 6,
-                  paddingVertical: 2,
-                  borderRadius: 999,
-                  backgroundColor: theme.colors.surface2,
-                  borderWidth: 1,
-                  borderColor: theme.colors.border,
-                  flexShrink: 1,
-                }}
-              >
-                <Text
-                  numberOfLines={1}
-                  style={{
-                    color: capsuleFg,
-                    fontSize: smallFs,
-                    lineHeight: Math.round(smallFs * 1.15),
-                    fontWeight: "500",
-                  }}
-                >
-                  {member.role}
-                </Text>
-              </View>
-            ))}
-          </>
-        )}
-      </View>
-
-      {/* Row 3: Conditional blocker slot (hidden entirely when healthy) */}
-      {blocker ? (
-        <View
-          testID="run-pill-row-3"
-          style={{
-            flexDirection: "row",
-            alignItems: "center",
-            gap: 8,
-            minHeight: 44,
-            paddingHorizontal: 8,
-            borderRadius: 8,
-            backgroundColor: theme.colors.surface1,
-            borderWidth: 1,
-            borderColor: blockerColorRaw,
-          }}
-        >
-          <Text
-            numberOfLines={1}
-            style={{
-              flex: 1,
-              minWidth: 0,
-              color: blockerTextFg,
-              fontSize: smallFs,
-              lineHeight: Math.round(smallFs * 1.3),
-              fontWeight: "600",
-            }}
-          >
-            {blocker.summary}
-          </Text>
+        {runId && !closed && status === "paused" ? (
           <Pressable
-            testID={blocker.actionTestID}
+            testID="run-pill-resume"
             accessibilityRole="button"
-            accessibilityLabel={blocker.actionLabel}
-            accessibilityState={{ disabled: Boolean(blocker.disabled) }}
-            disabled={blocker.disabled}
-            onPress={blocker.onAction}
+            accessibilityLabel={t("runPill.resumeBtn")}
+            accessibilityState={{ disabled: resumeDisabled, busy: resumeDisabled }}
+            disabled={resumeDisabled}
+            hitSlop={6}
+            onPress={() => mutateRun("resume")}
             style={({ pressed }) => ({
-              minHeight: 44,
-              paddingHorizontal: 10,
-              borderRadius: 6,
-              backgroundColor: blockerColorRaw,
-              alignItems: "center",
-              justifyContent: "center",
-              flexShrink: 0,
-              opacity: blocker.disabled ? 0.5 : pressed ? 0.8 : 1,
+              ...iconButtonStyle,
+              opacity: resumeDisabled ? 0.5 : pressed ? 0.8 : 1,
             })}
           >
-            <Text
-              numberOfLines={1}
-              style={{
-                color: blockerBtnFg,
-                fontSize: smallFs,
-                fontWeight: "700",
-              }}
-            >
-              {blocker.actionLabel}
-            </Text>
+            <Icon name="Play" size={16} color={iconFg} />
           </Pressable>
-        </View>
-      ) : null}
-
-      {/* Row 4: Footer dual entry */}
-      <View
-        testID="run-pill-row-4"
-        style={{
-          flexDirection: "row",
-          alignItems: "center",
-          gap: 6,
-          minHeight: 44,
-        }}
-      >
+        ) : null}
+        {runId && !closed && status === "active" ? (
+          <Pressable
+            testID="run-pill-pause"
+            accessibilityRole="button"
+            accessibilityLabel={t("header.pauseRunBtn")}
+            accessibilityState={{ disabled: resumeDisabled, busy: resumeDisabled }}
+            disabled={resumeDisabled}
+            hitSlop={6}
+            onPress={() => mutateRun("pause")}
+            style={({ pressed }) => ({
+              ...iconButtonStyle,
+              opacity: resumeDisabled ? 0.5 : pressed ? 0.8 : 1,
+            })}
+          >
+            <Icon name="Pause" size={16} color={iconFg} />
+          </Pressable>
+        ) : null}
+        {runId && !closed && wakePaused ? (
+          <Pressable
+            testID="run-pill-resume-wake"
+            accessibilityRole="button"
+            accessibilityLabel={t("live.resumeWake")}
+            accessibilityState={{ disabled: resumeDisabled, busy: resumeDisabled }}
+            disabled={resumeDisabled}
+            hitSlop={6}
+            onPress={() => mutateRun("resume_captain_wake")}
+            style={({ pressed }) => ({
+              ...iconButtonStyle,
+              opacity: resumeDisabled ? 0.5 : pressed ? 0.8 : 1,
+            })}
+          >
+            <Icon name="RotateCcw" size={16} color={iconFg} />
+          </Pressable>
+        ) : null}
         {showGoToCaptain ? (
           <Pressable
             testID="run-pill-go-captain"
             accessibilityRole="button"
             accessibilityLabel={t("runPill.goToCaptain")}
+            hitSlop={6}
             onPress={openCaptainChat}
             style={({ pressed }) => ({
-              flex: 1,
-              minWidth: 0,
-              minHeight: 44,
-              paddingHorizontal: 8,
-              borderRadius: 8,
-              borderWidth: 1,
-              borderColor: theme.colors.border,
-              backgroundColor: theme.colors.surface2,
-              alignItems: "center",
-              justifyContent: "center",
+              ...iconButtonStyle,
               opacity: pressed ? 0.8 : 1,
             })}
           >
-            <Text
-              numberOfLines={1}
-              style={{
-                color: secondaryFg,
-                fontSize: smallFs,
-                fontWeight: "600",
-              }}
-            >
-              {t("runPill.goToCaptain")}
-            </Text>
+            <Icon name="MessagesSquare" size={16} color={iconFg} />
           </Pressable>
         ) : null}
         <Pressable
@@ -1415,30 +1206,77 @@ export function RunPillPopover({
           accessibilityLabel={
             runId ? t("runPill.openCommandCenter") : t("cmd.openRuns")
           }
+          hitSlop={6}
           onPress={runId ? () => openPanelAt(resolvedTargetTab) : openRuns}
           style={({ pressed }) => ({
-            flex: 1,
-            minWidth: 0,
-            minHeight: 44,
-            paddingHorizontal: 10,
-            borderRadius: 8,
+            ...iconButtonStyle,
             backgroundColor: theme.colors.accent,
-            alignItems: "center",
-            justifyContent: "center",
             opacity: pressed ? 0.85 : 1,
           })}
         >
+          <Icon
+            name="ArrowUpRight"
+            size={16}
+            color={resolveSolidButtonForeground(
+              theme.colors.accent,
+              theme.colors.accentForeground,
+            )}
+          />
+        </Pressable>
+      </View>
+
+      {/* Body: single-column active members/tasks with full wrapped labels */}
+      <View testID="run-pill-body" style={{ gap: 6 }}>
+        {!runId ? (
           <Text
-            numberOfLines={1}
+            testID="run-pill-body-empty"
+            style={{ color: mutedFg, fontSize: smallFs, lineHeight: smallFs * 1.35 }}
+          >
+            {runsQuery.isPending || !workspaceRoots.ready
+              ? t("runs.loadingList")
+              : runsQuery.isError
+                ? t("runs.errorRuns")
+                : t("runs.emptyAllTitle")}
+          </Text>
+        ) : activeRows.length === 0 ? (
+          <Text
+            testID="run-pill-body-empty"
+            style={{ color: mutedFg, fontSize: smallFs, lineHeight: smallFs * 1.35 }}
+          >
+            {tr("runPill.noActiveMembers")}
+          </Text>
+        ) : (
+          activeRows.map((row) => (
+            <Text
+              key={row.key}
+              testID={row.testID}
+              style={{
+                color: titleFg,
+                fontSize: smallFs,
+                lineHeight: Math.round(smallFs * 1.4),
+                fontWeight: "500",
+              }}
+            >
+              {row.text}
+            </Text>
+          ))
+        )}
+        {feedback && !feedback.ok ? (
+          <Text
+            testID="run-pill-error"
+            accessibilityRole="alert"
             style={{
-              color: primaryFg,
+              color: resolveReadableTextOnSurface(
+                theme.colors.statusDanger,
+                theme.colors.surface0,
+              ),
               fontSize: smallFs,
-              fontWeight: "700",
+              lineHeight: smallFs * 1.35,
             }}
           >
-            {runId ? t("runPill.openCommandCenter") : t("cmd.openRuns")}
+            {feedback.text}
           </Text>
-        </Pressable>
+        ) : null}
       </View>
     </View>
   );

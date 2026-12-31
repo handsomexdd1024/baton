@@ -11,7 +11,7 @@ import {
   TeamTopologySchema,
   TransportModeSchema,
 } from "./team.js";
-import { TaskContractSchema } from "./task.js";
+import { CommandRunResultSchema, TaskContractSchema } from "./task.js";
 import { VerifySlotNameSchema } from "./verify.js";
 import {
   CaptainOutboxItemSchema,
@@ -93,6 +93,8 @@ export const MergeQueueEntrySchema = z.object({
   attemptId: z.string().min(1),
   branchName: z.string().min(1),
   resultTreeHash: z.string().min(1),
+  mergeAfter: z.array(z.string().min(1)).default([]),
+  smokeCommandsRun: z.array(CommandRunResultSchema).default([]).optional(),
   strategy: MergeStrategySchema.optional(),
   status: MergeQueueStatusSchema,
   conflictFiles: z.array(z.string()).default([]),
@@ -146,7 +148,7 @@ export type MemberState = z.infer<typeof MemberStateSchema>;
 
 export const MemberRecordSchema = z.object({
   role: z.string().min(1),
-  tier: z.string().min(1),
+  profileId: z.string().min(1).optional(),
   provider: z.string().min(1).optional(),
   model: z.string().min(1).optional(),
   reasoningEffort: ReasoningEffortSchema.optional(),
@@ -180,6 +182,13 @@ export const RunStateSchema = z.object({
   customDisplayName: z.boolean().default(false),
   teamTopology: TeamTopologySchema.optional(),
   mode: RunModeSchema,
+  /** Launch-time immutable mode and role-family mask. Empty means legacy snapshots. */
+  modeLocked: z.boolean().default(true),
+  enabledRoles: z.array(z.string().min(1)).default([]),
+  testAuthorExempt: z.boolean().default(false).optional(),
+  runBaseHead: z.string().min(1).nullable().default(null).optional(),
+  runBaseSnapshotCommit: z.string().min(1).nullable().default(null).optional(),
+  runBaseDirty: z.record(z.string(), z.string()).default({}),
   gate: HumanGateSchema,
   mergeStrategy: MergeStrategySchema.default("rebase"),
   status: RunStatusSchema,

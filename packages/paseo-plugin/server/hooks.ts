@@ -3,22 +3,21 @@ import {
   buildMemberSystemPrompt,
   buildStaticCaptainSystemPrompt,
   clearCaptainDedupPrefix,
-  resolveTierRoute,
+  resolveRole,
+  resolveTeamRole,
   type OrchestratorLogger,
 } from "@baton/core";
 import {
   agentRefEquals,
+  CAPTAIN_TOOL_NAMES,
   ConfigProposePatchInputSchema,
-  HostRouteProfileSchema,
   TeamTopologySchema,
   type AgentRef,
-  type CapabilityTier,
   type ConfigProposePatchInput,
-  type FallbackTrigger,
-  type HostRouteProfile,
   type OrchEvent,
   type PromptLanguage,
   type RunState,
+  type TeamRole,
   type TeamTopology,
   type WorkspaceTeamConfig,
 } from "@baton/protocol";
@@ -28,6 +27,7 @@ import {
   type HostInfo,
   type OrchestratorEngine,
   type ProviderCatalogEntry,
+  type ProviderErrorTrigger,
   type SpawnAgentSpec,
   type ToolRouter,
 } from "@baton/server";
@@ -144,18 +144,17 @@ export interface OrchestratorHooksDeps {
   logger?: OrchestratorLogger;
   /** Optional tool factory customization forwarded to `createCaptainAgentTools`/`createMemberAgentTools`. */
   toolOptions?: OrchestratorToolFactoryOptions;
-  /** Read current logical teams, host routes, and live host/provider catalog for Team Designer agents. */
+  /** Read current flat logical teams and live host/provider catalog for Team Designer agents. */
   readConfig?: () => Promise<{
     teams: TeamTopology[];
-    profile: HostRouteProfile;
     hosts: HostInfo[];
     providers: ProviderCatalogEntry[];
   }>;
-  /** Persist updated logical teams and/or host routes from Team Designer agents. */
+  /** Persist updated flat logical teams from Team Designer agents. */
   saveConfig?: (
-    input: { teams?: TeamTopology[]; profile?: HostRouteProfile },
+    input: { teams?: TeamTopology[] },
     paseo?: PaseoApi,
-  ) => Promise<{ teamsSaved: boolean; routesSaved: boolean }>;
+  ) => Promise<{ teamsSaved: boolean }>;
   /** Returns true when the given Team Designer agent is inside an active `mode="patch"` turn. */
   isPatchTurnActive?: (agentId: string) => boolean;
   /** Store proposed patch ops into the agent's turn-scoped in-memory draft slot (never writes disk). */
@@ -266,16 +265,17 @@ export function buildSessionBindingNote(
 }
 
 const TEAM_DESIGNER_SYSTEM_PROMPT = [
-  "You are the Orchestrator Team & Route Designer.",
-  "Your job is to help the user customize logical teams (teams) and host model routes (profile) via natural conversation.",
-  "Always call `orch_config_read` first to inspect the current teams, host routes, online hosts (including Paseo native metadata), and ready providers/models.",
-  "When the user asks to create, edit, or delete teams, roles, capability tiers, host policies (`coordinator` / `worker-only` with `allowedTiers`), or model routes, apply the full validated update with `orch_config_save`.",
-  "When instructed to operate in patch mode (preview before apply), do NOT call `orch_config_save`; call `orch_config_propose_patch` with strongly typed `ops` instead.",
+  "You are the Orchestrator Team Designer.",
+  "Your job is to help the user customize flat logical teams (teams) and each role's execution target via natural conversation.",
+  "Always call `orch_config_read` first to inspect the current teams, online hosts (including Paseo native metadata), and ready providers/models.",
+  "When the user asks to create, edit, or delete teams or roles, apply the full validated flat team update with `orch_config_save`.",
+  "When instructed to operate in patch mode (preview before apply), do NOT call `orch_config_save`; call `orch_config_propose_patch` with strongly typed flat `ops` instead.",
   "Rules:",
-  "- Preserve unrelated teams, tiers, and routes unless explicitly asked to remove them.",
+  "- Preserve unrelated teams and roles unless explicitly asked to remove them.",
   "- Use exact host IDs, provider IDs, and model IDs from `orch_config_read`'s catalog whenever possible.",
-  "- `orchestratorTier` may be `\"follow-session\"` (recommended default) or any tier ID in `team.tiers`.",
-  "- Specialist remote tiers (like `windows-ui-tester`) should set `optional: true`, `isolation: \"remote-env\"`, and bind their target remote host as `role: \"worker-only\"` with `allowedTiers` whitelisting only intended tiers.",
+  "- Role fields are flat: id, permissions (read-only/write), allowBash, maxConcurrency, enabledInModes, optional host, provider, model, optional thinking, whenToUse.",
+  "- Read-only roles never bypass file write policy; allowBash controls command ability; maxConcurrency 1 uses exact role id, >1 gets role-1..N instances.",
+  "- A role's provider/model must be available; if unavailable report a clear error and never substitute a fallback model.",
   "- Reply concisely in the user's language, clearly summarizing what changed.",
 ].join("\n");
 
@@ -345,7 +345,7 @@ function mergeMissingEnv(
 function classifyFallbackTrigger(error: {
   message: string;
   code?: string;
-}): FallbackTrigger {
+}): ProviderErrorTrigger {
   const text = `${error.code ?? ""} ${error.message}`.toLowerCase();
   if (text.includes("429") || text.includes("rate limit") || text.includes("rate_limit")) {
     return "RATE_LIMIT";
@@ -380,28 +380,17 @@ function resolveMemberRoleSpec(
   topology: TeamTopology | undefined,
   state: RunState | null,
   role: string,
-): { tier: CapabilityTier; instructions: string } {
-  const member = state?.members[role];
-  const anchor = topology?.anchors.find((item) => item.role === role);
-  const dynamic = topology?.dynamicRoles.find((item) => {
-    const escaped = item.pattern
-      .replace(/[.+^${}()|[\]\\]/g, "\\$&")
-      .replaceAll("*", ".*");
-    return new RegExp(`^${escaped}$`).test(role);
-  });
-  const tierId = member?.tier ?? anchor?.tier ?? dynamic?.tier ?? "default";
-  const tierEntry = topology?.tiers[tierId];
-  const tier: CapabilityTier = tierEntry
-    ? { id: tierId, ...tierEntry }
-    : {
-        id: tierId,
-        summary: `Orchestrator member role "${role}"`,
-        forbid: [],
-        requiredCapabilities: [],
-        optional: false,
-      };
-  const instructions = anchor?.instructions ?? dynamic?.instructions ?? "";
-  return { tier, instructions };
+): TeamRole {
+  const effectiveTopology = state?.teamTopology ?? topology;
+  const roleSpec =
+    resolveTeamRole(effectiveTopology, role) ??
+    resolveRole(effectiveTopology, role);
+  if (!roleSpec) {
+    throw new Error(
+      `ERR_ROLE_UNRESOLVED: Role "${role}" cannot be resolved in a flat team topology. Isolate the agent or create a new run with a configured role; legacy tier/anchor/dynamic-role snapshots are not resolved.`,
+    );
+  }
+  return roleSpec;
 }
 
 function buildArchiveWarnings(
@@ -478,6 +467,10 @@ export function registerOrchestratorHooks(
   };
 
   const captainTools = createCaptainAgentTools(deps.router, toolOptions);
+  const delegationCaptainTools = createCaptainAgentTools(deps.router, {
+    ...toolOptions,
+    toolNames: CAPTAIN_TOOL_NAMES.filter((name) => name !== "orch_merge"),
+  });
   const memberTools = createMemberAgentTools(deps.router, toolOptions);
   const activeAgents = new Map<string, AgentRef>();
   const agentRunIndex = new Map<string, string>();
@@ -510,9 +503,9 @@ export function registerOrchestratorHooks(
   const designerTools: AgentToolDefinition[] = [
     defineAgentTool({
       name: "orch_config_read",
-      title: "Read Orchestrator Teams & Routes / 读取团队与路由配置",
+      title: "Read Orchestrator Teams / 读取团队配置",
       description:
-        "Read current logical teams, host route profile, and live online hosts/providers/models catalog.",
+        "Read current flat logical teams and live online hosts/providers/models catalog.",
       input: z.object({}),
       execute: async () => {
         if (!deps.readConfig) {
@@ -524,12 +517,11 @@ export function registerOrchestratorHooks(
     }),
     defineAgentTool({
       name: "orch_config_save",
-      title: "Save Orchestrator Teams & Routes / 保存团队与路由配置",
+      title: "Save Orchestrator Teams / 保存团队配置",
       description:
-        "Validate and save updated logical teams array and/or host route profile. Pass full `teams` array when modifying teams and/or full `profile` object when modifying host routes.",
+        "Validate and save an updated flat logical teams array. Pass the full `teams` array; legacy profile/route inputs are rejected.",
       input: z.object({
         teams: TeamTopologySchema.array().optional(),
-        profile: HostRouteProfileSchema.optional(),
       }),
       execute: async (input, toolContext) => {
         const agentId = toolContext.agent?.id;
@@ -546,9 +538,9 @@ export function registerOrchestratorHooks(
         if (!deps.saveConfig) {
           return toAgentToolResult("Config saver is unavailable.", undefined, true);
         }
-        if (input.teams === undefined && input.profile === undefined) {
+        if (input.teams === undefined) {
           return toAgentToolResult(
-            "Provide at least one of `teams` or `profile` to save.",
+            "Provide `teams` to save; legacy profile/host-routes inputs are no longer accepted.",
             undefined,
             true,
           );
@@ -715,29 +707,19 @@ export function registerOrchestratorHooks(
       attemptId?: string;
     },
     state: RunState | null,
-    topology: TeamTopology | undefined,
   ): Promise<SpawnAgentSpec["mcpEndpoint"] | undefined> {
     if (deps.resolveMcpEndpoint) {
       return await deps.resolveMcpEndpoint(request, labels);
     }
-    if (!labels.runId || !labels.role || !labels.attemptId || !state || !topology) {
+    if (!labels.runId || !labels.role || !labels.attemptId || !state) {
       return undefined;
     }
-    const routes = await deps.engine.resolveEffectiveRoutes(state).catch(() => null);
-    if (!routes) return undefined;
-
-    const roleSpec = resolveMemberRoleSpec(topology, state, labels.role);
-    const resolved = resolveTierRoute(topology, routes, roleSpec.tier.id);
-    if (!resolved.ok || resolved.value.route.transportMode !== "direct-mcp") {
-      return undefined;
-    }
-
     const lease = state.leases[labels.attemptId];
     const taskId = labels.taskId ?? lease?.taskId;
     if (!taskId) return undefined;
     const leaseEpoch = lease?.leaseEpoch ?? state.tasks[taskId]?.leaseEpoch ?? 1;
-
-    return buildMcpEndpointForLease(deps.engine, routes, resolved.value.route, {
+    const mcpSettings = await deps.engine.resolveMcpHostSettings();
+    return buildMcpEndpointForLease(deps.engine, mcpSettings, {
       runId: labels.runId,
       taskId,
       attemptId: labels.attemptId,
@@ -851,9 +833,12 @@ export function registerOrchestratorHooks(
           }
         }
         if (request.capabilities.tools) {
+          const captainRun = openRunId
+            ? await deps.engine.getRun(openRunId).catch(() => null)
+            : null;
           tools = mergeTools(
             tools,
-            captainTools,
+            captainRun?.mode === "delegation" ? delegationCaptainTools : captainTools,
             request.capabilities.disabledTools,
           );
         }
@@ -889,8 +874,8 @@ export function registerOrchestratorHooks(
             "zh";
           const memberPrompt = buildMemberSystemPrompt(
             role,
-            roleSpec.tier,
-            roleSpec.instructions,
+            roleSpec,
+            "",
             lang,
             state?.teamName,
           );
@@ -923,7 +908,6 @@ export function registerOrchestratorHooks(
             request,
             { runId, role, taskId, attemptId },
             state,
-            topology,
           );
           if (endpoint) {
             mcpServers[MCP_SERVER_KEY] = {

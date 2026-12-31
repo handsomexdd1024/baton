@@ -9,13 +9,19 @@ import {
   openSidebar,
   workspaceDeck,
 } from "../fixtures/app";
+import {
+  assertRoleEditorFlatControls,
+  readWorkbenchGeometry,
+} from "../fixtures/workbench-helpers";
 import { expect, test } from "../fixtures/test";
 
 test.describe("Wave 3 desktop 1280x800 light verification", () => {
-  test("TeamsScreen renders compact overview <=240px, global AI drawer across tabs, MasterDetailSplit, and ConfirmModal", async ({
+  test("Teams workbench replaces overview/route splits with flat role editor, AI drawer opens from menu, and ConfirmModal guards reset/remove", async ({
     page,
     daemon,
+    seededMatrix,
   }, testInfo) => {
+    expect(seededMatrix.activeWorkspace.workspaceId).toBeTruthy();
     await page.setViewportSize(DESKTOP_VIEWPORT);
     await openApp(page, daemon);
     await openSidebar(page);
@@ -27,28 +33,57 @@ test.describe("Wave 3 desktop 1280x800 light verification", () => {
     const teamsScreen = page.getByTestId("teams-screen");
     await expect(teamsScreen).toBeVisible({ timeout: 15_000 });
 
-    // Overview card height stays compact (<= 240px) at 1280x800.
-    const overviewCard = page.getByTestId("teams-overview-card");
-    await expect(overviewCard).toBeVisible();
-    const overviewBox = await overviewCard.boundingBox();
-    expect(overviewBox, "teams-overview-card bounding box").toBeTruthy();
-    expect(
-      overviewBox!.height,
-      `teams-overview-card height ${overviewBox!.height.toFixed(1)}px must be <= 240px`,
-    ).toBeLessThanOrEqual(240);
+    // Retired overview/tabs/route-split UI is gone; two-column flat workbench is mounted.
+    for (const retired of [
+      "teams-overview-card",
+      "teams-screen-tabs",
+      "teams-tab-routes",
+      "teams-sub-tabs",
+      "teams-health-tiers-btn",
+      "teams-health-anchors-btn",
+      "teams-health-dynamic-btn",
+    ]) {
+      await expect(page.getByTestId(retired), `retired ${retired}`).toHaveCount(0);
+    }
+    await expect(page.getByTestId("teams-workbench")).toBeVisible();
+    await expect(page.getByTestId("teams-roles-column")).toBeVisible();
+    await expect(page.getByTestId("teams-role-editor-column")).toBeVisible();
+    const geometry = await readWorkbenchGeometry(page);
+    expect(geometry.editorColumn, "editor column geometry").toBeTruthy();
+    expect(geometry.editorColumn!.width).toBeLessThanOrEqual(680.5);
+    expect(geometry.editorColumn!.maxWidth).toBe("680px");
 
-    // Top-right AI designer drawer defaults collapsed, toggles open, and persists across tabs.
+    // Top-right AI designer drawer lives in the [⋯] menu, defaults collapsed,
+    // toggles open, and persists across role/team changes.
+    await page.getByTestId("teams-more-btn").click();
+    await expect(page.getByTestId("teams-more-menu")).toBeVisible();
     const aiToggle = page.getByTestId("teams-assist-toggle-btn");
-    await expect(aiToggle).toBeVisible();
+    await expectAccessibleButton(aiToggle, "Teams AI drawer toggle");
     await expect(page.getByTestId("teams-assist-card")).toHaveCount(0);
     await aiToggle.click();
     await expect(page.getByTestId("teams-assist-card")).toBeVisible();
+    // Host Modal animates its opacity in; wait for it to be fully painted
+    // before running contrast sampling or interacting with its content.
+    const assistCard = page.getByTestId("teams-assist-card");
+    await expect
+      .poll(() =>
+        assistCard.evaluate((el) => {
+          let op = 1;
+          let cur: Element | null = el;
+          while (cur) {
+            const v = Number.parseFloat(getComputedStyle(cur).opacity);
+            if (Number.isFinite(v)) op *= v;
+            cur = cur.parentElement;
+          }
+          return op;
+        }),
+      )
+      .toBeGreaterThan(0.95);
     await expectThemeReadable(page, page.getByTestId("teams-assist-card"), "light", {
       label: "Teams AI drawer (desktop)",
     });
 
     // Stage 3B: quick recipe chips -> semantic diff preview -> validation banner -> discard loop.
-    const assistCard = page.getByTestId("teams-assist-card");
     for (const recipeId of [
       "cost_saver",
       "max_quality",
@@ -92,29 +127,34 @@ test.describe("Wave 3 desktop 1280x800 light verification", () => {
     await page.getByTestId("teams-assist-discard-btn").click();
     await expect(page.getByTestId("teams-assist-diff-list")).toHaveCount(0);
 
-    // Switch to Host Routes tab while drawer stays open across tabs.
-    await page.getByTestId("teams-tab-routes").click();
-    await expect(page.getByTestId("teams-assist-card")).toBeVisible();
-    await expect(page.getByTestId("teams-routes-split-wide")).toBeVisible();
-    const routesMaster = page.getByTestId("teams-routes-split-master");
-    const routesDetail = page.getByTestId("teams-routes-split-detail");
-    const routesMasterBox = await routesMaster.boundingBox();
-    const routesDetailBox = await routesDetail.boundingBox();
-    expect(routesMasterBox && routesDetailBox).toBeTruthy();
-    expect(routesMasterBox!.width).toBeGreaterThanOrEqual(259);
-    expect(routesMasterBox!.width).toBeLessThanOrEqual(301);
-    expect(routesDetailBox!.x).toBeGreaterThanOrEqual(
-      routesMasterBox!.x + routesMasterBox!.width - 1,
-    );
-    expect(routesDetailBox!.width).toBeLessThanOrEqual(721);
+    // The AI drawer is a host Modal dialog: close it before changing the
+    // underlying workbench selection, then reopen it from the [⋯] menu.
+    await page.getByTestId("teams-assist-close-btn").click();
+    await expect(assistCard).toHaveCount(0);
+    await page.getByTestId("teams-role-option-researcher").click();
+    const teamOptions = page.locator('[data-testid^="teams-team-option-"]');
+    const initialTeamCount = await teamOptions.count();
+    await teamOptions.nth(1).click();
+    await teamOptions.first().click();
+    await expect(page.getByTestId("teams-role-id-input")).toHaveValue("researcher");
+    await page.getByTestId("teams-more-btn").click();
+    await expect(page.getByTestId("teams-more-menu")).toBeVisible();
+    await page.getByTestId("teams-assist-toggle-btn").click();
+    await expect(assistCard).toBeVisible();
 
-    // Routes reset ConfirmModal: cancel leaves page intact.
-    await page.getByTestId("routes-reset-defaults-btn").click();
-    const routesConfirm = page.getByTestId("orch-confirm-modal");
-    await expect(routesConfirm).toBeVisible();
+    // Close AI drawer.
+    await page.getByTestId("teams-assist-close-btn").click();
+    await expect(assistCard).toHaveCount(0);
+
+    // Danger Zone ConfirmModal on Reset Defaults (cancel = no-op).
+    await page.getByTestId("teams-more-btn").click();
+    await expect(page.getByTestId("teams-more-menu")).toBeVisible();
+    await page.getByTestId("teams-reset-defaults-btn").click();
+    const resetModal = page.getByTestId("orch-confirm-modal");
+    await expect(resetModal).toBeVisible();
     await expect
       .poll(() =>
-        routesConfirm.evaluate((el) => {
+        resetModal.evaluate((el) => {
           let op = 1;
           let cur: Element | null = el;
           while (cur) {
@@ -126,87 +166,58 @@ test.describe("Wave 3 desktop 1280x800 light verification", () => {
         }),
       )
       .toBeGreaterThan(0.95);
-    await expectThemeReadable(page, routesConfirm, "light", {
-      label: "Routes reset ConfirmModal",
+    await expectThemeReadable(page, resetModal, "light", {
+      label: "Teams reset ConfirmModal",
     });
-    await page.getByTestId("orch-confirm-modal-cancel").click();
-    await expect(routesConfirm).toHaveCount(0);
-    await expect(page.getByTestId("teams-routes-split-wide")).toBeVisible();
-
-    await attachScreenshot(page, testInfo, "desktop-teams-routes-split");
-
-    // Close AI drawer and return to first team tab.
-    await page.getByTestId("teams-assist-close-btn").click();
-    await expect(page.getByTestId("teams-assist-card")).toHaveCount(0);
-    const firstTeamTab = page
-      .getByTestId("teams-screen-tabs")
-      .getByRole("tab")
-      .first();
-    await firstTeamTab.click();
-    await expect(overviewCard).toBeVisible();
-
-    // Danger Zone ConfirmModal on Reset Defaults (cancel = no-op).
-    await page.getByTestId("teams-reset-defaults-btn").click();
-    const resetModal = page.getByTestId("orch-confirm-modal");
-    await expect(resetModal).toBeVisible();
+    await expectAccessibleButton(
+      page.getByTestId("orch-confirm-modal-cancel"),
+      "Reset defaults cancel",
+    );
+    await expectAccessibleButton(
+      page.getByTestId("orch-confirm-modal-confirm"),
+      "Reset defaults confirm",
+    );
     await page.getByTestId("orch-confirm-modal-cancel").click();
     await expect(resetModal).toHaveCount(0);
+    await expect(page.getByTestId("teams-workbench")).toBeVisible();
 
-    // Clone a temporary team via teams-tab-add, then test Remove Team ConfirmModal:
-    // cancel preserves the cloned tab; confirm actually removes it without touching seeded teams.
-    const tabList = page.getByTestId("teams-screen-tabs").getByRole("tab");
-    const initialTabCount = await tabList.count();
-    await page.getByTestId("teams-tab-add").click();
-    await expect(tabList).toHaveCount(initialTabCount + 1);
+    // Clone a temporary team, then test Remove Team ConfirmModal:
+    // cancel preserves the cloned team; confirm removes only that scratch team.
+    await page.getByTestId("teams-clone-team-btn").click();
+    await expect(teamOptions).toHaveCount(initialTeamCount + 1);
+    await page.getByTestId("teams-more-btn").click();
+    await expect(page.getByTestId("teams-more-menu")).toBeVisible();
     const removeTeamBtn = page.getByTestId("teams-remove-team-btn");
-    await expect(removeTeamBtn).toBeVisible();
+    await expectAccessibleButton(removeTeamBtn, "Remove team menu item");
     await removeTeamBtn.click();
     const removeModal = page.getByTestId("orch-confirm-modal");
     await expect(removeModal).toBeVisible();
+    await expectAccessibleButton(
+      page.getByTestId("orch-confirm-modal-cancel"),
+      "Remove team cancel",
+    );
     await page.getByTestId("orch-confirm-modal-cancel").click();
     await expect(removeModal).toHaveCount(0);
-    await expect(tabList).toHaveCount(initialTabCount + 1);
+    await expect(teamOptions).toHaveCount(initialTeamCount + 1);
+    await page.getByTestId("teams-more-btn").click();
+    await expect(page.getByTestId("teams-more-menu")).toBeVisible();
     await removeTeamBtn.click();
     await expect(removeModal).toBeVisible();
     await page.getByTestId("orch-confirm-modal-confirm").click();
     await expect(removeModal).toHaveCount(0);
-    await expect(tabList).toHaveCount(initialTabCount);
-    await firstTeamTab.click();
-    await expect(overviewCard).toBeVisible();
+    await expect(teamOptions).toHaveCount(initialTeamCount);
+    await page.waitForTimeout(700);
+    await teamOptions.first().click();
+    await expect(page.getByTestId("teams-workbench")).toBeVisible();
 
-    // Check MasterDetailSplit on Tiers, Anchors, and Dynamic sub-tabs via health summary jumps.
-    for (const [btnId, splitId] of [
-      ["teams-health-tiers-btn", "teams-tiers-split"],
-      ["teams-health-anchors-btn", "teams-anchors-split"],
-      ["teams-health-dynamic-btn", "teams-dynamic-split"],
-    ] as const) {
-      await page.getByTestId(btnId).click();
-      const wide = page.getByTestId(`${splitId}-wide`);
-      await expect(wide).toBeVisible();
-      const master = page.getByTestId(`${splitId}-master`);
-      const detail = page.getByTestId(`${splitId}-detail`);
-      const mBox = await master.boundingBox();
-      const dBox = await detail.boundingBox();
-      expect(mBox && dBox, `${splitId} boxes`).toBeTruthy();
-      expect(mBox!.width).toBeGreaterThanOrEqual(259);
-      expect(mBox!.width).toBeLessThanOrEqual(301);
-      expect(dBox!.x).toBeGreaterThanOrEqual(mBox!.x + mBox!.width - 1);
-      expect(dBox!.width).toBeLessThanOrEqual(721);
-      await expectContainerNoHorizontalOverflow(page, wide, `${splitId} wide`);
-      await expectThemeReadable(page, wide, "light", { label: `${splitId} wide` });
-      if (splitId === "teams-tiers-split") {
-        await attachScreenshot(page, testInfo, "desktop-teams-tiers-split");
-      }
-      // Return to Overview sub-tab for next health shortcut click.
-      await page.getByTestId("teams-sub-tabs").getByRole("tab").first().click();
-      await expect(overviewCard).toBeVisible();
-    }
+    // Flat direct binding, custom-model toggle, and five explicit thinking controls.
+    await assertRoleEditorFlatControls(page, "researcher");
 
     await expectContainerNoHorizontalOverflow(page, teamsScreen, "TeamsScreen desktop");
     await expectThemeReadable(page, teamsScreen, "light", {
       label: "TeamsScreen desktop",
     });
-    await attachScreenshot(page, testInfo, "desktop-teams-overview");
+    await attachScreenshot(page, testInfo, "desktop-teams-workbench");
   });
 
   test("RunsScreen ConfirmModal guards Close and GC without mutating state on cancel", async ({
@@ -315,7 +326,9 @@ test.describe("Wave 3 desktop 1280x800 light verification", () => {
     });
     await attachScreenshot(page, testInfo, "desktop-members-view");
 
-    // Close Run ConfirmModal cancel leaves Run open.
+    // Close Run ConfirmModal (in header [⋯] menu) cancel leaves Run open.
+    await activeDeck.getByTestId("orch-header-more-btn").click();
+    await expect(activeDeck.getByTestId("orch-header-more-menu")).toBeVisible();
     await activeDeck.getByTestId("orch-header-close-btn").click();
     const closeModal = page.getByTestId("orch-header-close-confirm-modal");
     await expect(closeModal).toBeVisible();

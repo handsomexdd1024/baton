@@ -3,10 +3,10 @@ import {
   NewTaskInput,
   RunState,
   RunStateSchema,
+  TeamRole,
+  TeamRoleSchema,
   TeamTopology,
   TeamTopologySchema,
-  HostRouteProfile,
-  HostRouteProfileSchema,
 } from "@baton/protocol";
 
 export const NOW = 1_735_300_000_000;
@@ -50,6 +50,7 @@ export function makeRunState(overrides?: Partial<RunState>): RunState {
     integrationBranch: "orch/run-test-1/main",
     teamName: "default-dev",
     mode: "contract",
+    testAuthorExempt: true,
     gate: "risk-gate",
     status: "active",
     language: "zh",
@@ -99,7 +100,6 @@ export function makeMember(
 ): RunState["members"][string] {
   return {
     role,
-    tier: "dev",
     agentRef,
     state: "idle",
     activeTaskId: null,
@@ -113,124 +113,84 @@ export function makeMember(
   };
 }
 
-export function makeTopology(
-  overrides?: Partial<TeamTopology>,
-): TeamTopology {
-  return TeamTopologySchema.parse({
-    version: 1,
-    name: "default-dev",
-    description: "Standard orchestrator dev team",
-    orchestratorTier: "lead",
-    maxActiveMembers: 6,
-    tiers: {
-      lead: { summary: "Coordinates run", forbid: ["edit-prod-code"] },
-      dev: { summary: "Implements slices" },
-      reviewer: { summary: "Independent verification", forbid: ["self-review"] },
-      cua: {
-        summary: "Windows GUI automation",
-        requiredCapabilities: ["gui", "windows"],
-      },
-    },
-    anchors: [
-      {
-        role: "architect",
-        tier: "lead",
-        singleton: true,
-        isolation: "read-only",
-        toolPolicy: "read-only",
-        instructions: "Freeze contracts before Phase 2.",
-      },
-    ],
-    dynamicRoles: [
-      {
-        pattern: "engineer-*",
-        tier: "dev",
-        upgradeTiers: ["lead"],
-        maxInstances: 4,
-        isolation: "worktree",
-        toolPolicy: "scoped-writer",
-        instructions: "Flush incrementally to disk.",
-      },
-    ],
+export const DEFAULT_TEST_TEAM_ROLE: TeamRole = {
+  id: "engineer",
+  permissions: "write",
+  allowBash: true,
+  maxConcurrency: 4,
+  enabledInModes: ["delegation", "team", "contract"],
+  provider: "byr",
+  model: "deepseek-flash",
+  thinking: "high",
+  whenToUse: "Implements task slices and flushes work incrementally.",
+};
+
+/** Flat TeamRole fixture helper for backend/core tests. */
+export function makeTeamRole(overrides?: Partial<TeamRole>): TeamRole {
+  return TeamRoleSchema.parse({
+    ...DEFAULT_TEST_TEAM_ROLE,
     ...overrides,
   });
 }
 
-export function makeRouteProfile(
-  overrides?: Partial<HostRouteProfile>,
-): HostRouteProfile {
-  return HostRouteProfileSchema.parse({
-    version: 1,
-    mcpAdvertiseHost: "127.0.0.1",
-    mcpPort: 4310,
-    toolPolicies: {
-      "read-only": {
-        allowWrite: false,
-        enforceTaskInScope: false,
-        allowShell: ["git-read"],
-        allowNetwork: false,
-      },
-      "scoped-writer": {
-        allowWrite: true,
-        enforceTaskInScope: true,
-        allowShell: ["build", "test"],
-        allowNetwork: false,
-      },
-    },
-    tiers: {
-      lead: {
-        host: "local",
-        os: "linux",
-        capabilities: ["code"],
-        transportMode: "direct-mcp",
-        toolPolicy: "read-only",
-        primary: { provider: "openai", model: "gpt-5", reasoningEffort: "high" },
-        fallback: [
-          {
-            provider: "anthropic",
-            model: "claude-sonnet-4",
-            reasoningEffort: "medium",
-            on: ["RATE_LIMIT", "TIMEOUT"],
-          },
-          {
-            provider: "google",
-            model: "gemini-pro",
-            on: ["RATE_LIMIT", "QUOTA", "SERVER"],
-          },
-        ],
-        maxConcurrency: 2,
-      },
-      dev: {
-        host: "local",
-        os: "linux",
-        capabilities: ["code", "test"],
-        transportMode: "direct-mcp",
-        toolPolicy: "scoped-writer",
-        primary: { provider: "byr", model: "deepseek-flash", reasoningEffort: "high" },
-        fallback: [],
-        maxConcurrency: 3,
-      },
-      reviewer: {
-        host: "local",
-        os: "linux",
-        capabilities: ["code"],
-        transportMode: "direct-mcp",
-        toolPolicy: "read-only",
-        primary: { provider: "google", model: "gemini-helium", reasoningEffort: "high" },
-        fallback: [],
-        maxConcurrency: 2,
-      },
-      cua: {
-        host: "exusiai",
-        os: "windows",
-        capabilities: ["gui"],
-        transportMode: "direct-mcp",
-        toolPolicy: "scoped-writer",
-        primary: { provider: "openai", model: "gpt-5", reasoningEffort: "medium" },
-        fallback: [],
+export function makeTopology(
+  overrides?: Partial<TeamTopology>,
+): TeamTopology {
+  return TeamTopologySchema.parse({
+    id: "default-dev",
+    name: "default-dev",
+    description: "Standard orchestrator dev team",
+    defaultMode: "contract",
+    defaultGate: "risk-gate",
+    mergeStrategy: "rebase",
+    language: "zh",
+    maxActiveMembers: 6,
+    roles: [
+      makeTeamRole({
+        id: "researcher",
+        permissions: "read-only",
+        allowBash: false,
         maxConcurrency: 1,
-      },
-    },
+        provider: "byr",
+        model: "deepseek-flash-fast",
+        thinking: "medium",
+        whenToUse: "Scopes the codebase and gathers evidence before implementation.",
+      }),
+      makeTeamRole({
+        id: "tech-lead",
+        permissions: "write",
+        allowBash: true,
+        maxConcurrency: 1,
+        enabledInModes: ["contract"],
+        provider: "openai",
+        model: "gpt-5",
+        thinking: "high",
+        whenToUse: "Freezes contracts and coordinates the run.",
+      }),
+      makeTeamRole(),
+      makeTeamRole({
+        id: "debugger",
+        permissions: "write",
+        allowBash: true,
+        maxConcurrency: 1,
+        enabledInModes: ["team", "contract"],
+        provider: "byr",
+        model: "deepseek-flash-builder",
+        thinking: "high",
+        whenToUse: "Reproduces and fixes failing verification attempts.",
+      }),
+      makeTeamRole({
+        id: "reviewer",
+        permissions: "read-only",
+        allowBash: false,
+        maxConcurrency: 1,
+        enabledInModes: ["team", "contract"],
+        provider: "google",
+        model: "gemini-helium",
+        thinking: "high",
+        whenToUse: "Provides independent verification and review.",
+      }),
+    ],
     ...overrides,
   });
 }

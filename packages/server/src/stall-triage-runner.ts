@@ -11,8 +11,10 @@ import {
   parseStallTriageResult,
   redactSensitiveTrace,
   resolveHardZeroOutputWallMs,
-  resolveSidecarRoute,
-  selectFallbackEndpoint,
+  resolveRoleRouteEndpoint,
+  resolveStallTriageConfig,
+  resolveStallTriageRole,
+  type RoleRouteEndpoint,
   type FunnelToolCallSample,
   type Layer1TelemetryDecision,
   type LivenessDecision,
@@ -22,13 +24,9 @@ import {
 import {
   CAPTAIN_OUTBOX_MAX_TEXT_CHARS,
   STALL_TRIAGE_RESULT_JSON_SCHEMA,
-  StallTriageConfigSchema,
   type AgentRef,
   type AttemptLease,
-  type FallbackTrigger,
-  type HostRouteProfile,
   type OrchEvent,
-  type RouteEndpoint,
   type RunState,
   type StallTriageClassification,
   type StallTriageConfig,
@@ -36,8 +34,14 @@ import {
   type StallTriageReport,
   type StallTriageSignalSource,
   type TaskContract,
+  type TeamRole,
 } from "@baton/protocol";
-import type { AgentActivityItem, AgentActivitySnapshot } from "./driver.js";
+import type {
+  AgentActivityItem,
+  AgentActivitySnapshot,
+  ProviderErrorTrigger,
+  ResolvedAgentProfile,
+} from "./driver.js";
 import type { OrchestratorEngine } from "./engine.js";
 
 export const TRIAGE_LOG_SCOPE = "stall-triage";
@@ -120,7 +124,6 @@ export interface SidecarExecutionResult {
     provider: string;
     model: string;
     reasoningEffort: "low" | "medium";
-    fallbackUsed: boolean;
   } | null;
 }
 
@@ -147,7 +150,7 @@ function isAbortError(err: unknown): boolean {
   return name === "AbortError" || name === "TimeoutError";
 }
 
-function classifyFallbackTrigger(err: unknown): FallbackTrigger {
+function classifyFallbackTrigger(err: unknown): ProviderErrorTrigger {
   const raw = err instanceof Error ? err.message : String(err);
   const lower = raw.toLowerCase();
   if (isAbortError(err) || lower.includes("timeout") || lower.includes("timed out")) {
@@ -375,9 +378,8 @@ export class StallTriageRunner {
     this.disposed = false;
   }
 
-  resolveConfig(profile: HostRouteProfile | null | undefined): StallTriageConfig {
-    const parsed = StallTriageConfigSchema.safeParse(profile?.stallTriage ?? {});
-    const cfg = parsed.success ? parsed.data : StallTriageConfigSchema.parse({});
+  resolveConfig(overlay: Parameters<typeof resolveStallTriageConfig>[0]): StallTriageConfig {
+    const cfg = resolveStallTriageConfig(overlay);
     return {
       ...cfg,
       timeoutMs: Math.min(cfg.timeoutMs, MAX_TRIAGE_TIMEOUT_MS),
@@ -890,7 +892,6 @@ export class StallTriageRunner {
     lease: AttemptLease;
     dirtyBytes: number;
     sample: LeaseTelemetrySample;
-    profile: HostRouteProfile;
     config: StallTriageConfig;
     livenessPolicy: LivenessPolicy;
     now: number;
@@ -905,7 +906,6 @@ export class StallTriageRunner {
       lease,
       dirtyBytes,
       sample,
-      profile,
       config,
       livenessPolicy,
       now,
@@ -965,7 +965,8 @@ export class StallTriageRunner {
     this.activeTriageCount += 1;
     let cleanup: (() => void) | undefined;
     try {
-      // Independent sidecar route lookup: NEVER consults topology.tiers or engine.concurrency.
+      // Flat-role stall triage binding: the frozen team's researcher role directly
+      // owns provider/model/thinking. No tier routing, route profile or fallback model.
       const hostsOnline = new Map<string, boolean>();
       const providersReady = new Map<string, boolean>();
       const providerSandboxSupport = new Map<string, boolean>();
@@ -988,53 +989,146 @@ export class StallTriageRunner {
       } catch {
         // Proceed with best-effort check; offline host/provider will fail inside driver.
       }
-
-      const resolved = resolveSidecarRoute(profile, config.tier, {
-        maxReasoningEffort: config.reasoningEffort,
-        ...(hostsOnline.size > 0
-          ? { isHostOnline: (hostId: string) => hostsOnline.get(hostId) ?? false }
-          : {}),
-        ...(providersReady.size > 0
-          ? {
-              isProviderReady: (provider: string, hostId: string) =>
-                providersReady.get(`${hostId}\0${provider}`) ?? false,
-            }
-          : {}),
-        ...(providerSandboxSupport.size > 0
-          ? {
-              supportsReadOnlySandbox: (provider: string, _model: string, hostId: string) =>
-                providerSandboxSupport.get(`${hostId}\0${provider}`) ?? true,
-            }
-          : {}),
-      });
-
-      if (!resolved.ok) {
-        const hasUnsafe = resolved.error.details?.skipped
-          ? Array.isArray(resolved.error.details.skipped) &&
-            resolved.error.details.skipped.some(
-              (s) =>
-                typeof s === "object" &&
-                s !== null &&
-                (s as { reason?: string }).reason === "ERR_UNSAFE_PROVIDER",
-            )
-          : false;
-        const outcome: SidecarRunOutcome = hasUnsafe
-          ? "skipped_unsafe_provider"
-          : "route_missing";
+      const triageRunState = await this.engine.deps.store.loadSnapshot(runId).catch(() => null);
+      let triageRole: TeamRole | undefined;
+      if (triageRunState) {
+        try {
+          const topology = await this.engine.resolveRunTopology(triageRunState);
+          triageRole = topology ? resolveStallTriageRole(topology) : undefined;
+        } catch {
+          triageRole = undefined;
+        }
+      }
+      if (!triageRole) {
         this.recordFailure(
           phase,
-          outcome,
+          "route_missing",
           now,
-          `No safe sidecar route resolved for tier "${config.tier}"`,
+          `No flat-team researcher role bound for stall triage in run "${runId}"; configure the team researcher role or disable triage (no tier routing or fallback model is available)`,
           {
             runId,
             taskId: task.id,
             attemptId: lease.attemptId,
-            details: { preferredTier: config.tier, error: resolved.error.message },
+            details: { reason: "ERR_TRIAGE_ROLE_UNRESOLVED" },
           },
         );
-        return empty(outcome);
+        return empty("route_missing");
       }
+      let baseEndpoint = resolveRoleRouteEndpoint(triageRole);
+      let triageRoleProfile: ResolvedAgentProfile | undefined;
+      if (triageRole.profileId !== undefined) {
+        const profileId = triageRole.profileId;
+        const resolveProfile = driver.resolveAgentProfile;
+        if (typeof resolveProfile !== "function") {
+          this.recordFailure(
+            phase,
+            "route_missing",
+            now,
+            `ERR_ROLE_UNRESOLVED: stall triage role "${triageRole.id}" binds native AgentProfile "${profileId}" on host "${baseEndpoint.host}", but the host driver cannot resolve native profiles`,
+            {
+              runId,
+              taskId: task.id,
+              attemptId: lease.attemptId,
+              details: {
+                reason: "ERR_ROLE_UNRESOLVED",
+                role: triageRole.id,
+                profileId,
+                host: baseEndpoint.host,
+              },
+            },
+          );
+          return empty("route_missing");
+        }
+        try {
+          const profile = await resolveProfile.call(
+            driver,
+            baseEndpoint.host,
+            profileId,
+          );
+          if (!profile || profile.id !== profileId || !profile.provider.trim()) {
+            throw new Error(
+              `native AgentProfile "${profileId}" resolution returned an invalid profile`,
+            );
+          }
+          triageRoleProfile = profile;
+          baseEndpoint = {
+            ...baseEndpoint,
+            provider: profile.provider,
+            model: profile.model ?? "",
+          };
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          const full = message.startsWith("ERR_ROLE_UNRESOLVED")
+            ? message
+            : `ERR_ROLE_UNRESOLVED: stall triage role "${triageRole.id}" cannot resolve native AgentProfile "${profileId}" on host "${baseEndpoint.host}": ${message}`;
+          this.recordFailure(
+            phase,
+            "route_missing",
+            now,
+            full,
+            {
+              runId,
+              taskId: task.id,
+              attemptId: lease.attemptId,
+              details: {
+                reason: "ERR_ROLE_UNRESOLVED",
+                role: triageRole.id,
+                profileId,
+                host: baseEndpoint.host,
+              },
+            },
+          );
+          return empty("route_missing");
+        }
+      }
+      const triageHost = baseEndpoint.host;
+      const providerKey = `${triageHost}\0${baseEndpoint.provider}`;
+      if (hostsOnline.size > 0 && hostsOnline.get(triageHost) === false) {
+        this.recordFailure(
+          phase,
+          "route_missing",
+          now,
+          `Stall triage role "${triageRole.id}" host "${triageHost}" is offline; no fallback model is substituted`,
+          { runId, taskId: task.id, attemptId: lease.attemptId, details: { host: triageHost } },
+        );
+        return empty("route_missing");
+      }
+      if (providersReady.size > 0 && providersReady.get(providerKey) === false) {
+        this.recordFailure(
+          phase,
+          "route_missing",
+          now,
+          `Stall triage role "${triageRole.id}" provider "${baseEndpoint.provider}" is unavailable; no fallback model is substituted`,
+          {
+            runId,
+            taskId: task.id,
+            attemptId: lease.attemptId,
+            details: { host: triageHost, provider: baseEndpoint.provider, model: baseEndpoint.model },
+          },
+        );
+        return empty("route_missing");
+      }
+      if (providerSandboxSupport.get(providerKey) === false) {
+        this.recordFailure(
+          phase,
+          "skipped_unsafe_provider",
+          now,
+          `Stall triage role "${triageRole.id}" provider lacks read-only sandbox/tool policy support`,
+          {
+            runId,
+            taskId: task.id,
+            attemptId: lease.attemptId,
+            details: { host: triageHost, provider: baseEndpoint.provider },
+          },
+        );
+        return empty("skipped_unsafe_provider");
+      }
+      const triageEndpoint: RoleRouteEndpoint = {
+        ...baseEndpoint,
+        ...(triageRoleProfile === undefined
+          ? { thinking: config.reasoningEffort }
+          : {}),
+      };
 
       const timeoutMs = Math.min(config.timeoutMs, MAX_TRIAGE_TIMEOUT_MS);
       const silentMs = Math.max(0, now - lease.lastActivityAt);
@@ -1073,17 +1167,18 @@ export class StallTriageRunner {
       const linked = linkAbortSignals([params.signal, timeoutController.signal]);
       const signal = linked.signal;
       cleanup = linked.cleanup;
-      const triedModels = new Set<string>();
       const tryEndpoint = async (
-        endpoint: RouteEndpoint,
+        endpoint: RoleRouteEndpoint,
         remainingMs: number,
-      ): Promise<{ ok: true; rawText: string; durationMs: number; endpointUsed: RouteEndpoint } | { ok: false; outcome: SidecarRunOutcome; trigger: FallbackTrigger; error: string }> => {
-        triedModels.add(endpoint.model);
+      ): Promise<{ ok: true; rawText: string; durationMs: number; endpointUsed: RoleRouteEndpoint } | { ok: false; outcome: SidecarRunOutcome; trigger: ProviderErrorTrigger; error: string }> => {
         try {
           const race = await raceWithTimeout(
             driver.runStatelessTriage!({
-              hostId: resolved.value.host,
+              hostId: endpoint.host,
               endpoint,
+              ...(triageRoleProfile !== undefined
+                ? { profile: triageRoleProfile }
+                : {}),
               systemPrompt: promptBundle.systemPrompt,
               userPayload: promptBundle.userPayload,
               outputSchema: STALL_TRIAGE_RESULT_JSON_SCHEMA,
@@ -1129,32 +1224,7 @@ export class StallTriageRunner {
         }
       };
 
-      let fallbackUsed = false;
-      let runRes = await tryEndpoint(resolved.value.endpoint, timeoutMs);
-
-      if (!runRes.ok && !this.disposed && !params.signal?.aborted) {
-        const remainingMs = deadlineWall - Date.now();
-        if (remainingMs >= FALLBACK_MIN_REMAINING_MS) {
-          const fb = selectFallbackEndpoint(
-            resolved.value.route,
-            runRes.trigger,
-            triedModels,
-          );
-          if (fb) {
-            fallbackUsed = true;
-            const cappedFb: RouteEndpoint = {
-              ...fb,
-              reasoningEffort:
-                config.reasoningEffort === "low"
-                  ? "low"
-                  : fb.reasoningEffort === "low"
-                    ? "low"
-                    : "medium",
-            };
-            runRes = await tryEndpoint(cappedFb, remainingMs);
-          }
-        }
-      }
+      let runRes = await tryEndpoint(triageEndpoint, timeoutMs);
 
       const latencyMs = Math.max(0, Date.now() - startWall);
       this.metrics.latencyMs.push(latencyMs);
@@ -1169,7 +1239,7 @@ export class StallTriageRunner {
             runId,
             taskId: task.id,
             attemptId: lease.attemptId,
-            details: { latencyMs, fallbackUsed, trigger: runRes.trigger },
+            details: { latencyMs, trigger: runRes.trigger },
           },
         );
         return empty(runRes.outcome, latencyMs, promptBundle.promptTokensEst);
@@ -1186,7 +1256,7 @@ export class StallTriageRunner {
             runId,
             taskId: task.id,
             attemptId: lease.attemptId,
-            details: { latencyMs, fallbackUsed },
+            details: { latencyMs },
           },
         );
         return empty("invalid_json", latencyMs, promptBundle.promptTokensEst);
@@ -1196,17 +1266,14 @@ export class StallTriageRunner {
       this.consecutiveFailures = 0;
 
       const modelUsed = {
-        hostId: resolved.value.host,
+        hostId: runRes.endpointUsed.host,
         provider: runRes.endpointUsed.provider,
         model: runRes.endpointUsed.model,
         reasoningEffort: (
-          config.reasoningEffort === "low"
+          runRes.endpointUsed.thinking === "low"
             ? "low"
-            : runRes.endpointUsed.reasoningEffort === "low"
-              ? "low"
-              : "medium"
+            : "medium"
         ) as "low" | "medium",
-        fallbackUsed,
       };
 
       const report: StallTriageReport = {
@@ -1268,7 +1335,6 @@ export class StallTriageRunner {
             confidence: parsed.value.confidence,
             recommendedAction: parsed.value.recommendedAction,
             latencyMs: report.latencyMs,
-            fallbackUsed,
           },
         },
       );
@@ -1310,9 +1376,7 @@ export class StallTriageRunner {
   }): Promise<string | null> {
     if (this.disposed) return null;
     const runState = await this.engine.deps.store.loadSnapshot(params.runId).catch(() => null);
-    const profile = await this.engine.resolveEffectiveRoutes(runState).catch(() => null);
-    if (!profile) return null;
-    const config = this.resolveConfig(profile);
+    const config = this.resolveConfig(runState?.runOverlay);
     if (!config.enabled) {
       incrementMetric(this.metrics.runsTotal, makeMetricKey("phase1_annotate", "skipped_disabled"));
       return null;
@@ -1341,7 +1405,6 @@ export class StallTriageRunner {
         lease: params.lease,
         dirtyBytes: params.dirtyBytes,
         sample,
-        profile,
         config,
         livenessPolicy: this.engine.livenessPolicy,
         now: params.now,
@@ -1441,11 +1504,10 @@ export class StallTriageRunner {
     task: TaskContract;
     lease: AttemptLease;
     sample: LeaseTelemetrySample;
-    profile: HostRouteProfile;
     config: StallTriageConfig;
     now: number;
   }): boolean {
-    const { runId, task, lease, sample, profile, config, now } = params;
+    const { runId, task, lease, sample, config, now } = params;
     const attemptId = lease.attemptId;
 
     if (this.disposed || this.triageInFlightByAttempt.has(attemptId)) {
@@ -1474,7 +1536,6 @@ export class StallTriageRunner {
           lease,
           dirtyBytes: 0,
           sample,
-          profile,
           config,
           livenessPolicy: this.engine.livenessPolicy,
           now,
@@ -1613,7 +1674,7 @@ export class StallTriageRunner {
           const release = (): void => {
             if (released) return;
             released = true;
-            this.engine.releaseLeaseTier(attemptId);
+            this.engine.releaseLeaseRole(attemptId);
             this.engine.leaseRegistry.unbindByAttempt(runId, attemptId, { now: settleNow });
           };
           await this.engine.persistAndEmit(mergedState, events, {
@@ -1686,11 +1747,10 @@ export class StallTriageRunner {
     task: TaskContract;
     lease: AttemptLease;
     sample: LeaseTelemetrySample;
-    profile: HostRouteProfile;
     config: StallTriageConfig;
     now: number;
   }): boolean {
-    const { runId, task, lease, sample, profile, config, now } = params;
+    const { runId, task, lease, sample, config, now } = params;
     const attemptId = lease.attemptId;
 
     if (this.disposed || this.triageInFlightByAttempt.has(attemptId)) {
@@ -1719,7 +1779,6 @@ export class StallTriageRunner {
           lease,
           dirtyBytes: 0,
           sample,
-          profile,
           config,
           livenessPolicy: this.engine.livenessPolicy,
           now,
@@ -1936,7 +1995,7 @@ export class StallTriageRunner {
       taskId: lease.taskId,
       attemptId,
       role: lease.role,
-      message: `[L2 停滞升级] 任务 ${lease.taskId}（attempt ${attemptId}，角色 ${lease.role}）在 ${lease.remindersSent}/${maxReminders} 次 L1 提醒后仍无进展，租约已标记为 stalled。请队长立即从建议动作中选择：amend/split、upgrade 或 reassign。`,
+      message: `[L2 停滞升级] 任务 ${lease.taskId}（attempt ${attemptId}，角色 ${lease.role}）在 ${lease.remindersSent}/${maxReminders} 次 L1 提醒后仍无进展，租约已标记为 stalled。请队长立即从建议动作中选择：amend/split 或通过扁平角色执行目标 reassign（保留原任务 worktree，不做原位模型升级）。`,
       suggestions,
     };
     const event: OrchEvent = {

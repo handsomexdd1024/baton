@@ -13,12 +13,12 @@ import {
   CommLogEntrySchema,
   err,
   formatAgentRef,
-  HostRouteProfileSchema,
   IsolationStrategySchema,
   LeaseStatusSchema,
   MEMBER_TOOL_METADATA,
   MEMBER_TOOL_NAMES,
   MEMBER_TOOL_SCHEMAS,
+  MergeQueueEntrySchema,
   NewTaskInputSchema,
   ok,
   OrchErrorSchema,
@@ -67,7 +67,7 @@ describe("errors & KernelResult helpers", () => {
   });
 });
 
-describe("AgentRef, TeamTopology, HostRouteProfile, and 5-level isolation", () => {
+describe("AgentRef, flat TeamTopology, and 5-level isolation", () => {
   it("formats and compares cross-host AgentRefs", () => {
     expect(AgentRefSchema.parse(LOCAL_AGENT)).toEqual(LOCAL_AGENT);
     expect(AgentRefSchema.parse(REMOTE_AGENT)).toEqual(REMOTE_AGENT);
@@ -92,70 +92,77 @@ describe("AgentRef, TeamTopology, HostRouteProfile, and 5-level isolation", () =
     expect(() => TaskIsolationSchema.parse("docker")).toThrow();
   });
 
-  it("parses logical TeamTopology and local HostRouteProfile with remote worker fields", () => {
+  it("parses flat TeamTopology roles and rejects legacy tier/route fields", () => {
+    const role = {
+      id: "engineer",
+      permissions: "write" as const,
+      allowBash: true,
+      maxConcurrency: 4,
+      enabledInModes: ["delegation", "team", "contract"],
+      provider: "deepseek-harness-native",
+      model: "byr/deepseek-flash-lb",
+      thinking: "high" as const,
+      whenToUse: "Implements slices",
+    };
     const team = TeamTopologySchema.parse({
-      version: 1,
+      id: "default-dev",
       name: "default-dev",
-      orchestratorTier: "lead",
-      tiers: {
-        lead: { summary: "Coordinates run" },
-        cua: { summary: "Windows GUI worker", requiredCapabilities: ["gui", "cua", "windows"] },
-      },
-      anchors: [{ role: "architect", tier: "lead", singleton: true, toolPolicy: "read-only" }],
-      dynamicRoles: [{ pattern: "engineer-*", tier: "cua", toolPolicy: "scoped-write" }],
+      description: "Flat squad",
+      maxActiveMembers: 6,
+      roles: [role, { ...role, id: "reviewer", permissions: "read-only", allowBash: false, maxConcurrency: 1 }],
     });
     expect(team.defaultMode).toBe("contract");
     expect(team.defaultGate).toBe("risk-gate");
     expect(team.mergeStrategy).toBe("rebase");
+    expect(team.language).toBe("zh");
+    expect(team.roles).toHaveLength(2);
+    expect(team.roles[0]).toEqual(role);
     expect(
       TeamTopologySchema.parse({
-        version: 1,
+        id: "merge-dev",
         name: "merge-dev",
-        orchestratorTier: "lead",
-        tiers: { lead: { summary: "Coordinates run" } },
-        anchors: [],
-        dynamicRoles: [],
         mergeStrategy: "merge",
+        roles: [role],
       }).mergeStrategy,
     ).toBe("merge");
+    expect(
+      TeamTopologySchema.parse({
+        id: "remote",
+        name: "remote",
+        roles: [{ ...role, host: "exusiai" }],
+      }).roles[0]?.host,
+    ).toBe("exusiai");
 
-    const routes = HostRouteProfileSchema.parse({
-      version: 1,
-      mcpAdvertiseHost: "192.168.13.3",
-      mcpPort: 4310,
-      toolPolicies: {
-        "scoped-write": { allowWrite: true, enforceTaskInScope: true },
-      },
-      tiers: {
-        cua: {
-          host: "exusiai",
-          os: "windows",
-          capabilities: ["gui", "cua", "windows"],
-          transportMode: "direct-mcp",
-          primary: { provider: "openai", model: "gpt-5", reasoningEffort: "high" },
-          fallback: [{ provider: "anthropic", model: "claude", on: ["RATE_LIMIT", "TIMEOUT"] }],
-          maxConcurrency: 2,
-        },
-      },
-    });
-    expect(routes.tiers["cua"]?.os).toBe("windows");
-    expect(routes.tiers["cua"]?.transportMode).toBe("direct-mcp");
-
+    // Legacy CapabilityTier / anchors / dynamicRoles / OS fields are rejected.
     expect(() =>
-      HostRouteProfileSchema.parse({
-        version: 1,
-        mcpPort: 70000,
+      TeamTopologySchema.parse({
+        name: "old",
+        orchestratorTier: "lead",
+        tiers: { lead: { summary: "old" } },
+        anchors: [],
+        dynamicRoles: [],
+      }),
+    ).toThrow();
+    expect(() => TeamTopologySchema.parse({ id: "x", name: "x", roles: [] })).toThrow();
+    expect(() =>
+      TeamTopologySchema.parse({
+        id: "dup",
+        name: "dup",
+        roles: [role, role],
+      }),
+    ).toThrow(/Duplicate role id/);
+    expect(() =>
+      TeamTopologySchema.parse({
+        id: "bad-thinking",
+        name: "bad-thinking",
+        roles: [{ ...role, thinking: "max" }],
       }),
     ).toThrow();
     expect(() =>
-      HostRouteProfileSchema.parse({
-        version: 1,
-        tiers: {
-          bad: {
-            primary: { provider: "x", model: "y" },
-            fallback: [{ provider: "z", model: "w", on: [] }],
-          },
-        },
+      TeamTopologySchema.parse({
+        id: "os",
+        name: "os",
+        roles: [{ ...role, os: "windows" }],
       }),
     ).toThrow();
   });
@@ -279,6 +286,19 @@ describe("TaskContract, VerificationEvidence, AttemptLease, and RunState", () =>
     expect(state.tasks["t1"]?.rootTaskId).toBeUndefined();
     expect(state.mergeStrategy).toBe("rebase");
     expect(state.teamTopology).toBeUndefined();
+    expect(state.runBaseHead).toBeNull();
+    expect(state.runBaseSnapshotCommit).toBeNull();
+    expect(state.testAuthorExempt).toBe(false);
+
+    const baselineState = RunStateSchema.parse({
+      ...state,
+      runId: "run-baseline",
+      runBaseHead: "head-1",
+      runBaseSnapshotCommit: "snapshot-1",
+      runBaseDirty: { "README.md": "hash-1" },
+    });
+    expect(baselineState.runBaseSnapshotCommit).toBe("snapshot-1");
+    expect(baselineState.runBaseDirty).toEqual({ "README.md": "hash-1" });
 
     // B3: reviewQuorum (1 | 2) and rootTaskId optional fields on TaskContractSchema & NewTaskInputSchema
     const quorumTask = TaskContractSchema.parse({
@@ -306,6 +326,67 @@ describe("TaskContract, VerificationEvidence, AttemptLease, and RunState", () =>
         rootTaskId: "t-root",
       }).reviewQuorum,
     ).toBe(1);
+    const testAuthorInput = NewTaskInputSchema.parse({
+      kind: "implementation",
+      title: "Independent test author",
+      objective: "Write isolated tests",
+      role: "engineer-1",
+      reviewQuorum: 0,
+      reviewScope: "run",
+      reviewTargetHead: "head-2",
+      testAuthor: true,
+      mergeAfter: ["B1"],
+      riskGate: true,
+    });
+    expect(testAuthorInput).toMatchObject({
+      reviewQuorum: 0,
+      reviewScope: "run",
+      reviewTargetHead: "head-2",
+      testAuthor: true,
+      mergeAfter: ["B1"],
+      riskGate: true,
+    });
+
+    const queueWithoutMergeAfter = MergeQueueEntrySchema.parse({
+      id: "mq-1",
+      taskId: "B1",
+      attemptId: "att-1",
+      branchName: "orch/B1",
+      resultTreeHash: "tree-1",
+      status: "queued",
+      enqueuedAt: NOW,
+      updatedAt: NOW,
+    });
+    expect(queueWithoutMergeAfter.mergeAfter).toEqual([]);
+    expect(queueWithoutMergeAfter.smokeCommandsRun).toEqual([]);
+    expect(
+      MergeQueueEntrySchema.parse({
+        ...queueWithoutMergeAfter,
+        mergeAfter: ["B0", "B1"],
+        smokeCommandsRun: [
+          {
+            command: "pnpm",
+            exitCode: 0,
+            passed: true,
+            durationMs: 17,
+            stdoutTail: "smoke passed",
+            stderrTail: "",
+          },
+        ],
+      }),
+    ).toMatchObject({
+      mergeAfter: ["B0", "B1"],
+      smokeCommandsRun: [
+        {
+          command: "pnpm",
+          exitCode: 0,
+          passed: true,
+          durationMs: 17,
+          stdoutTail: "smoke passed",
+          stderrTail: "",
+        },
+      ],
+    });
 
     expect(() =>
       TaskContractSchema.parse({
@@ -368,56 +449,61 @@ describe("TaskContract, VerificationEvidence, AttemptLease, and RunState", () =>
 
   it("parses WorkspaceTeamConfigSchema, rejects missing fields, and supports optional RunState.teamTopology", () => {
     const topology = {
-      version: 1 as const,
+      id: "ws-custom-team",
       name: "ws-custom-team",
-      orchestratorTier: "lead",
-      tiers: {
-        lead: { summary: "Coordinates workspace run" },
-        dev: { summary: "Implements changes" },
-      },
-      anchors: [{ role: "architect", tier: "lead", singleton: true, toolPolicy: "read-only" }],
-      dynamicRoles: [{ pattern: "engineer-*", tier: "dev", toolPolicy: "scoped-write" }],
+      description: "Coordinates workspace run",
+      defaultCaptainProfileId: "prof-cap",
+      roles: [
+        {
+          id: "tech-lead",
+          permissions: "read-only" as const,
+          maxConcurrency: 1,
+          enabledInModes: ["contract" as const],
+          provider: "openai",
+          model: "gpt-5",
+          thinking: "high" as const,
+          whenToUse: "Coordinates workspace run",
+        },
+        {
+          id: "engineer",
+          permissions: "write" as const,
+          allowBash: true,
+          maxConcurrency: 4,
+          enabledInModes: ["delegation" as const, "team" as const, "contract" as const],
+          provider: "byr",
+          model: "deepseek-flash",
+          whenToUse: "Implements changes",
+        },
+      ],
     };
 
     const full = WorkspaceTeamConfigSchema.parse({
       version: 1,
       id: "wst-1",
       baseTemplate: "default-dev",
-      profile: {
-        agentProfileId: "prof-cap",
-        agentProfileName: "Captain Neon",
-        provider: "antigravity",
-        model: "gemini-4-neon",
-        modeId: "agent",
-        thinkingOptionId: "high",
-        featureValues: { webSearch: true },
-        options: { temperature: 0.2 },
-        systemPrompt: "Custom captain prompt",
-        notes: "Primary profile",
-      },
       topology,
       createdAt: NOW,
       updatedAt: NOW,
     });
     expect(full.id).toBe("wst-1");
-    expect(full.profile.provider).toBe("antigravity");
-    expect(full.profile.thinkingOptionId).toBe("high");
+    expect(full.profile).toBeUndefined();
+    expect(full.topology.defaultCaptainProfileId).toBe("prof-cap");
     expect(full.topology.defaultMode).toBe("contract");
     expect(full.topology.defaultGate).toBe("risk-gate");
     expect(full.topology.mergeStrategy).toBe("rebase");
     expect(full.topology.language).toBe("zh");
 
-    // Minimal profile (only provider required)
+    // No workspace OCC provider/model/profile binding is required.
     const minimal = WorkspaceTeamConfigSchema.parse({
       version: 1,
       id: "wst-min",
       baseTemplate: "mixed-team",
-      profile: { provider: "openai" },
-      topology,
+      topology: { ...topology, defaultCaptainProfileId: undefined },
       createdAt: NOW,
       updatedAt: NOW,
     });
-    expect(minimal.profile.model).toBeUndefined();
+    expect(minimal.profile).toBeUndefined();
+    expect(minimal.topology.defaultCaptainProfileId).toBeUndefined();
 
     // Missing required fields / wrong version rejected
     const baseValid = {
@@ -432,8 +518,10 @@ describe("TaskContract, VerificationEvidence, AttemptLease, and RunState", () =>
     expect(() => WorkspaceTeamConfigSchema.parse({ ...baseValid, version: 2 })).toThrow();
     expect(() => WorkspaceTeamConfigSchema.parse({ ...baseValid, id: "" })).toThrow();
     expect(() => WorkspaceTeamConfigSchema.parse({ ...baseValid, baseTemplate: undefined })).toThrow();
-    expect(() => WorkspaceTeamConfigSchema.parse({ ...baseValid, profile: undefined })).toThrow();
-    expect(() => WorkspaceTeamConfigSchema.parse({ ...baseValid, profile: {} })).toThrow();
+    // Legacy workspace profile data is ignored, never used as a model fallback.
+    expect(WorkspaceTeamConfigSchema.parse(baseValid).profile).toBeUndefined();
+    expect(WorkspaceTeamConfigSchema.parse({ ...baseValid, profile: undefined }).profile).toBeUndefined();
+    expect(WorkspaceTeamConfigSchema.parse({ ...baseValid, profile: {} }).profile).toBeUndefined();
     expect(() => WorkspaceTeamConfigSchema.parse({ ...baseValid, topology: undefined })).toThrow();
     expect(() => WorkspaceTeamConfigSchema.parse({ ...baseValid, createdAt: undefined })).toThrow();
     expect(() => WorkspaceTeamConfigSchema.parse({ ...baseValid, updatedAt: undefined })).toThrow();
@@ -456,7 +544,10 @@ describe("TaskContract, VerificationEvidence, AttemptLease, and RunState", () =>
       updatedAt: NOW,
     });
     expect(runWithSnapshot.teamTopology?.name).toBe("ws-custom-team");
-    expect(runWithSnapshot.teamTopology?.tiers["lead"]?.summary).toBe("Coordinates workspace run");
+    expect(runWithSnapshot.teamTopology?.roles.map((role) => role.id)).toEqual([
+      "tech-lead",
+      "engineer",
+    ]);
   });
 });
 
@@ -546,9 +637,18 @@ describe("CommLog, CaptainOutbox, SharedNotes & legacy snapshot compatibility", 
   });
 });
 
-describe("8 captain tools + 5 member tools + unified metadata + OrchEvent", () => {
-  it("exposes exact 8 captain and 5 member tool names and validates schemas", () => {
-    expect(CAPTAIN_TOOL_NAMES).toHaveLength(8);
+describe("7 captain tools + 5 member tools + unified metadata + OrchEvent", () => {
+  it("exposes exact 7 captain and 5 member tool names (orch_role removed) and validates schemas", () => {
+    expect(CAPTAIN_TOOL_NAMES).toEqual([
+      "orch_status",
+      "orch_run",
+      "orch_tasks",
+      "orch_message",
+      "orch_note",
+      "orch_merge",
+      "orch_approve",
+    ]);
+    expect(CAPTAIN_TOOL_NAMES).not.toContain("orch_role");
     expect(Object.keys(CAPTAIN_TOOL_SCHEMAS)).toEqual([...CAPTAIN_TOOL_NAMES]);
     expect(Object.keys(CAPTAIN_TOOL_METADATA)).toEqual([...CAPTAIN_TOOL_NAMES]);
     expect(MEMBER_TOOL_NAMES).toHaveLength(5);
@@ -650,6 +750,23 @@ describe("8 captain tools + 5 member tools + unified metadata + OrchEvent", () =
   });
 
   it("validates OrchEvent variants including lease.host_offline", () => {
+    const finalReview = OrchEventSchema.parse({
+      seq: 6,
+      runId: "run-1",
+      at: NOW,
+      type: "review.verdict",
+      taskId: "review-run",
+      reviewScope: "run",
+      reviewTargetHead: "tree-2",
+      verdict: "pass",
+    });
+    expect(finalReview).toMatchObject({
+      type: "review.verdict",
+      reviewScope: "run",
+      reviewTargetHead: "tree-2",
+    });
+    expect(finalReview.reviewedTaskId).toBeUndefined();
+
     const ev = OrchEventSchema.parse({
       seq: 7,
       runId: "run-1",

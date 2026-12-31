@@ -2,7 +2,6 @@ import {
   MODE_POLICY_TABLE,
   addTasksToRun,
   amendTaskInRun,
-  applyRunRouteOverlay,
   buildMemberSystemPrompt,
   buildRunTailInjection,
   computePiggybackBufferLimit,
@@ -12,7 +11,9 @@ import {
   finalizeNonTerminalLeases,
   hasAnyVerifyCommands,
   hasIndependentReviewPass,
+  isRoleEnabledForRun,
   isMergeableTaskKind,
+  isWorkspaceWriterKind,
   loadVerifyConfig,
   negotiateCapabilities,
   parkActiveLease,
@@ -24,12 +25,12 @@ import {
   resolveDefaultIsolation,
   resolveEffectiveReviewQuorum,
   resolveTaskVerifyCommands,
-  resolveTierRoute,
+  resolveRoleFamily,
+  ROLE_UNRESOLVED_REASON,
   resumePausedRun,
   revokeActiveLease,
   submitRunBrief,
   summarizeTierPolicy,
-  transitionRunMode,
   unparkLease,
 } from "@baton/core";
 import {
@@ -44,8 +45,6 @@ import {
   formatAgentRef,
   type AgentRef,
   type BusyDeliveryBehavior,
-  type CapabilityTier,
-  type HostRouteProfile,
   type MemberRecord,
   type MergeQueueEntry,
   type NewTaskInput,
@@ -54,16 +53,14 @@ import {
   type OrchMergeInput,
   type OrchMessageInput,
   type OrchNoteInput,
-  type OrchRoleInput,
   type OrchRunInput,
   type OrchStatusInput,
   type OrchTasksInput,
-  type RouteEndpoint,
   type RunState,
   type TaskContract,
   type TaskIsolation,
   type TeamTopology,
-  type TierRouteSpec,
+  type TeamRole,
   type ToolCallResult,
   type WorkspaceTeamConfig,
 } from "@baton/protocol";
@@ -74,13 +71,107 @@ import {
 } from "./engine.js";
 import { executeDeliverWithGate } from "./merge-deliver.js";
 import {
+  computeFinalReviewTarget,
+  inspectFinalReviewGate,
+} from "./run-review.js";
+import {
   buildMcpEndpointForLease,
   isSameHostAsCaptain,
+  resolveDispatchRole,
 } from "./engine-dispatch.js";
+import type { RoleRouteEndpoint } from "@baton/core";
 import {
   applyRemediation,
   remediateCaptainError,
 } from "./error-remediation.js";
+
+async function prepareFinalReviewTaskInputs(
+  engine: OrchestratorEngine,
+  state: RunState,
+  tasks: readonly NewTaskInput[],
+): Promise<
+  | { ok: true; tasks: NewTaskInput[] }
+  | { ok: false; error: ToolError }
+> {
+  const prepared: NewTaskInput[] = [];
+  for (const task of tasks) {
+    const scope = task.reviewScope;
+    if (scope !== "run" && scope !== "delivery") {
+      prepared.push(task);
+      continue;
+    }
+    if (task.kind !== "review" || task.role !== "reviewer") {
+      return {
+        ok: false,
+        error: {
+          code: "ERR_CONTRACT_VIOLATION",
+          message: `Final review task "${task.title}" must have role="reviewer" and kind="review"`,
+          details: { reviewScope: scope },
+        },
+      };
+    }
+    if ((scope === "run" && state.mode !== "team") || (scope === "delivery" && state.mode !== "contract")) {
+      return {
+        ok: false,
+        error: {
+          code: "ERR_CONTRACT_VIOLATION",
+          message: `${scope} review is only available in ${scope === "run" ? "team" : "contract"} mode and cannot be used in this run`,
+          details: { runId: state.runId, mode: state.mode, reviewScope: scope },
+        },
+      };
+    }
+    const unfinished = Object.values(state.tasks).filter(
+      (existing) =>
+        existing.kind !== "review" && existing.kind !== "research" && existing.kind !== "architecture" &&
+        existing.status !== "done" && existing.status !== "cancelled",
+    );
+    const pendingMerge = scope === "delivery" && state.mergeQueue.some(
+      (entry) => ["queued", "merging", "conflict", "smoke_failed", "failed"].includes(entry.status),
+    );
+    if (unfinished.length > 0 || pendingMerge) {
+      return {
+        ok: false,
+        error: {
+          code: "ERR_INVALID_STATE",
+          message: `Cannot create ${scope} final review before all implementation, verification and merge work settles`,
+          details: {
+            unfinishedTaskIds: unfinished.map((existing) => existing.id),
+            pendingMerge,
+          },
+        },
+      };
+    }
+    const pendingReview = Object.values(state.tasks).some(
+      (existing) => existing.reviewScope === scope && existing.status !== "done" && existing.status !== "cancelled",
+    );
+    if (pendingReview) {
+      return {
+        ok: false,
+        error: {
+          code: "ERR_INVALID_STATE",
+          message: `A ${scope} final review is already active; wait for its verdict instead of duplicating it`,
+        },
+      };
+    }
+    try {
+      const target = await computeFinalReviewTarget(engine.deps.verifier, state, scope);
+      if (!target.head) {
+        throw new Error(`No commit target is available for ${scope} final review`);
+      }
+      prepared.push({ ...task, reviewTargetHead: target.head });
+    } catch (error) {
+      return {
+        ok: false,
+        error: {
+          code: "ERR_INVALID_STATE",
+          message: errorMessage(error),
+          details: { reviewScope: scope },
+        },
+      };
+    }
+  }
+  return { ok: true, tasks: prepared };
+}
 
 type ToolError = {
   code: string;
@@ -196,14 +287,17 @@ async function mutate(
 }
 
 function summarizeRun(state: RunState): Record<string, unknown> {
-  const tasks = Object.values(state.tasks);
+  const tasks = Object.values(state.tasks).filter((task) => isRoleEnabledForRun(state, task.role));
   const done = tasks.filter((t) => t.status === "done").length;
-  const leases = Object.values(state.leases);
+  const allowedTaskIds = new Set(tasks.map((task) => task.id));
+  const leases = Object.values(state.leases).filter((lease) => allowedTaskIds.has(lease.taskId));
   const stalledTaskIds = [...new Set(leases.filter((l) => l.status === "stalled").map((l) => l.taskId))];
   const parkedTaskIds = [...new Set(leases.filter((l) => l.status === "waiting_dependency").map((l) => l.taskId))];
   const offlineTaskIds = [...new Set(leases.filter((l) => l.status === "host_offline").map((l) => l.taskId))];
   const escalatedTaskIds = tasks.filter((t) => t.status === "escalated").map((t) => t.id);
-  const activeMembers = Object.values(state.members).filter((m) => m.state === "working" || m.state === "attention").length;
+  const activeMembers = Object.values(state.members).filter(
+    (m) => isRoleEnabledForRun(state, m.role) && (m.state === "working" || m.state === "attention"),
+  ).length;
   const byStatus: Record<string, number> = {};
   for (const entry of state.mergeQueue) byStatus[entry.status] = (byStatus[entry.status] ?? 0) + 1;
   return {
@@ -213,6 +307,8 @@ function summarizeRun(state: RunState): Record<string, unknown> {
     customDisplayName: state.customDisplayName ?? false,
     status: state.status,
     mode: state.mode,
+    modeLocked: state.modeLocked,
+    enabledRoles: [...state.enabledRoles],
     gate: state.gate,
     mergeStrategy: state.mergeStrategy,
     tierPolicy: summarizeTierPolicy(state.mode),
@@ -245,7 +341,7 @@ async function handleStatus(engine: OrchestratorEngine, input: OrchStatusInput, 
   }
   if (input.includeMembers) {
     data.members = Object.values(state.members).map((m) => ({
-      role: m.role, tier: m.tier, state: m.state, agentRef: m.agentRef,
+      role: m.role, state: m.state, agentRef: m.agentRef,
       provider: m.provider, model: m.model, reasoningEffort: m.reasoningEffort,
       activeTaskId: m.activeTaskId, activeAttemptId: m.activeAttemptId,
     }));
@@ -281,21 +377,6 @@ async function handleRun(engine: OrchestratorEngine, input: OrchRunInput, caller
         wsConfig && (!input.teamName || input.teamName === wsConfig.topology.name)
           ? wsConfig.topology
           : undefined;
-      if (input.runOverlay !== undefined) {
-        let baseRoutes: HostRouteProfile;
-        try {
-          baseRoutes = await engine.deps.loadRoutes();
-        } catch (error) {
-          return failResult({
-            code: "ERR_INVALID_STATE",
-            message: `Failed to load base routes to validate runOverlay: ${errorMessage(error)}`,
-          });
-        }
-        const overlaid = applyRunRouteOverlay(baseRoutes, input.runOverlay);
-        if (!overlaid.ok) {
-          return failResult(overlaid.error);
-        }
-      }
       const current = await engine.createRun({
         repoRoot: input.repoRoot ?? process.cwd(),
         baseBranch: input.baseBranch,
@@ -310,6 +391,8 @@ async function handleRun(engine: OrchestratorEngine, input: OrchRunInput, caller
         ...(input.budget !== undefined ? { budget: input.budget } : {}),
         ...(input.runOverlay !== undefined ? { runOverlay: input.runOverlay } : {}),
         integrationSmokeCommands: input.integrationSmokeCommands,
+        enabledRoles: input.enabledRoles,
+        testAuthorExempt: input.testAuthorExempt,
       });
       let runTailProtocol: string | undefined;
       try {
@@ -428,7 +511,7 @@ async function handleRun(engine: OrchestratorEngine, input: OrchRunInput, caller
       const toArchive = new Map<string, AgentRef>();
       let revokedLeaseIds: string[] = [];
       let pendingOutboxCount = 0;
-      const res = await mutate(engine, input.runId, callerRef, (state, now) => {
+      const res = await mutate(engine, input.runId, callerRef, async (state, now) => {
         toArchive.clear();
         revokedLeaseIds = [];
         if (state.status === "closed") return { error: { code: "ERR_INVALID_STATE", message: `Run "${state.runId}" is already closed` } };
@@ -443,6 +526,27 @@ async function handleRun(engine: OrchestratorEngine, input: OrchRunInput, caller
               },
             },
           };
+        }
+        if (state.mode === "team") {
+          let target;
+          try {
+            target = await computeFinalReviewTarget(engine.deps.verifier, state, "run");
+          } catch (error) {
+            return {
+              error: {
+                code: "ERR_INVALID_STATE",
+                message: errorMessage(error),
+                details: { runId: state.runId, reason: "run_review_target_unavailable" },
+              },
+            };
+          }
+          const gate = inspectFinalReviewGate({
+            state,
+            scope: "run",
+            targetHead: target.head,
+            targetTreeHash: target.treeHash,
+          });
+          if (gate) return { error: gate };
         }
         const reason = input.reason ?? "captain_close";
         // AUD-22: finalize ALL non-terminal leases (active/stalled/interrupted/host_offline)
@@ -479,7 +583,7 @@ async function handleRun(engine: OrchestratorEngine, input: OrchRunInput, caller
       });
       if (!res.isError) {
         for (const leaseId of revokedLeaseIds) {
-          engine.releaseLeaseTier(leaseId);
+          engine.releaseLeaseRole(leaseId);
         }
         engine.leaseRegistry.revokeRun(
           input.runId,
@@ -498,57 +602,6 @@ async function handleRun(engine: OrchestratorEngine, input: OrchRunInput, caller
         }
       }
       return res;
-    }
-    case "set_mode": {
-      const loaded = await getAuthorized(engine, input.runId, callerRef);
-      if (loaded.failure || !loaded.state) {
-        return (
-          loaded.failure ??
-          failResult({
-            code: "ERR_NOT_FOUND",
-            message: `Run "${input.runId}" not found`,
-            details: { runId: input.runId },
-          })
-        );
-      }
-      const preview = loaded.state;
-      if (MODE_POLICY_TABLE[input.mode].allowMergeQueue) {
-        const check = transitionRunMode(preview, input.mode, engine.now());
-        if (!check.ok) {
-          return failResult(check.error);
-        }
-        try {
-          await engine
-            .worktreesFor(preview.repoRoot)
-            .ensureIntegrationBranch(preview.runId, preview.baseBranch);
-        } catch (error) {
-          return failResult({
-            code: "ERR_INVALID_STATE",
-            message: `Failed to initialize integration branch "${preview.integrationBranch}" before switching run "${preview.runId}" to "${input.mode}": ${errorMessage(error)}`,
-            details: {
-              runId: preview.runId,
-              targetMode: input.mode,
-              baseBranch: preview.baseBranch,
-              integrationBranch: preview.integrationBranch,
-            },
-          });
-        }
-      }
-      return await mutate(engine, input.runId, callerRef, (state, now) => {
-        const res = transitionRunMode(state, input.mode, now);
-        if (!res.ok) return { error: res.error };
-        return {
-          state: res.value.state,
-          events: res.value.events,
-          data: {
-            runId: state.runId,
-            from: state.mode,
-            to: input.mode,
-            gate: res.value.state.gate,
-            tierPolicy: summarizeTierPolicy(input.mode),
-          },
-        };
-      });
     }
     case "set_merge_strategy":
       return await mutate(engine, input.runId, callerRef, (state, now) => {
@@ -578,332 +631,6 @@ async function handleRun(engine: OrchestratorEngine, input: OrchRunInput, caller
   }
 }
 
-function memberModelFields(
-  endpoint: RouteEndpoint,
-): Pick<MemberRecord, "provider" | "model" | "reasoningEffort"> {
-  return {
-    provider: endpoint.provider,
-    model: endpoint.model,
-    ...(endpoint.reasoningEffort !== undefined ? { reasoningEffort: endpoint.reasoningEffort } : {}),
-  };
-}
-
-function matchesPattern(pattern: string, role: string): boolean {
-  const escaped = pattern.replace(/[.+^${}()|[\]\\]/g, "\\$&").replaceAll("*", ".*");
-  return new RegExp(`^${escaped}$`).test(role);
-}
-
-function resolveRoleCfg(topology: TeamTopology, role: string): { tierId: string; instructions: string } {
-  const anchor = topology.anchors.find((a) => a.role === role);
-  if (anchor) return { tierId: anchor.tier, instructions: anchor.instructions ?? "" };
-  const dynamic = topology.dynamicRoles.find((d) => matchesPattern(d.pattern, role));
-  if (dynamic) return { tierId: dynamic.tier, instructions: dynamic.instructions ?? "" };
-  const base = role.replace(/-\d+$/, "");
-  const tier = topology.tiers[base] ? base : (Object.keys(topology.tiers)[0] ?? "engineer");
-  return { tierId: tier, instructions: "" };
-}
-
-function buildTemplateDefaultIsolationMap(
-  topology: TeamTopology | null,
-  tasks: readonly NewTaskInput[],
-): Record<string, TaskIsolation> | undefined {
-  if (!topology) return undefined;
-  const map: Record<string, TaskIsolation> = {};
-  for (const task of tasks) {
-    const anchor = topology.anchors.find((a) => a.role === task.role);
-    const dynamic = !anchor
-      ? topology.dynamicRoles.find((d) => matchesPattern(d.pattern, task.role))
-      : undefined;
-    const iso = anchor?.isolation ?? dynamic?.isolation;
-    if (!iso) continue;
-    map[task.role] = iso;
-    if (task.id) map[task.id] = iso;
-  }
-  return Object.keys(map).length > 0 ? map : undefined;
-}
-
-async function resolveRoleRoute(
-  engine: OrchestratorEngine, state: RunState, role: string, targetTier?: string,
-): Promise<{ topology: TeamTopology; tierId: string; instructions: string; route: TierRouteSpec; routes: HostRouteProfile; tierSpec: CapabilityTier } | { error: ToolError }> {
-  try {
-    const topology = await engine.resolveRunTopology(state);
-    if (!topology) return { error: { code: "ERR_NOT_FOUND", message: `Team topology "${state.teamName}" not found`, details: { teamName: state.teamName } } };
-    const cfg = resolveRoleCfg(topology, role);
-    if (targetTier !== undefined && !topology.tiers[targetTier]) {
-      return { error: { code: "ERR_NOT_FOUND", message: `Tier "${targetTier}" is not declared in topology "${topology.name}"`, details: { tier: targetTier } } };
-    }
-    const routes = await engine.resolveEffectiveRoutes(state);
-    const resolved = resolveTierRoute(topology, routes, targetTier ?? cfg.tierId);
-    if (!resolved.ok) return { error: resolved.error };
-    return { topology, tierId: resolved.value.tierSpec.id, instructions: cfg.instructions, route: resolved.value.route, routes, tierSpec: resolved.value.tierSpec };
-  } catch (error) {
-    return { error: { code: "ERR_INVALID_STATE", message: `Failed to load team topology/routes: ${errorMessage(error)}` } };
-  }
-}
-
-async function spawnRoleAgent(
-  engine: OrchestratorEngine, state: RunState, role: string,
-  tierSpec: CapabilityTier, instructions: string, route: TierRouteSpec,
-  routes: HostRouteProfile, cwd: string, initialPrompt: string,
-): Promise<{ agentRef: AgentRef; degraded: string[]; endpoint: RouteEndpoint; sessionId: string | null }> {
-  let caps = { supportsReasoningEffort: true, supportsToolPolicies: true, supportsMcpServers: true, supportsAppendSystemPrompt: true };
-  try {
-    const catalog = await engine.deps.driver.listProviders(route.host);
-    const entry = catalog.find((e) => e.hostId === route.host && e.provider === route.primary.provider);
-    if (entry) caps = entry.capabilities;
-  } catch {
-    // Keep permissive defaults when provider catalog probing is unavailable.
-  }
-  const negotiated = negotiateCapabilities(route.primary, caps);
-  const baseSystemPrompt = buildMemberSystemPrompt(role, tierSpec, instructions, state.language, state.teamName);
-  const runContextNote = state.language === "zh"
-    ? `\n\n[Run 上下文]\nrunId=${state.runId}\nrole=${role}\ntier=${tierSpec.id}\nrepoRoot=${state.repoRoot}\n未收到正式任务包（包含 taskId 与 attemptId）前保持静默待命，不要自行扫描仓库或调用工具。`
-    : `\n\n[Run Context]\nrunId=${state.runId}\nrole=${role}\ntier=${tierSpec.id}\nrepoRoot=${state.repoRoot}\nStand by silently until the orchestrator delivers a formal task packet (with taskId and attemptId); do not explore files or call tools before then.`;
-  const sameHostAsCaptain = await isSameHostAsCaptain(
-    engine,
-    route.host,
-    state.captainRef.hostId,
-  );
-  const issuedSession =
-    route.transportMode === "direct-mcp"
-      ? engine.leaseRegistry.issueSession({
-          runId: state.runId,
-          role,
-          cwd,
-          provider: negotiated.effective.provider,
-          model: negotiated.effective.model,
-          idleSince: engine.now(),
-          activeLease: null,
-          now: engine.now(),
-        })
-      : null;
-  const mcpEndpoint = issuedSession
-    ? buildMcpEndpointForLease(engine, routes, route, {
-        runId: state.runId,
-        taskId: "standby",
-        attemptId: "standby",
-        leaseEpoch: 0,
-        role,
-        sessionId: issuedSession.sessionId,
-      })
-    : undefined;
-  let spawned: { agentRef: AgentRef; degraded: string[] };
-  try {
-    spawned = await engine.deps.driver.spawnAgent({
-      runId: state.runId,
-      role,
-      hostId: route.host,
-      ...(sameHostAsCaptain ? { workspaceId: state.captainRef.workspaceId, parentAgentId: state.captainRef.agentId } : {}),
-      title: role,
-      cwd,
-      endpoint: negotiated.effective,
-      systemPrompt: `${baseSystemPrompt}${runContextNote}`,
-      initialPrompt,
-      env: {},
-      labels: {
-        runId: state.runId,
-        role,
-        tier: tierSpec.id,
-        mode: "idle",
-        ...(sameHostAsCaptain
-          ? { "orchestrator.parent": state.captainRef.agentId }
-          : {}),
-      },
-      ...(mcpEndpoint !== undefined ? { mcpEndpoint } : {}),
-      transportMode: route.transportMode,
-    });
-  } catch (spawnErr) {
-    if (issuedSession) {
-      engine.leaseRegistry.revokeSession(
-        issuedSession.sessionId,
-        "spawn_failed",
-        engine.now(),
-      );
-    }
-    throw spawnErr;
-  }
-  if (issuedSession) {
-    engine.leaseRegistry.attachAgent(issuedSession.sessionId, spawned.agentRef, {
-      cwd,
-      provider: negotiated.effective.provider,
-      model: negotiated.effective.model,
-      idleSince: engine.now(),
-    });
-  }
-  return {
-    agentRef: spawned.agentRef,
-    degraded: [...new Set([...negotiated.degraded, ...spawned.degraded])],
-    endpoint: negotiated.effective,
-    sessionId: issuedSession?.sessionId ?? null,
-  };
-}
-
-async function handleRole(engine: OrchestratorEngine, input: OrchRoleInput, callerRef: AgentRef): Promise<ToolCallResult> {
-  if (input.action === "list") {
-    const loaded = await getAuthorized(engine, input.runId, callerRef);
-    if (loaded.failure || !loaded.state) return loaded.failure ?? failResult({ code: "ERR_NOT_FOUND", message: "Run not found" });
-    const members = Object.values(loaded.state.members);
-    return successResult({ runId: input.runId, members, count: members.length });
-  }
-  const loaded = await getAuthorized(engine, input.runId, callerRef);
-  if (loaded.failure || !loaded.state) return loaded.failure ?? failResult({ code: "ERR_NOT_FOUND", message: "Run not found" });
-  const snapshot = loaded.state;
-  if (snapshot.status === "closed") return failResult({ code: "ERR_INVALID_STATE", message: `Run "${snapshot.runId}" is closed` });
-
-  if (input.action === "spawn") {
-    const existing = snapshot.members[input.role];
-    if (existing && existing.state !== "retired") return failResult({ code: "ERR_INVALID_STATE", message: `Role "${input.role}" already exists in state "${existing.state}"` });
-    const resolved = await resolveRoleRoute(engine, snapshot, input.role, input.tier);
-    if ("error" in resolved) return failResult(resolved.error);
-    const activeCount = Object.values(snapshot.members).filter((m) => m.state !== "retired").length;
-    if (activeCount >= resolved.topology.maxActiveMembers) return failResult({ code: "ERR_CONCURRENCY_LIMIT", message: `Team "${resolved.topology.name}" reached maxActiveMembers (${resolved.topology.maxActiveMembers})` });
-    const template = resolved.topology.dynamicRoles.find((d) => matchesPattern(d.pattern, input.role));
-    if (template) {
-      const sameKind = Object.values(snapshot.members).filter((m) => m.state !== "retired" && matchesPattern(template.pattern, m.role)).length;
-      if (sameKind >= template.maxInstances) return failResult({ code: "ERR_CONCURRENCY_LIMIT", message: `Dynamic role template "${template.pattern}" reached maxInstances (${template.maxInstances})` });
-    }
-    let spawned: { agentRef: AgentRef; degraded: string[]; endpoint: RouteEndpoint; sessionId: string | null };
-    try {
-      spawned = await spawnRoleAgent(engine, snapshot, input.role, resolved.tierSpec, input.instructions ?? resolved.instructions, resolved.route, resolved.routes, snapshot.repoRoot, "");
-    } catch (error) {
-      return failResult({ code: "ERR_INVALID_STATE", message: `Failed to spawn role "${input.role}": ${errorMessage(error)}` });
-    }
-    const result = await mutate(engine, input.runId, callerRef, (state, now) => {
-      const current = state.members[input.role];
-      if (current && current.state !== "retired" && !agentRefEquals(current.agentRef, spawned.agentRef)) {
-        return { error: { code: "ERR_INVALID_STATE", message: `Role "${input.role}" changed concurrently` } };
-      }
-      const evt = appendEvent(state, now, { type: "role.spawned", role: input.role, tier: resolved.tierId, agentRef: spawned.agentRef, degraded: spawned.degraded });
-      const member: MemberRecord = {
-        role: input.role, tier: resolved.tierId, ...memberModelFields(spawned.endpoint),
-        agentRef: spawned.agentRef, transportMode: resolved.route.transportMode,
-        state: "idle", activeTaskId: null, activeAttemptId: null, degradedCapabilities: spawned.degraded,
-        pendingDeliveries: [],
-        spawnedAt: now, lastSeenAt: now,
-      };
-      return { state: { ...evt.state, members: { ...state.members, [input.role]: member } }, events: [evt.event], advance: true, data: { runId: state.runId, role: input.role, member } };
-    });
-    if (result.isError) {
-      if (spawned.sessionId) {
-        engine.leaseRegistry.revokeSession(spawned.sessionId, "role_spawn_not_persisted", engine.now());
-      }
-      engine.markAgentIntentionallyArchived(spawned.agentRef);
-      await engine.deps.driver.archiveAgent(spawned.agentRef).catch(() => undefined);
-    }
-    return result;
-  }
-
-  const member = snapshot.members[input.role];
-  if (!member) return failResult({ code: "ERR_NOT_FOUND", message: `Role "${input.role}" not found in run "${input.runId}"` });
-  if (input.action === "upgrade") {
-    if (member.state === "retired") return failResult({ code: "ERR_INVALID_STATE", message: `Role "${input.role}" is retired` });
-    if (member.tier === input.targetTier) return failResult({ code: "ERR_INVALID_STATE", message: `Role "${input.role}" is already at tier "${input.targetTier}"` });
-    const resolved = await resolveRoleRoute(engine, snapshot, input.role, input.targetTier);
-    if ("error" in resolved) return failResult(resolved.error);
-    const lease = member.activeAttemptId ? snapshot.leases[member.activeAttemptId] : undefined;
-    let spawned: { agentRef: AgentRef; degraded: string[]; endpoint: RouteEndpoint; sessionId: string | null };
-    try {
-      spawned = await spawnRoleAgent(engine, snapshot, input.role, resolved.tierSpec, resolved.instructions, resolved.route, resolved.routes, lease?.worktreePath ?? snapshot.repoRoot, "");
-    } catch (error) {
-      return failResult({ code: "ERR_INVALID_STATE", message: `Failed to upgrade role "${input.role}": ${errorMessage(error)}` });
-    }
-    const oldAgent = member.agentRef;
-    let revokedAttemptId: string | null = null;
-    let shouldAdvance = false;
-    const result = await mutate(engine, input.runId, callerRef, (state, now) => {
-      revokedAttemptId = null;
-      shouldAdvance = false;
-      const current = state.members[input.role];
-      if (!current || !agentRefEquals(current.agentRef, oldAgent)) return { error: { code: "ERR_INVALID_STATE", message: `Role "${input.role}" changed concurrently` } };
-      let next = state;
-      const events: OrchEvent[] = [];
-      if (current.activeTaskId && current.activeAttemptId) {
-        const revoked = revokeActiveLease(next, current.activeTaskId, `role_upgraded:${input.role}:${input.reason}`, now);
-        if (revoked.ok) {
-          next = revoked.value.state;
-          events.push(...revoked.value.events);
-          revokedAttemptId = current.activeAttemptId;
-        }
-      }
-      const evt = appendEvent(next, now, { type: "role.upgraded", role: input.role, fromTier: current.tier, toTier: input.targetTier, newAgentRef: spawned.agentRef });
-      events.push(evt.event);
-      const upgraded: MemberRecord = {
-        ...current, ...memberModelFields(spawned.endpoint), tier: input.targetTier,
-        agentRef: spawned.agentRef, transportMode: resolved.route.transportMode,
-        state: "idle", activeTaskId: null, activeAttemptId: null, degradedCapabilities: spawned.degraded,
-        spawnedAt: now, lastSeenAt: now,
-      };
-      shouldAdvance = true;
-      return { state: { ...evt.state, members: { ...evt.state.members, [input.role]: upgraded } }, events, advance: false, data: { runId: state.runId, role: input.role, fromTier: current.tier, toTier: input.targetTier, newAgentRef: spawned.agentRef, member: upgraded } };
-    });
-    if (result.isError) {
-      if (spawned.sessionId) {
-        engine.leaseRegistry.revokeSession(spawned.sessionId, "role_upgrade_not_persisted", engine.now());
-      }
-      engine.markAgentIntentionallyArchived(spawned.agentRef);
-      await engine.deps.driver.archiveAgent(spawned.agentRef).catch(() => undefined);
-    } else {
-      if (revokedAttemptId) {
-        engine.releaseLeaseTier(revokedAttemptId);
-      }
-      engine.leaseRegistry.revokeByAgent(
-        oldAgent,
-        `role_upgraded:${input.role}:${input.reason}`,
-        engine.now(),
-      );
-      engine.markAgentIntentionallyArchived(oldAgent);
-      await engine.deps.driver.archiveAgent(oldAgent).catch(() => undefined);
-      if (shouldAdvance) {
-        await engine.advanceRun(input.runId);
-      }
-    }
-    return result;
-  }
-
-  if (member.state === "retired") return failResult({ code: "ERR_INVALID_STATE", message: `Role "${input.role}" is already retired` });
-  const oldAgent = member.agentRef;
-  let revokedAttemptId: string | null = null;
-  let shouldAdvance = false;
-  const result = await mutate(engine, input.runId, callerRef, (state, now) => {
-    revokedAttemptId = null;
-    shouldAdvance = false;
-    const current = state.members[input.role];
-    if (!current) return { error: { code: "ERR_NOT_FOUND", message: `Role "${input.role}" not found` } };
-    let next = state;
-    const events: OrchEvent[] = [];
-    let revokedLease = false;
-    if (current.activeTaskId && current.activeAttemptId) {
-      const revoked = revokeActiveLease(next, current.activeTaskId, `role_retired:${input.reason ?? "captain"}`, now);
-      if (revoked.ok) {
-        next = revoked.value.state;
-        events.push(...revoked.value.events);
-        revokedAttemptId = current.activeAttemptId;
-        revokedLease = true;
-      }
-    }
-    const evt = appendEvent(next, now, { type: "role.retired", role: input.role, ...(input.reason !== undefined ? { reason: input.reason } : {}) });
-    events.push(evt.event);
-    const retired: MemberRecord = { ...(next.members[input.role] ?? current), state: "retired", activeTaskId: null, activeAttemptId: null, lastSeenAt: now };
-    shouldAdvance = revokedLease;
-    return { state: { ...evt.state, members: { ...evt.state.members, [input.role]: retired } }, events, advance: false, data: { runId: state.runId, role: input.role, status: "retired", revokedLease } };
-  });
-  if (!result.isError) {
-    if (revokedAttemptId) {
-      engine.releaseLeaseTier(revokedAttemptId);
-    }
-    const retireReason = `role_retired:${input.reason ?? "captain"}`;
-    const retireTs = engine.now();
-    engine.leaseRegistry.revokeByRole(input.runId, input.role, retireReason, retireTs);
-    engine.leaseRegistry.revokeByAgent(oldAgent, retireReason, retireTs);
-    engine.markAgentIntentionallyArchived(oldAgent);
-    await engine.deps.driver.archiveAgent(oldAgent).catch(() => undefined);
-    if (shouldAdvance) {
-      await engine.advanceRun(input.runId);
-    }
-  }
-  return result;
-}
-
 async function handleTasks(
   engine: OrchestratorEngine,
   input: OrchTasksInput,
@@ -913,7 +640,10 @@ async function handleTasks(
   if (input.action === "list") {
     const loaded = await getAuthorized(engine, input.runId, callerRef);
     if (loaded.failure || !loaded.state) return loaded.failure ?? failResult({ code: "ERR_NOT_FOUND", message: "Run not found" });
-    const tasks = Object.values(loaded.state.tasks).filter((t) => (input.status === undefined || t.status === input.status) && (input.role === undefined || t.role === input.role));
+    const tasks = Object.values(loaded.state.tasks).filter((t) =>
+      isRoleEnabledForRun(loaded.state!, t.role) &&
+      (input.status === undefined || t.status === input.status) &&
+      (input.role === undefined || t.role === input.role));
     return successResult({ runId: input.runId, tasks, count: tasks.length });
   }
   if (input.action === "detail") {
@@ -921,7 +651,9 @@ async function handleTasks(
     if (loaded.failure || !loaded.state) return loaded.failure ?? failResult({ code: "ERR_NOT_FOUND", message: "Run not found" });
     const state = loaded.state;
     const task = state.tasks[input.taskId];
-    if (!task) return failResult({ code: "ERR_NOT_FOUND", message: `Task "${input.taskId}" not found` });
+    if (!task || !isRoleEnabledForRun(state, task.role)) {
+      return failResult({ code: "ERR_NOT_FOUND", message: `Task "${input.taskId}" not found in this launch role mask` });
+    }
     const attempts = Object.values(state.leases)
       .filter((l) => l.taskId === input.taskId)
       .sort((a, b) => a.leaseEpoch - b.leaseEpoch);
@@ -949,7 +681,7 @@ async function handleTasks(
       mergeEntries: state.mergeQueue.filter((e) => e.taskId === input.taskId),
     });
   }
-  if (input.action === "add") {
+  if (input.action === "add" || input.action === "create") {
     const loaded = await getAuthorized(engine, input.runId, callerRef);
     if (loaded.failure || !loaded.state) {
       return (
@@ -962,12 +694,14 @@ async function handleTasks(
       );
     }
     const pre = loaded.state;
-    const topology = await engine.resolveRunTopology(pre).catch(() => null);
-    const templateDefaultIsolation = buildTemplateDefaultIsolationMap(
-      topology,
-      input.tasks as NewTaskInput[],
-    );
-    const addCtx = templateDefaultIsolation ? { templateDefaultIsolation } : undefined;
+    if (pre.status === "closed") {
+      return failResult({
+        code: "ERR_INVALID_STATE",
+        message: `Run "${pre.runId}" is closed; cannot accept add action`,
+        details: { runId: pre.runId, status: pre.status },
+      });
+    }
+    const addCtx = undefined;
     const loadedVerify = await loadVerifyConfig(pre.repoRoot);
     const hasAvailableVerify = hasAnyVerifyCommands(loadedVerify.config);
     const invalidVerifyWarning =
@@ -985,12 +719,9 @@ async function handleTasks(
       if (invalidVerifyWarning) verifyWarnings.push(invalidVerifyWarning);
       for (let i = 0; i < rawTasks.length; i += 1) {
         const t = rawTasks[i]!;
-        const templateIso =
-          (t.id ? templateDefaultIsolation?.[t.id] : undefined) ??
-          templateDefaultIsolation?.[t.role];
         const effectiveIso =
           t.isolation ??
-          resolveDefaultIsolation(mode, t.kind, undefined, false, undefined, templateIso);
+          resolveDefaultIsolation(mode, t.kind, undefined, false, undefined, undefined);
         const vRes = resolveTaskVerifyCommands({
           mode,
           task: {
@@ -1055,8 +786,10 @@ async function handleTasks(
       }
     }
     let branchTarget: { repoRoot: string; runId: string; baseBranch: string; integrationBranch: string; addedIds: string[] } | null = null;
-    const addRes = await mutate(engine, input.runId, callerRef, (state, now) => {
-      const verified = resolveVerifyForTasks(state.mode, input.tasks as NewTaskInput[]);
+    const addRes = await mutate(engine, input.runId, callerRef, async (state, now) => {
+      const prepared = await prepareFinalReviewTaskInputs(engine, state, input.tasks as NewTaskInput[]);
+      if (!prepared.ok) return { error: prepared.error };
+      const verified = resolveVerifyForTasks(state.mode, prepared.tasks);
       if (!verified.ok) return { error: verified.error };
       const res = addTasksToRun(state, verified.tasks, now, addCtx);
       if (!res.ok) return { error: res.error };
@@ -1162,7 +895,6 @@ async function handleTasks(
       });
       if (!mutRes.isError) {
         if (amendedTaskId) {
-          engine.clearFallbackState(input.runId, amendedTaskId);
         }
         const agentRefToAbort = revokedAgentRef;
         const attemptIdToRelease = revokedAttemptId;
@@ -1175,7 +907,7 @@ async function handleTasks(
             /* best-effort abort: handles both async rejections and synchronous throws */
           } finally {
             if (attemptIdToRelease) {
-              engine.releaseLeaseTier(attemptIdToRelease);
+              engine.releaseLeaseRole(attemptIdToRelease);
               engine.leaseRegistry.unbindByAttempt(
                 input.runId,
                 attemptIdToRelease,
@@ -1422,6 +1154,53 @@ async function handleTasks(
     return unparkRes;
   }
   const action = input.action;
+  if (action === "reassign") {
+    const preLoaded = await getAuthorized(engine, input.runId, callerRef);
+    if (preLoaded.failure || !preLoaded.state) {
+      return preLoaded.failure ?? failResult({ code: "ERR_NOT_FOUND", message: "Run not found" });
+    }
+    const topology = await engine.resolveRunTopology(preLoaded.state);
+    if (!topology) {
+      return failResult({
+        code: "ERR_NOT_FOUND",
+        message: `${ROLE_UNRESOLVED_REASON}: cannot reassign task "${input.taskId}" to "${input.targetRole}" because this run has no frozen flat team topology; create a new run`,
+        details: { runId: input.runId, taskId: input.taskId, targetRole: input.targetRole },
+      });
+    }
+    if (!isRoleEnabledForRun(preLoaded.state, input.targetRole)) {
+      return failResult({
+        code: "ERR_PERMISSION_DENIED",
+        message: `Role "${input.targetRole}" is not enabled in this launch-locked run (${preLoaded.state.mode})`,
+        details: {
+          runId: input.runId,
+          taskId: input.taskId,
+          targetRole: input.targetRole,
+          mode: preLoaded.state.mode,
+          enabledRoles: [...preLoaded.state.enabledRoles],
+        },
+      });
+    }
+    const resolvedTarget = resolveDispatchRole(preLoaded.state, input.targetRole, topology);
+    if (!resolvedTarget.ok) return failResult(resolvedTarget.error);
+    const reassignedTask = preLoaded.state.tasks[input.taskId];
+    if (
+      reassignedTask &&
+      resolvedTarget.value.role.permissions !== "write" &&
+      isWorkspaceWriterKind(reassignedTask.kind)
+    ) {
+      return failResult({
+        code: "ERR_PERMISSION_DENIED",
+        message: `Role "${input.targetRole}" is read-only and cannot be reassigned write task "${input.taskId}" (${reassignedTask.kind}); read-only roles never bypass file write policy.`,
+        details: {
+          runId: input.runId,
+          taskId: input.taskId,
+          targetRole: input.targetRole,
+          taskKind: reassignedTask.kind,
+          permissions: resolvedTarget.value.role.permissions,
+        },
+      });
+    }
+  }
   let revokedAgentRef: AgentRef | null = null;
   let revokedAttemptId: string | null = null;
   let revokedAt: number | null = null;
@@ -1482,24 +1261,36 @@ async function handleTasks(
       };
     });
     if (!mutRes.isError) {
-      engine.clearFallbackState(input.runId, input.taskId);
       const agentRefToAbort = revokedAgentRef;
       const attemptIdToRelease = revokedAttemptId;
-      if (agentRefToAbort || attemptIdToRelease) {
-        try {
-          if (agentRefToAbort) {
-            await engine.deps.driver.abortAgent(agentRefToAbort);
+        if (agentRefToAbort || attemptIdToRelease) {
+          try {
+            if (agentRefToAbort) {
+              await engine.deps.driver.abortAgent(agentRefToAbort);
+              if (action === "reassign") {
+                const reassignReason = `reassigned:${input.reason}`;
+                engine.markAgentIntentionallyArchived(agentRefToAbort);
+                engine.leaseRegistry.revokeByAgent(
+                  agentRefToAbort,
+                  reassignReason,
+                  engine.now(),
+                );
+                await engine.deps.driver.archiveAgent(agentRefToAbort).catch(() => undefined);
+              }
+            }
+          } catch {
+            /* best-effort abort: handles both async rejections and synchronous throws */
+          } finally {
+            if (attemptIdToRelease) {
+              engine.releaseLeaseRole(attemptIdToRelease);
+              engine.leaseRegistry.unbindByAttempt(input.runId, attemptIdToRelease, {
+                now: revokedAt ?? engine.now(),
+                ...(action === "reassign" && input.reason !== undefined
+                  ? { idleSince: engine.now() }
+                  : {}),
+              });
+            }
           }
-        } catch {
-          /* best-effort abort: handles both async rejections and synchronous throws */
-        } finally {
-          if (attemptIdToRelease) {
-            engine.releaseLeaseTier(attemptIdToRelease);
-            engine.leaseRegistry.unbindByAttempt(input.runId, attemptIdToRelease, {
-              now: revokedAt ?? engine.now(),
-            });
-          }
-        }
       }
     }
     return mutRes;
@@ -1817,8 +1608,8 @@ async function handleNote(engine: OrchestratorEngine, input: OrchNoteInput, call
     if (!policy.allowSharedNotes) {
       return failResult({
         code: "ERR_TIER_LIMIT",
-        message: `${policy.tier} (${loaded.state.mode}) does not enable SharedNotes; escalate to L1 (delegation) or L2 (team)`,
-        details: { mode: loaded.state.mode, tier: policy.tier, feature: "sharedNotes", recommendedMode: "delegation" },
+        message: `${policy.tier} (${loaded.state.mode}) does not enable SharedNotes; run mode is launch-locked, use member reporting or an inline pointer here, or start a separate L1/L2 run`,
+        details: { mode: loaded.state.mode, tier: policy.tier, feature: "sharedNotes" },
       });
     }
     const notes = Object.values(loaded.state.sharedNotes);
@@ -1831,8 +1622,8 @@ async function handleNote(engine: OrchestratorEngine, input: OrchNoteInput, call
     if (!policy.allowSharedNotes) {
       return failResult({
         code: "ERR_TIER_LIMIT",
-        message: `${policy.tier} (${loaded.state.mode}) does not enable SharedNotes; escalate to L1 (delegation) or L2 (team)`,
-        details: { mode: loaded.state.mode, tier: policy.tier, feature: "sharedNotes", recommendedMode: "delegation" },
+        message: `${policy.tier} (${loaded.state.mode}) does not enable SharedNotes; run mode is launch-locked, use member reporting or an inline pointer here, or start a separate L1/L2 run`,
+        details: { mode: loaded.state.mode, tier: policy.tier, feature: "sharedNotes" },
       });
     }
     const meta = loaded.state.sharedNotes[input.key];
@@ -1855,8 +1646,8 @@ async function handleNote(engine: OrchestratorEngine, input: OrchNoteInput, call
       return {
         error: {
           code: "ERR_TIER_LIMIT",
-          message: `${policy.tier} (${state.mode}) does not enable SharedNotes; escalate to L1 (delegation) or L2 (team)`,
-          details: { mode: state.mode, tier: policy.tier, feature: "sharedNotes", recommendedMode: "delegation" },
+          message: `${policy.tier} (${state.mode}) does not enable SharedNotes; run mode is launch-locked, use member reporting or an inline pointer here, or start a separate L1/L2 run`,
+          details: { mode: state.mode, tier: policy.tier, feature: "sharedNotes" },
         },
       };
     }
@@ -1942,8 +1733,8 @@ async function handleMerge(engine: OrchestratorEngine, input: OrchMergeInput, ca
         return {
           error: {
             code: "ERR_TIER_LIMIT",
-            message: `${policy.tier} (${state.mode}) does not enable MergeQueue; escalate to L3 (contract)`,
-            details: { mode: state.mode, tier: policy.tier, feature: "mergeQueue", recommendedMode: "contract" },
+            message: `${policy.tier} (${state.mode}) does not enable MergeQueue; run mode is launch-locked, deliver changes in this L2 run or start a separate L3 run`,
+            details: { mode: state.mode, tier: policy.tier, feature: "mergeQueue" },
           },
         };
       }
@@ -1954,13 +1745,13 @@ async function handleMerge(engine: OrchestratorEngine, input: OrchMergeInput, ca
       if (!task) return { error: { code: "ERR_NOT_FOUND", message: `Task "${input.taskId}" not found` } };
       const effectiveQuorum = resolveEffectiveReviewQuorum(state.mode, task, state.runOverlay);
       if (
-        (policy.requireIndependentReviewForMerge || effectiveQuorum > 1) &&
+        effectiveQuorum > 0 &&
         isMergeableTaskKind(task.kind) &&
         !hasIndependentReviewPass(state, task)
       ) {
         return {
           error: {
-            code: "ERR_TIER_LIMIT",
+            code: "ERR_INVALID_STATE",
             message:
               effectiveQuorum > 1
                 ? `Task "${input.taskId}" requires ${effectiveQuorum} independent review(pass) verdicts before enqueueing into MergeQueue`
@@ -1986,6 +1777,7 @@ async function handleMerge(engine: OrchestratorEngine, input: OrchMergeInput, ca
       const entry: MergeQueueEntry = {
         id: `mq-${input.taskId}-${now}`, taskId: input.taskId, attemptId: evidence.attemptId, branchName: lease.branchName,
         resultTreeHash: evidence.resultTreeHash, strategy: state.mergeStrategy,
+        mergeAfter: task.mergeAfter ?? [],
         status: "queued", conflictFiles: [], enqueuedAt: now, updatedAt: now,
       };
       const evt = appendEvent(state, now, { type: "merge.enqueued", entryId: entry.id, taskId: entry.taskId, branchName: entry.branchName });
@@ -1999,8 +1791,8 @@ async function handleMerge(engine: OrchestratorEngine, input: OrchMergeInput, ca
         return {
           error: {
             code: "ERR_TIER_LIMIT",
-            message: `${policy.tier} (${state.mode}) does not enable MergeQueue; escalate to L3 (contract)`,
-            details: { mode: state.mode, tier: policy.tier, feature: "mergeQueue", recommendedMode: "contract" },
+            message: `${policy.tier} (${state.mode}) does not enable MergeQueue; run mode is launch-locked, deliver changes in this L2 run or start a separate L3 run`,
+            details: { mode: state.mode, tier: policy.tier, feature: "mergeQueue" },
           },
         };
       }
@@ -2029,8 +1821,8 @@ async function handleMerge(engine: OrchestratorEngine, input: OrchMergeInput, ca
       return {
         error: {
           code: "ERR_TIER_LIMIT",
-          message: `${policy.tier} (${state.mode}) does not enable MergeQueue; escalate to L3 (contract)`,
-          details: { mode: state.mode, tier: policy.tier, feature: "mergeQueue", recommendedMode: "contract" },
+          message: `${policy.tier} (${state.mode}) does not enable MergeQueue; run mode is launch-locked, deliver changes in this L2 run or start a separate L3 run`,
+          details: { mode: state.mode, tier: policy.tier, feature: "mergeQueue" },
         },
       };
     }
@@ -2040,9 +1832,9 @@ async function handleMerge(engine: OrchestratorEngine, input: OrchMergeInput, ca
     const entry = state.mergeQueue.find((e) => e.id === input.entryId);
     if (!entry) return { error: { code: "ERR_NOT_FOUND", message: `Merge queue entry "${input.entryId}" not found` } };
     if (!["conflict", "smoke_failed", "failed"].includes(entry.status)) {
-      return { error: { code: "ERR_INVALID_STATE", message: `Merge entry in status "${entry.status}" does not need integrator handoff` } };
+      return { error: { code: "ERR_INVALID_STATE", message: `Merge entry in status "${entry.status}" does not need debugger handoff` } };
     }
-    const integratorRole = input.integratorRole ?? "integrator";
+    const debuggerRole = input.integratorRole ?? "debugger";
     const origTask = state.tasks[entry.taskId];
     const derivedScope = new Set<string>(entry.conflictFiles);
     if (origTask) {
@@ -2053,14 +1845,15 @@ async function handleMerge(engine: OrchestratorEngine, input: OrchMergeInput, ca
     }
     const inScope = derivedScope.size > 0 ? [...derivedScope] : ["**"];
     const added = addTasksToRun(state, [{
-      title: `Resolve merge failure for ${entry.taskId}`, objective: entry.error ?? `Merge entry "${entry.id}" needs manual integration resolution.`,
-      role: integratorRole, kind: "integration", grade: "contract", difficulty: "M", inScope,
+      title: `Resolve merge failure for ${entry.taskId}`, objective: entry.error ?? `Merge entry "${entry.id}" needs manual debugger resolution.`,
+      role: debuggerRole, kind: "integration", grade: "contract", difficulty: "M", inScope,
       outOfScope: [], acceptance: ["Resolve the merge conflict or smoke failure and verify the integration"],
       verifyCommands: [...state.integrationSmokeCommands], after: [], maxRepairRounds: 2, planApprovalRequired: false,
+      mergeAfter: [],
     }], now);
     if (!added.ok) return { error: added.error };
-    const nextQueue = added.value.state.mergeQueue.map((e) => e.id === entry.id ? { ...e, status: "aborted" as const, error: `Handed to integrator role "${integratorRole}"`, updatedAt: now } : e);
-    return { state: { ...added.value.state, mergeQueue: nextQueue }, events: added.value.events, advance: true, data: { runId: state.runId, entryId: entry.id, status: "aborted", integratorRole, addedTaskIds: added.value.addedIds } };
+    const nextQueue = added.value.state.mergeQueue.map((e) => e.id === entry.id ? { ...e, status: "aborted" as const, error: `Handed to debugger role "${debuggerRole}"`, updatedAt: now } : e);
+    return { state: { ...added.value.state, mergeQueue: nextQueue }, events: added.value.events, advance: true, data: { runId: state.runId, entryId: entry.id, status: "aborted", debuggerRole, addedTaskIds: added.value.addedIds } };
   });
 }
 
@@ -2128,14 +1921,7 @@ const CAPTAIN_ACTION_SIGNATURES: Readonly<
     resume: '{ action:"resume", runId, reason? }',
     resume_wake: '{ action:"resume_wake", runId, reason? }',
     close: '{ action:"close", runId, confirmDisband?:boolean, reason? }',
-    set_mode: '{ action:"set_mode", runId, mode:"none"|"delegation"|"team"|"contract" }',
     set_merge_strategy: '{ action:"set_merge_strategy", runId, mergeStrategy:"rebase"|"merge" }',
-  },
-  orch_role: {
-    spawn: '{ action:"spawn", runId, role, tier?, instructions? }',
-    upgrade: '{ action:"upgrade", runId, role, targetTier, reason }',
-    retire: '{ action:"retire", runId, role, reason? }',
-    list: '{ action:"list", runId }',
   },
   orch_tasks: {
     add: '{ action:"add", runId, tasks:[{ kind, title, objective, role, grade?, after?, difficulty?, whyNotSplittable?, inScope?, acceptance?, verifyCommands?, isolation?, reviewedTaskId?, ... }] }',
@@ -2260,44 +2046,46 @@ export async function routeCaptainTool(
   // Probe raw `verifyCommands` presence BEFORE Zod applies `.default([])` (RFC §2.4).
   const isPlainRecord = (value: unknown): value is Record<string, unknown> =>
     typeof value === "object" && value !== null && !Array.isArray(value);
-  // Compat alias: normalize legacy `team` -> `teamName` on orch_run(create) when
-  // explicit non-empty `teamName` is absent (explicit `teamName` always wins).
   let normalizedInput: unknown = rawInput;
   if (name === "orch_run" && isPlainRecord(rawInput) && rawInput.action === "create") {
-    const hasTeamName =
-      typeof rawInput.teamName === "string" && rawInput.teamName.trim().length > 0;
-    const legacyTeam =
-      typeof rawInput.team === "string" && rawInput.team.trim().length > 0
-        ? rawInput.team.trim()
-        : undefined;
-    if (!hasTeamName && legacyTeam !== undefined) {
-      normalizedInput = { ...rawInput, teamName: legacyTeam };
+    if (rawInput.team !== undefined) {
+      return failResult({
+        code: "ERR_CONTRACT_VIOLATION",
+        message: `Legacy field "team" is no longer accepted on orch_run(create); use "teamName" with a flat team`,
+        details: { field: "team", replacement: "teamName" },
+      });
     }
   }
-  // Reject forbidden `runOverlay.tiers[tier].toolPolicy` BEFORE Zod strips unknown keys (RFC §3.1).
+  // Legacy route/profile overlays are rejected explicitly, never hidden or
+  // silently ignored. Role provider/model/thinking live on flat TeamRole.
   if (
     name === "orch_run" &&
     isPlainRecord(normalizedInput) &&
     normalizedInput.action === "create" &&
-    isPlainRecord(normalizedInput.runOverlay) &&
-    isPlainRecord(normalizedInput.runOverlay.tiers)
+    isPlainRecord(normalizedInput.runOverlay)
   ) {
-    for (const [tierId, spec] of Object.entries(normalizedInput.runOverlay.tiers)) {
-      if (isPlainRecord(spec) && Object.prototype.hasOwnProperty.call(spec, "toolPolicy")) {
-        const res = failResult({
+    const allowedOverlayKeys = new Set([
+      "maxConcurrentWriters",
+      "reviewQuorum",
+      "stallTriage",
+    ]);
+    const legacyKeys = Object.keys(normalizedInput.runOverlay).filter(
+      (key) => !allowedOverlayKeys.has(key),
+    );
+    if (legacyKeys.length > 0) {
+      const message = `Legacy runOverlay field(s) ${legacyKeys.join(", ")} are no longer supported; model/provider/thinking, tool policies, MCP endpoint and fallback chains are not run overlays (bind them on the flat team role or global MCP settings)`;
+      return applyRemediation(
+        failResult({
           code: "ERR_CONTRACT_VIOLATION",
-          message: `RunOverlay tier "${tierId}" cannot override toolPolicy`,
-          details: { reason: "ERR_TOOL_POLICY_OVERRIDE_FORBIDDEN", tier: tierId },
-        });
-        return applyRemediation(
-          res,
-          remediateCaptainError(null, name, "create", {
-            code: "ERR_CONTRACT_VIOLATION",
-            message: `RunOverlay tier "${tierId}" cannot override toolPolicy`,
-            details: { reason: "ERR_TOOL_POLICY_OVERRIDE_FORBIDDEN", tier: tierId },
-          }),
-        );
-      }
+          message,
+          details: { legacyFields: legacyKeys, allowedFields: [...allowedOverlayKeys] },
+        }),
+        remediateCaptainError(null, name, "create", {
+          code: "ERR_CONTRACT_VIOLATION",
+          message,
+          details: { legacyFields: legacyKeys },
+        }),
+      );
     }
   }
   const rawVerifyProvided =
@@ -2321,7 +2109,6 @@ export async function routeCaptainTool(
       switch (name) {
         case "orch_status": return await handleStatus(engine, parsed.data as OrchStatusInput, callerRef);
         case "orch_run": return await handleRun(engine, parsed.data as OrchRunInput, callerRef, suppressSelfEcho);
-        case "orch_role": return await handleRole(engine, parsed.data as OrchRoleInput, callerRef);
         case "orch_tasks": return await handleTasks(engine, parsed.data as OrchTasksInput, callerRef, { verifyCommandsProvided: rawVerifyProvided });
         case "orch_message": return await handleMessage(engine, parsed.data as OrchMessageInput, callerRef);
         case "orch_note": return await handleNote(engine, parsed.data as OrchNoteInput, callerRef);

@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   STALL_TRIAGE_RESULT_JSON_SCHEMA,
   type AgentRef,
-  type RouteEndpoint,
+  type RoleRouteEndpoint,
 } from "@baton/protocol";
 import type {
   AgentActivitySnapshot,
@@ -20,11 +20,7 @@ import type {
   PluginServerContext,
   PluginSessionOpenRequest,
 } from "@getpaseo/plugin/server";
-import {
-  DEFAULT_AGY_TEAM,
-  DEFAULT_HOST_ROUTE_PROFILE,
-  DEFAULT_MIXED_TEAM,
-} from "../shared/settings.js";
+import { DEFAULT_LOGICAL_TEAMS } from "../shared/settings.js";
 import {
   isSidecarAgent,
   registerOrchestratorHooks,
@@ -50,11 +46,11 @@ function makeRef(agentId = "agent-1", hostId = "local", workspaceId = "ws-1"): A
   return { hostId, workspaceId, agentId };
 }
 
-function makeEndpoint(overrides: Partial<RouteEndpoint> = {}): RouteEndpoint {
+function makeEndpoint(overrides: Partial<RoleRouteEndpoint> = {}): RoleRouteEndpoint {
   return {
     provider: "deepseek-harness-native",
     model: "byr/deepseek-v4.1-flash-fast",
-    reasoningEffort: "medium",
+    thinking: "medium",
     ...overrides,
   };
 }
@@ -87,20 +83,24 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-describe("Wave 2B: stall-inspector tier & shared defaults", () => {
-  it("declares optional stall-inspector in SHARED_TIERS without breaking existing defaults", () => {
-    for (const team of [DEFAULT_MIXED_TEAM, DEFAULT_AGY_TEAM]) {
-      const tier = team.tiers["stall-inspector"];
-      expect(tier).toBeDefined();
-      expect(tier?.optional).toBe(true);
-      expect(tier?.forbid).toEqual(
-        expect.arrayContaining(["业务源码修改", "独立准入审查", "安全仲裁"]),
-      );
-      expect(team.tiers["planner-fast"]?.optional).toBe(false);
-      expect(team.tiers["fast-researcher"]?.optional).toBe(false);
+describe("Wave 2B: flat standard-team role defaults", () => {
+  it("declares flat standard-team roles with direct provider/model/thinking and read-only review boundaries", () => {
+    for (const team of DEFAULT_LOGICAL_TEAMS) {
+      expect(team.roles.length).toBeGreaterThan(0);
+      for (const role of team.roles) {
+        expect(role.provider).toBeTruthy();
+        expect(role.model).toBeTruthy();
+        expect(role.maxConcurrency).toBeGreaterThan(0);
+        expect(Array.isArray(role.enabledInModes)).toBe(true);
+      }
+      const reviewer = team.roles.find((role) => role.id === "reviewer");
+      expect(reviewer).toBeDefined();
+      expect(reviewer?.permissions).toBe("read-only");
+      expect(reviewer?.allowBash).not.toBe(true);
+      const specialist = team.roles.find((role) => role.id === "specialist");
+      expect(specialist).toBeDefined();
+      expect(specialist?.permissions).toBe("read-only");
     }
-    expect(DEFAULT_HOST_ROUTE_PROFILE.tiers["planner-fast"]).toBeDefined();
-    expect(DEFAULT_HOST_ROUTE_PROFILE.tiers["fast-researcher"]).toBeDefined();
   });
 });
 
@@ -606,8 +606,10 @@ describe("Wave 2B: PaseoHostDriver.runStatelessTriage sandbox contracts", () => 
     const result = await driver.runStatelessTriage(req);
 
     expect(result).not.toBeNull();
-    expect(result!.endpointUsed.modeId).toBe("planning");
-    expect(result!.endpointUsed.reasoningEffort).toBeUndefined();
+    expect(result!.endpointUsed.provider).toBe("deepseek-harness-native");
+    expect(result!.endpointUsed.model).toBe("byr/deepseek-v4.1-flash-fast");
+    expect(result!.endpointUsed.thinking).toBeUndefined();
+    expect("modeId" in result!.endpointUsed).toBe(false);
     expect(JSON.parse(result!.rawText).classification).toBe("productive_deep_read");
 
     expect(capturedCreateOpts).not.toBeNull();
@@ -893,7 +895,6 @@ describe("Wave 2B: hooks.ts sidecar early-exit isolation", () => {
       deps: {
         store: { listRunIds, loadSnapshot, withRunLock },
         loadTeams: vi.fn(async () => ({})),
-        loadRoutes: vi.fn(async () => null),
         defaultLanguage: "zh" as const,
       },
       handleHostEvent,

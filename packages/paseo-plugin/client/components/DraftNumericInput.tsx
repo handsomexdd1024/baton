@@ -25,6 +25,8 @@ export function DraftNumericInput({
   max,
   integer = true,
   allowEmpty = true,
+  testID,
+  inputTestID,
 }: {
   theme: UiTheme;
   layout: UiLayout;
@@ -37,6 +39,8 @@ export function DraftNumericInput({
   max?: number;
   integer?: boolean;
   allowEmpty?: boolean;
+  testID?: string;
+  inputTestID?: string;
 }) {
   const [text, setText] = useState(() => (value === undefined ? "" : String(value)));
   const focusedRef = useRef(false);
@@ -81,6 +85,7 @@ export function DraftNumericInput({
         {label}
       </Text>
       <TextInput
+        testID={inputTestID ?? testID}
         accessibilityLabel={label}
         value={text}
         onFocus={() => {

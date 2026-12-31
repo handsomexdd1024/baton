@@ -32,6 +32,8 @@ test.describe("Wave 3 zh-CN mobile 390x844 localization, touch targets, and cont
     // TasksView (zh-CN)
     const tasksView = deck.getByTestId("orch-tasks-view");
     await expect(tasksView).toBeVisible();
+    await deck.getByTestId("orch-header-more-btn").click();
+    await expect(deck.getByTestId("orch-header-more-menu")).toBeVisible();
     await expectAccessibleButton(
       deck.getByTestId("orch-header-open-captain-btn"),
       "zh header open captain",
@@ -40,6 +42,8 @@ test.describe("Wave 3 zh-CN mobile 390x844 localization, touch targets, and cont
       deck.getByTestId("orch-header-close-btn"),
       "zh header close run",
     );
+    await deck.getByTestId("orch-header-more-btn").click();
+    await expect(deck.getByTestId("orch-header-more-menu")).toHaveCount(0);
     await expectContainerNoHorizontalOverflow(page, panel, "zh TasksView panel");
     await expectThemeReadable(page, panel, "light", { label: "zh TasksView" });
     await expectNoEnglishEnumLeaks(page, panel, "zh TasksView");
@@ -121,6 +125,8 @@ test.describe("Wave 3 zh-CN mobile 390x844 localization, touch targets, and cont
     await waitForSidebarClosed(page);
     const teamsScreen = page.getByTestId("teams-screen");
     await expect(teamsScreen).toBeVisible({ timeout: 15_000 });
+    await page.getByTestId("teams-more-btn").click();
+    await expect(page.getByTestId("teams-more-menu")).toBeVisible();
     await expectAccessibleButton(
       page.getByTestId("teams-assist-toggle-btn"),
       "zh teams AI drawer toggle",
@@ -178,45 +184,40 @@ test.describe("Wave 3 zh-CN mobile 390x844 localization, touch targets, and cont
     await page.getByTestId("teams-assist-close-btn").click();
     await expect(zhAssistCard).toHaveCount(0);
 
-    // Check Anchors sub-tab (includes singleton toggle), Dynamic sub-tab (DraftNumericInput), and Routes tab (Fallback Provider).
-    await page.getByTestId("teams-health-anchors-btn").click();
-    await expect(page.getByTestId("teams-anchors-split-narrow")).toBeVisible();
-    // Expand first anchor card if collapsed so singletonToggle label is visible.
-    const anchorToggle = page
-      .getByTestId("teams-anchors-split-narrow")
-      .getByRole("button")
-      .first();
-    await anchorToggle.click();
-    await expectContainerNoHorizontalOverflow(page, teamsScreen, "zh TeamsScreen anchors");
+    // Flat workbench: role list, direct binding editor, custom-model toggle,
+    // and five explicit thinking choices — no retired anchors/dynamic/routes tabs.
+    await expect(page.getByTestId("teams-workbench")).toBeVisible();
+    await expect(page.getByTestId("teams-roles-column")).toBeVisible();
+    await expect(page.getByTestId("teams-role-editor-column")).toBeVisible();
+    await expect(page.getByTestId("teams-tab-routes")).toHaveCount(0);
+    await expect(page.getByTestId("teams-sub-tabs")).toHaveCount(0);
+    await expect(page.getByTestId("teams-health-anchors-btn")).toHaveCount(0);
+    await expect(page.getByTestId("teams-health-dynamic-btn")).toHaveCount(0);
+    const researcherRow = page.getByTestId("teams-role-option-researcher");
+    await expectAccessibleButton(researcherRow, "zh researcher role row");
+    await researcherRow.click();
+    await expect(page.getByTestId("teams-role-id-input")).toHaveValue("researcher");
+    await expect(page.getByTestId("teams-host-choice-local")).toBeVisible();
+    await expect(page.getByTestId("teams-provider-choice-cost-saver-e2e")).toBeVisible();
+    await expect(page.getByTestId("teams-model-choice-e2e-quality")).toBeVisible();
+    await expect(page.getByTestId("teams-custom-model-input")).toHaveCount(0);
+    const customModelToggle = page.getByTestId("teams-custom-model-toggle");
+    await expect(customModelToggle).toBeVisible();
+    await customModelToggle.click();
+    await expect(page.getByTestId("teams-custom-model-input")).toBeVisible();
+    await customModelToggle.click();
+    await expect(page.getByTestId("teams-custom-model-input")).toHaveCount(0);
+    for (const choice of ["none", "low", "medium", "high", "xhigh"] as const) {
+      await expectAccessibleButton(
+        page.getByTestId(`teams-thinking-choice-${choice}`),
+        `zh thinking choice ${choice}`,
+      );
+    }
+    await expectContainerNoHorizontalOverflow(page, teamsScreen, "zh TeamsScreen workbench");
     await expectThemeReadable(page, teamsScreen, "light", {
-      label: "zh TeamsScreen anchors",
+      label: "zh TeamsScreen workbench",
     });
-    await expectNoEnglishEnumLeaks(page, teamsScreen, "zh TeamsScreen anchors");
-    await attachScreenshot(page, testInfo, "zh-teams-anchors");
-
-    // Return to Overview sub-tab, jump to Dynamic sub-tab, and expand first dynamic role card (renders DraftNumericInput on surface2).
-    await page.getByTestId("teams-sub-tabs").getByRole("tab").first().click();
-    await page.getByTestId("teams-health-dynamic-btn").click();
-    const dynamicNarrow = page.getByTestId("teams-dynamic-split-narrow");
-    await expect(dynamicNarrow).toBeVisible();
-    await dynamicNarrow.getByRole("button").first().click();
-    await expectContainerNoHorizontalOverflow(page, teamsScreen, "zh TeamsScreen dynamic");
-    await expectThemeReadable(page, teamsScreen, "light", {
-      label: "zh TeamsScreen dynamic",
-    });
-    await expectNoEnglishEnumLeaks(page, teamsScreen, "zh TeamsScreen dynamic");
-    await attachScreenshot(page, testInfo, "zh-teams-dynamic");
-
-    // Switch to Host Routes tab and expand first route card (renders Fallback Provider & maxConcurrency DraftNumericInput on surface2).
-    await page.getByTestId("teams-tab-routes").click();
-    const routesNarrow = page.getByTestId("teams-routes-split-narrow");
-    await expect(routesNarrow).toBeVisible();
-    await routesNarrow.getByRole("button").first().click();
-    await expectContainerNoHorizontalOverflow(page, teamsScreen, "zh TeamsScreen routes");
-    await expectThemeReadable(page, teamsScreen, "light", {
-      label: "zh TeamsScreen routes",
-    });
-    await expectNoEnglishEnumLeaks(page, teamsScreen, "zh TeamsScreen routes");
-    await attachScreenshot(page, testInfo, "zh-teams-routes");
+    await expectNoEnglishEnumLeaks(page, teamsScreen, "zh TeamsScreen workbench");
+    await attachScreenshot(page, testInfo, "zh-teams-workbench");
   });
 });

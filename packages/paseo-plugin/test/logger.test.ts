@@ -1,5 +1,5 @@
 import { chmod, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it, vi, afterEach } from "vitest";
 import {
@@ -169,7 +169,7 @@ describe("core logger helpers", () => {
 });
 
 describe("FileOrchestratorLogger", () => {
-  it("resolves log dir from explicit logDir, ORCH_LOG_DIR, BATON_CONFIG_DIR, ORCH_CONFIG_DIR, or legacy fallback", async () => {
+  it("resolves log dir from explicit logDir, ORCH_LOG_DIR, or BATON_CONFIG_DIR without ORCH_CONFIG_DIR/legacy fallback", async () => {
     expect(resolveLogDir({ logDir: "/tmp/custom-logs", env: {} })).toBe(
       path.resolve("/tmp/custom-logs"),
     );
@@ -191,7 +191,7 @@ describe("FileOrchestratorLogger", () => {
       resolveLogDir({
         env: { ORCH_CONFIG_DIR: "/tmp/env-cfg" },
       }),
-    ).toBe(path.join(path.resolve("/tmp/env-cfg"), "logs"));
+    ).toBe(path.join(homedir(), ".config", "baton", "logs"));
 
     // Filesystem fallback with isolated fake home
     const fakeHome = await makeTempDir("baton-logger-home-");
@@ -203,10 +203,10 @@ describe("FileOrchestratorLogger", () => {
       path.join(defaultBatonDir, "logs"),
     );
 
-    // Only ~/.config/orchestrator exists -> falls back to legacy dir
+    // Legacy ~/.config/orchestrator alone no longer redirects the log dir.
     await mkdir(legacyOrchDir, { recursive: true });
     expect(resolveLogDir({ env: {}, homeDir: fakeHome })).toBe(
-      path.join(legacyOrchDir, "logs"),
+      path.join(defaultBatonDir, "logs"),
     );
 
     // Both exist -> ~/.config/baton takes precedence

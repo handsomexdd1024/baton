@@ -4,28 +4,28 @@ import { useTranslation } from "@getpaseo/plugin/client";
 import { ScrollView } from "@getpaseo/plugin/client/ui";
 import type {
   ClosedRunDigest,
+  HostAgentProfileSummary,
   LogicalTeamSummary,
   SelectableEscalatorMode,
   StandbyCaptainInfo,
 } from "../../shared/ui-contracts.js";
 import { messages } from "../i18n.js";
+import { resolveLaunchRolePreset, ROLE_PRESET_MODES } from "../role-presets.js";
 import {
   resolveReadableTextOnSurface,
   resolveSolidButtonForeground,
+  StatusBadge,
   type UiLayout,
   type UiTheme,
 } from "../ui-kit.js";
 
-const TIER_ORDER: readonly SelectableEscalatorMode[] = [
-  "delegation",
-  "team",
-  "contract",
-];
+const TIER_ORDER: readonly SelectableEscalatorMode[] = ROLE_PRESET_MODES;
 
 export interface LaunchWizardCardProps {
   readonly theme: UiTheme;
   readonly layout: UiLayout;
   readonly teams: ReadonlyArray<LogicalTeamSummary>;
+  readonly profiles?: ReadonlyArray<HostAgentProfileSummary>;
   readonly standbyCaptain?: StandbyCaptainInfo | null;
   readonly initialTeamId?: string;
   readonly initialMode?: SelectableEscalatorMode;
@@ -35,6 +35,7 @@ export interface LaunchWizardCardProps {
   readonly onLaunch: (input: {
     teamId: string;
     mode: SelectableEscalatorMode;
+    captainProfileId?: string;
   }) => void | Promise<unknown>;
   readonly onOpenStandbyCaptain?: (agentId: string) => void;
   readonly onOpenGlobalTeams?: () => void;
@@ -45,6 +46,7 @@ export function LaunchWizardCard({
   theme,
   layout,
   teams,
+  profiles = [],
   standbyCaptain = null,
   initialTeamId,
   initialMode,
@@ -71,6 +73,8 @@ export function LaunchWizardCard({
   const [recentRunsOpen, setRecentRunsOpen] = useState(false);
   const [showWizardOverride, setShowWizardOverride] = useState(false);
   const [containerWidth, setContainerWidth] = useState<number | null>(null);
+  const [selectedProfileId, setSelectedProfileId] = useState<string>("");
+  const [profileTouched, setProfileTouched] = useState(false);
   const stackTiers = compact || (containerWidth !== null && containerWidth < 520);
 
   // Reset override whenever a different standby Captain session becomes active.
@@ -93,6 +97,28 @@ export function LaunchWizardCard({
 
   const effectiveTeamId = selectedTeamId || teams[0]?.id || "";
   const selectedTeam = teams.find((item) => item.id === effectiveTeamId) ?? teams[0];
+  const teamDefaultCaptainProfileId = (() => {
+    const raw = (
+      selectedTeam as
+        | (LogicalTeamSummary & { defaultCaptainProfileId?: string })
+        | undefined
+    )?.defaultCaptainProfileId;
+    return typeof raw === "string" ? raw.trim() : "";
+  })();
+  useEffect(() => {
+    if (!profileTouched) {
+      setSelectedProfileId(teamDefaultCaptainProfileId);
+    }
+  }, [profileTouched, effectiveTeamId, teamDefaultCaptainProfileId]);
+  const selectedProfile =
+    selectedProfileId.length > 0
+      ? (profiles.find((profile) => profile.id === selectedProfileId) ?? null)
+      : null;
+  const effectiveProfileId = selectedProfile?.id ?? "";
+  const selectedTierLabel = t(`tier.${selectedMode}.name` as "tier.delegation.name");
+  const launchRolePreset = selectedTeam
+    ? resolveLaunchRolePreset(selectedTeam, selectedMode)
+    : null;
   const launchDisabled = launching || teams.length === 0;
 
   const selectedTierTextColor = resolveReadableTextOnSurface(
@@ -529,6 +555,17 @@ export function LaunchWizardCard({
                     setModeTouched(true);
                     setSelectedTeamId(team.id);
                     setSelectedMode(team.defaultMode);
+                    setSelectedProfileId(
+                      (() => {
+                        const raw = (
+                          team as LogicalTeamSummary & {
+                            defaultCaptainProfileId?: string;
+                          }
+                        ).defaultCaptainProfileId;
+                        return typeof raw === "string" ? raw.trim() : "";
+                      })(),
+                    );
+                    setProfileTouched(false);
                     setTeamPickerOpen(false);
                   }}
                   style={{
@@ -567,6 +604,153 @@ export function LaunchWizardCard({
               );
             })}
           </ScrollView>
+        ) : null}
+      </View>
+
+      {/* Profile preset selector */}
+      <View testID="orch-wizard-profile-section" style={{ gap: 6 }}>
+        <Text
+          style={{
+            color: theme.colors.foregroundMuted,
+            fontSize: theme.fontSize?.sm ?? 12,
+            fontWeight: "600",
+          }}
+        >
+          {t("wizard.launchProfileLabel")}
+        </Text>
+        <View
+          testID="orch-wizard-profile-options"
+          style={{
+            flexDirection: "row",
+            flexWrap: "wrap",
+            gap: 6,
+          }}
+        >
+          <Pressable
+            testID="orch-wizard-profile-option-auto"
+            accessibilityRole="radio"
+            accessibilityLabel={t("wizard.launchProfileAuto")}
+            accessibilityState={{
+              selected: selectedProfile === null,
+              checked: selectedProfile === null,
+            }}
+            onPress={() => {
+              setProfileTouched(true);
+              setSelectedProfileId("");
+            }}
+            style={({ pressed }) => ({
+              minHeight: 44,
+              paddingHorizontal: 12,
+              paddingVertical: 8,
+              borderRadius: 8,
+              borderWidth: 1,
+              borderColor:
+                selectedProfile === null
+                  ? theme.colors.accent
+                  : theme.colors.border,
+              backgroundColor:
+                selectedProfile === null
+                  ? theme.colors.surface2
+                  : theme.colors.surface0,
+              justifyContent: "center",
+              opacity: pressed ? 0.8 : 1,
+            })}
+          >
+            <Text
+              style={{
+                color:
+                  selectedProfile === null
+                    ? selectedTierTextColor
+                    : theme.colors.foreground,
+                fontSize: theme.fontSize?.sm ?? 12,
+                fontWeight: "600",
+              }}
+            >
+              {t("wizard.launchProfileAuto")}
+            </Text>
+          </Pressable>
+          {profiles.map((profile) => {
+            const active = selectedProfile?.id === profile.id;
+            return (
+              <Pressable
+                key={profile.id}
+                testID={`orch-wizard-profile-option-${profile.id}`}
+                accessibilityRole="radio"
+                accessibilityLabel={profile.name || profile.id}
+                accessibilityState={{ selected: active, checked: active }}
+                onPress={() => {
+                  setProfileTouched(true);
+                  setSelectedProfileId(profile.id);
+                }}
+                style={({ pressed }) => ({
+                  minHeight: 44,
+                  paddingHorizontal: 12,
+                  paddingVertical: 8,
+                  borderRadius: 8,
+                  borderWidth: 1,
+                  borderColor: active ? theme.colors.accent : theme.colors.border,
+                  backgroundColor: active
+                    ? theme.colors.surface2
+                    : theme.colors.surface0,
+                  gap: 2,
+                  justifyContent: "center",
+                  opacity: pressed ? 0.8 : 1,
+                })}
+              >
+                <Text
+                  style={{
+                    color: active
+                      ? selectedTierTextColor
+                      : theme.colors.foreground,
+                    fontSize: theme.fontSize?.sm ?? 12,
+                    fontWeight: active ? "700" : "600",
+                  }}
+                >
+                  {profile.name || profile.id}
+                </Text>
+              </Pressable>
+            );
+          })}
+        </View>
+        {selectedProfile ? (
+          <View
+            testID="orch-wizard-profile-inherited"
+            style={{
+              gap: 2,
+              padding: 8,
+              borderRadius: 8,
+              borderWidth: 1,
+              borderColor: theme.colors.border,
+              backgroundColor: theme.colors.surface2,
+            }}
+          >
+            <Text
+              testID="orch-wizard-profile-inherited-line"
+              style={{
+                color: theme.colors.foreground,
+                fontSize: theme.fontSize?.sm ?? 12,
+                fontWeight: "600",
+                flexShrink: 1,
+              }}
+            >
+              {t("wizard.launchProfileInheritedLine", {
+                provider: selectedProfile.provider || t("teamWorkbench.emptyValue"),
+                model: selectedProfile.model || t("teamWorkbench.emptyValue"),
+                thinking:
+                  selectedProfile.thinkingOptionId || t("teamWorkbench.thinkingDefault"),
+              })}
+            </Text>
+            <Text
+              style={{
+                color: mutedOnSurface2,
+                fontSize: theme.fontSize?.sm ?? 12,
+                lineHeight: (theme.fontSize?.sm ?? 12) * 1.35,
+                flexShrink: 1,
+              }}
+            >
+              {t("wizard.launchProfileInheritedHint")}
+            </Text>
+          </View>
         ) : null}
       </View>
 
@@ -645,6 +829,83 @@ export function LaunchWizardCard({
         </View>
       </View>
 
+      {selectedTeam && launchRolePreset ? (
+        <View
+          testID="orch-wizard-role-preset"
+          style={{
+            gap: 8,
+            padding: 10,
+            borderRadius: 8,
+            borderWidth: 1,
+            borderColor: theme.colors.border,
+            backgroundColor: theme.colors.surface2,
+          }}
+        >
+          <Text
+            style={{
+              color: theme.colors.foreground,
+              fontSize: theme.fontSize?.sm ?? 12,
+              fontWeight: "600",
+            }}
+          >
+            {t("wizard.enabledRolesLabel", { tier: selectedTierLabel })}
+          </Text>
+          {launchRolePreset.roles.length > 0 ? (
+            <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+              {launchRolePreset.roles.map((role) => (
+                <StatusBadge
+                  key={role}
+                  testID={`orch-wizard-enabled-role-${role}`}
+                  theme={theme}
+                  layout={layout}
+                  label={role}
+                  tone="info"
+                />
+              ))}
+            </View>
+          ) : (
+            <Text
+              testID="orch-wizard-no-enabled-roles"
+              style={{ color: mutedOnSurface2, fontSize: theme.fontSize?.sm ?? 12 }}
+            >
+              {t("wizard.noRolesEnabled")}
+            </Text>
+          )}
+
+        </View>
+      ) : null}
+
+      <View
+        testID="orch-wizard-mode-lock-hint"
+        style={{
+          gap: 4,
+          padding: 10,
+          borderRadius: 8,
+          borderWidth: 1,
+          borderColor: theme.colors.accent,
+          backgroundColor: theme.colors.surface2,
+        }}
+      >
+        <Text
+          style={{
+            color: selectedTierTextColor,
+            fontSize: theme.fontSize?.sm ?? 12,
+            fontWeight: "700",
+          }}
+        >
+          {t("wizard.modeLockTitle")}
+        </Text>
+        <Text
+          style={{
+            color: mutedOnSurface2,
+            fontSize: theme.fontSize?.sm ?? 12,
+            lineHeight: (theme.fontSize?.sm ?? 12) * 1.35,
+          }}
+        >
+          {t("wizard.modeLockHint", { tier: selectedTierLabel })}
+        </Text>
+      </View>
+
       {errorMessage ? (
         <View
           accessibilityRole="alert"
@@ -676,7 +937,13 @@ export function LaunchWizardCard({
           accessibilityState={{ disabled: launchDisabled, busy: launching }}
           disabled={launchDisabled}
           onPress={() => {
-            void onLaunch({ teamId: effectiveTeamId, mode: selectedMode });
+            void onLaunch({
+              teamId: effectiveTeamId,
+              mode: selectedMode,
+              ...(effectiveProfileId
+                ? { captainProfileId: effectiveProfileId }
+                : {}),
+            });
           }}
           style={({ pressed }) => ({
             minHeight: 44,

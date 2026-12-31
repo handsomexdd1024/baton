@@ -1,7 +1,7 @@
 import { useRef, useState } from "react";
 import { ActivityIndicator, Pressable, Text, View } from "react-native";
 import { useTranslation } from "@getpaseo/plugin/client";
-import { ScrollView } from "@getpaseo/plugin/client/ui";
+import { Icon, ScrollView } from "@getpaseo/plugin/client/ui";
 import type {
   ClosedRunDigest,
   OrchestratorActionError,
@@ -14,6 +14,78 @@ type ReviewVerdict = NonNullable<TaskCardItem["reviewVerdict"]>;
 import { ConfirmModal } from "../components/ConfirmModal.js";
 import { messages, tKey } from "../i18n.js";
 import { resolveReadableTextOnSurface } from "../ui-kit.js";
+
+export interface TaskRoleOption {
+  readonly id: string;
+}
+
+export interface TasksViewExtendedProps extends TasksViewProps {
+  readonly onReassignTask?: (taskId: string, targetRole: string) => Promise<void>;
+  readonly roleOptions?: ReadonlyArray<TaskRoleOption>;
+}
+
+function taskGoalLine(task: TaskCardItem): string {
+  const objective = task.objective;
+  if (typeof objective === "string" && objective.trim().length > 0) {
+    return objective;
+  }
+  return task.title;
+}
+
+function isolationLabel(
+  isolation: TaskCardItem["isolation"],
+  locale: TasksViewProps["locale"],
+): string {
+  if (isolation === "worktree") {
+    return tKey(locale, "taskView.isolationWorktree");
+  }
+  if (isolation === "shared-soft") {
+    return tKey(locale, "taskView.isolationShared");
+  }
+  if (isolation === "read-only") {
+    return tKey(locale, "taskView.isolationReadOnly");
+  }
+  if (isolation === "remote-env") {
+    return tKey(locale, "taskView.isolationRemoteEnv");
+  }
+  if (isolation === "remote-git") {
+    return tKey(locale, "taskView.isolationRemoteGit");
+  }
+  return isolation;
+}
+
+function taskModelLabel(
+  task: TaskCardItem,
+  locale: TasksViewProps["locale"],
+): string {
+  const meta = task;
+  const model = typeof meta.model === "string" && meta.model.length > 0 ? meta.model : null;
+  if (!model) return tKey(locale, "taskView.emptyValue");
+  const thinking =
+    typeof meta.thinking === "string" && meta.thinking.length > 0
+      ? meta.thinking
+      : null;
+  return thinking
+    ? tKey(locale, "taskView.metaModelThinking", { model, thinking })
+    : model;
+}
+
+function canReassignTask(task: TaskCardItem): boolean {
+  if (task.status === "done" || task.status === "cancelled") return false;
+  const meta = task;
+  const isWriteTask =
+    task.isolation !== "read-only" &&
+    task.kind !== "research" &&
+    task.kind !== "review" &&
+    task.kind !== "verification";
+  const escalatedWrite = task.status === "escalated" && isWriteTask;
+  const highRiskOrFinalReview =
+    task.kind === "review" &&
+    (meta.riskGate === true ||
+      meta.reviewScope === "run" ||
+      meta.reviewScope === "delivery");
+  return escalatedWrite || highRiskOrFinalReview;
+}
 
 function taskStatusColor(
   theme: TasksViewProps["theme"],
@@ -233,13 +305,19 @@ export function TasksView({
   onClearFocusedTask,
   onApproveTaskPlan,
   onResolveApproval,
-  onRetryOrUpgradeTask,
+  onRetryTask,
+  onReassignTask,
+  roleOptions = [],
   onCancelTask,
   onInspectActivityForTask,
-}: TasksViewProps) {
+}: TasksViewExtendedProps) {
   useTranslation(messages);
   const [completedOpen, setCompletedOpen] = useState(false);
   const [recentRunsOpen, setRecentRunsOpen] = useState(false);
+  const [expandedCardIds, setExpandedCardIds] = useState<
+    Readonly<Record<string, boolean>>
+  >({});
+  const [reassignMenuTaskId, setReassignMenuTaskId] = useState<string | null>(null);
   const [expandedVerifyIds, setExpandedVerifyIds] = useState<
     Readonly<Record<string, boolean>>
   >({});
@@ -293,6 +371,17 @@ export function TasksView({
   const waitingTasks = (groups.waiting ?? []).filter(matchesFilter);
   const queuedTasks = groups.queued.filter(matchesFilter);
   const completedTasks = groups.completed.filter(matchesFilter);
+
+  const allTasksById = new Map<string, TaskCardItem>();
+  for (const task of [
+    ...groups.attention,
+    ...groups.active,
+    ...(groups.waiting ?? []),
+    ...groups.queued,
+    ...groups.completed,
+  ]) {
+    allTasksById.set(task.id, task);
+  }
 
   const totalTasks =
     attentionTasks.length +
@@ -931,7 +1020,6 @@ export function TasksView({
     const planBusy = busy || hasBusyApprovalForTask(task.id);
     const isTerminal = task.status === "done" || task.status === "cancelled";
     const showRecovery = needsRecoveryActions(task);
-    const useCompactPairRow = !isTerminal && !showRecovery;
     const statusColor = taskStatusColor(theme, task);
     const statusTextColor = resolveReadableTextOnSurface(statusColor, theme.colors.surface2);
     const verifyOpen = expandedVerifyIds[task.id] === true;
@@ -949,13 +1037,20 @@ export function TasksView({
           title: task.title,
           count: verifyInfo.count,
         });
-
+    const cardExpanded = expandedCardIds[task.id] === true;
+    const reassignMenuOpen = reassignMenuTaskId === task.id;
+    const canReassign =
+      canReassignTask(task) &&
+      onReassignTask !== undefined &&
+      roleOptions.length > 0;
+    const goalLine = taskGoalLine(task);
+    const modelLabel = taskModelLabel(task, locale);
+    const isolation = isolationLabel(task.isolation, locale);
+    const dependencyTitles = task.after.map((depId) => {
+      const related = allTasksById.get(depId);
+      return related ? related.title : depId;
+    });
     const detailBits: string[] = [];
-    if (task.after.length > 0) {
-      detailBits.push(
-        tKey(locale, "tasks.detailAfter", { deps: task.after.join(", ") }),
-      );
-    }
     if (task.failureStreak > 0) {
       detailBits.push(
         tKey(locale, "tasks.detailStreak", { count: task.failureStreak }),
@@ -971,11 +1066,18 @@ export function TasksView({
     }
 
     return (
-      <View
+      <Pressable
         key={task.id}
         testID={`orch-task-card-${task.id}`}
         accessibilityRole="summary"
         accessibilityLabel={task.title}
+        accessibilityState={{ expanded: cardExpanded }}
+        onPress={() => {
+          setExpandedCardIds((prev) => ({
+            ...prev,
+            [task.id]: !prev[task.id],
+          }));
+        }}
         style={{
           borderWidth: focusedTaskId === task.id ? 2 : 1,
           borderColor:
@@ -991,31 +1093,47 @@ export function TasksView({
           opacity: busy ? 0.72 : 1,
         }}
       >
-        {/* Header: title + clickable role badge + status pill */}
+        {/* Header: one human goal/objective line + status + compact top-right cancel icon */}
         <View
           style={{
-            flexDirection: compact ? "column" : "row",
-            alignItems: compact ? "flex-start" : "center",
+            flexDirection: "row",
+            alignItems: "flex-start",
             justifyContent: "space-between",
             gap: 6,
           }}
         >
-          <View
-            style={{
-              ...(compact ? { alignSelf: "stretch" as const } : { flex: 1, minWidth: 0 }),
-              gap: 4,
-            }}
-          >
-            <Text
-              selectable
+          <View style={{ flex: 1, minWidth: 0, gap: 4 }}>
+            <View
+              testID={`orch-task-expand-${task.id}`}
               style={{
-                color: fgOnSurface1,
-                fontSize: fontBase,
-                fontWeight: "600",
+                flexDirection: "row",
+                alignItems: "flex-start",
+                gap: 4,
               }}
             >
-              {task.title}
-            </Text>
+              <Text
+                selectable
+                style={{
+                  flex: 1,
+                  minWidth: 0,
+                  color: fgOnSurface1,
+                  fontSize: fontBase,
+                  lineHeight: Math.round(fontBase * 1.35),
+                  fontWeight: "600",
+                }}
+              >
+                {goalLine}
+              </Text>
+              <Text
+                style={{
+                  color: mutedOnSurface1,
+                  fontSize: fontSm,
+                  lineHeight: Math.round(fontBase * 1.35),
+                }}
+              >
+                {cardExpanded ? "▾" : "▸"}
+              </Text>
+            </View>
             <View
               style={{
                 flexDirection: "row",
@@ -1024,44 +1142,70 @@ export function TasksView({
                 gap: 6,
               }}
             >
-              {onFocusMember ? (
-                <Pressable
-                  testID={`orch-task-role-${task.id}`}
-                  accessibilityRole="button"
-                  accessibilityLabel={`${tKey(locale, "tasks.focusMemberBtn")}: ${task.role}`}
-                  onPress={() => onFocusMember(task.role)}
+              <Pressable
+                testID={`orch-task-role-${task.id}`}
+                accessibilityRole="button"
+                accessibilityLabel={`${tKey(locale, "tasks.focusMemberBtn")}: ${task.role}`}
+                onPress={(event?: { stopPropagation?: () => void }) => {
+                  event?.stopPropagation?.();
+                  onFocusMember?.(task.role);
+                }}
+                style={{
+                  minHeight: compact ? 44 : 28,
+                  paddingHorizontal: 8,
+                  paddingVertical: 2,
+                  borderRadius: 6,
+                  borderWidth: 1,
+                  borderColor: theme.colors.border,
+                  backgroundColor: theme.colors.surface2,
+                  justifyContent: "center",
+                }}
+              >
+                <Text
                   style={{
-                    minHeight: compact ? 44 : 28,
-                    paddingHorizontal: 8,
-                    paddingVertical: 2,
-                    borderRadius: 6,
-                    borderWidth: 1,
-                    borderColor: theme.colors.border,
-                    backgroundColor: theme.colors.surface2,
-                    justifyContent: "center",
+                    color: accentOnSurface2,
+                    fontSize: fontSm,
+                    lineHeight: Math.round(fontSm * 1.3),
+                    fontWeight: "600",
                   }}
                 >
-                  <Text
-                    style={{
-                      color: accentOnSurface2,
-                      fontSize: fontSm,
-                      fontWeight: "600",
-                    }}
-                  >
-                    {task.role}
-                  </Text>
-                </Pressable>
-              ) : null}
-              <Text style={{ color: mutedOnSurface1, fontSize: fontSm }}>
-                {tKey(locale, "tasks.metaLine", {
-                  role: task.role,
-                  kind: task.kind,
-                  isolation: task.isolation,
-                })}
+                  {task.role}
+                </Text>
+              </Pressable>
+              <Text
+                testID={`orch-task-meta-${task.id}`}
+                style={{
+                  color: mutedOnSurface1,
+                  fontSize: fontSm,
+                  lineHeight: Math.round(fontSm * 1.35),
+                }}
+              >
+                {` · ${modelLabel} · ${isolation}`}
               </Text>
             </View>
+            {dependencyTitles.length > 0 ? (
+              <Text
+                testID={`orch-task-deps-${task.id}`}
+                style={{
+                  color: mutedOnSurface1,
+                  fontSize: fontSm,
+                  lineHeight: Math.round(fontSm * 1.35),
+                }}
+              >
+                {tKey(locale, "taskView.dependsOn", {
+                  titles: dependencyTitles.join(", "),
+                })}
+              </Text>
+            ) : null}
           </View>
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+          <View
+            style={{
+              flexDirection: "row",
+              alignItems: "center",
+              gap: 4,
+              flexShrink: 0,
+            }}
+          >
             {busy ? (
               <ActivityIndicator size="small" color={theme.colors.accent} />
             ) : null}
@@ -1085,6 +1229,32 @@ export function TasksView({
                 {taskStatusText(task, locale)}
               </Text>
             </View>
+            {!isTerminal ? (
+              <Pressable
+                testID={`orch-task-cancel-${task.id}`}
+                accessibilityRole="button"
+                accessibilityLabel={tKey(locale, "tasks.cancelBtn")}
+                accessibilityState={{ disabled: busy, busy }}
+                disabled={busy}
+                onPress={(event?: { stopPropagation?: () => void }) => {
+                  event?.stopPropagation?.();
+                  setCancelTargetTask(task);
+                }}
+                style={{
+                  width: 44,
+                  height: 44,
+                  borderRadius: 8,
+                  borderWidth: 1,
+                  borderColor: theme.colors.border,
+                  backgroundColor: theme.colors.surface2,
+                  alignItems: "center",
+                  justifyContent: "center",
+                  opacity: busy ? 0.5 : 1,
+                }}
+              >
+                <Icon name="X" size={14} color={dangerOnSurface2} />
+              </Pressable>
+            ) : null}
           </View>
         </View>
 
@@ -1097,167 +1267,31 @@ export function TasksView({
           </Text>
         ) : null}
 
-        {task.summary ? (
-          <Text selectable style={{ color: fgOnSurface1, fontSize: fontSm }}>
-            {task.summary}
-          </Text>
-        ) : null}
-
-        {detailBits.length > 0 ? (
-          <Text style={{ color: mutedOnSurface1, fontSize: fontSm }}>
-            {detailBits.join(" · ")}
-          </Text>
-        ) : null}
-
-        {/* Inline plan approval section wrapped in ScrollView to prevent clipping in compact viewports */}
-        {task.planStatus === "pending" ? (
+        {/* Primary recovery action only when genuinely meaningful */}
+        {showRecovery ? (
           <View
-            testID={`orch-task-plan-box-${task.id}`}
+            testID={`orch-task-primary-actions-${task.id}`}
             style={{
-              borderWidth: 1,
-              borderColor: theme.colors.statusWarning,
-              backgroundColor: theme.colors.surface2,
-              borderRadius: 8,
-              padding: compact ? 8 : 10,
-              gap: 8,
+              flexDirection: "row",
+              flexWrap: "wrap",
+              alignItems: "center",
+              gap: 6,
             }}
           >
-            {task.planText ? (
-              <ScrollView
-                style={{ maxHeight: compact ? 180 : 240 }}
-                keyboardShouldPersistTaps="handled"
-                nestedScrollEnabled
-                contentContainerStyle={{ gap: 4 }}
-              >
-                <Text selectable style={{ color: fgOnSurface2, fontSize: fontSm }}>
-                  {task.planText}
-                </Text>
-              </ScrollView>
-            ) : null}
-            <View
-              style={{
-                flexDirection: compact ? "column" : "row",
-                gap: 6,
-              }}
-            >
-              <Pressable
-                testID={`orch-task-plan-approve-${task.id}`}
-                accessibilityRole="button"
-                accessibilityLabel={tKey(locale, "tasks.approvePlan")}
-                accessibilityState={{ disabled: planBusy, busy: planBusy }}
-                disabled={planBusy}
-                onPress={() => {
-                  void runTaskAction(task.id, () => onApproveTaskPlan(task.id, true), {
-                    crossCheckApproval: true,
-                  });
-                }}
-                style={buttonStyle(theme.colors.statusSuccess, planBusy)}
-              >
-                <Text
-                  style={{
-                    color: successOnSurface2,
-                    fontSize: fontSm,
-                    fontWeight: "600",
-                  }}
-                >
-                  {tKey(locale, "tasks.approvePlan")}
-                </Text>
-              </Pressable>
-              <Pressable
-                testID={`orch-task-plan-reject-${task.id}`}
-                accessibilityRole="button"
-                accessibilityLabel={tKey(locale, "tasks.rejectPlan")}
-                accessibilityState={{ disabled: planBusy, busy: planBusy }}
-                disabled={planBusy}
-                onPress={() => {
-                  void runTaskAction(task.id, () => onApproveTaskPlan(task.id, false), {
-                    crossCheckApproval: true,
-                  });
-                }}
-                style={buttonStyle(theme.colors.statusDanger, planBusy)}
-              >
-                <Text
-                  style={{
-                    color: dangerOnSurface2,
-                    fontSize: fontSm,
-                    fontWeight: "600",
-                  }}
-                >
-                  {tKey(locale, "tasks.rejectPlan")}
-                </Text>
-              </Pressable>
-            </View>
-          </View>
-        ) : null}
-
-        {/* Relaxed verification / review detail toggle */}
-        {showVerifySection ? (
-          <View style={{ gap: 4 }}>
-            <Pressable
-              testID={`orch-task-verify-toggle-${task.id}`}
-              accessibilityRole="button"
-              accessibilityLabel={verifyToggleA11y}
-              accessibilityState={{ expanded: verifyOpen }}
-              onPress={() => toggleVerify(task.id)}
-              style={{
-                minHeight: 44,
-                justifyContent: "center",
-                paddingHorizontal: 8,
-                borderRadius: 6,
-                borderWidth: 1,
-                borderColor: verifyInfo.hasFailure
-                  ? theme.colors.statusDanger
-                  : theme.colors.border,
-                backgroundColor: theme.colors.surface0,
-              }}
-            >
-              <Text
-                style={{
-                  color: verifyInfo.hasFailure ? dangerOnSurface0 : mutedOnSurface0,
-                  fontSize: fontSm,
-                  fontWeight: "600",
-                }}
-              >
-                {`${verifyOpen ? "▾" : "▸"} ${verifyInfo.label}`}
-              </Text>
-            </Pressable>
-            {verifyOpen ? (
-              <View
-                testID={`orch-task-verify-list-${task.id}`}
-                style={{
-                  padding: 8,
-                  borderRadius: 6,
-                  borderWidth: 1,
-                  borderColor: theme.colors.border,
-                  backgroundColor: theme.colors.surface0,
-                  gap: 6,
-                }}
-              >
-                {renderVerificationDetails(task)}
-              </View>
-            ) : null}
-          </View>
-        ) : null}
-
-        {/* Action row */}
-        <View
-          style={{
-            flexDirection: useCompactPairRow ? "row" : compact ? "column" : "row",
-            flexWrap: compact && !useCompactPairRow ? "nowrap" : "wrap",
-            gap: 6,
-          }}
-        >
-          {showRecovery ? (
             <Pressable
               testID={`orch-task-retry-${task.id}`}
               accessibilityRole="button"
               accessibilityLabel={tKey(locale, "tasks.retryBtn")}
               accessibilityState={{ disabled: busy, busy }}
               disabled={busy}
-              onPress={() => {
-                void runTaskAction(task.id, () => onRetryOrUpgradeTask(task.id, false));
+              onPress={(event?: { stopPropagation?: () => void }) => {
+                event?.stopPropagation?.();
+                void runTaskAction(task.id, () => onRetryTask(task.id));
               }}
-              style={buttonStyle(theme.colors.border, busy)}
+              style={{
+                ...buttonStyle(theme.colors.border, busy),
+                ...(compact ? { alignSelf: "flex-start" as const } : {}),
+              }}
             >
               <Text
                 style={{
@@ -1269,83 +1303,287 @@ export function TasksView({
                 {tKey(locale, "tasks.retryBtn")}
               </Text>
             </Pressable>
-          ) : null}
-          {showRecovery ? (
+          </View>
+        ) : null}
+
+        {/* Compact role reassignment for escalated write tasks + high-risk/final reviews */}
+        {canReassign ? (
+          <View style={{ gap: 4 }}>
             <Pressable
-              testID={`orch-task-upgrade-${task.id}`}
+              testID={`orch-task-reassign-${task.id}`}
               accessibilityRole="button"
-              accessibilityLabel={tKey(locale, "tasks.upgradeBtn")}
-              accessibilityState={{ disabled: busy, busy }}
-              disabled={busy}
-              onPress={() => {
-                void runTaskAction(task.id, () => onRetryOrUpgradeTask(task.id, true));
+              accessibilityLabel={tKey(locale, "taskView.reassignRole")}
+              accessibilityState={{
+                expanded: reassignMenuOpen,
+                disabled: busy,
               }}
-              style={buttonStyle(theme.colors.border, busy)}
-            >
-              <Text
-                style={{
-                  color: fgOnSurface2,
-                  fontSize: fontSm,
-                  fontWeight: "600",
-                }}
-              >
-                {tKey(locale, "tasks.upgradeBtn")}
-              </Text>
-            </Pressable>
-          ) : null}
-          {!isTerminal ? (
-            <Pressable
-              testID={`orch-task-cancel-${task.id}`}
-              accessibilityRole="button"
-              accessibilityLabel={tKey(locale, "tasks.cancelBtn")}
-              accessibilityState={{ disabled: busy, busy }}
               disabled={busy}
-              onPress={() => setCancelTargetTask(task)}
+              onPress={(event?: { stopPropagation?: () => void }) => {
+                event?.stopPropagation?.();
+                setReassignMenuTaskId((current) =>
+                  current === task.id ? null : task.id,
+                );
+              }}
               style={{
-                ...buttonStyle(
-                  useCompactPairRow ? theme.colors.border : theme.colors.statusDanger,
-                  busy,
-                ),
-                ...(useCompactPairRow
-                  ? { flex: 1, alignSelf: undefined }
-                  : {}),
+                minHeight: 36,
+                alignSelf: "flex-start",
+                justifyContent: "center",
+                paddingHorizontal: 10,
+                paddingVertical: 4,
+                borderRadius: 8,
+                borderWidth: 1,
+                borderColor: theme.colors.border,
+                backgroundColor: theme.colors.surface2,
+                opacity: busy ? 0.5 : 1,
               }}
             >
               <Text
                 style={{
-                  color: useCompactPairRow ? mutedOnSurface2 : dangerOnSurface2,
+                  color: accentOnSurface2,
                   fontSize: fontSm,
                   fontWeight: "600",
                 }}
               >
-                {tKey(locale, "tasks.cancelBtn")}
+                {tKey(locale, "taskView.reassignRole")}
               </Text>
             </Pressable>
-          ) : null}
-          <Pressable
-            testID={`orch-task-activity-${task.id}`}
-            accessibilityRole="button"
-            accessibilityLabel={tKey(locale, "tasks.inspectActivity")}
-            onPress={() => onInspectActivityForTask(task.id)}
-            style={{
-              ...buttonStyle(theme.colors.border, false),
-              ...(useCompactPairRow
-                ? { flex: 1, alignSelf: undefined }
-                : {}),
-            }}
-          >
-            <Text
+            {reassignMenuOpen ? (
+              <View
+                testID={`orch-task-reassign-menu-${task.id}`}
+                style={{
+                  flexDirection: "row",
+                  flexWrap: "wrap",
+                  gap: 6,
+                  padding: 6,
+                  borderRadius: 8,
+                  borderWidth: 1,
+                  borderColor: theme.colors.border,
+                  backgroundColor: theme.colors.surface0,
+                }}
+              >
+                {roleOptions.map((option) => (
+                  <Pressable
+                    key={option.id}
+                    testID={`orch-task-reassign-option-${task.id}-${option.id}`}
+                    accessibilityRole="button"
+                    accessibilityLabel={tKey(locale, "taskView.reassignOptionA11y", {
+                      title: task.title,
+                      role: option.id,
+                    })}
+                    accessibilityState={{ disabled: busy }}
+                    disabled={busy}
+                    onPress={(event?: { stopPropagation?: () => void }) => {
+                      event?.stopPropagation?.();
+                      setReassignMenuTaskId(null);
+                      if (!onReassignTask) return;
+                      // Flat-role reassignment keeps the same task and its worktree;
+                      // it never routes through tier/profile upgrade hooks.
+                      void runTaskAction(task.id, () =>
+                        onReassignTask(task.id, option.id),
+                      );
+                    }}
+                    style={{
+                      minHeight: 36,
+                      justifyContent: "center",
+                      paddingHorizontal: 10,
+                      paddingVertical: 4,
+                      borderRadius: 8,
+                      borderWidth: 1,
+                      borderColor: theme.colors.border,
+                      backgroundColor: theme.colors.surface2,
+                      opacity: busy ? 0.5 : 1,
+                    }}
+                  >
+                    <Text
+                      style={{
+                        color: fgOnSurface2,
+                        fontSize: fontSm,
+                        fontWeight: "600",
+                      }}
+                    >
+                      {option.id}
+                    </Text>
+                  </Pressable>
+                ))}
+              </View>
+            ) : null}
+          </View>
+        ) : null}
+
+        {/* Expanded detail: summary, repair metadata, plan approval, verification, activity */}
+        {cardExpanded ? (
+          <View testID={`orch-task-detail-${task.id}`} style={{ gap: 8 }}>
+            {task.summary ? (
+              <Text selectable style={{ color: fgOnSurface1, fontSize: fontSm }}>
+                {task.summary}
+              </Text>
+            ) : null}
+
+            {detailBits.length > 0 ? (
+              <Text style={{ color: mutedOnSurface1, fontSize: fontSm }}>
+                {detailBits.join(" · ")}
+              </Text>
+            ) : null}
+
+            {task.planStatus === "pending" ? (
+              <View
+                testID={`orch-task-plan-box-${task.id}`}
+                style={{
+                  borderWidth: 1,
+                  borderColor: theme.colors.statusWarning,
+                  backgroundColor: theme.colors.surface2,
+                  borderRadius: 8,
+                  padding: compact ? 8 : 10,
+                  gap: 8,
+                }}
+              >
+                {task.planText ? (
+                  <ScrollView
+                    style={{ maxHeight: compact ? 180 : 240 }}
+                    keyboardShouldPersistTaps="handled"
+                    nestedScrollEnabled
+                    contentContainerStyle={{ gap: 4 }}
+                  >
+                    <Text selectable style={{ color: fgOnSurface2, fontSize: fontSm }}>
+                      {task.planText}
+                    </Text>
+                  </ScrollView>
+                ) : null}
+                <View
+                  style={{
+                    flexDirection: compact ? "column" : "row",
+                    gap: 6,
+                  }}
+                >
+                  <Pressable
+                    testID={`orch-task-plan-approve-${task.id}`}
+                    accessibilityRole="button"
+                    accessibilityLabel={tKey(locale, "tasks.approvePlan")}
+                    accessibilityState={{ disabled: planBusy, busy: planBusy }}
+                    disabled={planBusy}
+                    onPress={(event?: { stopPropagation?: () => void }) => {
+                      event?.stopPropagation?.();
+                      void runTaskAction(task.id, () => onApproveTaskPlan(task.id, true), {
+                        crossCheckApproval: true,
+                      });
+                    }}
+                    style={buttonStyle(theme.colors.statusSuccess, planBusy)}
+                  >
+                    <Text
+                      style={{
+                        color: successOnSurface2,
+                        fontSize: fontSm,
+                        fontWeight: "600",
+                      }}
+                    >
+                      {tKey(locale, "tasks.approvePlan")}
+                    </Text>
+                  </Pressable>
+                  <Pressable
+                    testID={`orch-task-plan-reject-${task.id}`}
+                    accessibilityRole="button"
+                    accessibilityLabel={tKey(locale, "tasks.rejectPlan")}
+                    accessibilityState={{ disabled: planBusy, busy: planBusy }}
+                    disabled={planBusy}
+                    onPress={(event?: { stopPropagation?: () => void }) => {
+                      event?.stopPropagation?.();
+                      void runTaskAction(task.id, () => onApproveTaskPlan(task.id, false), {
+                        crossCheckApproval: true,
+                      });
+                    }}
+                    style={buttonStyle(theme.colors.statusDanger, planBusy)}
+                  >
+                    <Text
+                      style={{
+                        color: dangerOnSurface2,
+                        fontSize: fontSm,
+                        fontWeight: "600",
+                      }}
+                    >
+                      {tKey(locale, "tasks.rejectPlan")}
+                    </Text>
+                  </Pressable>
+                </View>
+              </View>
+            ) : null}
+
+            {showVerifySection ? (
+              <View style={{ gap: 4 }}>
+                <Pressable
+                  testID={`orch-task-verify-toggle-${task.id}`}
+                  accessibilityRole="button"
+                  accessibilityLabel={verifyToggleA11y}
+                  accessibilityState={{ expanded: verifyOpen }}
+                  onPress={(event?: { stopPropagation?: () => void }) => {
+                    event?.stopPropagation?.();
+                    toggleVerify(task.id);
+                  }}
+                  style={{
+                    minHeight: 44,
+                    justifyContent: "center",
+                    paddingHorizontal: 8,
+                    borderRadius: 6,
+                    borderWidth: 1,
+                    borderColor: verifyInfo.hasFailure
+                      ? theme.colors.statusDanger
+                      : theme.colors.border,
+                    backgroundColor: theme.colors.surface0,
+                  }}
+                >
+                  <Text
+                    style={{
+                      color: verifyInfo.hasFailure ? dangerOnSurface0 : mutedOnSurface0,
+                      fontSize: fontSm,
+                      fontWeight: "600",
+                    }}
+                  >
+                    {`${verifyOpen ? "▾" : "▸"} ${verifyInfo.label}`}
+                  </Text>
+                </Pressable>
+                {verifyOpen ? (
+                  <View
+                    testID={`orch-task-verify-list-${task.id}`}
+                    style={{
+                      padding: 8,
+                      borderRadius: 6,
+                      borderWidth: 1,
+                      borderColor: theme.colors.border,
+                      backgroundColor: theme.colors.surface0,
+                      gap: 6,
+                    }}
+                  >
+                    {renderVerificationDetails(task)}
+                  </View>
+                ) : null}
+              </View>
+            ) : null}
+
+            <Pressable
+              testID={`orch-task-activity-${task.id}`}
+              accessibilityRole="button"
+              accessibilityLabel={tKey(locale, "tasks.inspectActivity")}
+              onPress={(event?: { stopPropagation?: () => void }) => {
+                event?.stopPropagation?.();
+                onInspectActivityForTask(task.id);
+              }}
               style={{
-                color: accentOnSurface2,
-                fontSize: fontSm,
-                fontWeight: "600",
+                ...buttonStyle(theme.colors.border, false),
+                ...(compact ? { alignSelf: "flex-start" as const } : {}),
               }}
             >
-              {tKey(locale, "tasks.inspectActivity")}
-            </Text>
-          </Pressable>
-        </View>
-      </View>
+              <Text
+                style={{
+                  color: accentOnSurface2,
+                  fontSize: fontSm,
+                  fontWeight: "600",
+                }}
+              >
+                {tKey(locale, "tasks.inspectActivity")}
+              </Text>
+            </Pressable>
+          </View>
+        ) : null}
+      </Pressable>
     );
   };
 

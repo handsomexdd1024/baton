@@ -2,10 +2,7 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import {
-  HostRouteProfileSchema,
-  TeamTopologySchema,
   VerifyConfigSchema,
-  type HostRouteProfile,
   type RunOverlay,
   type TaskKind,
   type TeamTopology,
@@ -18,7 +15,6 @@ import {
   amendTaskInRun,
   applyConfigPatchOps,
   applyReviewVerdict,
-  applyRunRouteOverlay,
   buildRecipePatchOps,
   buildRunTailInjection,
   collectRequiredVerifyCommands,
@@ -29,7 +25,6 @@ import {
   listPopulatedVerifySlots,
   loadVerifyConfig,
   matchByPathGlob,
-  mergeRouteOverlay,
   probeRepoVerifyConfig,
   resolveEffectiveMaxConcurrentWriters,
   resolveEffectiveReviewQuorum,
@@ -40,9 +35,9 @@ import {
   DEV_A_REF,
   NOW,
   REVIEWER_REF,
-  makeRouteProfile,
   makeRunState,
   makeTaskInput,
+  makeTeamRole,
   makeTopology,
 } from "./fixtures.js";
 
@@ -71,122 +66,81 @@ afterEach(async () => {
   }
 });
 
-function makeSharedTeamsFixture(): {
-  team: TeamTopology;
-  profile: HostRouteProfile;
-} {
-  const team = TeamTopologySchema.parse({
-    version: 1,
+function makeSharedTeamsFixture(): { team: TeamTopology } {
+  const team = makeTopology({
+    id: "agy-team",
     name: "agy-team",
-    description: "Real SHARED_TIERS test team",
+    description: "Real flat test team",
     defaultMode: "team",
     defaultGate: "brief-confirm",
     mergeStrategy: "rebase",
     language: "zh",
-    orchestratorTier: "planner-fast",
     maxActiveMembers: 10,
-    tiers: {
-      "planner-fast": { summary: "planner" },
-      "architect-brain": { summary: "architect" },
-      "core-builder": { summary: "core builder" },
-      "fast-coder": { summary: "fast coder" },
-      "fast-mechanical": { summary: "mechanical", optional: true },
-      "fast-researcher": { summary: "researcher" },
-      "fast-verifier": { summary: "verifier" },
-      "security-principal": { summary: "security" },
-      "hetero-reviewer": { summary: "hetero reviewer" },
-      "stall-inspector": { summary: "stall inspector", optional: true },
-    },
-    anchors: [
-      {
-        role: "architect",
-        tier: "architect-brain",
-        singleton: true,
-        isolation: "shared-soft",
-        toolPolicy: "doc-writer",
-        instructions: "",
-      },
-      {
-        role: "hetero-reviewer",
-        tier: "hetero-reviewer",
-        singleton: false,
-        isolation: "read-only",
-        toolPolicy: "read-only",
-        instructions: "",
-      },
+    roles: [
+      makeTeamRole({
+        id: "researcher",
+        permissions: "read-only",
+        allowBash: false,
+        maxConcurrency: 1,
+        provider: "openai",
+        model: "gpt-5",
+        thinking: "medium",
+        whenToUse: "Research",
+      }),
+      makeTeamRole({
+        id: "tech-lead",
+        permissions: "write",
+        allowBash: true,
+        maxConcurrency: 1,
+        provider: "openai",
+        model: "gpt-5",
+        thinking: "high",
+        whenToUse: "Skeleton",
+      }),
+      makeTeamRole({
+        id: "engineer",
+        permissions: "write",
+        allowBash: true,
+        maxConcurrency: 4,
+        provider: "openai",
+        model: "gpt-5",
+        thinking: "high",
+        whenToUse: "Implementation",
+      }),
+      makeTeamRole({
+        id: "debugger",
+        permissions: "write",
+        allowBash: true,
+        maxConcurrency: 1,
+        provider: "openai",
+        model: "gpt-5",
+        thinking: "medium",
+        whenToUse: "Repair",
+      }),
+      makeTeamRole({
+        id: "reviewer",
+        permissions: "read-only",
+        allowBash: false,
+        maxConcurrency: 1,
+        provider: "openai",
+        model: "gpt-5",
+        thinking: "medium",
+        whenToUse: "Independent review",
+      }),
+      makeTeamRole({
+        id: "specialist",
+        permissions: "read-only",
+        allowBash: false,
+        maxConcurrency: 1,
+        enabledInModes: [],
+        provider: "openai",
+        model: "gpt-5",
+        thinking: "xhigh",
+        whenToUse: "High-risk review",
+      }),
     ],
-    dynamicRoles: [
-      {
-        pattern: "engineer-*",
-        tier: "fast-coder",
-        upgradeTiers: ["core-builder"],
-        isolation: "worktree",
-        toolPolicy: "scoped-writer",
-        maxInstances: 4,
-        instructions: "",
-      },
-    ],
   });
-
-  const makeRoute = (
-    provider: string,
-    model: string,
-    reasoningEffort: "low" | "medium" | "high" = "medium",
-    maxConcurrency = 2,
-    toolPolicy = "scoped-writer",
-  ) => ({
-    host: "local",
-    os: "linux" as const,
-    capabilities: [],
-    transportMode: "direct-mcp" as const,
-    primary: { provider, model, reasoningEffort },
-    fallback: [],
-    toolPolicy,
-    maxConcurrency,
-  });
-
-  const profile = HostRouteProfileSchema.parse({
-    version: 1,
-    toolPolicies: {
-      "read-only": {
-        allowWrite: false,
-        enforceTaskInScope: false,
-        allowShell: ["git-read"],
-        allowNetwork: false,
-      },
-      "doc-writer": {
-        allowWrite: true,
-        enforceTaskInScope: false,
-        allowShell: ["git-read"],
-        allowNetwork: false,
-      },
-      "scoped-writer": {
-        allowWrite: true,
-        enforceTaskInScope: true,
-        allowShell: ["build", "test"],
-        allowNetwork: false,
-      },
-    },
-    tiers: {
-      "planner-fast": makeRoute("openai", "gpt-5", "medium", 2, "read-only"),
-      "architect-brain": makeRoute("anthropic", "claude-opus-4", "medium", 1, "doc-writer"),
-      "core-builder": makeRoute("openai", "gpt-5", "medium", 2, "scoped-writer"),
-      "fast-coder": makeRoute("openai", "gpt-5", "high", 2, "scoped-writer"),
-      "fast-mechanical": makeRoute("openai", "gpt-5", "medium", 2, "scoped-writer"),
-      "fast-researcher": makeRoute("openai", "gpt-5", "high", 3, "read-only"),
-      "fast-verifier": makeRoute("openai", "gpt-5", "medium", 2, "scoped-writer"),
-      "security-principal": makeRoute("anthropic", "claude-opus-4", "medium", 1, "read-only"),
-      "hetero-reviewer": makeRoute("openai", "gpt-5", "high", 2, "read-only"),
-      "stall-inspector": makeRoute("openai", "gpt-5-mini", "medium", 2, "read-only"),
-    },
-    stallTriage: {
-      enabled: true,
-      reasoningEffort: "medium",
-      tier: "stall-inspector",
-    },
-  });
-
-  return { team, profile };
+  return { team };
 }
 
 describe("verify-config loader & zero-subprocess auto-probe", () => {
@@ -468,14 +422,14 @@ describe("MODE_POLICY_TABLE.verificationPolicy & RunOverlay governance helpers",
         { kind: "implementation", difficulty: "L" },
         { reviewQuorum: 1 },
       ),
-    ).toBe(2);
+    ).toBe(1);
     expect(
       resolveEffectiveReviewQuorum(
         "contract",
         { kind: "repair", difficulty: "X" },
         { reviewQuorum: 1 },
       ),
-    ).toBe(2);
+    ).toBe(1);
     expect(
       resolveEffectiveReviewQuorum(
         "team",
@@ -957,275 +911,69 @@ describe("matchByPathGlob, isDocsOnlyScope, resolveTaskVerifyCommands & amendTas
   });
 });
 
-describe("applyRunRouteOverlay", () => {
-  it("merges three layers (RunOverlay > Workspace > Global) without mutating inputs", () => {
-    const globalProfile = makeRouteProfile({
-      stallTriage: {
-        enabled: true,
-        phase2AutoGraceEnabled: false,
-        allowTimelineSeqFallbackWhenNoUsageDelta: false,
-        l2AttachWindowMs: 0,
-        tier: "stall-inspector",
-        reasoningEffort: "medium",
-        timeoutMs: 15_000,
-        maxOutputTokens: 256,
-        maxActivities: 8,
-        maxInputChars: 3_000,
-        snapshotPrevChars: 800,
-        snapshotNowChars: 1_200,
-        maxInputTokens: 2_000,
-        graceWriteTtlMs: 180_000,
-        graceExploreTtlMs: 240_000,
-        hardZeroOutputWallMsSM: 480_000,
-        hardZeroOutputWallMsLXExplore: 780_000,
-        minConfidenceForGrace: 0.7,
-        maxConcurrentTriage: 2,
-        cooldownMsPerAttempt: 60_000,
-      },
-    });
-    const workspaceProfile = mergeRouteOverlay(globalProfile, {
-      tiers: {
-        ...globalProfile.tiers,
-        dev: {
-          ...globalProfile.tiers.dev!,
-          primary: {
-            provider: "anthropic",
-            model: "claude-sonnet-4",
-            reasoningEffort: "medium",
-          },
-        },
-      },
-    });
-    const snapshotBefore = JSON.stringify(workspaceProfile);
-    const runOverlay: RunOverlay = {
-      tiers: {
-        dev: {
-          primary: { reasoningEffort: "low" },
-          fallback: [
-            { provider: "openai", model: "gpt-5-mini", on: ["RATE_LIMIT"] },
-          ],
-          maxConcurrency: 5,
-        },
-      },
-      stallTriage: {
-        reasoningEffort: "low",
-      },
-    };
-    const overlayBefore = JSON.stringify(runOverlay);
-
-    const res = applyRunRouteOverlay(workspaceProfile, runOverlay);
-    expect(res.ok).toBe(true);
-    if (!res.ok) return;
-
-    expect(res.value.tiers.dev?.primary).toEqual({
-      provider: "anthropic",
-      model: "claude-sonnet-4",
-      reasoningEffort: "low",
-    });
-    expect(res.value.tiers.dev?.toolPolicy).toBe("scoped-writer");
-    expect(res.value.tiers.dev?.maxConcurrency).toBe(5);
-    expect(res.value.tiers.dev?.fallback).toEqual([
-      { provider: "openai", model: "gpt-5-mini", on: ["RATE_LIMIT"] },
-    ]);
-    // Unspecified stallTriage fields preserved (no inner defaults overwriting timeoutMs).
-    expect(res.value.stallTriage?.reasoningEffort).toBe("low");
-    expect(res.value.stallTriage?.timeoutMs).toBe(15_000);
-    // Zero mutation.
-    expect(JSON.stringify(workspaceProfile)).toBe(snapshotBefore);
-    expect(JSON.stringify(runOverlay)).toBe(overlayBefore);
-  });
-
-  it("rejects unknown tierId, toolPolicy override, and disallowed worker-only host", () => {
-    const profile = makeRouteProfile({
-      hosts: {
-        "worker-box": {
-          role: "worker-only",
-          allowedTiers: ["dev"],
-          capabilities: [],
-        },
-      },
-    });
-
-    const unknownTier = applyRunRouteOverlay(profile, {
-      tiers: { "does-not-exist": { maxConcurrency: 1 } },
-    });
-    expect(unknownTier.ok).toBe(false);
-    if (!unknownTier.ok) {
-      expect(unknownTier.error.code).toBe("ERR_CONTRACT_VIOLATION");
-      expect(unknownTier.error.details?.reason).toBe("ERR_UNKNOWN_TIER");
-    }
-
-    const toolPolicyAttempt = applyRunRouteOverlay(profile, {
-      tiers: {
-        dev: { toolPolicy: "merge-integrator" },
-      },
-    } as unknown as RunOverlay);
-    expect(toolPolicyAttempt.ok).toBe(false);
-    if (!toolPolicyAttempt.ok) {
-      expect(toolPolicyAttempt.error.code).toBe("ERR_CONTRACT_VIOLATION");
-      expect(toolPolicyAttempt.error.details?.reason).toBe(
-        "ERR_TOOL_POLICY_OVERRIDE_FORBIDDEN",
-      );
-    }
-
-    const hostBlocked = applyRunRouteOverlay(profile, {
-      tiers: {
-        lead: { host: "worker-box" },
-      },
-    });
-    expect(hostBlocked.ok).toBe(false);
-    if (!hostBlocked.ok) {
-      expect(hostBlocked.error.code).toBe("ERR_CONTRACT_VIOLATION");
-      expect(hostBlocked.error.details?.reason).toBe("ERR_HOST_TIER_DISALLOWED");
-    }
-  });
-});
-
-describe("config-patch engine, semantic diff & 4 built-in recipes", () => {
-  it("applies all 7 ConfigPatchOp types purely without mutating inputs and emits semantic diff", () => {
-    const { team, profile } = makeSharedTeamsFixture();
+describe("config-patch engine, semantic diff & 4 flat recipes", () => {
+  it("applies all flat ConfigPatchOp types purely without mutating inputs and emits semantic diff", () => {
+    const { team } = makeSharedTeamsFixture();
     const beforeTeamJson = JSON.stringify(team);
-    const beforeProfileJson = JSON.stringify(profile);
 
-    const res = applyConfigPatchOps(
-      [team],
-      profile,
-      [
-        {
-          op: "set_tier_route",
-          tierId: "custom-tier",
-          route: {
-            host: "local",
-            os: "linux",
-            capabilities: [],
-            transportMode: "direct-mcp",
-            primary: { provider: "google", model: "gemini-helium", reasoningEffort: "high" },
-            fallback: [],
-            toolPolicy: "read-only",
-            maxConcurrency: 1,
-          },
+    const res = applyConfigPatchOps([team], [
+      {
+        op: "upsert_role",
+        teamId: "agy-team",
+        role: {
+          id: "security-auditor",
+          permissions: "read-only",
+          allowBash: false,
+          maxConcurrency: 1,
+          enabledInModes: ["team", "contract"],
+          provider: "anthropic",
+          model: "claude-sonnet-4",
+          thinking: "high",
+          whenToUse: "Audit security.",
         },
-        {
-          op: "update_tier_field",
-          tierId: "fast-coder",
-          field: "primary.reasoningEffort",
-          value: "low",
-        },
-        {
-          op: "update_tier_field",
-          tierId: "fast-coder",
-          field: "primary.provider",
-          value: "anthropic",
-        },
-        {
-          op: "update_tier_field",
-          tierId: "fast-coder",
-          field: "primary.model",
-          value: "claude-haiku-4",
-        },
-        {
-          op: "update_tier_field",
-          tierId: "fast-coder",
-          field: "toolPolicy",
-          value: null,
-        },
-        {
-          op: "upsert_anchor",
-          teamName: "agy-team",
-          anchor: {
-            role: "security-auditor",
-            tier: "security-principal",
-            singleton: true,
-            isolation: "read-only",
-            toolPolicy: "read-only",
-            instructions: "Audit security.",
-          },
-        },
-        {
-          op: "upsert_dynamic_role",
-          teamName: "agy-team",
-          dynamicRole: {
-            pattern: "qa-*",
-            tier: "fast-verifier",
-            upgradeTiers: [],
-            isolation: "worktree",
-            toolPolicy: "scoped-writer",
-            maxInstances: 2,
-            instructions: "",
-          },
-        },
-        {
-          op: "remove_role",
-          teamName: "agy-team",
-          roleKind: "anchor",
-          identifier: "architect",
-        },
-        {
-          op: "set_team_field",
-          teamName: "agy-team",
-          field: "defaultMode",
-          value: "contract",
-        },
-        {
-          op: "set_stall_triage",
-          patch: { reasoningEffort: "low", timeoutMs: 12_000 },
-        },
-      ],
-    );
+      },
+      { op: "update_role_field", teamId: "agy-team", roleId: "engineer", field: "thinking", value: "low" },
+      { op: "update_role_field", teamId: "agy-team", roleId: "engineer", field: "provider", value: "anthropic" },
+      { op: "update_role_field", teamId: "agy-team", roleId: "engineer", field: "model", value: "claude-sonnet-4" },
+      { op: "update_role_field", teamId: "agy-team", roleId: "engineer", field: "allowBash", value: null },
+      { op: "remove_role", teamId: "agy-team", roleId: "specialist" },
+      { op: "set_team_field", teamId: "agy-team", field: "defaultMode", value: "contract" },
+      { op: "set_team_field", teamId: "agy-team", field: "defaultGate", value: "risk-gate" },
+    ]);
 
     expect(res.ok).toBe(true);
     if (!res.ok) return;
 
-    expect(res.value.profile.tiers["custom-tier"]).toBeDefined();
-    expect(res.value.profile.tiers["fast-coder"]?.primary).toEqual({
-      provider: "anthropic",
-      model: "claude-haiku-4",
-      reasoningEffort: "low",
-    });
-    expect(res.value.profile.tiers["fast-coder"]?.toolPolicy).toBeUndefined();
-    expect(res.value.teams[0]?.anchors.map((a) => a.role)).toEqual([
-      "hetero-reviewer",
-      "security-auditor",
-    ]);
-    expect(res.value.teams[0]?.dynamicRoles.map((r) => r.pattern)).toContain(
-      "qa-*",
-    );
-    expect(res.value.teams[0]?.defaultMode).toBe("contract");
-    expect(res.value.profile.stallTriage?.reasoningEffort).toBe("low");
-    expect(res.value.profile.stallTriage?.timeoutMs).toBe(12_000);
-    expect(res.value.diff.length).toBeGreaterThanOrEqual(9);
+    const out = res.value.teams[0]!;
+    expect(out.roles.map((r) => r.id)).toContain("security-auditor");
+    expect(out.roles.map((r) => r.id)).not.toContain("specialist");
+    const engineer = out.roles.find((r) => r.id === "engineer")!;
+    expect(engineer.provider).toBe("anthropic");
+    expect(engineer.model).toBe("claude-sonnet-4");
+    expect(engineer.thinking).toBe("low");
+    expect(engineer.allowBash).toBeUndefined();
+    expect(out.defaultMode).toBe("contract");
+    expect(out.defaultGate).toBe("risk-gate");
+    expect(res.value.diff.length).toBeGreaterThanOrEqual(8);
 
-    // generateSemanticDiff agrees with before/after delta.
-    const directDiff = generateSemanticDiff(
-      [team],
-      profile,
-      res.value.teams,
-      res.value.profile,
-    );
-    expect(directDiff.some((d) => d.target === "custom-tier" && d.kind === "added")).toBe(true);
-    expect(directDiff.some((d) => d.target === "agy-team/architect" && d.kind === "removed")).toBe(true);
-
-    // Zero input mutation.
+    const directDiff = generateSemanticDiff([team], res.value.teams);
+    expect(directDiff.some((d) => d.target === "security-auditor" && d.kind === "added")).toBe(true);
+    expect(directDiff.some((d) => d.target === "specialist" && d.kind === "removed")).toBe(true);
+    expect(directDiff.some((d) => d.target === "engineer" && d.field === "provider")).toBe(true);
     expect(JSON.stringify(team)).toBe(beforeTeamJson);
-    expect(JSON.stringify(profile)).toBe(beforeProfileJson);
   });
 
   it("returns ERR_NOT_FOUND for missing targets in applyConfigPatchOps", () => {
-    const { team, profile } = makeSharedTeamsFixture();
-    const res = applyConfigPatchOps([team], profile, [
-      {
-        op: "remove_role",
-        teamName: "agy-team",
-        roleKind: "dynamic",
-        identifier: "missing-*",
-      },
+    const { team } = makeSharedTeamsFixture();
+    const res = applyConfigPatchOps([team], [
+      { op: "remove_role", teamId: "agy-team", roleId: "missing" },
     ]);
     expect(res.ok).toBe(false);
     if (!res.ok) expect(res.error.code).toBe("ERR_NOT_FOUND");
   });
 
-  it("builds and applies all 4 real SHARED_TIERS recipes safely", () => {
-    const { team, profile } = makeSharedTeamsFixture();
+  it("builds and applies all 4 flat recipes safely", () => {
+    const { team } = makeSharedTeamsFixture();
     const providers = [
       {
         id: "openai",
@@ -1247,100 +995,76 @@ describe("config-patch engine, semantic diff & 4 built-in recipes", () => {
       },
     ];
 
-    // 1. cost_saver
-    const cost = buildRecipePatchOps("cost_saver", {
-      teams: [team],
-      profile,
-      providers,
-    });
+    const cost = buildRecipePatchOps("cost_saver", { teams: [team], providers });
     expect(cost.errors).toEqual([]);
-    const costApplied = applyConfigPatchOps([team], profile, cost.ops);
+    const costApplied = applyConfigPatchOps([team], cost.ops);
     expect(costApplied.ok).toBe(true);
     if (costApplied.ok) {
-      expect(costApplied.value.profile.tiers["fast-coder"]?.primary.reasoningEffort).toBe("low");
-      expect(costApplied.value.profile.tiers["fast-coder"]?.primary.model).toBe("gpt-5-mini");
-      expect(costApplied.value.profile.tiers["fast-mechanical"]?.primary.reasoningEffort).toBe("low");
-      expect(costApplied.value.profile.tiers["fast-researcher"]?.primary.reasoningEffort).toBe("low");
-      expect(costApplied.value.profile.tiers["fast-verifier"]?.primary.reasoningEffort).toBe("low");
-      expect(costApplied.value.profile.tiers["planner-fast"]?.primary.reasoningEffort).toBe("low");
-      expect(costApplied.value.profile.stallTriage?.reasoningEffort).toBe("low");
-      // Protected tiers untouched.
-      expect(costApplied.value.profile.tiers["security-principal"]?.primary.reasoningEffort).toBe("medium");
-      expect(costApplied.value.profile.tiers["hetero-reviewer"]?.primary.reasoningEffort).toBe("high");
+      const roles = costApplied.value.teams[0]!.roles;
+      expect(roles.find((r) => r.id === "engineer")?.model).toBe("gpt-5-mini");
+      expect(roles.find((r) => r.id === "engineer")?.thinking).toBe("low");
+      expect(roles.find((r) => r.id === "researcher")?.thinking).toBe("low");
+      expect(roles.find((r) => r.id === "debugger")?.thinking).toBe("low");
+      expect(roles.find((r) => r.id === "tech-lead")?.thinking).toBe("high");
+      expect(roles.find((r) => r.id === "reviewer")?.thinking).toBe("medium");
+      expect(roles.find((r) => r.id === "specialist")?.thinking).toBe("xhigh");
     }
 
-    // 2. max_quality
-    const quality = buildRecipePatchOps("max_quality", {
-      teams: [team],
-      profile,
-      providers,
-    });
+    const quality = buildRecipePatchOps("max_quality", { teams: [team], providers });
     expect(quality.errors).toEqual([]);
-    const qualityApplied = applyConfigPatchOps([team], profile, quality.ops);
+    const qualityApplied = applyConfigPatchOps([team], quality.ops);
     expect(qualityApplied.ok).toBe(true);
     if (qualityApplied.ok) {
-      expect(qualityApplied.value.profile.tiers["architect-brain"]?.primary.reasoningEffort).toBe("high");
-      expect(qualityApplied.value.profile.tiers["core-builder"]?.primary.reasoningEffort).toBe("high");
-      expect(qualityApplied.value.profile.tiers["security-principal"]?.primary.reasoningEffort).toBe("high");
-      expect(qualityApplied.value.teams[0]?.defaultMode).toBe("contract");
-      expect(qualityApplied.value.teams[0]?.defaultGate).toBe("risk-gate");
+      const out = qualityApplied.value.teams[0]!;
+      expect(out.roles.find((r) => r.id === "debugger")?.thinking).toBe("high");
+      expect(out.roles.find((r) => r.id === "reviewer")?.thinking).toBe("high");
+      expect(out.defaultMode).toBe("contract");
+      expect(out.defaultGate).toBe("risk-gate");
     }
 
-    // 3. fast_iteration
-    const fast = buildRecipePatchOps("fast_iteration", {
-      teams: [team],
-      profile,
-      providers,
-    });
+    const fast = buildRecipePatchOps("fast_iteration", { teams: [team], providers });
     expect(fast.errors).toEqual([]);
-    const fastApplied = applyConfigPatchOps([team], profile, fast.ops);
+    const fastApplied = applyConfigPatchOps([team], fast.ops);
     expect(fastApplied.ok).toBe(true);
     if (fastApplied.ok) {
-      expect(fastApplied.value.teams[0]?.defaultMode).toBe("team");
-      expect(fastApplied.value.teams[0]?.defaultGate).toBe("brief-confirm");
-      expect(fastApplied.value.profile.tiers["fast-coder"]?.maxConcurrency).toBe(4);
-      expect(fastApplied.value.profile.tiers["fast-mechanical"]?.primary.reasoningEffort).toBe("low");
-      expect(fastApplied.value.profile.stallTriage?.enabled).toBe(true);
+      const out = fastApplied.value.teams[0]!;
+      expect(out.defaultMode).toBe("team");
+      expect(out.defaultGate).toBe("brief-confirm");
+      expect(out.roles.find((r) => r.id === "engineer")?.maxConcurrency).toBe(6);
+      expect(out.roles.find((r) => r.id === "debugger")?.thinking).toBe("low");
     }
 
-    // 4a. enable_hetero_review picks different provider than core-builder
-    const hetero = buildRecipePatchOps("enable_hetero_review", {
-      teams: [team],
-      profile,
-      providers,
-    });
+    const hetero = buildRecipePatchOps("enable_hetero_review", { teams: [team], providers });
     expect(hetero.errors).toEqual([]);
     expect(hetero.warnings).toEqual([]);
-    const heteroApplied = applyConfigPatchOps([team], profile, hetero.ops);
+    const heteroApplied = applyConfigPatchOps([team], hetero.ops);
     expect(heteroApplied.ok).toBe(true);
     if (heteroApplied.ok) {
-      expect(heteroApplied.value.profile.tiers["hetero-reviewer"]?.primary.provider).toBe("anthropic");
-      expect(heteroApplied.value.profile.tiers["hetero-reviewer"]?.primary.provider).not.toBe(
-        heteroApplied.value.profile.tiers["core-builder"]?.primary.provider,
+      const out = heteroApplied.value.teams[0]!;
+      expect(out.roles.find((r) => r.id === "reviewer")?.provider).toBe("anthropic");
+      expect(out.roles.find((r) => r.id === "reviewer")?.provider).not.toBe(
+        out.roles.find((r) => r.id === "engineer")?.provider,
       );
+      expect(out.roles.find((r) => r.id === "specialist")?.provider).toBe("anthropic");
     }
 
-    // 4b. enable_hetero_review fallback: single ready provider -> different model + warning
     const singleProvider = buildRecipePatchOps("enable_hetero_review", {
       teams: [team],
-      profile,
       providers: [providers[0]!],
     });
     expect(singleProvider.errors).toEqual([]);
     expect(singleProvider.warnings.length).toBeGreaterThan(0);
-    const singleApplied = applyConfigPatchOps([team], profile, singleProvider.ops);
+    const singleApplied = applyConfigPatchOps([team], singleProvider.ops);
     expect(singleApplied.ok).toBe(true);
     if (singleApplied.ok) {
-      expect(singleApplied.value.profile.tiers["hetero-reviewer"]?.primary.model).toBe("gpt-5-mini");
+      expect(singleApplied.value.teams[0]!.roles.find((r) => r.id === "reviewer")?.model).toBe(
+        "gpt-5-mini",
+      );
     }
 
-    // 4c. enable_hetero_review blocked when no alternative exists
     const blockedHetero = buildRecipePatchOps("enable_hetero_review", {
       teams: [team],
-      profile,
-      providers: [
-        { id: "openai", ready: true, models: [{ id: "gpt-5" }] },
-      ],
+      providers: [{ id: "openai", ready: true, models: [{ id: "gpt-5" }] }],
     });
     expect(blockedHetero.errors.length).toBeGreaterThan(0);
     expect(blockedHetero.ops).toEqual([]);

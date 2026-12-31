@@ -206,7 +206,6 @@ function makeCaptain(overrides?: Partial<CaptainCardSummary>): CaptainCardSummar
     agentId: "cap-agent-1",
     hostId: "local",
     hostLabel: "Local Host",
-    tier: "captain",
     provider: "claude",
     model: "claude-opus-4-6",
     wakePaused: false,
@@ -217,8 +216,6 @@ function makeCaptain(overrides?: Partial<CaptainCardSummary>): CaptainCardSummar
 function makeMember(overrides?: Partial<MemberCardItem>): MemberCardItem {
   return {
     role: "lead-engineer",
-    tier: "core-builder",
-    tierSummary: "Core builder",
     roleInstructionsHeadline: "Implements Wave 3B core components",
     state: "working",
     provider: "claude",
@@ -250,15 +247,12 @@ function makeProps(overrides?: Partial<MembersViewProps>): MembersViewProps {
       makeMember(),
       makeMember({
         role: "verifier",
-        tier: "reviewer",
-        tierSummary: "Independent verifier",
         roleInstructionsHeadline: "Reviews Wave 3B changes",
         state: "stalled",
         hostId: "host-remote",
         hostLabel: "Remote GPU",
         hostOnline: false,
         agentId: "agent-rev-1",
-        lastFallbackNote: "fallback: flash-lite",
         activeTasks: [
           { id: "t-202", title: "Review Wave 3B", status: "doing", kind: "review", stalled: false },
         ],
@@ -271,8 +265,6 @@ function makeProps(overrides?: Partial<MembersViewProps>): MembersViewProps {
     retired: [
       makeMember({
         role: "scout-1",
-        tier: "fast-scout",
-        tierSummary: "Fast scout",
         roleInstructionsHeadline: "Initial codebase exploration",
         state: "retired",
         agentId: "agent-scout-1",
@@ -296,7 +288,6 @@ function makeProps(overrides?: Partial<MembersViewProps>): MembersViewProps {
     onOpenSession: vi.fn(),
     onJumpToTask: vi.fn(),
     onFilterTasksByRole: vi.fn(),
-    onUpgradeMember: vi.fn(async () => undefined),
     onResumeCaptainWake: vi.fn(async () => undefined),
     ...overrides,
   };
@@ -345,7 +336,6 @@ describe("MembersView", () => {
     const onOpenSession = vi.fn();
     const onJumpToTask = vi.fn();
     const onFilterTasksByRole = vi.fn();
-    const onUpgradeMember = vi.fn(async () => undefined);
     const onClearFocusedRole = vi.fn();
     const onResumeCaptainWake = vi.fn(async () => undefined);
     const props = makeProps({
@@ -354,7 +344,6 @@ describe("MembersView", () => {
       onOpenSession,
       onJumpToTask,
       onFilterTasksByRole,
-      onUpgradeMember,
       onClearFocusedRole,
       onResumeCaptainWake,
     });
@@ -363,8 +352,8 @@ describe("MembersView", () => {
 
     const highlightedCard = findByTestId(tree, "orch-member-card-verifier")[0]!;
     expect(resolveStyle(highlightedCard).borderColor).toBe(darkTheme.colors.accent);
-    expect(findByTestId(highlightedCard, "orch-member-fallback-verifier")).toHaveLength(1);
-    expect(collectText(highlightedCard)).toContain("fallback: flash-lite");
+    expect(collectText(highlightedCard)).toContain("claude/claude-sonnet-4-5");
+    expect(collectText(highlightedCard)).toContain("Reviews Wave 3B changes");
 
     const clearFocusBtn = findByTestId(tree, "orch-members-clear-focus-btn")[0]!;
     (clearFocusBtn.props.onPress as () => void)();
@@ -396,11 +385,7 @@ describe("MembersView", () => {
     (viewTasksBtn.props.onPress as () => void)();
     expect(onFilterTasksByRole).toHaveBeenCalledWith("lead-engineer");
 
-    const upgradeBtn = findByTestId(tree, "orch-member-upgrade-lead-engineer")[0]!;
-    expect((resolveStyle(upgradeBtn).minHeight as number) >= 44).toBe(true);
-    (upgradeBtn.props.onPress as () => void)();
-    await Promise.resolve();
-    expect(onUpgradeMember).toHaveBeenCalledWith("lead-engineer", "t-101");
+    expect(findByTestId(tree, "orch-member-upgrade-lead-engineer")).toHaveLength(0);
   });
 
   it("meets WCAG AA >= 4.5:1 contrast across dark and light themes and leaks no raw zh enums", () => {
@@ -421,34 +406,31 @@ describe("MembersView", () => {
     }
   });
 
-  it("W3-F3: renders dismissible members actionError banner and disables upgrade when canUpgrade=false", () => {
+  it("W3-F3: renders dismissible members actionError banner with no runtime upgrade control", () => {
     const onDismiss = vi.fn();
-    const onUpgrade = vi.fn(async () => undefined);
     for (const theme of [darkTheme, lightTheme]) {
       clearHooks();
       const props = makeProps({
         theme,
         actionError: {
           scope: "members",
-          code: "ERR_NO_UPGRADE_TIER",
-          message: "No upgrade tier configured",
-          hint: "Add upgradeTiers to topology",
+          code: "ERR_NO_PROVIDER",
+          message: "Model claude/claude-sonnet-4-5 is not ready; no fallback model is substituted",
+          hint: "Configure a ready direct provider/model for the role",
         },
         onDismissActionError: onDismiss,
-        onUpgradeMember: onUpgrade,
         groups: {
-          active: [makeMember({ canUpgrade: false })],
+          active: [makeMember()],
           retired: [],
         },
       });
       const tree = renderStateful(() => MembersView(props));
       assertAllTextContrast(tree, theme.colors.surface0);
       expect(findByTestId(tree, "orch-members-error-banner")).toHaveLength(1);
-      expect(collectText(tree)).toContain("No upgrade tier configured");
+      expect(collectText(tree)).toContain("no fallback model is substituted");
       const dismissBtn = findByTestId(tree, "orch-members-error-dismiss")[0]!;
       (dismissBtn.props.onPress as () => void)();
-      const upgradeBtn = findByTestId(tree, "orch-member-upgrade-lead-engineer")[0]!;
-      expect(upgradeBtn.props.disabled).toBe(true);
+      expect(findByTestId(tree, "orch-member-upgrade-lead-engineer")).toHaveLength(0);
     }
     expect(onDismiss).toHaveBeenCalledTimes(2);
   });

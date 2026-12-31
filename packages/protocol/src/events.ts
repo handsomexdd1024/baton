@@ -2,12 +2,11 @@ import { z } from "zod";
 import {
   AgentRefSchema,
   EpochMsSchema,
-  FallbackTriggerSchema,
   HumanGateSchema,
   MergeStrategySchema,
   RunModeSchema,
 } from "./team.js";
-import { VerdictValueSchema } from "./task.js";
+import { ReviewScopeSchema, VerdictValueSchema } from "./task.js";
 import {
   ApprovalKindSchema,
   ApprovalStatusSchema,
@@ -128,7 +127,9 @@ export const OrchEventSchema = z.discriminatedUnion("type", [
   OrchEventBaseSchema.extend({
     type: z.literal("review.verdict"),
     taskId: z.string(),
-    reviewedTaskId: z.string(),
+    reviewedTaskId: z.string().optional(),
+    reviewScope: ReviewScopeSchema.optional(),
+    reviewTargetHead: z.string().min(1).optional(),
     verdict: VerdictValueSchema,
   }),
   OrchEventBaseSchema.extend({
@@ -198,29 +199,13 @@ export const OrchEventSchema = z.discriminatedUnion("type", [
   OrchEventBaseSchema.extend({
     type: z.literal("role.spawned"),
     role: z.string(),
-    tier: z.string(),
     agentRef: AgentRefSchema,
     degraded: z.array(z.string()),
-  }),
-  OrchEventBaseSchema.extend({
-    type: z.literal("role.upgraded"),
-    role: z.string(),
-    fromTier: z.string(),
-    toTier: z.string(),
-    newAgentRef: AgentRefSchema,
   }),
   OrchEventBaseSchema.extend({
     type: z.literal("role.retired"),
     role: z.string(),
     reason: z.string().optional(),
-  }),
-  OrchEventBaseSchema.extend({
-    type: z.literal("route.fallback"),
-    role: z.string(),
-    tier: z.string(),
-    trigger: FallbackTriggerSchema,
-    fromModel: z.string(),
-    toModel: z.string(),
   }),
   OrchEventBaseSchema.extend({
     type: z.literal("approval.requested"),
@@ -257,7 +242,6 @@ export const StallTriageRecommendedActionSchema = z.enum([
   "grace_wait",
   "steer_write_now",
   "amend_or_split",
-  "upgrade",
   "reassign",
   "unblock_or_park",
   "escalate_or_observe",
@@ -314,7 +298,6 @@ export const STALL_TRIAGE_RESULT_JSON_SCHEMA = {
         "grace_wait",
         "steer_write_now",
         "amend_or_split",
-        "upgrade",
         "reassign",
         "unblock_or_park",
         "escalate_or_observe",
@@ -380,7 +363,6 @@ export const StallTriageModelUsedSchema = z.object({
   provider: z.string().min(1),
   model: z.string().min(1),
   reasoningEffort: z.enum(["low", "medium"]),
-  fallbackUsed: z.boolean(),
 });
 export type StallTriageModelUsed = z.infer<typeof StallTriageModelUsedSchema>;
 

@@ -454,6 +454,9 @@ export async function expectContainerNoHorizontalOverflow(
 
       if (
         el.clientWidth > 0 &&
+        el.tagName !== "INPUT" &&
+        el.tagName !== "TEXTAREA" &&
+        el.tagName !== "SELECT" &&
         !isTruncatedSingleLineText(el, cs) &&
         el.scrollWidth > el.clientWidth + 1
       ) {
@@ -778,11 +781,15 @@ export async function expectAccessibleButton(
   await expect(locator, `${label} should be visible`).toBeVisible();
   await expect(locator, `${label} role`).toHaveAttribute("role", "button");
   await expect(locator, `${label} aria-label`).toHaveAttribute("aria-label", /.+/);
-  const box = await locator.boundingBox();
-  expect(
-    box?.height ?? 0,
-    `${label} touch target height >= ${minHeight}px`,
-  ).toBeGreaterThanOrEqual(minHeight);
+  await expect
+    .poll(
+      async () => (await locator.boundingBox())?.height ?? 0,
+      {
+        message: `${label} touch target height >= ${minHeight}px`,
+        timeout: 5_000,
+      },
+    )
+    .toBeGreaterThanOrEqual(minHeight);
 }
 
 /**

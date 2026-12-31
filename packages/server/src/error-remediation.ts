@@ -124,20 +124,11 @@ function buildContext(
 ): Record<string, unknown> | undefined {
   if (!state) return undefined;
   const task: TaskContract | undefined = taskId ? state.tasks[taskId] : undefined;
-  const tiers = capList(
-    [
-      ...new Set([
-        ...Object.keys(state.teamTopology?.tiers ?? {}),
-        ...Object.values(state.members).map((member) => member.tier),
-      ]),
-    ].sort(),
-  );
   const context: Record<string, unknown> = {
     runId: state.runId,
     runStatus: state.status,
     taskIds: capList(sortedKeys(state.tasks)),
     roles: capList(Object.keys(state.members).sort()),
-    tiers,
     noteKeys: capList(sortedKeys(state.sharedNotes)),
     mergeEntryIds: capList(state.mergeQueue.map((entry) => entry.id)),
   };
@@ -221,7 +212,6 @@ function remediationForRole(
     const noteKeys = context?.noteKeys as string[] | undefined;
     const mergeIds = context?.mergeEntryIds as string[] | undefined;
     const roles = context?.roles as string[] | undefined;
-    const tiers = context?.tiers as string[] | undefined;
     if (/Shared note/i.test(message) && /not found/i.test(message)) {
       const key = detailsString(details, "key") ?? parseQuoted(message, [/Shared note "([^"]+)"/]) ?? "unknown";
       result = {
@@ -257,30 +247,26 @@ function remediationForRole(
         ],
       };
     } else if (
-      /tier/i.test(message) &&
-      /(not found|not declared|no host route binding|no route)/i.test(message)
+      /ERR_ROLE_UNRESOLVED|no frozen flat team topology|no flat team topology/i.test(message)
     ) {
-      const missing =
-        detailsString(details, "tier") ??
-        parseQuoted(message, [/tier "([^"]+)"/i]) ??
-        "unknown";
+      const missing = detailsString(details, "role") ?? parseQuoted(message, [/role "([^"]+)"/]) ?? roleName ?? "unknown";
       result = {
-        message: `Tier "${missing}" not found; valid tiers: ${idsOrNone(tiers ?? [])}.`,
-        hint: `Use a tier declared by the topology (${idsOrNone(tiers ?? [])}); do not retry the missing tier.`,
+        message: `Role "${missing}" cannot be resolved in this run's flat team topology.${roles !== undefined ? ` Available roles: ${idsOrNone(roles)}.` : ""}`,
+        hint: "No legacy tier/profile/fallback lookup is available; bind the task to a configured flat team role or create a new run with a matching flat team topology.",
         nextSteps: [
-          "Call orch_role(action=\"list\", runId) or orch_status to inspect available tiers.",
-          "Spawn the role with a declared tier/role before messaging it.",
-          "Report a blocker if no declared tier matches the requested capability.",
+          "Inspect the frozen flat team roles via orch_status(runId, includeMembers=true) or the team config.",
+          "Fix the role id on the task/team configuration or use an enabled flat role on orch_tasks(action=\"add\").",
+          "When a legacy snapshot has no resolvable flat role, create a new run with a configured flat team.",
         ],
       };
-    } else if (/Role\b/i.test(message) && /not found/i.test(message)) {
+    } else if (/^Role\b/i.test(message) && /not found/i.test(message)) {
       const missing = parseQuoted(message, [/Role "([^"]+)"/]) ?? "unknown";
       result = {
         message: `Role "${missing}" not found; valid roles: ${idsOrNone(roles ?? [])}.`,
-        hint: `Use a declared or spawned role (${idsOrNone(roles ?? [])}); spawn it before sending messages.`,
+        hint: `Use a declared flat team role (${idsOrNone(roles ?? [])}); adding a task auto-spawns members on dispatch.`,
         nextSteps: [
-          "Call orch_role(action=\"list\", runId) and orch_status to inspect roles.",
-          "Spawn the declared role via orch_role(action=\"spawn\") before messaging it.",
+          "Call orch_status(runId, includeMembers=true) to inspect active members and configured roles.",
+          "Add a task for the declared flat role via orch_tasks(action=\"add\") — missing members auto-spawn on dispatch.",
           "Retry with an exact role name from the topology.",
         ],
       };
@@ -479,7 +465,7 @@ function remediationForRole(
   }
 
   if (error.code === "ERR_CONCURRENCY_LIMIT") {
-    const isRoster = /maxActiveMembers|Dynamic role template|Roster cap/i.test(message);
+    const isRoster = /maxActiveMembers|Roster cap/i.test(message);
     if (isRoster) {
       const max =
         parseQuoted(message, [/maxActiveMembers \((\d+)\)/, /maxInstances \((\d+)\)/]) ??
@@ -488,23 +474,30 @@ function remediationForRole(
         message: /maxActiveMembers|maxInstances/.test(message)
           ? `Roster cap reached (max=${max ?? "?"}); ${message}`
           : `Roster cap reached (max=${max ?? "?"}); wait for a slot before spawning.`,
-        hint: "Active roster/dynamic-role cap reached; spawning again repeats the concurrency error.",
+        hint: "Active roster cap reached; spawning again repeats the concurrency error.",
         nextSteps: [
           "Wait for an active member to finish/retire to free a slot before spawning.",
-          "Ask the user to adjust maxActiveMembers/maxInstances if more capacity is required.",
+          "Ask the user to adjust maxActiveMembers if more capacity is required.",
           "Use idle members or reassign tasks instead of looping spawn retries.",
         ],
       };
     } else {
-      const tier = detailsString(details, "tier") ?? parseQuoted(message, [/tier "([^"]+)"/]) ?? "unknown";
+      const roleId =
+        detailsString(details, "role") ??
+        detailsString(details, "roleFamily") ??
+        parseQuoted(message, [/role "([^"]+)"/]) ??
+        "unknown";
       const max = details.maxConcurrency ?? parseQuoted(message, [/max=(\d+)/]);
+      const instancePool = /live instance slots|instance slot/i.test(message);
       result = {
-        message: `Tier "${tier}" limit reached (max=${max ?? "?"}); task not claimed.`,
-        hint: "Concurrency cap reached for this tier; retrying claim immediately repeats the failure.",
+        message: instancePool
+          ? `All live instance slots for role "${roleId}" are busy (max=${max ?? "?"}); task not claimed.`
+          : `Role "${roleId}" concurrency limit reached (max=${max ?? "?"}); task not claimed.`,
+        hint: "Flat role concurrency cap reached; retrying task/spawn immediately repeats the failure.",
         nextSteps: [
-          "Finish or release an active task to free a slot in your tier, then wait.",
-          "Ask the Captain via member_report(blocker) to raise concurrency or reassign the task.",
-          "Do not loop claim retries while the tier cap is full.",
+          "Finish or release an active task to free a role slot, then wait.",
+          "Ask the Captain via member_report(blocker) to reassign the task to an available flat role.",
+          "Do not loop claim/spawn retries while the role cap is full.",
         ],
       };
     }
@@ -514,9 +507,6 @@ function remediationForRole(
   if (error.code === "ERR_TIER_LIMIT") {
     const mode = detailsString(details, "mode") ?? state?.mode ?? "unknown";
     const tier = detailsString(details, "tier") ?? "";
-    const recommendedMode =
-      detailsString(details, "recommendedMode") ??
-      (mode === "none" ? "delegation" : mode === "delegation" ? "team" : mode === "team" ? "contract" : undefined);
     const reason = detailsString(details, "reason");
     const isMember = role === "member";
     if (reason === "independent_review_required") {
@@ -535,89 +525,20 @@ function remediationForRole(
               "Do not retry orch_merge(enqueue) before review passes.",
             ],
       };
-    } else if (mode === "delegation" || tier === "L1") {
-      const targetMode = recommendedMode === "contract" ? "contract" : "team";
-      const targetLabel = targetMode === "contract" ? "L3 (contract)" : "L2 (team)";
-      result = {
-        message: error.message,
-        hint: "L1 (delegation) limits runs to <=4 active light tasks, <=1 concurrent writer, shared-soft/read-only isolation, allows SharedNotes, and disables worktree, review, and MergeQueue.",
-        nextSteps: isMember
-          ? [
-              `Report to the Captain via member_report(kind="blocker") to request escalating the run from L1 (delegation) to ${targetLabel}.`,
-              "Avoid tier-restricted features (worktree, review, MergeQueue) while in L1 (delegation); SharedNotes is allowed.",
-              "Wait for the Captain to escalate or reassign the task before retrying.",
-            ]
-          : [
-              `Call orch_run(action="set_mode", runId="${runId ?? "<runId>"}", mode="${targetMode}") to escalate to ${targetLabel}.`,
-              "Or keep the run within L1 limits (<=4 active light tasks, <=1 concurrent writer, SharedNotes allowed, no worktree/review/merge).",
-              "Inspect current tierPolicy via orch_status(runId) before retrying.",
-            ],
-      };
-    } else if (mode === "team" || tier === "L2") {
-      result = {
-        message: error.message,
-        hint: "L2 (team) runs in-place in shared-soft (<=3 concurrent writers gated by inScope mutex) with SharedNotes and review allowed, and forbids worktree and MergeQueue; escalate to L3 (contract) for worktree/MergeQueue.",
-        nextSteps: isMember
-          ? [
-              "Report to the Captain via member_report(kind=\"blocker\") to request escalating the run from L2 (team) to L3 (contract).",
-              "Use shared-soft/remote-env/remote-git isolation and avoid worktree or MergeQueue while in L2 (team).",
-              "Wait for the Captain to escalate or amend the task before retrying.",
-            ]
-          : [
-              `Call orch_run(action="set_mode", runId="${runId ?? "<runId>"}", mode="contract") to escalate to L3 (contract).`,
-              "Or keep the run in-place under L2 (shared-soft, <=3 concurrent writers with inScope mutex, no worktree/MergeQueue).",
-              "Inspect current tierPolicy via orch_status(runId) before retrying.",
-            ],
-      };
-    } else if (mode === "none" || tier === "L0") {
-      result = {
-        message: error.message,
-        hint: "L0 (none) forbids orchestration tasks, SharedNotes, and MergeQueue; escalate to L1 (delegation) or L2 (team).",
-        nextSteps: isMember
-          ? [
-              "Report to the Captain via member_report(kind=\"blocker\") to request escalating the run from L0 (none) to L1 (delegation) or L2 (team).",
-              "Do not retry task claims or SharedNotes while the run mode is \"none\".",
-              "Wait for the Captain to change the run tier before continuing.",
-            ]
-          : [
-              `Call orch_run(action="set_mode", runId="${runId ?? "<runId>"}", mode="delegation") for quick light tasks.`,
-              `Or call orch_run(action="set_mode", runId="${runId ?? "<runId>"}", mode="team") for multi-task collaboration.`,
-              "Do not retry under mode=\"none\".",
-            ],
-      };
-    } else if (mode === "contract" || tier === "L3") {
-      result = {
-        message: error.message,
-        hint: "L3 (contract) requires phase-2 write tasks to use grade='contract' and isolation in [worktree, remote-env, remote-git] (shared-soft forbidden).",
-        nextSteps: isMember
-          ? [
-              "Report to the Captain via member_report(kind=\"blocker\") that this task violates L3 (contract) grade/isolation requirements.",
-              "Do not retry claiming or editing in shared-soft under L3 (contract).",
-              "Wait for the Captain to amend or promote the task to contract with isolated worktree.",
-            ]
-          : [
-              "Set grade='contract' and isolation='worktree' (or 'remote-env'/'remote-git') for write tasks.",
-              "Keep phase-1 research/architecture/skeleton tasks as read-only or light.",
-              "Retry with a contract-compliant task definition instead of repeating the rejected call.",
-            ],
-      };
     } else {
       result = {
         message: error.message,
-        hint: fallback.hint,
+        hint: `Run mode (${mode}) and frozen enabledRoles are launch-locked. ${fallback.hint}`,
         nextSteps: isMember
           ? [
-              `Report to the Captain via member_report(kind="blocker") to request tier escalation${recommendedMode ? ` to "${recommendedMode}"` : ""}.`,
-              "Avoid retrying the tier-restricted action unchanged.",
-              "Wait for the Captain to update the run mode or reassign the task.",
+              "Report the restricted operation to the Captain via member_report(kind=\"blocker\"); do not retry it unchanged.",
+              "Stay inside the current role's isolation and task contract, or stop and wait for reassignment.",
             ]
-          : recommendedMode
-            ? [
-                `Call orch_run(action="set_mode", runId="${runId ?? "<runId>"}", mode="${recommendedMode}") to escalate.`,
-                "Inspect current tierPolicy via orch_status(runId).",
-                "Do not retry the blocked action unchanged.",
-              ]
-            : [...fallback.nextSteps],
+          : [
+              "Reduce this task to the locked mode's available role/tool policy; a different Run cannot be manufactured by switching this Run's mode.",
+              "If the user genuinely needs another workflow, create a new Run with the chosen mode and flat role bindings before launch.",
+              "Do not attempt dynamic mode migration or task promotion to evade this limit.",
+            ],
       };
     }
     return markExtra(result);
@@ -625,48 +546,18 @@ function remediationForRole(
 
   if (error.code === "ERR_INVALID_STATE") {
     if (details.blockers && typeof details.blockers === "object") {
-      const fromMode = detailsString(details, "from") ?? state?.mode ?? "unknown";
-      const toMode = detailsString(details, "to") ?? "target";
       const blockerMap = details.blockers as Record<string, unknown>;
       const blockerSummary = Object.entries(blockerMap)
         .filter(([, v]) => Array.isArray(v) && v.length > 0)
         .map(([k, v]) => `${k}=${(v as unknown[]).length}`)
         .join(", ");
-      const isUpgradeToL3 = toMode === "contract";
-      const hasSharedSoft =
-        Array.isArray(blockerMap.sharedSoftWriteLeases) &&
-        blockerMap.sharedSoftWriteLeases.length > 0;
-      const hasIncompatible =
-        Array.isArray(blockerMap.incompatibleTasks) &&
-        blockerMap.incompatibleTasks.length > 0;
-      const upgradeHint =
-        hasSharedSoft && !hasIncompatible
-          ? `Cannot escalate from "${fromMode}" to "contract" while shared-soft write leases are active (${blockerSummary}).`
-          : hasIncompatible && !hasSharedSoft
-            ? `Cannot escalate from "${fromMode}" to "contract" while incompatible phase-2 write tasks remain (${blockerSummary}).`
-            : `Cannot escalate from "${fromMode}" to "contract" until upgrade blockers clear (${blockerSummary}).`;
-      const upgradeFirstStep =
-        hasSharedSoft && !hasIncompatible
-          ? "Wait for or cancel/release all in-flight shared-soft write tasks listed in details.blockers.sharedSoftWriteLeases."
-          : hasIncompatible && !hasSharedSoft
-            ? "Promote, amend non-empty inScope/worktree isolation, or cancel/complete tasks in details.blockers.incompatibleTasks."
-            : "Clear details.blockers.sharedSoftWriteLeases (wait/cancel/release) and incompatibleTasks (promote, amend inScope/worktree, or cancel).";
       result = {
         message: error.message,
-        hint: isUpgradeToL3
-          ? upgradeHint
-          : `Cannot downgrade from "${fromMode}" to "${toMode}" while dirty state remains (${blockerSummary}).`,
-        nextSteps: isUpgradeToL3
-          ? [
-              upgradeFirstStep,
-              "Verify zero remaining shared-soft write leases and incompatible tasks via orch_status(runId, includeTasks=true).",
-              `Retry orch_run(action="set_mode", runId="${runId ?? "<runId>"}", mode="contract") once clean.`,
-            ]
-          : [
-              "Finish or cancel active worktrees, contract leases, and pending reviews listed in details.blockers.",
-              "Drain or abort pending MergeQueue entries so mergeQueue is clear.",
-              `Retry orch_run(action="set_mode", runId="${runId ?? "<runId>"}", mode="${toMode}") once blockers are zero.`,
-            ],
+        hint: `Run mode is launch-locked; legacy migration blockers (${blockerSummary}) cannot unlock a mode transition.`,
+        nextSteps: [
+          "Continue the existing Run only within its current mode; do not clear worktrees for a migration that is no longer supported.",
+          "When a different workflow is genuinely needed, create a new Run with the desired mode and flat role bindings before launch.",
+        ],
       };
       return markExtra(result);
     }
@@ -869,36 +760,28 @@ function remediationForRole(
   }
 
   if (error.code === "ERR_CONTRACT_VIOLATION") {
-    const overlayReason = detailsString(details, "reason");
-    if (overlayReason === "ERR_UNKNOWN_TIER") {
-      const missingTier = detailsString(details, "tier") ?? "unknown";
+    const legacyFields = Array.isArray(details?.legacyFields)
+      ? (details.legacyFields as unknown[]).filter((field): field is string => typeof field === "string")
+      : [];
+    if (legacyFields.length > 0 || /Legacy runOverlay field\(s\)/i.test(message)) {
+      const fieldsText = legacyFields.length > 0 ? legacyFields.join(", ") : "unknown";
       result = {
         message: error.message,
-        hint: `RunOverlay references unknown tier "${missingTier}"; use a tier declared in the base host route profile.`,
+        hint: `Legacy RunOverlay field(s) "${fieldsText}" are no longer supported; bind provider/model/thinking and permissions on flat team roles, and configure global MCP in plugin host settings.`,
         nextSteps: [
-          "Inspect valid tier IDs in the configured host route profile.",
-          `Remove or fix runOverlay.tiers["${missingTier}"] and retry orch_run(action="create").`,
-          "Never expect RunOverlay to create new global tiers or mutate disk config.",
+          `Remove legacy field(s) ${fieldsText} from runOverlay.`,
+          "Use only runOverlay fields maxConcurrentWriters, reviewQuorum or stallTriage.",
+          "Bind role model/provider/thinking/permissions on the flat team role, then retry orch_run(action=\"create\").",
         ],
       };
-    } else if (overlayReason === "ERR_TOOL_POLICY_OVERRIDE_FORBIDDEN") {
+    } else if (/Legacy field "team"|teamName/i.test(message)) {
       result = {
         message: error.message,
-        hint: "RunOverlay cannot override toolPolicy to prevent per-run privilege escalation.",
+        hint: "Use a configured flat team name via teamName; legacy team/profile inputs are migrated once and never resolved at runtime.",
         nextSteps: [
-          "Remove toolPolicy from runOverlay.tiers entries.",
-          "Use the workspace/global route configuration when a deliberate policy change is required.",
-          "Retry orch_run(action=\"create\") with allowed fields only (host, primary, fallback, maxConcurrency).",
-        ],
-      };
-    } else if (overlayReason === "ERR_HOST_TIER_DISALLOWED") {
-      result = {
-        message: error.message,
-        hint: "Target host policy (worker-only / allowedTiers) disallows this tier binding in RunOverlay.",
-        nextSteps: [
-          "Choose a host that permits this tier or pick an allowed tier for that host.",
-          "Check host policies (role / allowedTiers) in the route profile.",
-          "Retry orch_run(action=\"create\") with a compliant host binding.",
+          "Pass teamName with a flat team from teams config.",
+          "Remove legacy team/profile fields from the create call.",
+          "Retry orch_run(action=\"create\").",
         ],
       };
     } else if (/forbids empty verifyCommands|requires non-empty verifyCommands/i.test(message)) {
@@ -1039,7 +922,7 @@ function remediationForRole(
         hint: "Default to keeping the Run active and reusing current team members. Only call orch_run(action=\"close\", confirmDisband=true) when the user explicitly requests disbanding or rebuilding the team. 默认保持 Run 活跃并复用团队成员，仅在用户明确要求解散或重建团队时传 confirmDisband: true 调用 close。",
         nextSteps: [
           "Keep the Run active and deliver results to the user without closing; 默认保持 Run 活跃并直接汇报交付结果。",
-          "Reuse existing team members via orch_role(list) or orch_tasks(add); 后续任务直接复用现有团队成员。",
+          "Reuse existing team members via orch_status or orch_tasks(add); 后续任务直接复用现有团队成员。",
           "Only if the user explicitly asks to disband or rebuild the team, retry orch_run(action=\"close\", confirmDisband=true).",
         ],
       };

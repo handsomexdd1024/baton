@@ -19,7 +19,6 @@ import {
 } from "@baton/isolation";
 import type {
   AgentRef,
-  HostRouteProfile,
   TeamTopology,
 } from "@baton/protocol";
 import {
@@ -30,7 +29,7 @@ import {
   ToolRouter,
   dispatchReadyTasks,
 } from "@baton/server";
-import { makeRouteProfile, makeTaskInput, makeTopology } from "../../packages/core/test/fixtures.js";
+import { makeTaskInput, makeTeamRole, makeTopology } from "../../packages/core/test/fixtures.js";
 
 const execFile = promisify(execFileCb);
 
@@ -72,90 +71,35 @@ function makeR1Topology(): TeamTopology {
   return {
     ...base,
     maxActiveMembers: 10,
-    tiers: {
-      ...base.tiers,
-      "remote-git-tier": {
-        summary: "Remote git worker",
-        requiredCapabilities: ["code"],
-      },
-    },
-    dynamicRoles: [
-      ...base.dynamicRoles,
-      {
-        pattern: "reviewer-*",
-        tier: "reviewer",
-        upgradeTiers: [],
-        maxInstances: 2,
-        isolation: "read-only",
-        toolPolicy: "read-only",
-        instructions: "Independent review",
-      },
-      {
-        pattern: "cua-*",
-        tier: "cua",
-        upgradeTiers: [],
-        maxInstances: 2,
-        isolation: "remote-env",
-        toolPolicy: "scoped-writer",
-        instructions: "Windows remote-env worker",
-      },
-      {
-        pattern: "rgit-*",
-        tier: "remote-git-tier",
-        upgradeTiers: [],
-        maxInstances: 2,
-        isolation: "remote-git",
-        toolPolicy: "scoped-writer",
-        instructions: "Remote git worker",
-      },
-    ],
-  };
-}
-
-function makeR1Routes(mcpPort = 4310): HostRouteProfile {
-  const base = makeRouteProfile({ mcpAdvertiseHost: "127.0.0.1", mcpPort });
-  return {
-    ...base,
-    tiers: {
-      ...base.tiers,
-      dev: {
-        ...base.tiers.dev!,
-        host: "local",
-        transportMode: "proxy-relay",
-        maxConcurrency: 4,
-        fallback: [
-          {
-            provider: "anthropic",
-            model: "claude-sonnet-4",
-            reasoningEffort: "medium",
-            on: ["RATE_LIMIT", "TIMEOUT"],
-          },
-        ],
-      },
-      lead: {
-        ...base.tiers.lead!,
-        transportMode: "proxy-relay",
+    roles: [
+      ...base.roles.map((role) =>
+        role.id === "reviewer" ? { ...role, maxConcurrency: 2 } : role,
+      ),
+      makeTeamRole({
+        id: "cua",
+        permissions: "read-only",
+        allowBash: false,
         maxConcurrency: 2,
-      },
-      cua: {
-        ...base.tiers.cua!,
+        enabledInModes: ["delegation", "team", "contract"],
         host: "exusiai",
-        os: "windows",
-        capabilities: ["gui"],
-        transportMode: "direct-mcp",
+        provider: "openai",
+        model: "gpt-5",
+        thinking: "medium",
+        whenToUse: "Windows remote-env worker.",
+      }),
+      makeTeamRole({
+        id: "rgit",
+        permissions: "write",
+        allowBash: true,
         maxConcurrency: 2,
-      },
-      "remote-git-tier": {
+        enabledInModes: ["delegation", "team", "contract"],
         host: "remote-box",
-        os: "linux",
-        capabilities: ["code"],
-        transportMode: "proxy-relay",
-        toolPolicy: "scoped-writer",
-        primary: { provider: "byr", model: "deepseek-flash", reasoningEffort: "high" },
-        fallback: [],
-        maxConcurrency: 2,
-      },
-    },
+        provider: "byr",
+        model: "deepseek-flash",
+        thinking: "high",
+        whenToUse: "Remote git worker.",
+      }),
+    ],
   };
 }
 
@@ -173,7 +117,6 @@ describe("R1 regressions (F-B1..F-B5 & F-M1..F-M5)", () => {
   });
 
   async function createRig(opts?: {
-    routes?: (port: number) => HostRouteProfile;
     withMcpHttp?: boolean;
   }) {
     const repoRoot = await createTempRepo("dpo-r1-");
@@ -191,7 +134,7 @@ describe("R1 regressions (F-B1..F-B5 & F-M1..F-M5)", () => {
         { hostId: "remote-box", label: "Remote Linux", online: true, os: "linux", capabilities: ["code"] },
       ],
     });
-    let mcpPort = 4310;
+    let mcpPort = 18787;
     const engine = new OrchestratorEngine({
       store,
       driver,
@@ -202,7 +145,10 @@ describe("R1 regressions (F-B1..F-B5 & F-M1..F-M5)", () => {
       sweepIntervalMs: 0,
       // Real clock (Date.now) intentionally used to catch F-B1 attemptId drift!
       loadTeams: async () => ({ "default-dev": makeR1Topology() }),
-      loadRoutes: async () => (opts?.routes ? opts.routes(mcpPort) : makeR1Routes(mcpPort)),
+      getMcpSettings: async () => ({
+        mcpAdvertiseHost: "127.0.0.1",
+        mcpPort,
+      }),
     });
     await engine.start();
     closers.push(async () => {
@@ -242,6 +188,9 @@ describe("R1 regressions (F-B1..F-B5 & F-M1..F-M5)", () => {
       mode: "contract",
       gate: "risk-gate",
       captainRef: CAPTAIN_REF,
+      // These legacy fixtures exercise unrelated invariants, not independent
+      // test-author dispatch; keep this exemption local to this createRun helper.
+      testAuthorExempt: true,
       integrationSmokeCommands: ['node -e "process.exit(0)"'],
     });
     await rig.router.callCaptainTool(
@@ -396,11 +345,11 @@ describe("R1 regressions (F-B1..F-B5 & F-M1..F-M5)", () => {
     expect(await artAfterDone.text()).toContain("ERR_LEASE_REVOKED");
 
     // Also verify retired member cannot use member_report / member_task(claim) directly
-    await rig.router.callCaptainTool(
-      "orch_role",
-      { action: "retire", runId: run.runId, role: "cua-1", reason: "done" },
-      CAPTAIN_REF,
-    );
+    await rig.engine.handleHostEvent({
+      type: "agent_closed",
+      agentRef: cuaRef,
+      at: rig.engine.now(),
+    });
     const retiredReport = await rig.router.callMemberTool(
       "member_report",
       { runId: run.runId, kind: "progress", text: "late report after retire" },
@@ -424,6 +373,7 @@ describe("R1 regressions (F-B1..F-B5 & F-M1..F-M5)", () => {
             id: "impl-1",
             title: "Impl under review",
             role: "engineer-1",
+            reviewQuorum: 1,
             inScope: ["src/app.ts"],
             verifyCommands: ['node -e "process.exit(0)"'],
             maxRepairRounds: 2,
@@ -574,7 +524,7 @@ describe("R1 regressions (F-B1..F-B5 & F-M1..F-M5)", () => {
     );
   });
 
-  it("F-M1..F-M5: fallback spawn, upgrade tier preserved, direct-mcp no idle reuse, remote-git not null evidence, abortAgent on amend/reassign/pause, planApprovalRequired gate, pull-only notes & commLog isolation on idle reuse", async () => {
+  it("F-M1..F-M5: provider_error escalation without fallback, flat-role reassign binding, direct-mcp no idle reuse, remote-git not null evidence, abortAgent on amend/reassign/pause, planApprovalRequired gate, pull-only notes & commLog isolation on idle reuse", async () => {
     const rig = await createRig();
     const run = await createActiveRun(rig, "run-fm");
 
@@ -589,6 +539,7 @@ describe("R1 regressions (F-B1..F-B5 & F-M1..F-M5)", () => {
             id: "t-plan",
             title: "Plan-gated task",
             role: "engineer-1",
+            reviewQuorum: 1,
             inScope: ["src/plan.ts"],
             verifyCommands: ['node -e "process.exit(0)"'],
             planApprovalRequired: true,
@@ -598,6 +549,7 @@ describe("R1 regressions (F-B1..F-B5 & F-M1..F-M5)", () => {
             title: "Remote git task",
             role: "rgit-1",
             isolation: "remote-git",
+            reviewQuorum: 1,
             inScope: ["src/r.ts"],
             verifyCommands: ['node -e "process.exit(0)"'],
           }),
@@ -755,6 +707,7 @@ describe("R1 regressions (F-B1..F-B5 & F-M1..F-M5)", () => {
             repairRound: 1,
             title: "Idle reuse scoping check",
             role: "engineer-1",
+            reviewQuorum: 1,
             inScope: ["src/plan.ts"],
             verifyCommands: ['node -e "process.exit(0)"'],
           }),
@@ -770,7 +723,7 @@ describe("R1 regressions (F-B1..F-B5 & F-M1..F-M5)", () => {
     expect(reuseMsg?.method === "sendMessage" && reuseMsg.text).not.toContain("TOP_SECRET_CHANNEL_MSG");
     expect(reuseMsg?.method === "sendMessage" && reuseMsg.text).not.toContain("TOP_SECRET_NOTE_BODY");
 
-    // F-M1: RATE_LIMIT spawns fresh agent with FALLBACK model anthropic/claude-sonnet-4
+    // F-M1: RATE_LIMIT revokes the lease and escalates without substituting a fallback model
     const preErr = (await rig.engine.getRun(run.runId))!;
     await rig.engine.handleHostEvent({
       type: "provider_error",
@@ -780,43 +733,45 @@ describe("R1 regressions (F-B1..F-B5 & F-M1..F-M5)", () => {
       at: rig.engine.now(),
     });
     const postErr = (await rig.engine.getRun(run.runId))!;
-    const fallbackSpawn = rig.driver.calls.find(
-      (c) =>
-        c.method === "spawnAgent" &&
-        c.spec.role === "engineer-1" &&
-        c.spec.endpoint.provider === "anthropic" &&
-        c.spec.endpoint.model === "claude-sonnet-4",
+    const escalatedAttempt = preErr.tasks["t-plan-repair-r1"]?.activeAttemptId ?? "";
+    expect(postErr.tasks["t-plan-repair-r1"]?.status).toBe("escalated");
+    expect(postErr.leases[escalatedAttempt]?.status).toBe("revoked");
+    const providerNote = postErr.captainOutbox.find((item) =>
+      item.text.includes("[provider_error]"),
+    );
+    expect(providerNote?.text).toContain(
+      "no fallback model was substituted",
     );
     expect(
-      fallbackSpawn,
-      JSON.stringify({
-        preTask: preErr.tasks["t-plan-repair-r1"]?.status,
-        preMember: preErr.members["engineer-1"]?.state,
-        preMemberTask: preErr.members["engineer-1"]?.activeTaskId,
-        postTask: postErr.tasks["t-plan-repair-r1"]?.status,
-        postMember: postErr.members["engineer-1"]?.state,
-        fallback: rig.engine.getFallbackEndpoint(run.runId, "t-plan-repair-r1"),
-        spawns: rig.driver.calls
-          .filter((c) => c.method === "spawnAgent")
-          .map((c) => (c.method === "spawnAgent" ? { role: c.spec.role, endpoint: c.spec.endpoint } : null)),
-        msgs: rig.driver.calls
-          .filter((c) => c.method === "sendMessage" && c.agentRef.agentId === CAPTAIN_REF.agentId)
-          .map((c) => (c.method === "sendMessage" ? c.text : "")),
-      }),
-    ).toBeDefined();
+      rig.driver.calls.some(
+        (c) =>
+          c.method === "spawnAgent" &&
+          c.spec.endpoint.provider === "anthropic" &&
+          c.spec.endpoint.model === "claude-sonnet-4",
+      ),
+    ).toBe(false);
 
-    // orch_role(upgrade) tier is NOT overwritten by redispatch
+    // Reassigning an escalated task switches the flat role binding, never the model in place.
     await rig.router.callCaptainTool(
-      "orch_role",
-      { action: "upgrade", runId: run.runId, role: "engineer-1", targetTier: "lead", reason: "escalation" },
+      "orch_tasks",
+      {
+        action: "reassign",
+        runId: run.runId,
+        taskId: "t-plan-repair-r1",
+        targetRole: "engineer-2",
+        reason: "provider unavailable",
+      },
       CAPTAIN_REF,
     );
-    const upgradedRef = (await rig.engine.getRun(run.runId))!.members["engineer-1"]!.agentRef;
-    await rig.driver.abortAgent(upgradedRef);
     await dispatchReadyTasks(rig.engine, run.runId);
-    const afterUpgrade = (await rig.engine.getRun(run.runId))!;
-    expect(afterUpgrade.members["engineer-1"]?.tier).toBe("lead");
-    expect(afterUpgrade.tasks["t-plan-repair-r1"]?.activeAttemptId).toBeTruthy();
+    const afterReassign = (await rig.engine.getRun(run.runId))!;
+    expect(afterReassign.tasks["t-plan-repair-r1"]?.role).toBe("engineer-2");
+    expect(afterReassign.tasks["t-plan-repair-r1"]?.activeAttemptId).toBeTruthy();
+    const reassignedSpawn = rig.driver.calls.find(
+      (c) => c.method === "spawnAgent" && c.spec.role === "engineer-2",
+    );
+    expect(reassignedSpawn?.method === "spawnAgent" && reassignedSpawn.spec.endpoint.provider).toBe("byr");
+    expect(reassignedSpawn?.method === "spawnAgent" && reassignedSpawn.spec.endpoint.model).toBe("deepseek-flash");
 
     // F-M4: abortAgent called on orch_tasks(amend), orch_tasks(reassign), and orch_run(pause)
     const abortsBeforeAmend = rig.driver.calls.filter((c) => c.method === "abortAgent").length;
@@ -833,12 +788,12 @@ describe("R1 regressions (F-B1..F-B5 & F-M1..F-M5)", () => {
     const abortsBeforeReassign = rig.driver.calls.filter((c) => c.method === "abortAgent").length;
     await rig.router.callCaptainTool(
       "orch_tasks",
-      { action: "reassign", runId: run.runId, taskId: "t-plan-repair-r1", targetRole: "engineer-2", reason: "handoff" },
+      { action: "reassign", runId: run.runId, taskId: "t-plan-repair-r1", targetRole: "engineer-1", reason: "handoff" },
       CAPTAIN_REF,
     );
     expect(rig.driver.calls.filter((c) => c.method === "abortAgent").length).toBeGreaterThan(abortsBeforeReassign);
 
-    // Ensure t-plan-repair-r1 is actively leased on engineer-2 before testing pause
+    // Ensure t-plan-repair-r1 is actively leased on engineer-1 before testing pause
     await dispatchReadyTasks(rig.engine, run.runId);
     expect((await rig.engine.getRun(run.runId))!.tasks["t-plan-repair-r1"]?.activeAttemptId).toBeTruthy();
     const abortsBeforePause = rig.driver.calls.filter((c) => c.method === "abortAgent").length;

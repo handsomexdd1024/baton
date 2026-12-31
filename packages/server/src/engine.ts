@@ -4,7 +4,6 @@ import {
   MODE_POLICY_TABLE,
   REVIEW_QUORUM_TRAILING_WINDOW_MS,
   applyReviewVerdict,
-  applyRunRouteOverlay,
   clearCaptainDedupPrefix,
   createConcurrencyTracker,
   deriveRunDisplayName,
@@ -21,10 +20,8 @@ import {
   recordCommLog,
   resetInflightCaptainOutbox,
   resolveHardZeroOutputWallMs,
-  resolveTierRoute,
   restoreHostOnline,
   revokeActiveLease,
-  selectFallbackEndpoint,
   setCaptainWakePaused,
   type CaptainOutboxPolicy,
   type ConcurrencyTracker,
@@ -44,13 +41,11 @@ import {
   type AttemptLease,
   type CaptainOutboxSource,
   type CommKind,
-  type HostRouteProfile,
   type HumanGate,
   type MergeStrategy,
   type MergeQueueEntry,
   type OrchEvent,
   type PromptLanguage,
-  type RouteEndpoint,
   type RunMode,
   type RunOverlay,
   type RunState,
@@ -59,6 +54,7 @@ import {
   type ToolCallResult,
   type WorkspaceTeamConfig,
 } from "@baton/protocol";
+import { captureRunBaseSnapshot } from "./run-baseline.js";
 import { CaptainOutboxScheduler } from "./captain-outbox.js";
 import type { HostAgentEvent, HostDriver } from "./driver.js";
 import {
@@ -75,6 +71,10 @@ import {
   routeMemberTool,
 } from "./tool-router-member.js";
 import { ActiveLeaseRegistry, redactSessionId } from "./lease-registry.js";
+import {
+  normalizeMcpHostSettings,
+  type McpHostSettings,
+} from "./mcp-settings.js";
 import { McpAuthAuthority, type McpTokenClaims } from "./transport/mcp-auth.js";
 
 const DEFAULT_SWEEP_INTERVAL_MS = 60_000;
@@ -249,10 +249,10 @@ export function eventToCaptainNotice(
   switch (ev.type) {
     case "review.verdict":
       return {
-        message: `[review_verdict] Review "${ev.taskId}" submitted verdict "${ev.verdict}" for task "${ev.reviewedTaskId}".`,
-        dedupKey: `review.verdict:${ev.taskId}:${ev.reviewedTaskId}:${ev.verdict}`,
-        checkTerminal: ev.verdict === "pass",
-        taskId: ev.reviewedTaskId,
+        message: `[review_verdict] Review "${ev.taskId}" submitted verdict "${ev.verdict}" for ${ev.reviewedTaskId ? `task "${ev.reviewedTaskId}"` : `${ev.reviewScope ?? "task"} target "${ev.reviewTargetHead ?? ev.taskId}"`}.`,
+        dedupKey: `review.verdict:${ev.taskId}:${ev.reviewedTaskId ?? ev.reviewTargetHead ?? ev.taskId}:${ev.verdict}`,
+        checkTerminal: ev.reviewedTaskId !== undefined && ev.verdict === "pass",
+        taskId: ev.reviewedTaskId ?? null,
         kind: "review_verdict",
       };
     case "repair.spawned":
@@ -288,7 +288,8 @@ export interface EngineDeps {
   verifier: KernelVerifier;
   mergeQueue: MergeQueue;
   loadTeams: (repoRoot: string) => Promise<Record<string, TeamTopology>>;
-  loadRoutes: () => Promise<HostRouteProfile>;
+  /** Host-scoped MCP advertisement settings supplied by the daemon/plugin. */
+  getMcpSettings?: () => McpHostSettings | Promise<McpHostSettings>;
   resolveWorkspaceTeam?: (workspaceId: string) => Promise<WorkspaceTeamConfig | null>;
   sweepIntervalMs?: number;
   captainDebounceMs?: number;
@@ -321,6 +322,8 @@ export interface CreateRunInput {
   budget?: RunState["budget"];
   runOverlay?: RunOverlay;
   integrationSmokeCommands?: string[];
+  enabledRoles?: string[];
+  testAuthorExempt?: boolean;
 }
 
 const WRITABLE_ZERO_BYTE_TASK_KINDS: ReadonlySet<TaskContract["kind"]> = new Set([
@@ -350,11 +353,9 @@ export class OrchestratorEngine {
   private readonly repoWorktrees = new Map<string, WorktreeManager>();
   private readonly repoMergeQueues = new Map<string, MergeQueue>();
   private readonly verifyMutexByRepo = new Map<string, Promise<void>>();
-  private readonly leaseTierMap = new Map<string, string>();
+  private readonly leaseRoleMap = new Map<string, string>();
   private readonly leaseBaselineDirty = new Map<string, Record<string, string>>();
   private readonly intentionallyArchivedAgents = new Set<string>();
-  private readonly triedModelsByTask = new Map<string, Set<string>>();
-  private readonly fallbackEndpointByTask = new Map<string, RouteEndpoint>();
   private readonly pendingEventNotifications = new Set<Promise<void>>();
   private readonly advanceInFlight = new Map<string, Promise<void>>();
   private readonly advanceQueued = new Set<string>();
@@ -408,21 +409,30 @@ export class OrchestratorEngine {
     return this.deps.now ? this.deps.now() : Date.now();
   }
 
+  async resolveMcpHostSettings(): Promise<McpHostSettings> {
+    if (!this.deps.getMcpSettings) return normalizeMcpHostSettings(undefined);
+    try {
+      return normalizeMcpHostSettings(await this.deps.getMcpSettings());
+    } catch {
+      return normalizeMcpHostSettings(undefined);
+    }
+  }
+
   isStarted(): boolean {
     return this.started;
   }
 
-  registerLeaseTier(attemptId: string, tierId: string): void {
-    this.leaseTierMap.set(attemptId, tierId);
+  registerLeaseRole(attemptId: string, role: string): void {
+    this.leaseRoleMap.set(attemptId, role);
   }
 
-  releaseLeaseTier(attemptId: string): void {
+  releaseLeaseRole(attemptId: string): void {
     this.leaseBaselineDirty.delete(attemptId);
     this.stallTriage.clearAttemptState(attemptId, { clearGraceOutcome: false });
-    const tierId = this.leaseTierMap.get(attemptId);
-    if (!tierId) return;
-    this.leaseTierMap.delete(attemptId);
-    this.concurrency.release(tierId);
+    const role = this.leaseRoleMap.get(attemptId);
+    if (!role) return;
+    this.leaseRoleMap.delete(attemptId);
+    this.concurrency.release(role);
   }
 
   markAgentIntentionallyArchived(ref: AgentRef): void {
@@ -501,24 +511,6 @@ export class OrchestratorEngine {
         this.verifyMutexByRepo.delete(key);
       }
     }
-  }
-
-  getFallbackEndpoint(runId: string, taskId: string): RouteEndpoint | undefined {
-    return this.fallbackEndpointByTask.get(`${runId}:${taskId}`);
-  }
-
-  clearFallbackEndpoint(runId: string, taskId: string): void {
-    this.fallbackEndpointByTask.delete(`${runId}:${taskId}`);
-  }
-
-  clearFallbackState(runId: string, taskId: string): void {
-    const key = `${runId}:${taskId}`;
-    this.fallbackEndpointByTask.delete(key);
-    this.triedModelsByTask.delete(key);
-  }
-
-  getTriedModels(runId: string, taskId: string): ReadonlySet<string> | undefined {
-    return this.triedModelsByTask.get(`${runId}:${taskId}`);
   }
 
   async flushCaptainOutbox(runId: string): Promise<boolean> {
@@ -975,7 +967,7 @@ export class OrchestratorEngine {
 
       await this.persistAndEmit(pausedState, [...finalized.events, pauseEvent]);
       for (const leaseId of finalized.leaseIds) {
-        this.releaseLeaseTier(leaseId);
+        this.releaseLeaseRole(leaseId);
         if (leaseTarget === "revoked") {
           const lease = state.leases[leaseId];
           if (lease) {
@@ -1369,23 +1361,6 @@ export class OrchestratorEngine {
     return teams[state.teamName] ?? null;
   }
 
-  /**
-   * Resolve effective host routes for a run by overlaying `state.runOverlay`
-   * on top of global/workspace routes (`RunOverlay > Workspace > Global`).
-   * Never mutates or writes back to disk config files.
-   */
-  async resolveEffectiveRoutes(
-    state?: Pick<RunState, "runOverlay"> | null,
-  ): Promise<HostRouteProfile> {
-    const baseRoutes = await this.deps.loadRoutes();
-    if (!state?.runOverlay) return baseRoutes;
-    const applied = applyRunRouteOverlay(baseRoutes, state.runOverlay);
-    if (!applied.ok) {
-      throw new Error(`${applied.error.code}: ${applied.error.message}`);
-    }
-    return applied.value;
-  }
-
   async createRun(input: CreateRunInput): Promise<RunState> {
     const ts = this.now();
     const runId = input.runId ?? `run-${ts}-${randomBytes(3).toString("hex")}`;
@@ -1403,22 +1378,55 @@ export class OrchestratorEngine {
     // L1/L2 stay in-place on the user's working branch without creating a git branch.
     // Keep the schema-required placeholder string because RunStateSchema.integrationBranch
     // in @baton/protocol is currently z.string().min(1) (outside Wave 1B scope).
-    const integrationBranch = modePolicy.allowMergeQueue
-      ? (await wt.ensureIntegrationBranch(runId, baseBranch)).branchName
-      : `orch/${runId}/main`;
+    const integration = modePolicy.allowMergeQueue
+      ? await wt.ensureIntegrationBranch(runId, baseBranch)
+      : null;
+    const integrationBranch = integration?.branchName ?? `orch/${runId}/main`;
     let mergeStrategy = input.mergeStrategy ?? input.teamTopology?.mergeStrategy;
-    if (mergeStrategy === undefined) {
+    let resolvedTopology = input.teamTopology;
+    if (resolvedTopology === undefined) {
       try {
         const teams = await this.deps.loadTeams(input.repoRoot);
-        mergeStrategy = teams[input.teamName]?.mergeStrategy;
+        resolvedTopology = teams[input.teamName];
       } catch {
-        // Team topology may not be loadable yet; fall back to the safe linear history strategy.
+        // Teams may be supplied lazily by a remote workspace binding.
       }
     }
+    if (mergeStrategy === undefined) {
+      mergeStrategy = resolvedTopology?.mergeStrategy;
+    }
+    if (resolvedTopology === undefined) {
+      throw new Error(
+        `ERR_NOT_FOUND: Team topology "${input.teamName}" not found; configure a flat team with roles and create a new run`,
+      );
+    }
+    const topologyRoleIds = new Set(resolvedTopology.roles.map((role) => role.id));
+    const requestedRoles =
+      input.enabledRoles ?? resolvedTopology.roles.map((role) => role.id);
+    const unsupportedRoles = requestedRoles.filter(
+      (role) => !topologyRoleIds.has(role),
+    );
+    if (unsupportedRoles.length > 0) {
+      throw new Error(
+        `ERR_CONTRACT_VIOLATION: Launch enabledRoles are outside the selected team topology: ${unsupportedRoles.join(", ")}`,
+      );
+    }
+    // Frozen at creation: selected roles intersected with each role's enabledInModes.
+    const enabledRoles = [
+      ...new Set(requestedRoles),
+    ].filter((roleId) =>
+      resolvedTopology.roles.some(
+        (role) =>
+          role.id === roleId && role.enabledInModes.includes(effectiveMode),
+      ),
+    );
+    const runBase = effectiveMode === "team"
+      ? await captureRunBaseSnapshot({ git: wt.git, repoRoot: input.repoRoot, runId })
+      : { head: null, snapshotCommit: null, dirty: {} };
 
     const effectiveLanguage =
       input.language ??
-      input.teamTopology?.language ??
+      resolvedTopology.language ??
       this.deps.defaultLanguage ??
       "zh";
     const explicitDisplayName = normalizeCustomDisplayName(input.displayName);
@@ -1441,8 +1449,22 @@ export class OrchestratorEngine {
       teamName: input.teamName,
       displayName: effectiveDisplayName,
       customDisplayName,
-      ...(input.teamTopology !== undefined ? { teamTopology: input.teamTopology } : {}),
+      // The resolved flat topology snapshot and role mask freeze at creation.
+      teamTopology: resolvedTopology,
       mode: effectiveMode,
+      modeLocked: true,
+      enabledRoles,
+      ...(input.testAuthorExempt !== undefined
+        ? { testAuthorExempt: input.testAuthorExempt }
+        : {}),
+      ...((runBase.head ?? integration?.baseCommit) !== null &&
+      (runBase.head ?? integration?.baseCommit) !== undefined
+        ? { runBaseHead: runBase.head ?? integration!.baseCommit }
+        : {}),
+      ...(runBase.snapshotCommit !== null
+        ? { runBaseSnapshotCommit: runBase.snapshotCommit }
+        : {}),
+      runBaseDirty: runBase.dirty,
       gate: effectiveGate,
       mergeStrategy: mergeStrategy ?? "rebase",
       status: effectiveStatus,
@@ -1685,7 +1707,6 @@ export class OrchestratorEngine {
     const runIds = await this.deps.store.listRunIds();
     const now = this.now();
     this.stallTriage.reapStaleInFlight(now);
-    const baseRouteProfile = await this.deps.loadRoutes().catch(() => null);
     const sweepIntervalMs = this.deps.sweepIntervalMs ?? DEFAULT_SWEEP_INTERVAL_MS;
 
     for (const runId of runIds) {
@@ -1706,15 +1727,7 @@ export class OrchestratorEngine {
         continue;
       }
 
-      const routeProfile = baseRouteProfile
-        ? snapshot.runOverlay
-          ? (() => {
-              const applied = applyRunRouteOverlay(baseRouteProfile, snapshot.runOverlay);
-              return applied.ok ? applied.value : baseRouteProfile;
-            })()
-          : baseRouteProfile
-        : null;
-      const triageConfig = this.stallTriage.resolveConfig(routeProfile);
+      const triageConfig = this.stallTriage.resolveConfig(snapshot.runOverlay);
 
       const hasTelemetryDriver =
         typeof this.deps.driver.readRecentActivities === "function" ||
@@ -2102,7 +2115,6 @@ export class OrchestratorEngine {
                   funnel.verdict === "trigger_sidecar_loop") &&
                 dirtyBytes === 0 &&
                 triageConfig.phase2AutoGraceEnabled &&
-                routeProfile &&
                 lease.remindersSent < this.livenessPolicy.maxL1Reminders &&
                 !this.stallTriage.isInCooldown(attemptId, now)
               ) {
@@ -2145,7 +2157,6 @@ export class OrchestratorEngine {
                 isZeroByteStallEligible(origTask) &&
                 sample &&
                 triageConfig.phase2AutoGraceEnabled &&
-                routeProfile &&
                 (origLease.stallGraceCount ?? 0) === 0 &&
                 origLease.triageGraceUsed !== true &&
                 !this.stallTriage.isAttemptInFlight(decision.attemptId) &&
@@ -2251,13 +2262,13 @@ export class OrchestratorEngine {
             if (releasedSweptStalls) return;
             releasedSweptStalls = true;
             for (const attId of forcedReleasedAttempts) {
-              this.releaseLeaseTier(attId);
+              this.releaseLeaseRole(attId);
               this.leaseRegistry.unbindByAttempt(runId, attId, { now });
             }
             for (const decision of immediateDecisions) {
               if (decision.action === "escalate_l2_stalled") {
                 // AUD-20: release tier concurrency slot on L2 stall escalation.
-                this.releaseLeaseTier(decision.attemptId);
+                this.releaseLeaseRole(decision.attemptId);
                 this.leaseRegistry.unbindByAttempt(runId, decision.attemptId, { now });
               }
             }
@@ -2319,35 +2330,31 @@ export class OrchestratorEngine {
             }
           } finally {
             for (const attemptId of abortedSiblingAttemptIds) {
-              this.releaseLeaseTier(attemptId);
+              this.releaseLeaseRole(attemptId);
               this.leaseRegistry.unbindByAttempt(runId, attemptId, { now });
             }
           }
         }
       });
-      if (routeProfile) {
-        for (const early of earlyGreyZoneQueue) {
-          this.stallTriage.launchEarlyGreyZoneTriage({
-            runId,
-            task: early.task,
-            lease: early.lease,
-            sample: early.sample,
-            profile: routeProfile,
-            config: triageConfig,
-            now,
-          });
-        }
-        for (const gate of phase2GateQueue) {
-          this.stallTriage.launchPhase2Gate({
-            runId,
-            task: gate.task,
-            lease: gate.lease,
-            sample: gate.sample,
-            profile: routeProfile,
-            config: triageConfig,
-            now,
-          });
-        }
+      for (const early of earlyGreyZoneQueue) {
+        this.stallTriage.launchEarlyGreyZoneTriage({
+          runId,
+          task: early.task,
+          lease: early.lease,
+          sample: early.sample,
+          config: triageConfig,
+          now,
+        });
+      }
+      for (const gate of phase2GateQueue) {
+        this.stallTriage.launchPhase2Gate({
+          runId,
+          task: gate.task,
+          lease: gate.lease,
+          sample: gate.sample,
+          config: triageConfig,
+          now,
+        });
       }
       for (const note of memberNotes) {
         await this.deps.driver
@@ -2434,7 +2441,7 @@ export class OrchestratorEngine {
             if (offline.affectedTaskIds.length === 0) return;
             // AUD-21: release tier slots for all suspended offline attempts.
             for (const attemptId of offline.affectedAttemptIds) {
-              this.releaseLeaseTier(attemptId);
+              this.releaseLeaseRole(attemptId);
             }
             affected = offline.affectedTaskIds;
             affectedAttempts = offline.affectedAttemptIds;
@@ -2488,7 +2495,7 @@ export class OrchestratorEngine {
             shouldAdvance = true;
             await this.persistAndEmit(restored.state, restored.events);
             for (const attemptId of restored.restoredLeaseIds) {
-              this.releaseLeaseTier(attemptId);
+              this.releaseLeaseRole(attemptId);
               this.leaseRegistry.unbindByAttempt(runId, attemptId, { now: ev.at });
             }
           });
@@ -2679,7 +2686,7 @@ export class OrchestratorEngine {
             await this.persistAndEmit(nextState, turned.events);
             for (const d of turned.decisions) {
               if (d.action === "escalate_l2_stalled") {
-                this.releaseLeaseTier(d.attemptId);
+                this.releaseLeaseRole(d.attemptId);
                 this.leaseRegistry.unbindByAttempt(runId, d.attemptId, { now: ev.at });
                 shouldAdvance = true;
               }
@@ -2815,7 +2822,7 @@ export class OrchestratorEngine {
           }
           await this.persistAndEmit(nextState, events);
           if (revokedAttemptToRelease) {
-            this.releaseLeaseTier(revokedAttemptToRelease);
+            this.releaseLeaseRole(revokedAttemptToRelease);
           }
           this.leaseRegistry.revokeByAgent(ev.agentRef, "agent_closed", ev.at);
           this.logger.warn("engine", "agent_closed", `Role "${memberEntry.role}" closed unexpectedly`, {
@@ -2840,39 +2847,6 @@ export class OrchestratorEngine {
           const taskId = memberEntry.activeTaskId;
           const attemptId = memberEntry.activeAttemptId;
 
-          const topology = await this.resolveRunTopology(state).catch(() => null);
-          const routes = await this.resolveEffectiveRoutes(state).catch(() => null);
-          const resolved =
-            topology && routes
-              ? resolveTierRoute(topology, routes, memberEntry.tier)
-              : null;
-
-          let nextEndpoint: RouteEndpoint | null = null;
-          let fallbackSummary = `no fallback available for trigger "${ev.trigger}"`;
-          if (resolved?.ok) {
-            const triedKey = `${runId}:${taskId}`;
-            const tried =
-              this.triedModelsByTask.get(triedKey) ?? new Set<string>();
-            const currentModel =
-              this.fallbackEndpointByTask.get(triedKey)?.model ??
-              resolved.value.route.primary.model;
-            tried.add(currentModel);
-            this.triedModelsByTask.set(triedKey, tried);
-
-            nextEndpoint = selectFallbackEndpoint(
-              resolved.value.route,
-              ev.trigger,
-              tried,
-            );
-            if (nextEndpoint) {
-              tried.add(nextEndpoint.model);
-              this.fallbackEndpointByTask.set(triedKey, nextEndpoint);
-              archiveFailedRef = memberEntry.agentRef;
-              fallbackSummary = `scheduled retry via fallback ${nextEndpoint.provider}/${nextEndpoint.model}`;
-              shouldAdvance = true;
-            }
-          }
-
           const revoked = revokeActiveLease(
             state,
             taskId,
@@ -2882,47 +2856,40 @@ export class OrchestratorEngine {
           if (revoked.ok) {
             let nextState = revoked.value.state;
             const events: OrchEvent[] = [...revoked.value.events];
-
-            // AUD-29: when no fallback exists, escalate the task instead of
-            // retrying the same broken model every 60s sweep.
-            if (!nextEndpoint) {
-              const failedTask = nextState.tasks[taskId];
-              if (
-                failedTask &&
-                failedTask.status !== "done" &&
-                failedTask.status !== "cancelled" &&
-                failedTask.status !== "failed"
-              ) {
-                const escSeq = nextState.eventSeq + 1;
-                const escReason = `provider_error:${ev.trigger} (no fallback available): ${ev.message}`;
-                nextState = {
-                  ...nextState,
-                  tasks: {
-                    ...nextState.tasks,
-                    [taskId]: {
-                      ...failedTask,
-                      status: "escalated",
-                      updatedAt: ev.at,
-                    },
+            const failedTask = nextState.tasks[taskId];
+            if (
+              failedTask &&
+              failedTask.status !== "done" &&
+              failedTask.status !== "cancelled" &&
+              failedTask.status !== "failed"
+            ) {
+              const escSeq = nextState.eventSeq + 1;
+              const escReason = `provider_error:${ev.trigger}: ${ev.message}; model unavailable, no fallback model substituted`;
+              nextState = {
+                ...nextState,
+                tasks: {
+                  ...nextState.tasks,
+                  [taskId]: {
+                    ...failedTask,
+                    status: "escalated",
+                    updatedAt: ev.at,
                   },
-                  eventSeq: escSeq,
-                  updatedAt: ev.at,
-                };
-                events.push({
-                  seq: escSeq,
-                  runId,
-                  at: ev.at,
-                  type: "task.escalated",
-                  taskId,
-                  reason: escReason,
-                });
-              }
-              this.clearFallbackState(runId, taskId);
-              fallbackSummary += "; task escalated to halt retry loop";
+                },
+                eventSeq: escSeq,
+                updatedAt: ev.at,
+              };
+              events.push({
+                seq: escSeq,
+                runId,
+                at: ev.at,
+                type: "task.escalated",
+                taskId,
+                reason: escReason,
+              });
             }
 
             await this.persistAndEmit(nextState, events);
-            this.releaseLeaseTier(attemptId);
+            this.releaseLeaseRole(attemptId);
             this.leaseRegistry.revokeByAgent(
               memberEntry.agentRef,
               `provider_error:${ev.trigger}`,
@@ -2933,10 +2900,10 @@ export class OrchestratorEngine {
               taskId,
               role: memberEntry.role,
               agentId: ev.agentRef.agentId,
-              details: { attemptId, trigger: ev.trigger, message: ev.message, fallback: Boolean(nextEndpoint), fallbackSummary },
+              details: { attemptId, trigger: ev.trigger, message: ev.message, fallback: false },
             });
             captainNotes.push({
-              text: `[provider_error] Role "${memberEntry.role}" hit ${ev.trigger} on task "${taskId}" (${ev.message}); ${fallbackSummary}.`,
+              text: `[provider_error] Role "${memberEntry.role}" hit ${ev.trigger} on task "${taskId}" (${ev.message}); model unavailable, no fallback model was substituted and the task was escalated. Fix provider availability or reassign the task via orch_tasks(reassign).`,
               dedupKey: `provider_error:${attemptId}:${ev.trigger}`,
               kind: "provider_error",
               taskId,

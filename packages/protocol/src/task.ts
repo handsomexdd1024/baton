@@ -20,7 +20,7 @@ export type TaskKind = z.infer<typeof TaskKindSchema>;
 export const DifficultySchema = z.enum(["S", "M", "L", "X"]);
 export type Difficulty = z.infer<typeof DifficultySchema>;
 
-export const ReviewQuorumSchema = z.union([z.literal(1), z.literal(2)]);
+export const ReviewQuorumSchema = z.union([z.literal(0), z.literal(1), z.literal(2)]);
 export type ReviewQuorum = z.infer<typeof ReviewQuorumSchema>;
 
 export const TaskStatusSchema = z.enum([
@@ -140,6 +140,16 @@ export const TaskPlanSchema = z.object({
 });
 export type TaskPlan = z.infer<typeof TaskPlanSchema>;
 
+export const ReviewScopeSchema = z.enum(["task", "run", "delivery"]);
+export type ReviewScope = z.infer<typeof ReviewScopeSchema>;
+
+export const VerificationFailureRecordSchema = z.object({
+  at: EpochMsSchema,
+  stderrTail: z.string().default(""),
+  evidence: VerificationEvidenceSchema.nullable().default(null),
+});
+export type VerificationFailureRecord = z.infer<typeof VerificationFailureRecordSchema>;
+
 export const TaskContractSchema = z.object({
   id: z.string().min(1),
   grade: TaskGradeSchema,
@@ -157,6 +167,11 @@ export const TaskContractSchema = z.object({
   isolation: TaskIsolationSchema.default("worktree"),
   reviewedTaskId: z.string().optional(),
   reviewQuorum: ReviewQuorumSchema.optional(),
+  reviewScope: ReviewScopeSchema.default("task").optional(),
+  reviewTargetHead: z.string().min(1).nullable().default(null).optional(),
+  testAuthor: z.boolean().default(false).optional(),
+  mergeAfter: z.array(z.string().min(1)).default([]),
+  riskGate: z.boolean().default(false).optional(),
   rootTaskId: z.string().trim().min(1).optional(),
   maxRepairRounds: z.number().int().min(0).default(2),
   repairRound: z.number().int().min(0).default(0),
@@ -172,6 +187,10 @@ export const TaskContractSchema = z.object({
   verdict: ReviewVerdictSchema.nullable().default(null),
   summary: z.string().default(""),
   failureStreak: z.number().int().nonnegative().default(0),
+  verifyFailCount: z.number().int().nonnegative().default(0),
+  debuggerVerifyAttempts: z.number().int().nonnegative().default(0),
+  verificationFailures: z.array(VerificationFailureRecordSchema).default([]),
+  preDebuggerRef: z.string().min(1).nullable().default(null).optional(),
   createdAt: EpochMsSchema,
   updatedAt: EpochMsSchema,
 });

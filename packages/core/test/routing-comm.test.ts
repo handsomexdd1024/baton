@@ -22,14 +22,15 @@ import {
   recordCommLog,
   recordSharedNoteMeta,
   resetInflightCaptainOutbox,
-  resolveTierRoute,
-  ROUTE_UNRESOLVED_REASON,
-  selectFallbackEndpoint,
+  resolveRole,
+  resolveRoleForTask,
+  resolveRoleRouteEndpoint,
+  roleInstanceName,
+  ROLE_UNRESOLVED_REASON,
   setCaptainWakePaused,
   shouldMergeSuccessWakeCaptain,
   shouldTaskCompletionWakeCaptain,
   t,
-  validateTopologyAgainstRoutes,
 } from "@baton/core";
 import {
   CAPTAIN_DEDUP_WINDOW_SIZE,
@@ -39,95 +40,101 @@ import {
   CAPTAIN_OUTBOX_MAX_BUFFER_CAPACITY,
   CAPTAIN_OUTBOX_MAX_TEXT_CHARS,
   CAPTAIN_OUTBOX_QUOTAS,
-  FOLLOW_SESSION_TIER,
   SHARED_NOTE_MAX_BYTES,
 } from "@baton/protocol";
 import {
   DEV_A_REF,
   DEV_B_REF,
   makeMember,
-  makeRouteProfile,
   makeRunState,
   makeTaskInput,
+  makeTeamRole,
   makeTopology,
   NOW,
   REVIEWER_REF,
 } from "./fixtures.js";
 
 describe("core/machine/routing", () => {
-  it("maps logical tiers to host routes including implicit OS capability matching and unresolved errors", () => {
-    const topology = makeTopology();
-    const profile = makeRouteProfile();
-
-    const devRes = resolveTierRoute(topology, profile, "dev");
-    expect(devRes.ok).toBe(true);
-    if (!devRes.ok) return;
-    expect(devRes.value.route.primary.model).toBe("deepseek-flash");
-    expect(devRes.value.policy.allowWrite).toBe(true);
-
-    // cua requires ["gui", "windows"]; route provides capabilities: ["gui"] + os: "windows"
-    const cuaRes = resolveTierRoute(topology, profile, "cua");
-    expect(cuaRes.ok).toBe(true);
-    if (!cuaRes.ok) return;
-    expect(cuaRes.value.route.host).toBe("exusiai");
-
-    // Missing binding in host route profile
-    const missingProfile = makeRouteProfile({ tiers: { dev: profile.tiers["dev"]! } });
-    const unres = resolveTierRoute(topology, missingProfile, "lead");
-    expect(unres.ok).toBe(false);
-    if (!unres.ok) {
-      expect(unres.error.code).toBe("ERR_NOT_FOUND");
-      expect((unres.error.details as { reason?: string }).reason).toBe(ROUTE_UNRESOLVED_REASON);
-    }
-
-    // Missing required capability
-    const badCapProfile = makeRouteProfile({
-      tiers: {
-        ...profile.tiers,
-        cua: { ...profile.tiers["cua"]!, os: "linux", capabilities: ["gui"] },
-      },
+  it("resolves flat roles with direct provider/model/host binding and instance naming", () => {
+    const base = makeTopology();
+    const topology = makeTopology({
+      roles: [
+        makeTeamRole({
+          id: "researcher",
+          permissions: "read-only",
+          allowBash: false,
+          maxConcurrency: 1,
+          provider: "byr",
+          model: "deepseek-fast",
+          thinking: "medium",
+          whenToUse: "research",
+        }),
+        makeTeamRole({
+          id: "engineer",
+          permissions: "write",
+          allowBash: true,
+          maxConcurrency: 4,
+          host: "worker-2",
+          provider: "byr",
+          model: "deepseek-flash",
+          thinking: "high",
+          whenToUse: "implementation",
+        }),
+      ],
     });
-    const capErr = resolveTierRoute(topology, badCapProfile, "cua");
-    expect(capErr.ok).toBe(false);
-    if (!capErr.ok) {
-      expect((capErr.error.details as { missingCapabilities?: string[] }).missingCapabilities).toEqual(["windows"]);
-    }
 
-    // Missing tool policy referenced by route
-    const badPolicyProfile = makeRouteProfile({
-      tiers: {
-        ...profile.tiers,
-        dev: { ...profile.tiers["dev"]!, toolPolicy: "nonexistent-policy" },
-      },
+    expect(resolveRole(topology, "engineer")?.id).toBe("engineer");
+    expect(resolveRole(topology, "engineer-2")?.id).toBe("engineer");
+    expect(resolveRole(topology, "researcher-1")?.id).toBe("researcher");
+
+    const engineer = resolveRoleForTask(topology, "engineer");
+    expect(engineer.ok).toBe(true);
+    if (!engineer.ok) return;
+    expect(engineer.value.instance).toBe("engineer-1");
+    expect(engineer.value.maxConcurrency).toBe(4);
+    expect(engineer.value.endpoint).toEqual({
+      host: "worker-2",
+      provider: "byr",
+      model: "deepseek-flash",
+      thinking: "high",
     });
-    const polErr = resolveTierRoute(topology, badPolicyProfile, "dev");
-    expect(polErr.ok).toBe(false);
-    if (!polErr.ok) {
-      expect((polErr.error.details as { reason?: string }).reason).toBe(ROUTE_UNRESOLVED_REASON);
+
+    const explicit = resolveRoleForTask(topology, "engineer-3");
+    expect(explicit.ok).toBe(true);
+    if (explicit.ok) expect(explicit.value.instance).toBe("engineer-3");
+
+    const singleton = resolveRoleForTask(topology, "researcher");
+    expect(singleton.ok).toBe(true);
+    if (singleton.ok) {
+      expect(singleton.value.instance).toBe("researcher");
+      expect(singleton.value.endpoint).toEqual({
+        host: "local",
+        provider: "byr",
+        model: "deepseek-fast",
+        thinking: "medium",
+      });
     }
-  });
-
-  it("rotates fallback endpoints strictly by error-code trigger and triedModels set", () => {
-    const route = makeRouteProfile().tiers["lead"]!;
-
-    const first = selectFallbackEndpoint(route, "RATE_LIMIT", new Set());
-    expect(first?.model).toBe("claude-sonnet-4");
-
-    const second = selectFallbackEndpoint(route, "RATE_LIMIT", new Set(["claude-sonnet-4"]));
-    expect(second?.model).toBe("gemini-pro");
-
-    const exhausted = selectFallbackEndpoint(
-      route,
-      "RATE_LIMIT",
-      new Set(["claude-sonnet-4", "gemini-pro"]),
+    expect(roleInstanceName(base.roles.find((r) => r.id === "engineer")!, 2)).toBe(
+      "engineer-2",
     );
-    expect(exhausted).toBeNull();
 
-    // AUTH has no fallback configured
-    expect(selectFallbackEndpoint(route, "AUTH", new Set())).toBeNull();
+    const unresolved = resolveRoleForTask(topology, "ghost");
+    expect(unresolved.ok).toBe(false);
+    if (!unresolved.ok) {
+      expect(unresolved.error.code).toBe("ERR_NOT_FOUND");
+      expect((unresolved.error.details as { reason?: string }).reason).toBe(
+        ROLE_UNRESOLVED_REASON,
+      );
+    }
+
+    expect(resolveRoleRouteEndpoint({ host: "worker-2", provider: "p", model: "m" })).toEqual({
+      host: "worker-2",
+      provider: "p",
+      model: "m",
+    });
   });
 
-  it("enforces ConcurrencyTracker per-tier limits and clean release/reset", () => {
+  it("enforces ConcurrencyTracker per-role limits and clean release/reset", () => {
     const tracker = new ConcurrencyTracker();
     expect(tracker.acquire("dev", 2)).toBe(true);
     expect(tracker.acquire("dev", 2)).toBe(true);
@@ -150,7 +157,12 @@ describe("core/machine/routing", () => {
   });
 
   it("negotiates capabilities and records every degraded feature without silent drops", () => {
-    const endpoint = { provider: "openai", model: "gpt-5", reasoningEffort: "high" as const };
+    const endpoint = {
+      host: "local",
+      provider: "openai",
+      model: "gpt-5",
+      thinking: "high" as const,
+    };
 
     const full = negotiateCapabilities(endpoint, {
       supportsReasoningEffort: true,
@@ -159,7 +171,7 @@ describe("core/machine/routing", () => {
       supportsAppendSystemPrompt: true,
     });
     expect(full.degraded).toEqual([]);
-    expect(full.effective.reasoningEffort).toBe("high");
+    expect(full.effective.thinking).toBe("high");
 
     const partial = negotiateCapabilities(endpoint, {
       supportsReasoningEffort: false,
@@ -167,95 +179,56 @@ describe("core/machine/routing", () => {
       supportsMcpServers: true,
       supportsAppendSystemPrompt: false,
     });
-    expect(partial.effective.reasoningEffort).toBeUndefined();
+    expect(partial.effective.thinking).toBeUndefined();
     expect(partial.degraded).toEqual([
-      "reasoningEffort",
+      "thinking",
       "toolPolicies",
       "appendSystemPrompt",
     ]);
   });
 
-  it("enforces worker-only host allowedTiers guardrail and skips optional/follow-session warnings", () => {
-    const baseTopology = makeTopology();
-    const topology = {
-      ...baseTopology,
-      orchestratorTier: FOLLOW_SESSION_TIER,
-      tiers: {
-        ...baseTopology.tiers,
-        "windows-ui-tester": {
-          summary: "Windows UI testing only",
-          forbid: ["architecture"],
-          requiredCapabilities: ["windows", "gui"],
-          optional: true,
-        },
-      },
-      dynamicRoles: [
-        ...baseTopology.dynamicRoles,
-        {
-          pattern: "windows-ui-tester-*",
-          tier: "windows-ui-tester",
-          upgradeTiers: [],
-          isolation: "remote-env" as const,
-          toolPolicy: "test-runner",
-          maxInstances: 1,
-          instructions: "Windows UI tests only",
-        },
-      ],
-    };
-
-    const baseProfile = makeRouteProfile();
-    const profile = {
-      ...baseProfile,
-      hosts: {
-        local: { role: "coordinator" as const, capabilities: ["linux"] },
-        exusiai: {
-          role: "worker-only" as const,
-          allowedTiers: ["windows-ui-tester"],
-          capabilities: ["windows", "gui", "cua"],
-          maxTotalConcurrency: 1,
-        },
-      },
-      tiers: {
-        ...baseProfile.tiers,
-        lead: {
-          ...baseProfile.tiers.lead!,
-          host: "exusiai",
-        },
-        "windows-ui-tester": {
-          host: "exusiai",
-          os: "windows" as const,
-          capabilities: [],
-          transportMode: "proxy-relay" as const,
-          primary: { provider: "deepseek-harness-native", model: "byr/deepseek-v4.1-flash" },
-          fallback: [],
-          toolPolicy: "scoped-writer",
+  it("keeps flat role permissions, allowBash, whenToUse and direct host binding without legacy tier policy", () => {
+    const topology = makeTopology({
+      roles: [
+        makeTeamRole({
+          id: "reviewer",
+          permissions: "read-only",
+          allowBash: false,
           maxConcurrency: 1,
-        },
-      },
-    };
+          host: "worker-2",
+          provider: "google",
+          model: "gemini-review",
+          thinking: "high",
+          whenToUse: "independent review only",
+        }),
+        makeTeamRole({
+          id: "engineer",
+          permissions: "write",
+          allowBash: true,
+          maxConcurrency: 4,
+          provider: "byr",
+          model: "deepseek-flash",
+          thinking: "high",
+          whenToUse: "implementation",
+        }),
+      ],
+    });
+    const reviewer = resolveRoleForTask(topology, "reviewer");
+    expect(reviewer.ok).toBe(true);
+    if (!reviewer.ok) return;
+    expect(reviewer.value.role.permissions).toBe("read-only");
+    expect(reviewer.value.role.allowBash).toBe(false);
+    expect(reviewer.value.role.whenToUse).toBe("independent review only");
+    expect(reviewer.value.endpoint.host).toBe("worker-2");
+    expect(reviewer.value.endpoint.provider).toBe("google");
+    expect(reviewer.value.endpoint.model).toBe("gemini-review");
 
-    const denied = resolveTierRoute(topology, profile, "lead");
-    expect(denied.ok).toBe(false);
-    if (!denied.ok) {
-      expect(denied.error.code).toBe("ERR_CONTRACT_VIOLATION");
-      expect(denied.error.details?.reason).toBe("ERR_HOST_TIER_DISALLOWED");
-    }
-
-    const allowed = resolveTierRoute(topology, profile, "windows-ui-tester");
-    expect(allowed.ok).toBe(true);
-    if (allowed.ok) {
-      expect(allowed.value.route.host).toBe("exusiai");
-      expect(allowed.value.route.primary.model).toBe("byr/deepseek-v4.1-flash");
-    }
-
-    const profileWithoutOptional = {
-      ...baseProfile,
-      hosts: {
-        local: { role: "coordinator" as const, capabilities: ["linux"] },
-      },
-    };
-    const warnings = validateTopologyAgainstRoutes(topology, profileWithoutOptional);
-    expect(warnings).toEqual([]);
+    const engineer = topology.roles.find((role) => role.id === "engineer")!;
+    expect(engineer.permissions).toBe("write");
+    expect(engineer.allowBash).toBe(true);
+    expect(engineer.maxConcurrency).toBe(4);
+    expect((topology as unknown as Record<string, unknown>).tiers).toBeUndefined();
+    expect((topology as unknown as Record<string, unknown>).orchestratorTier).toBeUndefined();
   });
 });
 
@@ -1771,8 +1744,8 @@ describe("core/machine/comm", () => {
   });
 
   it("includes slim single-line reporting instructions in member system prompts (zh & en)", () => {
-    const tier = makeTopology().tiers.dev!;
-    const zhPrompt = buildMemberSystemPrompt("engineer-1", tier, "", "zh", "mixed-team");
+    const roleSpec = makeTeamRole();
+    const zhPrompt = buildMemberSystemPrompt("engineer-1", roleSpec, "", "zh", "mixed-team");
     expect(zhPrompt).toContain("member_report");
     expect(zhPrompt).toContain("member_note");
     expect(zhPrompt).toContain("note:<key>");
@@ -1785,7 +1758,7 @@ describe("core/machine/comm", () => {
     expect(zhPrompt).not.toContain("#announcements");
     expect(t("zh", "member.system.reporting").length).toBeLessThan(800);
 
-    const enPrompt = buildMemberSystemPrompt("engineer-1", tier, "", "en", "mixed-team");
+    const enPrompt = buildMemberSystemPrompt("engineer-1", roleSpec, "", "en", "mixed-team");
     expect(enPrompt).toContain("member_report");
     expect(enPrompt).toContain("member_note");
     expect(enPrompt).toContain("note:<key>");

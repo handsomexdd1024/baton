@@ -4,6 +4,10 @@ import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import {
+  DEFAULT_STANDARD_TEAM,
+} from "../../../packages/paseo-plugin/shared/settings.js";
+import type { TeamTopology } from "../../../packages/paseo-plugin/shared/contracts.js";
 
 export const WORKSPACE_TEAM_METADATA_KEY = "orchestrator.teamConfig";
 
@@ -13,56 +17,12 @@ export interface SeededAgentRef {
   agentId: string;
 }
 
-export interface SeededTeamTopology {
-  version: 1;
-  name: string;
-  description: string;
-  defaultMode: "none" | "delegation" | "team" | "contract";
-  defaultGate: "auto" | "brief-confirm" | "risk-gate";
-  mergeStrategy: "rebase" | "merge";
-  language: "zh" | "en";
-  orchestratorTier: string;
-  maxActiveMembers: number;
-  tiers: Record<
-    string,
-    {
-      summary: string;
-      forbid: string[];
-      requiredCapabilities: string[];
-      optional: boolean;
-    }
-  >;
-  anchors: Array<{
-    role: string;
-    tier: string;
-    singleton: boolean;
-    isolation: "read-only" | "shared-soft" | "worktree" | "remote-env" | "remote-git";
-    toolPolicy: string;
-    instructions: string;
-  }>;
-  dynamicRoles: Array<{
-    pattern: string;
-    tier: string;
-    upgradeTiers: string[];
-    isolation: "read-only" | "shared-soft" | "worktree" | "remote-env" | "remote-git";
-    toolPolicy: string;
-    maxInstances: number;
-    instructions: string;
-  }>;
-}
+export type SeededTeamTopology = TeamTopology;
 
 export interface SeededWorkspaceTeamConfig {
   version: 1;
   id: string;
   baseTemplate: string;
-  profile: {
-    agentProfileId?: string;
-    agentProfileName?: string;
-    provider: string;
-    model?: string;
-    thinkingOptionId?: string;
-    notes?: string;
-  };
   topology: SeededTeamTopology;
   createdAt: number;
   updatedAt: number;
@@ -359,77 +319,21 @@ export function buildSeededTopology(options: {
   name?: string;
   defaultMode?: "none" | "delegation" | "team" | "contract";
   defaultGate?: "auto" | "brief-confirm" | "risk-gate";
+  provider?: string;
+  model?: string;
 } = {}): SeededTeamTopology {
-  const defaultMode = options.defaultMode ?? "contract";
-  const defaultGate = options.defaultGate ?? "brief-confirm";
-  return {
-    version: 1,
-    name: options.name ?? "agy-team",
-    description: "Seeded L1 mobile-web verification team",
-    defaultMode,
-    defaultGate,
-    mergeStrategy: "rebase",
-    language: "en",
-    orchestratorTier: "follow-session",
-    maxActiveMembers: 8,
-    tiers: {
-      "architect-brain": {
-        summary: "Architecture and independent review",
-        forbid: ["routine-coding"],
-        requiredCapabilities: [],
-        optional: false,
-      },
-      "core-builder": {
-        summary: "Core implementation and verification",
-        forbid: ["self-review"],
-        requiredCapabilities: [],
-        optional: false,
-      },
-      "fast-coder": {
-        summary: "Focused S/M slice implementation and integration",
-        forbid: ["self-review"],
-        requiredCapabilities: [],
-        optional: false,
-      },
-    },
-    anchors: [
-      {
-        role: "architect",
-        tier: "architect-brain",
-        singleton: true,
-        isolation: "shared-soft",
-        toolPolicy: "doc-writer",
-        instructions: "Freeze interfaces and slice boundaries.",
-      },
-      {
-        role: "reviewer",
-        tier: "architect-brain",
-        singleton: false,
-        isolation: "read-only",
-        toolPolicy: "read-only",
-        instructions: "Independent code and UI review.",
-      },
-      {
-        role: "integrator",
-        tier: "fast-coder",
-        singleton: true,
-        isolation: "worktree",
-        toolPolicy: "merge-integrator",
-        instructions: "Serialize verified merges into integration branch.",
-      },
-    ],
-    dynamicRoles: [
-      {
-        pattern: "engineer-*",
-        tier: "fast-coder",
-        upgradeTiers: ["core-builder"],
-        isolation: "worktree",
-        toolPolicy: "scoped-writer",
-        maxInstances: 4,
-        instructions: "Execute scoped implementation slices.",
-      },
-    ],
-  };
+  const topology = structuredClone(DEFAULT_STANDARD_TEAM);
+  topology.name = options.name ?? "standard-team";
+  topology.id = topology.name;
+  topology.defaultMode = options.defaultMode ?? "contract";
+  topology.defaultGate = options.defaultGate ?? "brief-confirm";
+  topology.roles = topology.roles.map((role) => ({
+    ...role,
+    host: "local",
+    provider: options.provider ?? "cost-saver-e2e",
+    model: options.model ?? "e2e-quality",
+  }));
+  return topology;
 }
 
 export function buildSeededWorkspaceTeamConfig(options: {
@@ -437,30 +341,22 @@ export function buildSeededWorkspaceTeamConfig(options: {
   baseTemplate?: string;
   defaultMode?: "delegation" | "team" | "contract";
   defaultGate?: "auto" | "brief-confirm" | "risk-gate";
-  profileId?: string;
-  profileName?: string;
   provider?: string;
   model?: string;
   now?: number;
 } = {}): SeededWorkspaceTeamConfig {
   const now = options.now ?? Date.now();
-  const baseTemplate = options.baseTemplate ?? "agy-team";
+  const baseTemplate = options.baseTemplate ?? "standard-team";
   return {
     version: 1,
     id: options.id ?? `${baseTemplate}-seeded`,
     baseTemplate,
-    profile: {
-      agentProfileId: options.profileId ?? "prof-captain-primary",
-      agentProfileName: options.profileName ?? "Captain Primary",
-      provider: options.provider ?? "antigravity",
-      model: options.model ?? "gemini-4-neon",
-      thinkingOptionId: "high",
-      notes: "Seeded workspace team profile for mobile-web E2E",
-    },
     topology: buildSeededTopology({
       name: baseTemplate,
       defaultMode: options.defaultMode ?? "contract",
       defaultGate: options.defaultGate ?? "brief-confirm",
+      provider: options.provider,
+      model: options.model,
     }),
     createdAt: now - 60_000,
     updatedAt: now,
@@ -494,7 +390,7 @@ export function buildSeededActiveRun(options: {
   const now = options.now ?? Date.now();
   const runId = options.runId ?? "run-seeded-active";
   const baseBranch = options.baseBranch ?? "main";
-  const teamName = options.teamName ?? "agy-team";
+  const teamName = options.teamName ?? "standard-team";
   const integrationBranch = `orch/${runId}/${baseBranch}`;
   const topology = buildSeededTopology({
     name: teamName,
@@ -531,7 +427,7 @@ export function buildSeededActiveRun(options: {
         "Unified OrchestratorPanel opens cleanly at 390x844 with zero horizontal overflow",
         "Attention tasks, merge conflicts, notes, and error logs render with accessible roles",
       ],
-      estimatedRoles: ["architect", "engineer-1", "engineer-2", "reviewer", "integrator"],
+      estimatedRoles: ["tech-lead", "engineer-1", "engineer-2", "reviewer", "debugger"],
       risks: ["Compact mobile viewport clipping on drawers and action rows"],
       submittedAt: now - 300_000,
     },
@@ -694,7 +590,7 @@ export function buildSeededActiveRun(options: {
         kind: "architecture",
         title: "Freeze UI testID contract",
         objective: "Document stable orch-* selectors for L1 verification.",
-        role: "architect",
+        role: "tech-lead",
         after: [],
         difficulty: "S",
         inScope: ["docs/contracts.md"],
@@ -711,7 +607,7 @@ export function buildSeededActiveRun(options: {
         activeAttemptId: null,
         leaseEpoch: 1,
         authorAgentRef: makeAgentRef(options.workspaceId, "agt-arch-1"),
-        authorRole: "architect",
+        authorRole: "tech-lead",
         evidence: {
           kind: "git-diff",
           attemptId: "att-done-1",
@@ -765,9 +661,8 @@ export function buildSeededActiveRun(options: {
       },
     },
     members: {
-      architect: {
-        role: "architect",
-        tier: "architect-brain",
+      "tech-lead": {
+        role: "tech-lead",
         provider: "antigravity",
         model: "gemini-4-neon",
         reasoningEffort: "high",
@@ -783,7 +678,6 @@ export function buildSeededActiveRun(options: {
       },
       "engineer-1": {
         role: "engineer-1",
-        tier: "fast-coder",
         provider: "antigravity",
         model: "gemini-helium",
         reasoningEffort: "medium",
@@ -799,7 +693,6 @@ export function buildSeededActiveRun(options: {
       },
       "engineer-2": {
         role: "engineer-2",
-        tier: "fast-coder",
         provider: "antigravity",
         model: "gemini-helium",
         reasoningEffort: "medium",
@@ -815,7 +708,6 @@ export function buildSeededActiveRun(options: {
       },
       reviewer: {
         role: "reviewer",
-        tier: "architect-brain",
         provider: "antigravity",
         model: "gemini-4-neon",
         reasoningEffort: "high",
@@ -829,9 +721,8 @@ export function buildSeededActiveRun(options: {
         spawnedAt: now - 210_000,
         lastSeenAt: now - 180_000,
       },
-      integrator: {
-        role: "integrator",
-        tier: "fast-coder",
+      debugger: {
+        role: "debugger",
         provider: "antigravity",
         model: "gemini-helium",
         reasoningEffort: "medium",
@@ -847,7 +738,6 @@ export function buildSeededActiveRun(options: {
       },
       "old-helper": {
         role: "old-helper",
-        tier: "fast-coder",
         provider: "antigravity",
         model: "gemini-helium",
         reasoningEffort: "low",
@@ -909,8 +799,8 @@ export function buildSeededActiveRun(options: {
       "arch-plan": {
         key: "arch-plan",
         title: "Architecture Plan",
-        authorRole: "architect",
-        updatedByRole: "architect",
+        authorRole: "tech-lead",
+        updatedByRole: "tech-lead",
         revision: 1,
         bytes: noteBytes,
         createdAt: now - 165_000,
@@ -953,7 +843,7 @@ export function buildSeededActiveRun(options: {
       type: "note.updated",
       key: "arch-plan",
       title: "Architecture Plan",
-      authorRole: "architect",
+      authorRole: "tech-lead",
       revision: 1,
       bytes: noteBytes,
     },
@@ -1034,7 +924,7 @@ export function buildSeededActiveRun(options: {
       {
         key: "arch-plan",
         title: "Architecture Plan",
-        authorRole: "architect",
+        authorRole: "tech-lead",
         body: noteBody,
         createdAt: now - 165_000,
         updatedAt: now - 165_000,
@@ -1058,7 +948,7 @@ export function buildSeededBriefRun(options: {
   const now = options.now ?? Date.now();
   const runId = options.runId ?? "run-seeded-brief";
   const baseBranch = options.baseBranch ?? "main";
-  const teamName = options.teamName ?? "agy-team";
+  const teamName = options.teamName ?? "standard-team";
   return {
     runId,
     snapshot: {
@@ -1083,7 +973,7 @@ export function buildSeededBriefRun(options: {
         title: "Awaiting Brief Confirmation",
         goal: "Confirm kickoff brief before spawning parallel workers.",
         acceptance: ["User confirms kickoff brief"],
-        estimatedRoles: ["architect", "engineer-1"],
+        estimatedRoles: ["tech-lead", "engineer-1"],
         risks: [],
         submittedAt: now - 10_000,
       },
@@ -1141,7 +1031,7 @@ export function buildSeededL1Run(options: {
   const now = options.now ?? Date.now();
   const runId = options.runId ?? "run-seeded-l1";
   const baseBranch = options.baseBranch ?? "main";
-  const teamName = options.teamName ?? "agy-team";
+  const teamName = options.teamName ?? "standard-team";
   return {
     runId,
     snapshot: {
@@ -1244,7 +1134,7 @@ export function buildSeededClosedRun(options: {
   const now = options.now ?? Date.now();
   const runId = options.runId ?? "run-seeded-closed";
   const baseBranch = options.baseBranch ?? "main";
-  const teamName = options.teamName ?? "agy-team";
+  const teamName = options.teamName ?? "standard-team";
   return {
     runId,
     snapshot: {
@@ -1269,7 +1159,7 @@ export function buildSeededClosedRun(options: {
         title: "Archived M1 Hardening Run",
         goal: "Completed prior milestone verification.",
         acceptance: ["All checks green"],
-        estimatedRoles: ["lead-engineer", "verifier"],
+        estimatedRoles: ["debugger", "debugger"],
         risks: [],
         submittedAt: now - 86_400_000,
         confirmedAt: now - 86_300_000,
@@ -1314,7 +1204,7 @@ export function buildSeededClosedRun(options: {
           kind: "verification",
           title: "Previous milestone task 2",
           objective: "Archived verification slice.",
-          role: "verifier",
+          role: "debugger",
           after: ["task-closed-1"],
           inScope: ["test/**"],
           outOfScope: [],
@@ -1330,7 +1220,7 @@ export function buildSeededClosedRun(options: {
           activeAttemptId: null,
           leaseEpoch: 1,
           authorAgentRef: makeAgentRef(options.workspaceId, "agt-ver-old"),
-          authorRole: "verifier",
+          authorRole: "debugger",
           evidence: null,
           verdict: null,
           summary: "Verified cleanly.",
@@ -1401,7 +1291,7 @@ export function buildSeededLogs(options: {
       message: "Rebase conflict detected on src/router.ts and src/state.ts",
       runId: options.runId,
       taskId,
-      role: "integrator",
+      role: "debugger",
       details: { conflictFiles: ["src/router.ts", "src/state.ts"] },
     },
     {
@@ -1431,7 +1321,7 @@ export function buildSeededInboxXml(options: {
     return [
       `<orchestrator_inbox batch_id="${options.batchId}" batch_size="1" run_id="${options.runId}">`,
       `  <member_reports>`,
-      `    <report seq="1" kind="progress" role="architect" taskId="task-done" leaseEpoch="1" refs="note:arch-plan">Contract testIDs frozen for M2 mobile web verification</report>`,
+      `    <report seq="1" kind="progress" role="tech-lead" taskId="task-done" leaseEpoch="1" refs="note:arch-plan">Contract testIDs frozen for M2 mobile web verification</report>`,
       `  </member_reports>`,
       `</orchestrator_inbox>`,
     ].join("\n");
@@ -1445,7 +1335,7 @@ export function buildSeededInboxXml(options: {
     `    <report seq="1" kind="blocker" role="engineer-1" taskId="task-failed" leaseEpoch="1" refs="note:arch-plan">Rebase conflict on src/router.ts</report>`,
     `  </member_reports>`,
     `  <progress_summary count="1">`,
-    `    <item seq="2" kind="done" role="architect" taskId="task-done">Frozen testID spec</item>`,
+    `    <item seq="2" kind="done" role="tech-lead" taskId="task-done">Frozen testID spec</item>`,
     `  </progress_summary>`,
     `</orchestrator_inbox>`,
   ].join("\n");
@@ -1562,6 +1452,18 @@ export async function seedWorkspaceTeamsCache(
     version: 1,
     workspaces,
   });
+}
+
+/** Seeds native `teams.json`: one flat `{ teams: [...] }`, no per-role routes. */
+export async function seedLogicalTeams(
+  home: string,
+  teams: readonly SeededTeamTopology[],
+): Promise<void> {
+  assertIsolatedHome(home);
+  await writeJsonAtomic(
+    path.join(home, ".config", "baton", "teams.json"),
+    { teams },
+  );
 }
 
 /**

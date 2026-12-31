@@ -40,6 +40,7 @@ export interface InboxEntry {
   leaseEpoch: number | null;
   refs: string[];
   text: string;
+  fullText?: string;
 }
 
 export interface InboxOverflow {
@@ -259,7 +260,11 @@ function findOpenTag(source: string, tagName: string, from: number): number {
   return -1;
 }
 
-function makeEntry(attrs: Record<string, string>, text: string): InboxEntry {
+function makeEntry(
+  attrs: Record<string, string>,
+  text: string,
+  fullText = text,
+): InboxEntry {
   const seq = parseNonNegativeInt(attrs.seq);
   const leaseRaw = parseNonNegativeInt(attrs.leaseEpoch);
   const refsSource = attrs.refs;
@@ -280,6 +285,7 @@ function makeEntry(attrs: Record<string, string>, text: string): InboxEntry {
     leaseEpoch: leaseRaw !== null && leaseRaw > 0 ? leaseRaw : null,
     refs,
     text,
+    fullText,
   };
 }
 
@@ -322,7 +328,7 @@ function parseSectionEntries(
     const decoded = decodeXmlEntities(section.slice(openEnd + 1, close));
     const capped = capText(decoded, MAX_ENTRY_TEXT_CHARS);
     if (capped.truncated) state.truncated = true;
-    out.push(makeEntry(attrs, capped.text));
+    out.push(makeEntry(attrs, capped.text, decoded));
     parsed += 1;
     cursor = close + closeNeedle.length;
   }

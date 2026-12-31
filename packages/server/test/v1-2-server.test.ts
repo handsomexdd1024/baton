@@ -20,7 +20,6 @@ import type {
   AgentRef,
   CommandRunResult,
   ConfigPatchOp,
-  HostRouteProfile,
   OrchEvent,
   TeamTopology,
   VerifyConfig,
@@ -41,7 +40,7 @@ import {
 import type { HostInfo, ProviderCatalogEntry } from "../src/driver.js";
 import {
   makeMember,
-  makeRouteProfile,
+  makeTeamRole,
   makeTopology,
 } from "../../core/test/fixtures.js";
 
@@ -122,7 +121,6 @@ async function createTempRepo(opts?: {
 function makeEngine(
   repoRoot: string,
   opts?: {
-    profile?: HostRouteProfile;
     topology?: TeamTopology;
     stateDir?: string;
     driver?: MockHostDriver;
@@ -131,11 +129,9 @@ function makeEngine(
   engine: OrchestratorEngine;
   store: FsStore;
   driver: MockHostDriver;
-  profile: HostRouteProfile;
   topology: TeamTopology;
 } {
   const topology = opts?.topology ?? makeTopology();
-  const profile = opts?.profile ?? makeRouteProfile();
   const driver = opts?.driver ?? new MockHostDriver();
   const git = new GitExec();
   const worktrees = new WorktreeManager(git, repoRoot);
@@ -151,12 +147,18 @@ function makeEngine(
     mergeQueue,
     verifier,
     loadTeams: async () => ({ [topology.name]: topology }),
-    loadRoutes: async () => profile,
     now: () => 1_735_300_000_000,
     bootId: "boot-v12",
   });
   engines.push(engine);
-  return { engine, store, driver, profile, topology };
+  return { engine, store, driver, topology };
+}
+
+function createRun(
+  engine: OrchestratorEngine,
+  input: Parameters<OrchestratorEngine["createRun"]>[0],
+) {
+  return engine.createRun({ testAuthorExempt: true, ...input });
 }
 
 function okCmd(command = "echo ok"): CommandRunResult {
@@ -217,7 +219,7 @@ describe("Baton v1.2 Stage 2B — @baton/server", () => {
     it("auto-fills verifyCommands in L3 when omitted and .baton/verify.yaml exists", async () => {
       const { repoRoot } = await createTempRepo({ verifyYaml: VALID_VERIFY_YAML });
       const { engine, store, topology } = makeEngine(repoRoot);
-      const run = await engine.createRun({
+      const run = await createRun(engine, {
         repoRoot,
         baseBranch: "main",
         teamName: topology.name,
@@ -258,12 +260,13 @@ describe("Baton v1.2 Stage 2B — @baton/server", () => {
         "pnpm lint",
         "pnpm test:fast",
       ]);
+      expect(snap?.tasks["t-auto"]?.reviewQuorum).toBe(0);
     });
 
     it("rejects explicit empty verifyCommands: [] in L3 when verify config exists (safeParse pre-probe)", async () => {
       const { repoRoot } = await createTempRepo({ verifyYaml: VALID_VERIFY_YAML });
       const { engine, topology } = makeEngine(repoRoot);
-      const run = await engine.createRun({
+      const run = await createRun(engine, {
         repoRoot,
         baseBranch: "main",
         teamName: topology.name,
@@ -306,7 +309,7 @@ describe("Baton v1.2 Stage 2B — @baton/server", () => {
     it("allows explicit verifyCommands: [] in bare temp repo without verify config or probeable manifests", async () => {
       const { repoRoot } = await createTempRepo();
       const { engine, store, topology } = makeEngine(repoRoot);
-      const run = await engine.createRun({
+      const run = await createRun(engine, {
         repoRoot,
         baseBranch: "main",
         teamName: topology.name,
@@ -348,7 +351,7 @@ describe("Baton v1.2 Stage 2B — @baton/server", () => {
     it("blocks bypassing verifyCommands via orch_tasks(amend) in L3 when verify config exists", async () => {
       const { repoRoot } = await createTempRepo({ verifyYaml: VALID_VERIFY_YAML });
       const { engine, topology } = makeEngine(repoRoot);
-      const run = await engine.createRun({
+      const run = await createRun(engine, {
         repoRoot,
         baseBranch: "main",
         teamName: topology.name,
@@ -401,7 +404,7 @@ describe("Baton v1.2 Stage 2B — @baton/server", () => {
     it("allows docs-only task with omitted verifyCommands and emits warning on invalid verify.yaml", async () => {
       const { repoRoot } = await createTempRepo({ verifyYaml: "version: 999\nbroken: [unclosed" });
       const { engine, topology } = makeEngine(repoRoot);
-      const run = await engine.createRun({
+      const run = await createRun(engine, {
         repoRoot,
         baseBranch: "main",
         teamName: topology.name,
@@ -457,7 +460,7 @@ describe("Baton v1.2 Stage 2B — @baton/server", () => {
       });
       await runGit(repoRoot, ["branch", "feature/sandbox", baseCommit]);
       const { engine, store, topology } = makeEngine(repoRoot);
-      const run = await engine.createRun({
+      const run = await createRun(engine, {
         repoRoot,
         baseBranch: "main",
         teamName: topology.name,
@@ -505,7 +508,7 @@ describe("Baton v1.2 Stage 2B — @baton/server", () => {
         extraCommitOnIntegration: true,
       });
       const { engine, store, topology } = makeEngine(repoRoot);
-      const run = await engine.createRun({
+      const run = await createRun(engine, {
         repoRoot,
         baseBranch: "main",
         teamName: topology.name,
@@ -541,7 +544,7 @@ describe("Baton v1.2 Stage 2B — @baton/server", () => {
         extraCommitOnIntegration: true,
       });
       const { engine, store, topology } = makeEngine(repoRoot);
-      const run = await engine.createRun({
+      const run = await createRun(engine, {
         repoRoot,
         baseBranch: "main",
         teamName: topology.name,
@@ -590,7 +593,7 @@ describe("Baton v1.2 Stage 2B — @baton/server", () => {
         extraCommitOnIntegration: true,
       });
       const { engine, store, topology } = makeEngine(repoRoot);
-      const run = await engine.createRun({
+      const run = await createRun(engine, {
         repoRoot,
         baseBranch: "main",
         teamName: topology.name,
@@ -685,7 +688,7 @@ describe("Baton v1.2 Stage 2B — @baton/server", () => {
         extraCommitOnIntegration: true,
       });
       const { engine, store, topology } = makeEngine(repoRoot);
-      const run = await engine.createRun({
+      const run = await createRun(engine, {
         repoRoot,
         baseBranch: "main",
         teamName: topology.name,
@@ -738,7 +741,7 @@ describe("Baton v1.2 Stage 2B — @baton/server", () => {
         extraCommitOnIntegration: true,
       });
       const { engine, store, topology } = makeEngine(repoRoot);
-      const run = await engine.createRun({
+      const run = await createRun(engine, {
         repoRoot,
         baseBranch: "main",
         teamName: topology.name,
@@ -788,7 +791,7 @@ describe("Baton v1.2 Stage 2B — @baton/server", () => {
         extraCommitOnIntegration: true,
       });
       const { engine, store, topology } = makeEngine(repoRoot);
-      const run = await engine.createRun({
+      const run = await createRun(engine, {
         repoRoot,
         baseBranch: "main",
         teamName: topology.name,
@@ -822,81 +825,43 @@ describe("Baton v1.2 Stage 2B — @baton/server", () => {
   });
 
   describe("RunOverlay consumer points (zero disk mutation)", () => {
-    it("rejects unknown tier / toolPolicy override / host guardrail violations in orch_run(create)", async () => {
+    it("rejects legacy tier/toolPolicy fields in orch_run(create) runOverlay with clear migration errors", async () => {
       const { repoRoot } = await createTempRepo();
-      const baseProfile = makeRouteProfile({
-        hosts: {
-          exusiai: { role: "worker-only", allowedTiers: ["cua"] },
-        },
-      });
-      const { engine, topology } = makeEngine(repoRoot, { profile: baseProfile });
-      const originalSnapshot = structuredClone(baseProfile);
+      const { engine, topology } = makeEngine(repoRoot);
 
-      const unknownTierRes = await routeCaptainTool(
-        engine,
-        "orch_run",
-        {
-          action: "create",
-          repoRoot,
-          teamName: topology.name,
-          mode: "contract",
-          runOverlay: {
-            tiers: { "nonexistent-tier": { host: "local" } },
+      for (const legacyOverlay of [
+        { tiers: { "nonexistent-tier": { host: "local" } } },
+        { tiers: { dev: { toolPolicy: "read-only" } } },
+        { tiers: { dev: { host: "exusiai" } } },
+        { profile: { tiers: { dev: { fallback: [] } } } },
+      ]) {
+        const res = await routeCaptainTool(
+          engine,
+          "orch_run",
+          {
+            action: "create",
+            repoRoot,
+            teamName: topology.name,
+            mode: "contract",
+            runOverlay: legacyOverlay,
           },
-        },
-        CAPTAIN_REF,
-      );
-      expect(unknownTierRes.isError).toBe(true);
-      expect(
-        (parseToolPayload(unknownTierRes).details as { reason?: string } | undefined)?.reason,
-      ).toBe("ERR_UNKNOWN_TIER");
-
-      const toolPolicyRes = await routeCaptainTool(
-        engine,
-        "orch_run",
-        {
-          action: "create",
-          repoRoot,
-          teamName: topology.name,
-          mode: "contract",
-          runOverlay: {
-            tiers: { dev: { toolPolicy: "read-only" } },
-          },
-        },
-        CAPTAIN_REF,
-      );
-      expect(toolPolicyRes.isError).toBe(true);
-      expect(
-        (parseToolPayload(toolPolicyRes).details as { reason?: string } | undefined)?.reason,
-      ).toBe("ERR_TOOL_POLICY_OVERRIDE_FORBIDDEN");
-
-      const hostGuardRes = await routeCaptainTool(
-        engine,
-        "orch_run",
-        {
-          action: "create",
-          repoRoot,
-          teamName: topology.name,
-          mode: "contract",
-          runOverlay: {
-            tiers: { dev: { host: "exusiai" } },
-          },
-        },
-        CAPTAIN_REF,
-      );
-      expect(hostGuardRes.isError).toBe(true);
-      expect(
-        (parseToolPayload(hostGuardRes).details as { reason?: string } | undefined)?.reason,
-      ).toBe("ERR_HOST_TIER_DISALLOWED");
-
-      // Base profile must never be mutated.
-      expect(baseProfile).toEqual(originalSnapshot);
+          CAPTAIN_REF,
+        );
+        expect(res.isError).toBe(true);
+        const payload = parseToolPayload(res);
+        expect(payload.code).toBe("ERR_CONTRACT_VIOLATION");
+        expect(String(payload.message)).toContain("Legacy runOverlay field(s)");
+        expect(String(payload.message)).toContain("flat team role or global MCP settings");
+        expect((payload.details as { legacyFields?: string[] }).legacyFields?.length).toBeGreaterThan(0);
+      }
+      // No run was persisted for rejected legacy overlays.
+      expect(await engine.deps.store.listRunIds()).toEqual([]);
     });
 
-    it("stores valid runOverlay on RunState and resolves effective routes without mutating base", async () => {
+    it("stores valid flat runOverlay on RunState and applies maxConcurrentWriters/reviewQuorum/stallTriage without mutating topology", async () => {
       const { repoRoot } = await createTempRepo();
-      const baseProfile = makeRouteProfile();
-      const { engine, store, topology } = makeEngine(repoRoot, { profile: baseProfile });
+      const { engine, store, topology } = makeEngine(repoRoot);
+      const topologyBefore = structuredClone(topology);
       const res = await routeCaptainTool(
         engine,
         "orch_run",
@@ -906,10 +871,9 @@ describe("Baton v1.2 Stage 2B — @baton/server", () => {
           teamName: topology.name,
           mode: "contract",
           runOverlay: {
-            tiers: { dev: { maxConcurrency: 1 } },
             maxConcurrentWriters: 1,
             reviewQuorum: 2,
-            stallTriage: { tier: "reviewer", enabled: false },
+            stallTriage: { enabled: false },
           },
         },
         CAPTAIN_REF,
@@ -921,29 +885,15 @@ describe("Baton v1.2 Stage 2B — @baton/server", () => {
       expect(snap?.runOverlay?.maxConcurrentWriters).toBe(1);
       expect(snap?.runOverlay?.reviewQuorum).toBe(2);
       expect(resolveEffectiveMaxConcurrentWriters(snap!)).toBe(1);
-
-      const effective = await engine.resolveEffectiveRoutes(snap);
-      expect(effective.tiers.dev?.maxConcurrency).toBe(1);
-      expect(effective.stallTriage?.enabled).toBe(false);
-      // Base profile untouched.
-      expect(baseProfile.tiers.dev?.maxConcurrency).toBe(3);
-      expect(baseProfile.stallTriage).toBeUndefined();
+      expect(engine.stallTriage.resolveConfig(snap!.runOverlay).enabled).toBe(false);
+      expect(snap?.teamTopology).toEqual(topologyBefore);
+      expect(topology).toEqual(topologyBefore);
     });
 
-    it("honors runOverlay.stallTriage in StallTriageRunner.triggerPhase1Annotation", async () => {
+    it("honors runOverlay.stallTriage.enabled=false in StallTriageRunner.triggerPhase1Annotation", async () => {
       const { repoRoot } = await createTempRepo();
-      const baseProfile = makeRouteProfile({
-        stallTriage: {
-          enabled: true,
-          tier: "reviewer",
-          maxReasoningEffort: "low",
-          timeoutMs: 5000,
-          phase2AutoGraceEnabled: false,
-          l2AttachWindowMs: 0,
-        },
-      });
-      const { engine, store, topology } = makeEngine(repoRoot, { profile: baseProfile });
-      const run = await engine.createRun({
+      const { engine, store, topology } = makeEngine(repoRoot);
+      const run = await createRun(engine, {
         repoRoot,
         baseBranch: "main",
         teamName: topology.name,
@@ -1011,13 +961,13 @@ describe("Baton v1.2 Stage 2B — @baton/server", () => {
         now: 1_735_300_000_000,
       });
       expect(card).toBeNull();
-      expect(baseProfile.stallTriage?.enabled).toBe(true);
+      expect((leased.value.state.teamTopology as unknown as Record<string, unknown>).tiers).toBeUndefined();
     });
 
     it("caps concurrent worktree writers in L3 when runOverlay.maxConcurrentWriters=1", async () => {
       const { repoRoot } = await createTempRepo();
       const { engine, store, topology } = makeEngine(repoRoot);
-      const run = await engine.createRun({
+      const run = await createRun(engine, {
         repoRoot,
         baseBranch: "main",
         teamName: topology.name,
@@ -1101,21 +1051,35 @@ describe("Baton v1.2 Stage 2B — @baton/server", () => {
       }
     });
 
-    it("provides targeted remediation hints for new v1.2 errors", () => {
+    it("provides targeted remediation hints for flat role and legacy-input errors", () => {
       expect(
         remediateCaptainError(null, "orch_run", "create", {
           code: "ERR_CONTRACT_VIOLATION",
-          message: "unknown tier",
-          details: { reason: "ERR_UNKNOWN_TIER", tier: "ghost" },
+          message: "Legacy runOverlay field(s) tiers are no longer supported",
+          details: { legacyFields: ["tiers", "profile"] },
         }).hint,
-      ).toContain("ghost");
+      ).toContain("flat team roles");
       expect(
         remediateCaptainError(null, "orch_run", "create", {
           code: "ERR_CONTRACT_VIOLATION",
-          message: "toolPolicy forbidden",
-          details: { reason: "ERR_TOOL_POLICY_OVERRIDE_FORBIDDEN" },
+          message: "Legacy runOverlay field(s) profile are no longer supported",
+          details: { legacyFields: ["profile"] },
         }).hint,
-      ).toContain("toolPolicy");
+      ).toContain("profile");
+      expect(
+        remediateCaptainError(null, "orch_run", "create", {
+          code: "ERR_NOT_FOUND",
+          message: 'ERR_ROLE_UNRESOLVED: role "ghost" is not declared in the run topology',
+          details: { reason: "ERR_ROLE_UNRESOLVED", role: "ghost" },
+        }).hint,
+      ).toContain("create a new run");
+      expect(
+        remediateCaptainError(null, "orch_run", "create", {
+          code: "ERR_CONTRACT_VIOLATION",
+          message: 'Legacy field "team" is no longer accepted on orch_run(create); use "teamName" with a flat team',
+          details: { field: "team" },
+        }).hint,
+      ).toContain("teamName");
       expect(
         remediateCaptainError(null, "orch_merge", "deliver", {
           code: "ERR_INVALID_STATE",
@@ -1180,30 +1144,36 @@ describe("Baton v1.2 Stage 2B — @baton/server", () => {
       },
     ];
 
-    it("validates valid patch ops in memory without mutating baseTeams or baseProfile", async () => {
+    it("validates flat patch ops in memory without mutating baseTeams or topology roles", async () => {
       const baseTeams = [makeTopology()];
-      const baseProfile = makeRouteProfile();
       const teamsBefore = structuredClone(baseTeams);
-      const profileBefore = structuredClone(baseProfile);
 
       const res = await runConfigAssistDryRun({
         baseTeams,
-        baseProfile,
         providers: providerCatalog,
         hosts: onlineHosts,
         allowRetry: false,
         generatePatchOps: async () => [
           {
-            op: "update_tier_field",
-            tierId: "dev",
-            field: "primary.provider",
+            op: "update_role_field",
+            teamId: baseTeams[0]!.id,
+            roleId: "engineer",
+            field: "provider",
             value: "openai",
           },
           {
-            op: "update_tier_field",
-            tierId: "dev",
-            field: "primary.model",
+            op: "update_role_field",
+            teamId: baseTeams[0]!.id,
+            roleId: "engineer",
+            field: "model",
             value: "gpt-5",
+          },
+          {
+            op: "update_role_field",
+            teamId: baseTeams[0]!.id,
+            roleId: "engineer",
+            field: "thinking",
+            value: "high",
           },
         ],
       });
@@ -1211,96 +1181,160 @@ describe("Baton v1.2 Stage 2B — @baton/server", () => {
       expect(res.validation.ok).toBe(true);
       expect(res.validation.attempts).toBe(1);
       expect(res.diffSummary.length).toBeGreaterThan(0);
-      expect(res.candidateProfile?.tiers.dev?.primary.model).toBe("gpt-5");
+      const engineer = res.candidateTeams
+        ?.find((team) => team.id === baseTeams[0]!.id)
+        ?.roles.find((role) => role.id === "engineer");
+      expect(engineer?.provider).toBe("openai");
+      expect(engineer?.model).toBe("gpt-5");
       expect(baseTeams).toEqual(teamsBefore);
-      expect(baseProfile).toEqual(profileBefore);
     });
 
-    it("preserves authoritative supportsReadOnlySandbox=false rejection for stallTriage", async () => {
+    it("reports missing model clearly without substituting a fallback model", async () => {
+      const baseTeams = [makeTopology()];
       const res = await runConfigAssistDryRun({
-        baseTeams: [makeTopology()],
-        baseProfile: makeRouteProfile(),
+        baseTeams,
         providers: providerCatalog,
         hosts: onlineHosts,
         allowRetry: false,
         generatePatchOps: async () => [
           {
-            op: "update_tier_field",
-            tierId: "reviewer",
-            field: "primary.provider",
+            op: "update_role_field",
+            teamId: baseTeams[0]!.id,
+            roleId: "engineer",
+            field: "provider",
+            value: "openai",
+          },
+          {
+            op: "update_role_field",
+            teamId: baseTeams[0]!.id,
+            roleId: "engineer",
+            field: "model",
+            value: "missing-model",
+          },
+        ],
+      });
+      expect(res.validation.ok).toBe(false);
+      expect(res.validation.errors.some((e) => e.includes("missing-model"))).toBe(true);
+      expect(res.validation.errors.some((e) => e.includes("no fallback model is substituted"))).toBe(true);
+    });
+
+    it("rejects thinking on a provider without reasoning-effort support and offline hosts", async () => {
+      const baseTeams = [makeTopology()];
+      const thinkingRes = await runConfigAssistDryRun({
+        baseTeams,
+        providers: providerCatalog,
+        hosts: onlineHosts,
+        allowRetry: false,
+        generatePatchOps: async () => [
+          {
+            op: "update_role_field",
+            teamId: baseTeams[0]!.id,
+            roleId: "engineer",
+            field: "provider",
             value: "no-sandbox",
           },
           {
-            op: "update_tier_field",
-            tierId: "reviewer",
-            field: "primary.model",
+            op: "update_role_field",
+            teamId: baseTeams[0]!.id,
+            roleId: "engineer",
+            field: "model",
             value: "m1",
           },
           {
-            op: "set_stall_triage",
-            patch: { enabled: true, tier: "reviewer" },
+            op: "update_role_field",
+            teamId: baseTeams[0]!.id,
+            roleId: "engineer",
+            field: "thinking",
+            value: "high",
           },
         ],
       });
+      expect(thinkingRes.validation.ok).toBe(false);
+      expect(thinkingRes.validation.errors.some((e) => e.includes("reasoning effort"))).toBe(true);
 
-      expect(res.validation.ok).toBe(false);
-      expect(res.validation.errors.some((e) => e.includes("supportsReadOnlySandbox=false"))).toBe(true);
-    });
-
-    it("does not falsely reject supportsReadOnlySandbox=undefined", async () => {
-      const res = await runConfigAssistDryRun({
-        baseTeams: [makeTopology()],
-        baseProfile: makeRouteProfile(),
+      const offlineRes = await runConfigAssistDryRun({
+        baseTeams,
         providers: providerCatalog,
         hosts: onlineHosts,
         allowRetry: false,
         generatePatchOps: async () => [
           {
-            op: "update_tier_field",
-            tierId: "reviewer",
-            field: "primary.provider",
+            op: "update_role_field",
+            teamId: baseTeams[0]!.id,
+            roleId: "engineer",
+            field: "host",
+            value: "offline-box",
+          },
+        ],
+      });
+      expect(offlineRes.validation.ok).toBe(false);
+      expect(offlineRes.validation.errors.some((e) => e.includes("offline"))).toBe(true);
+    });
+
+    it("allows undefined supportsReasoningEffort when role thinking is removed", async () => {
+      const baseTeams = [makeTopology()];
+      const res = await runConfigAssistDryRun({
+        baseTeams,
+        providers: providerCatalog,
+        hosts: onlineHosts,
+        allowRetry: false,
+        generatePatchOps: async () => [
+          {
+            op: "update_role_field",
+            teamId: baseTeams[0]!.id,
+            roleId: "engineer",
+            field: "provider",
             value: "unknown-sandbox",
           },
           {
-            op: "update_tier_field",
-            tierId: "reviewer",
-            field: "primary.model",
+            op: "update_role_field",
+            teamId: baseTeams[0]!.id,
+            roleId: "engineer",
+            field: "model",
             value: "m2",
           },
           {
-            op: "set_stall_triage",
-            patch: { enabled: true, tier: "reviewer" },
+            op: "update_role_field",
+            teamId: baseTeams[0]!.id,
+            roleId: "engineer",
+            field: "thinking",
+            value: null,
           },
         ],
       });
-
       expect(res.validation.ok).toBe(true);
     });
 
-    it("rejects HIGH_COST_TIER_BLOCKLIST tiers for stallTriage", async () => {
+    it("rejects legacy tier/resource patch ops with schema validation errors", async () => {
+      const baseTeams = [makeTopology()];
       const res = await runConfigAssistDryRun({
-        baseTeams: [makeTopology()],
-        baseProfile: makeRouteProfile(),
+        baseTeams,
         providers: providerCatalog,
         hosts: onlineHosts,
         allowRetry: false,
-        generatePatchOps: async () => [
-          {
-            op: "set_stall_triage",
-            patch: { enabled: true, tier: "architect-brain" },
-          },
-        ],
+        generatePatchOps: async () =>
+          [
+            {
+              op: "set_stall_triage",
+              patch: { enabled: true, tier: "reviewer" },
+            },
+            {
+              op: "update_tier_field",
+              tierId: "dev",
+              field: "primary.model",
+              value: "gpt-5",
+            },
+          ] as unknown as ConfigPatchOp[],
       });
-
       expect(res.validation.ok).toBe(false);
-      expect(res.validation.errors.some((e) => e.includes("HIGH_COST_TIER_BLOCKLIST"))).toBe(true);
+      expect(res.validation.errors.some((e) => e.includes("Invalid patch op"))).toBe(true);
     });
 
     it("performs exactly 1 self-healing retry with previousErrors when allowRetry=true", async () => {
       const seenPreviousErrors: Array<readonly string[] | undefined> = [];
+      const baseTeam = makeTopology();
       const res = await runConfigAssistDryRun({
-        baseTeams: [makeTopology()],
-        baseProfile: makeRouteProfile(),
+        baseTeams: [baseTeam],
         providers: providerCatalog,
         hosts: onlineHosts,
         allowRetry: true,
@@ -1309,30 +1343,34 @@ describe("Baton v1.2 Stage 2B — @baton/server", () => {
           if (attempt === 0) {
             return [
               {
-                op: "update_tier_field",
-                tierId: "dev",
-                field: "primary.provider",
+                op: "update_role_field",
+                teamId: baseTeam.id,
+                roleId: "engineer",
+                field: "provider",
                 value: "openai",
               },
               {
-                op: "update_tier_field",
-                tierId: "dev",
-                field: "primary.model",
+                op: "update_role_field",
+                teamId: baseTeam.id,
+                roleId: "engineer",
+                field: "model",
                 value: "missing-model",
               },
             ];
           }
           return [
             {
-              op: "update_tier_field",
-              tierId: "dev",
-              field: "primary.provider",
+              op: "update_role_field",
+              teamId: baseTeam.id,
+              roleId: "engineer",
+              field: "provider",
               value: "openai",
             },
             {
-              op: "update_tier_field",
-              tierId: "dev",
-              field: "primary.model",
+              op: "update_role_field",
+              teamId: baseTeam.id,
+              roleId: "engineer",
+              field: "model",
               value: "gpt-5",
             },
           ];
@@ -1346,17 +1384,18 @@ describe("Baton v1.2 Stage 2B — @baton/server", () => {
     });
 
     it("stops after 1 attempt when allowRetry=false", async () => {
+      const baseTeam = makeTopology();
       const fn = vi.fn(async (): Promise<ConfigPatchOp[]> => [
         {
-          op: "update_tier_field",
-          tierId: "dev",
+          op: "update_role_field",
+          teamId: baseTeam.id,
+          roleId: "engineer",
           field: "host",
           value: "offline-box",
         },
       ]);
       const res = await runConfigAssistDryRun({
-        baseTeams: [makeTopology()],
-        baseProfile: makeRouteProfile(),
+        baseTeams: [baseTeam],
         providers: providerCatalog,
         hosts: onlineHosts,
         allowRetry: false,
@@ -1368,176 +1407,13 @@ describe("Baton v1.2 Stage 2B — @baton/server", () => {
       expect(fn).toHaveBeenCalledTimes(1);
       expect(res.validation.errors.some((e) => e.includes("offline"))).toBe(true);
     });
-
-    it("F-03: allows cost_saver / fast_iteration recipes without stall-inspector via SIDECAR_FALLBACK_TIERS", async () => {
-      const baseTeam = makeTopology();
-      const baseProfile = makeRouteProfile({
-        tiers: {
-          ...makeRouteProfile().tiers,
-          "fast-researcher": {
-            host: "local",
-            os: "linux",
-            capabilities: ["code"],
-            transportMode: "direct-mcp",
-            toolPolicy: "read-only",
-            primary: { provider: "openai", model: "gpt-5", reasoningEffort: "medium" },
-            fallback: [],
-            maxConcurrency: 2,
-          },
-        },
-      });
-      for (const recipeId of ["cost_saver", "fast_iteration"] as const) {
-        const recipe = buildRecipePatchOps(recipeId, {
-          teams: [baseTeam],
-          profile: baseProfile,
-          providers: providerCatalog.map((p) => ({
-            hostId: p.hostId,
-            provider: p.provider,
-            ready: p.ready,
-            models: p.models,
-          })),
-        });
-        expect(recipe.errors).toEqual([]);
-        const res = await runConfigAssistDryRun({
-          baseTeams: [baseTeam],
-          baseProfile,
-          providers: providerCatalog,
-          hosts: onlineHosts,
-          allowRetry: false,
-          generatePatchOps: async () => recipe.ops,
-        });
-        expect(res.validation.ok).toBe(true);
-        expect(
-          res.validation.warnings.some((w) => w.includes("fast-researcher")),
-        ).toBe(true);
-      }
-    });
-
-    it("F-03: rejects fallback stallTriage tier when supportsReadOnlySandbox=false and rejects explicit unbound tier", async () => {
-      const baseTeam = makeTopology();
-      const baseProfile = makeRouteProfile({
-        tiers: {
-          ...makeRouteProfile().tiers,
-          "fast-researcher": {
-            host: "local",
-            os: "linux",
-            capabilities: ["code"],
-            transportMode: "direct-mcp",
-            toolPolicy: "read-only",
-            primary: { provider: "no-sandbox", model: "m1" },
-            fallback: [],
-            maxConcurrency: 2,
-          },
-        },
-      });
-      const fbRes = await runConfigAssistDryRun({
-        baseTeams: [baseTeam],
-        baseProfile,
-        providers: providerCatalog,
-        hosts: onlineHosts,
-        allowRetry: false,
-        generatePatchOps: async () => [
-          { op: "set_stall_triage", patch: { enabled: true } },
-        ],
-      });
-      expect(fbRes.validation.ok).toBe(false);
-      expect(
-        fbRes.validation.errors.some(
-          (e) => e.includes("fast-researcher") && e.includes("supportsReadOnlySandbox=false"),
-        ),
-      ).toBe(true);
-
-      const explicitRes = await runConfigAssistDryRun({
-        baseTeams: [baseTeam],
-        baseProfile,
-        providers: providerCatalog,
-        hosts: onlineHosts,
-        allowRetry: false,
-        generatePatchOps: async () => [
-          { op: "set_stall_triage", patch: { enabled: true, tier: "explicit-missing" } },
-        ],
-      });
-      expect(explicitRes.validation.ok).toBe(false);
-      expect(
-        explicitRes.validation.errors.some((e) => e.includes("explicit-missing")),
-      ).toBe(true);
-    });
-
-    it("F-05: rejects undeclared team.tiers references and undefined toolPolicy values", async () => {
-      const baseTeam = makeTopology();
-      const baseProfile = makeRouteProfile();
-
-      const undeclaredRes = await runConfigAssistDryRun({
-        baseTeams: [baseTeam],
-        baseProfile,
-        providers: providerCatalog,
-        hosts: onlineHosts,
-        allowRetry: false,
-        generatePatchOps: async () => [
-          {
-            op: "set_tier_route",
-            tierId: "brand-new-tier",
-            route: {
-              host: "local",
-              os: "linux",
-              capabilities: ["code"],
-              transportMode: "direct-mcp",
-              toolPolicy: "read-only",
-              primary: { provider: "openai", model: "gpt-5" },
-              fallback: [],
-              maxConcurrency: 1,
-            },
-          },
-          {
-            op: "upsert_anchor",
-            teamName: baseTeam.name,
-            anchor: {
-              role: "specialist",
-              tier: "brand-new-tier",
-              singleton: true,
-              isolation: "read-only",
-              toolPolicy: "read-only",
-              instructions: "Help out",
-            },
-          },
-        ],
-      });
-      expect(undeclaredRes.validation.ok).toBe(false);
-      expect(
-        undeclaredRes.validation.errors.some(
-          (e) => e.includes("brand-new-tier") && e.includes("team.tiers"),
-        ),
-      ).toBe(true);
-
-      const badPolicyRes = await runConfigAssistDryRun({
-        baseTeams: [baseTeam],
-        baseProfile,
-        providers: providerCatalog,
-        hosts: onlineHosts,
-        allowRetry: false,
-        generatePatchOps: async () => [
-          {
-            op: "update_tier_field",
-            tierId: "dev",
-            field: "toolPolicy",
-            value: "nonexistent-policy",
-          },
-        ],
-      });
-      expect(badPolicyRes.validation.ok).toBe(false);
-      expect(
-        badPolicyRes.validation.errors.some(
-          (e) => e.includes("nonexistent-policy") && e.includes("toolPolicies"),
-        ),
-      ).toBe(true);
-    });
   });
 
   describe("Stage 2 Repair R1 regressions (F-01, F-02, F-04)", () => {
     it("F-01: enforces L2 shared-soft mutex with runOverlay.maxConcurrentWriters=1 for implementation vs custom/verification", async () => {
       const { repoRoot } = await createTempRepo();
       const { engine, store, topology } = makeEngine(repoRoot);
-      const run = await engine.createRun({
+      const run = await createRun(engine, {
         repoRoot,
         baseBranch: "main",
         teamName: topology.name,
@@ -1667,7 +1543,7 @@ describe("Baton v1.2 Stage 2B — @baton/server", () => {
     it("F-01: enforces L3 all-writer cap when runOverlay.maxConcurrentWriters=2", async () => {
       const { repoRoot } = await createTempRepo();
       const { engine, store, topology } = makeEngine(repoRoot);
-      const run = await engine.createRun({
+      const run = await createRun(engine, {
         repoRoot,
         baseBranch: "main",
         teamName: topology.name,
@@ -1744,7 +1620,7 @@ describe("Baton v1.2 Stage 2B — @baton/server", () => {
       await runGit(repoRoot, ["commit", "-m", "main diverged"]);
 
       const { engine, store, topology } = makeEngine(repoRoot);
-      const run = await engine.createRun({
+      const run = await createRun(engine, {
         repoRoot,
         baseBranch: "main",
         teamName: topology.name,
@@ -1805,7 +1681,7 @@ describe("Baton v1.2 Stage 2B — @baton/server", () => {
         extraCommitOnIntegration: true,
       });
       const { engine, store, topology } = makeEngine(repoRoot);
-      const run = await engine.createRun({
+      const run = await createRun(engine, {
         repoRoot,
         baseBranch: "main",
         teamName: topology.name,
@@ -1862,7 +1738,7 @@ describe("Baton v1.2 Stage 2B — @baton/server", () => {
     it("F-04: rejects orch_tasks(amend) widening a docs-only L3 task inScope to code without verifyCommands", async () => {
       const { repoRoot } = await createTempRepo({ verifyYaml: VALID_VERIFY_YAML });
       const { engine, topology } = makeEngine(repoRoot);
-      const run = await engine.createRun({
+      const run = await createRun(engine, {
         repoRoot,
         baseBranch: "main",
         teamName: topology.name,
@@ -1916,8 +1792,24 @@ describe("Baton v1.2 Stage 2B — @baton/server", () => {
         throw new ConfigAssistAbortError('Designer turn ended with status "timeout"', "timeout");
       });
       const res = await runConfigAssistDryRun({
-        teams: [makeTopology()],
-        profile: makeRouteProfile(),
+        baseTeams: [makeTopology()],
+        providers: [
+          {
+            hostId: "local",
+            provider: "openai",
+            ready: true,
+            models: [{ id: "gpt-5", label: "GPT-5" }],
+            capabilities: {
+              supportsReasoningEffort: true,
+              supportsToolPolicies: true,
+              supportsMcpServers: true,
+              supportsAppendSystemPrompt: true,
+              supportsReadOnlySandbox: true,
+            },
+          },
+        ] as ProviderCatalogEntry[],
+        hosts: [{ hostId: "local", label: "Local", online: true, os: "linux" }] as HostInfo[],
+        allowRetry: true,
         generatePatchOps,
       });
       expect(generatePatchOps).toHaveBeenCalledTimes(1);

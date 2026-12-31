@@ -12,7 +12,6 @@ import {
   WorktreeManager,
 } from "@baton/isolation";
 import {
-  type HostRouteProfile,
   type RunState,
   type TeamTopology,
 } from "@baton/protocol";
@@ -31,7 +30,6 @@ import {
   OrchTeamsAssistInputSchema,
   OrchTeamsAssistOutputSchema,
   orchMergeActionRpc,
-  orchRoutesReadRpc,
   orchTeamsAssistApplyRpc,
   orchTeamsAssistRpc,
   orchTeamsAssistStatusRpc,
@@ -39,7 +37,6 @@ import {
   type OrchTeamsAssistOutput,
 } from "../shared/rpc.js";
 import {
-  DEFAULT_HOST_ROUTE_PROFILE,
   DEFAULT_LOGICAL_TEAMS,
 } from "../shared/settings.js";
 
@@ -202,46 +199,94 @@ function makeRichProviders(
   return providers;
 }
 
-function makeRichProfile(): HostRouteProfile {
-  const base = structuredClone(DEFAULT_HOST_ROUTE_PROFILE);
-  for (const route of Object.values(base.tiers)) {
-    route.host = "local";
-    route.primary = {
-      provider: "openai",
-      model: "gpt-5",
-      reasoningEffort: "medium",
-    };
-  }
-  base.stallTriage = {
-    enabled: true,
-    phase2AutoGraceEnabled: false,
-    allowTimelineSeqFallbackWhenNoUsageDelta: false,
-    l2AttachWindowMs: 0,
-    tier: "planner-fast",
-    reasoningEffort: "medium",
-    timeoutMs: 15_000,
-    maxOutputTokens: 256,
-    maxActivities: 8,
-    maxInputChars: 3_000,
-    snapshotPrevChars: 800,
-    snapshotNowChars: 1_200,
-    maxInputTokens: 2_000,
-    graceWriteTtlMs: 180_000,
-    graceExploreTtlMs: 240_000,
-    hardZeroOutputWallMsSM: 480_000,
-    hardZeroOutputWallMsLXExplore: 780_000,
-    minConfidenceForGrace: 0.7,
-    maxConcurrentTriage: 2,
-    cooldownMsPerAttempt: 60_000,
-  };
-  return base;
+function makeFlatTeams(): TeamTopology[] {
+  return [
+    {
+      id: "flat-team",
+      name: "flat-team",
+      description: "Flat contract team",
+      defaultMode: "team",
+      defaultGate: "auto",
+      mergeStrategy: "rebase",
+      language: "en",
+      maxActiveMembers: 6,
+      roles: [
+        {
+          id: "researcher",
+          permissions: "read-only",
+          allowBash: false,
+          maxConcurrency: 1,
+          enabledInModes: ["delegation", "team", "contract"],
+          provider: "openai",
+          model: "gpt-5-mini",
+          thinking: "medium",
+          whenToUse: "Read-only research",
+        },
+        {
+          id: "engineer",
+          permissions: "write",
+          allowBash: true,
+          maxConcurrency: 4,
+          enabledInModes: ["delegation", "team", "contract"],
+          provider: "openai",
+          model: "gpt-5",
+          thinking: "high",
+          whenToUse: "Implement scoped changes",
+        },
+        {
+          id: "debugger",
+          permissions: "write",
+          allowBash: true,
+          maxConcurrency: 1,
+          enabledInModes: ["team", "contract"],
+          provider: "anthropic",
+          model: "claude-haiku-4-5",
+          thinking: "medium",
+          whenToUse: "Debug CI failures",
+        },
+        {
+          id: "tech-lead",
+          permissions: "write",
+          allowBash: true,
+          maxConcurrency: 1,
+          enabledInModes: ["contract"],
+          provider: "openai",
+          model: "gpt-5",
+          thinking: "high",
+          whenToUse: "Lead architecture",
+        },
+        {
+          id: "reviewer",
+          permissions: "read-only",
+          allowBash: false,
+          maxConcurrency: 1,
+          enabledInModes: ["team", "contract"],
+          provider: "anthropic",
+          model: "claude-sonnet-4-5",
+          thinking: "high",
+          whenToUse: "Read-only review",
+        },
+        {
+          id: "specialist",
+          permissions: "read-only",
+          allowBash: false,
+          maxConcurrency: 1,
+          enabledInModes: ["contract"],
+          provider: "google",
+          model: "gemini-3-pro",
+          thinking: "xhigh",
+          whenToUse: "Escalated read-only review specialist",
+        },
+      ],
+    },
+  ];
 }
 
 function makeRichTeams(): TeamTopology[] {
-  return structuredClone(DEFAULT_LOGICAL_TEAMS);
+  return makeFlatTeams();
 }
 
-describe("v1.2.0 Stage 3A: verify.yaml, hooks patch guard, runOverlay, assist recipes, atomic apply & deliver gate", () => {
+describe("v1.2.0 Stage 3A: verify.yaml, flat designer tools, assist recipes, atomic teams apply & deliver gate", () => {
   const tempDirs: string[] = [];
 
   afterEach(async () => {
@@ -306,7 +351,6 @@ describe("v1.2.0 Stage 3A: verify.yaml, hooks patch guard, runOverlay, assist re
       OrchTeamsAssistApplyInputSchema.safeParse({
         jobId: "assist-1",
         teamsRevision: "rev-a",
-        routesRevision: "rev-b",
       }).success,
     ).toBe(true);
     expect(
@@ -321,7 +365,7 @@ describe("v1.2.0 Stage 3A: verify.yaml, hooks patch guard, runOverlay, assist re
     ).toBe(true);
   });
 
-  it("hooks: injects orch_config_propose_patch, hard-blocks orch_config_save in patch mode, and overlays runOverlay in resolveDirectMcpForMember", async () => {
+  it("hooks: flat designer config tools, patch-mode save guard and proposal draft", async () => {
     const repoRoot = await createTempRepo("baton-s3a-hooks-");
     tempDirs.push(repoRoot);
     const store = new FsStore(path.join(repoRoot, ".baton", "runs"));
@@ -330,14 +374,8 @@ describe("v1.2.0 Stage 3A: verify.yaml, hooks patch guard, runOverlay, assist re
     const verifier = new KernelVerifier(git);
     const mergeQueue = new MergeQueue(git, worktrees, repoRoot);
     const driver = new MockHostDriver();
-    const baseProfile = makeRichProfile();
     const baseTeams = makeRichTeams();
     const team = baseTeams[0]!;
-    // Base route uses proxy-relay so only runOverlay can switch it to direct-mcp.
-    baseProfile.tiers["core-builder"] = {
-      ...baseProfile.tiers["core-builder"]!,
-      transportMode: "proxy-relay",
-    };
 
     const engine = new OrchestratorEngine({
       store,
@@ -347,12 +385,11 @@ describe("v1.2.0 Stage 3A: verify.yaml, hooks patch guard, runOverlay, assist re
       mergeQueue,
       sweepIntervalMs: 0,
       loadTeams: async () => ({ [team.name]: team }),
-      loadRoutes: async () => baseProfile,
     });
     const router = new ToolRouter(engine);
     await engine.start();
 
-    const saveConfig = vi.fn(async () => ({ teamsSaved: true, routesSaved: true }));
+    const saveConfig = vi.fn(async () => ({ teamsSaved: true }));
     const proposed: unknown[] = [];
     let patchActive = true;
 
@@ -360,6 +397,11 @@ describe("v1.2.0 Stage 3A: verify.yaml, hooks patch guard, runOverlay, assist re
     const hooksHandle = registerOrchestratorHooks(mock.server as never, {
       engine,
       router,
+      readConfig: async () => ({
+        teams: baseTeams,
+        hosts: makeRichHosts(),
+        providers: makeRichProviders(),
+      }),
       saveConfig,
       isPatchTurnActive: (agentId) => patchActive && agentId === "designer-1",
       proposePatch: (agentId, input) => {
@@ -405,7 +447,7 @@ describe("v1.2.0 Stage 3A: verify.yaml, hooks patch guard, runOverlay, assist re
         execute: (
           input: unknown,
           ctx: { agent: { id: string }; paseo: unknown },
-        ) => Promise<{ text?: string; isError?: boolean }>;
+        ) => Promise<{ text?: string; structuredContent?: unknown; isError?: boolean }>;
       }>;
     };
 
@@ -413,6 +455,12 @@ describe("v1.2.0 Stage 3A: verify.yaml, hooks patch guard, runOverlay, assist re
     expect(toolNames).toContain("orch_config_read");
     expect(toolNames).toContain("orch_config_save");
     expect(toolNames).toContain("orch_config_propose_patch");
+
+    const readTool = designerOpened.tools.find((t) => t.name === "orch_config_read")!;
+    const readRes = await readTool.execute({}, { agent: { id: "designer-1" }, paseo: {} });
+    expect(readRes.isError).toBeUndefined();
+    expect((readRes.structuredContent as { teams?: unknown[] }).teams).toHaveLength(1);
+    expect((readRes.structuredContent as { hosts?: unknown[] }).hosts).toHaveLength(1);
 
     const saveTool = designerOpened.tools.find((t) => t.name === "orch_config_save")!;
     const proposeTool = designerOpened.tools.find(
@@ -428,14 +476,15 @@ describe("v1.2.0 Stage 3A: verify.yaml, hooks patch guard, runOverlay, assist re
     expect(blockedSave.text).toContain("ERR_CONTRACT_VIOLATION");
     expect(saveConfig).not.toHaveBeenCalled();
 
-    // 2. orch_config_propose_patch records ops into in-memory draft slot.
+    // 2. orch_config_propose_patch records flat ops without writing disk.
     const proposeRes = await proposeTool.execute(
       {
         ops: [
           {
-            op: "update_tier_field",
-            tierId: "fast-mechanical",
-            field: "primary.reasoningEffort",
+            op: "update_role_field",
+            teamId: team.id,
+            roleId: "engineer",
+            field: "thinking",
             value: "low",
           },
         ],
@@ -445,6 +494,7 @@ describe("v1.2.0 Stage 3A: verify.yaml, hooks patch guard, runOverlay, assist re
     );
     expect(proposeRes.isError).toBeUndefined();
     expect(proposed).toHaveLength(1);
+    expect(saveConfig).not.toHaveBeenCalled();
 
     // 3. When patch turn ends, orch_config_save is allowed again and propose_patch rejects.
     patchActive = false;
@@ -459,9 +509,10 @@ describe("v1.2.0 Stage 3A: verify.yaml, hooks patch guard, runOverlay, assist re
       {
         ops: [
           {
-            op: "update_tier_field",
-            tierId: "fast-mechanical",
-            field: "primary.reasoningEffort",
+            op: "update_role_field",
+            teamId: team.id,
+            roleId: "engineer",
+            field: "thinking",
             value: "high",
           },
         ],
@@ -471,121 +522,11 @@ describe("v1.2.0 Stage 3A: verify.yaml, hooks patch guard, runOverlay, assist re
     expect(rejectedPropose.isError).toBe(true);
     expect(rejectedPropose.text).toContain("ERR_CONTRACT_VIOLATION");
 
-    // 4. resolveDirectMcpForMember respects state.runOverlay via engine.resolveEffectiveRoutes.
-    const resolveRoutesSpy = vi
-      .spyOn(engine, "resolveEffectiveRoutes")
-      .mockResolvedValue({
-        ...baseProfile,
-        tiers: {
-          ...baseProfile.tiers,
-          "core-builder": {
-            ...baseProfile.tiers["core-builder"]!,
-            transportMode: "direct-mcp",
-          },
-        },
-      });
-
-    const run = await engine.createRun({
-      runId: "run-overlay-hook",
-      repoRoot,
-      teamName: team.name,
-      mode: "contract",
-      gate: "risk-gate",
-      captainRef: { hostId: "local", workspaceId: "ws-1", agentId: "cap-1" },
-      runOverlay: {
-        tiers: {
-          "core-builder": {
-            maxConcurrency: 2,
-          },
-        },
-      },
-    });
-    const fakeState: RunState = {
-      ...run,
-      members: {
-        "engineer-1": {
-          role: "engineer-1",
-          tier: "core-builder",
-          agentRef: { hostId: "local", workspaceId: "ws-1", agentId: "mem-1" },
-          transportMode: "direct-mcp",
-          state: "working",
-          activeTaskId: "t1",
-          activeAttemptId: "att-1",
-          degradedCapabilities: [],
-          pendingDeliveries: [],
-          spawnedAt: engine.now(),
-          lastSeenAt: engine.now(),
-        },
-      },
-      leases: {
-        "att-1": {
-          attemptId: "att-1",
-          taskId: "t1",
-          role: "engineer-1",
-          agentRef: { hostId: "local", workspaceId: "ws-1", agentId: "mem-1" },
-          leaseEpoch: 3,
-          contractRevision: 1,
-          baseCommit: null,
-          worktreePath: repoRoot,
-          branchName: null,
-          status: "active",
-          startedAt: engine.now(),
-          lastActivityAt: engine.now(),
-          remindersSent: 0,
-          degradedCapabilities: [],
-        },
-      },
-    };
-    await store.withRunLock(run.runId, async () => {
-      await engine.persistAndEmit(fakeState, []);
-    });
-
-    await openHook(
-      {
-        request: {
-          agentId: "mem-1",
-          workspaceId: "ws-1",
-          provider: "openai",
-          cwd: repoRoot,
-          reason: "initial",
-          purpose: "task",
-          title: "Member",
-          labels: {
-            orchestrator: "member",
-            "orchestrator.run": run.runId,
-            "orchestrator.role": "engineer-1",
-            "orchestrator.task": "t1",
-            "orchestrator.attempt": "att-1",
-          },
-          metadata: {},
-          capabilities: {
-            appendSystemPrompt: false,
-            tools: false,
-            mcpServers: true,
-            disabledTools: [],
-          },
-          tools: [],
-          env: {},
-          mcpServers: {},
-        },
-      },
-      { paseo: {} },
-    );
-
-    expect(resolveRoutesSpy).toHaveBeenCalledTimes(1);
-    expect(resolveRoutesSpy.mock.calls[0]?.[0]?.runOverlay).toEqual({
-      tiers: {
-        "core-builder": {
-          maxConcurrency: 2,
-        },
-      },
-    });
-
     hooksHandle.dispose();
     await engine.stop();
   });
 
-  it("rpc: recipeId runs pure-function synchronously without spawning or reusing an Agent, and apply enforces atomic dual-revision lock", async () => {
+  it("rpc: flat recipeId runs purely synchronously and apply enforces immutable teams revision", async () => {
     const repoRoot = await createTempRepo("baton-s3a-recipe-");
     tempDirs.push(repoRoot);
     const store = new FsStore(path.join(repoRoot, ".baton", "runs"));
@@ -598,7 +539,6 @@ describe("v1.2.0 Stage 3A: verify.yaml, hooks patch guard, runOverlay, assist re
     vi.spyOn(driver, "listProviders").mockResolvedValue(makeRichProviders());
 
     const initialTeams = makeRichTeams();
-    const initialProfile = makeRichProfile();
     const engine = new OrchestratorEngine({
       store,
       driver,
@@ -608,34 +548,21 @@ describe("v1.2.0 Stage 3A: verify.yaml, hooks patch guard, runOverlay, assist re
       sweepIntervalMs: 0,
       loadTeams: async () =>
         Object.fromEntries(initialTeams.map((t) => [t.name, t])),
-      loadRoutes: async () => initialProfile,
     });
     await engine.start();
 
     let persistedTeams = structuredClone(initialTeams);
-    let persistedProfile = structuredClone(initialProfile);
-    let failNextRoutesWrite = false;
     const onTeamsChanged = vi.fn(async (next: { teams: TeamTopology[] }) => {
       persistedTeams = structuredClone(next.teams);
-    });
-    const onRoutesChanged = vi.fn(async (next: HostRouteProfile) => {
-      if (failNextRoutesWrite) {
-        failNextRoutesWrite = false;
-        throw new Error("simulated routes write error");
-      }
-      persistedProfile = structuredClone(next);
     });
 
     const mock = createMockServerContext();
     const rpcHandle = registerOrchestratorRpcHandlers(mock.server as never, {
       engine,
       loadSavedTeams: async () => persistedTeams,
-      loadSavedRoutes: async () => persistedProfile,
       onTeamsChanged,
-      onRoutesChanged,
     });
 
-    // No workspaces or agents API provided — recipe path MUST succeed cleanly!
     const agentsCreateSpy = vi.fn();
     const minimalPaseo = {
       agents: { create: agentsCreateSpy },
@@ -656,101 +583,61 @@ describe("v1.2.0 Stage 3A: verify.yaml, hooks patch guard, runOverlay, assist re
     expect(recipeRes.requiresApply).toBe(true);
     expect(recipeRes.validation?.ok).toBe(true);
     expect((recipeRes.diffSummary ?? []).length).toBeGreaterThan(0);
-    // Nothing written to disk yet before explicit apply.
+    expect(recipeRes.candidateTeams).toBeDefined();
     expect(onTeamsChanged).not.toHaveBeenCalled();
-    expect(onRoutesChanged).not.toHaveBeenCalled();
 
-    // 1. Atomic dual-revision conflict: stale teamsRevision rejects BOTH writes.
+    // Stale teamsRevision rejects apply without writing.
     await expect(
       Promise.resolve().then(() =>
         mock.handlers.get(orchTeamsAssistApplyRpc.name)!(
           {
             jobId: recipeRes.jobId,
             teamsRevision: "stale-teams-rev",
-            routesRevision: recipeRes.routesRevision,
           },
           { paseo: minimalPaseo },
         ),
       ),
     ).rejects.toMatchObject({ code: "ERR_CONFLICT" });
     expect(onTeamsChanged).not.toHaveBeenCalled();
-    expect(onRoutesChanged).not.toHaveBeenCalled();
 
-    // 2. Atomic dual-revision conflict: stale routesRevision rejects BOTH writes.
-    await expect(
-      Promise.resolve().then(() =>
-        mock.handlers.get(orchTeamsAssistApplyRpc.name)!(
-          {
-            jobId: recipeRes.jobId,
-            teamsRevision: recipeRes.teamsRevision,
-            routesRevision: "stale-routes-rev",
-          },
-          { paseo: minimalPaseo },
-        ),
-      ),
-    ).rejects.toMatchObject({ code: "ERR_CONFLICT" });
-    expect(onTeamsChanged).not.toHaveBeenCalled();
-    expect(onRoutesChanged).not.toHaveBeenCalled();
-
-    // 3. Rollback teams if onRoutesChanged throws during apply.
-    failNextRoutesWrite = true;
-    await expect(
-      Promise.resolve().then(() =>
-        mock.handlers.get(orchTeamsAssistApplyRpc.name)!(
-          { jobId: recipeRes.jobId },
-          { paseo: minimalPaseo },
-        ),
-      ),
-    ).rejects.toThrow(/simulated routes write error/);
-    // Rolled back to initial teams (2 calls: write + rollback).
-    expect(onTeamsChanged).toHaveBeenCalledTimes(2);
-    expect(persistedTeams).toEqual(initialTeams);
-
-    // 4. Valid apply persists both atomically and updates revisions.
+    // Valid apply persists the candidate flat teams and updates revision.
     const applied = (await mock.handlers.get(orchTeamsAssistApplyRpc.name)!(
       { jobId: recipeRes.jobId },
       { paseo: minimalPaseo },
     )) as {
       ok: boolean;
       saved: boolean;
+      teams: TeamTopology[];
       teamsRevision: string;
-      routesRevision: string;
-      profile: HostRouteProfile;
     };
     expect(applied.ok).toBe(true);
     expect(applied.saved).toBe(true);
-    expect(applied.profile.tiers["planner-fast"]?.primary.reasoningEffort).toBe(
-      "low",
-    );
-    expect(applied.profile.stallTriage?.reasoningEffort).toBe("low");
+    expect(applied.teams).not.toEqual(initialTeams);
+    expect(onTeamsChanged).toHaveBeenCalledTimes(1);
     const afterTeams = (await mock.handlers.get(orchTeamsReadRpc.name)!(
       {},
       { paseo: minimalPaseo },
     )) as { revision: string };
-    const afterRoutes = (await mock.handlers.get(orchRoutesReadRpc.name)!(
-      {},
-      { paseo: minimalPaseo },
-    )) as { revision: string };
     expect(afterTeams.revision).toBe(applied.teamsRevision);
-    expect(afterRoutes.revision).toBe(applied.routesRevision);
+    const persistedEngineer = applied.teams[0]!.roles.find((r) => r.id === "engineer")!;
+    expect(persistedEngineer.thinking).toBe("low");
 
-    // 5. enable_hetero_review picks a different provider from core-builder.
+    // enable_hetero_review picks a provider different from the implementation role.
     const heteroRes = (await mock.handlers.get(orchTeamsAssistRpc.name)!(
       { recipeId: "enable_hetero_review" },
       { paseo: minimalPaseo },
     )) as OrchTeamsAssistOutput;
     expect(heteroRes.validation?.ok).toBe(true);
-    expect(
-      heteroRes.candidateProfile?.tiers["hetero-reviewer"]?.primary.provider,
-    ).not.toBe(
-      heteroRes.candidateProfile?.tiers["core-builder"]?.primary.provider,
-    );
+    const heteroTeam = heteroRes.candidateTeams![0]!;
+    const implProvider = heteroTeam.roles.find((r) => r.id === "engineer")!.provider;
+    const reviewer = heteroTeam.roles.find((r) => r.id === "reviewer")!;
+    expect(reviewer.provider).not.toBe(implProvider);
 
     rpcHandle.dispose();
     await engine.stop();
   });
 
-  it("rpc: mode='patch' blocks orch_config_save, self-heals with 1 retry, and preserves driver supportsReadOnlySandbox=false", async () => {
+  it("rpc: mode='patch' validates flat role model availability and self-heals with 1 retry", async () => {
     const repoRoot = await createTempRepo("baton-s3a-patch-llm-");
     tempDirs.push(repoRoot);
     const store = new FsStore(path.join(repoRoot, ".baton", "runs"));
@@ -760,23 +647,9 @@ describe("v1.2.0 Stage 3A: verify.yaml, hooks patch guard, runOverlay, assist re
     const mergeQueue = new MergeQueue(git, worktrees, repoRoot);
     const driver = new MockHostDriver();
     vi.spyOn(driver, "listHosts").mockResolvedValue(makeRichHosts());
-    // Authoritative driver marks openai supportsReadOnlySandbox=false!
-    vi.spyOn(driver, "listProviders").mockResolvedValue(
-      makeRichProviders({ supportsReadOnlySandbox: false }),
-    );
+    vi.spyOn(driver, "listProviders").mockResolvedValue(makeRichProviders());
 
     const initialTeams = makeRichTeams();
-    const initialProfile = makeRichProfile();
-    // Point stallTriage to anthropic (supportsReadOnlySandbox=true) initially.
-    initialProfile.stallTriage = {
-      ...initialProfile.stallTriage!,
-      tier: "planner-fast",
-    };
-    initialProfile.tiers["planner-fast"] = {
-      ...initialProfile.tiers["planner-fast"]!,
-      primary: { provider: "anthropic", model: "claude-haiku-4-5" },
-    };
-
     const engine = new OrchestratorEngine({
       store,
       driver,
@@ -786,7 +659,6 @@ describe("v1.2.0 Stage 3A: verify.yaml, hooks patch guard, runOverlay, assist re
       sweepIntervalMs: 0,
       loadTeams: async () =>
         Object.fromEntries(initialTeams.map((t) => [t.name, t])),
-      loadRoutes: async () => initialProfile,
     });
     await engine.start();
 
@@ -798,7 +670,6 @@ describe("v1.2.0 Stage 3A: verify.yaml, hooks patch guard, runOverlay, assist re
     const rpcHandle = registerOrchestratorRpcHandlers(mock.server as never, {
       engine,
       loadSavedTeams: async () => initialTeams,
-      loadSavedRoutes: async () => initialProfile,
       onTeamsChanged: saveTeamsSpy,
       waitForTurn: () =>
         new Promise((resolve) => {
@@ -806,7 +677,6 @@ describe("v1.2.0 Stage 3A: verify.yaml, hooks patch guard, runOverlay, assist re
         }),
     });
 
-    // paseo.providers.snapshot() omits supportsReadOnlySandbox — MUST NOT overwrite driver's false!
     const fakePaseo = {
       providers: {
         snapshot: async () => ({
@@ -816,12 +686,8 @@ describe("v1.2.0 Stage 3A: verify.yaml, hooks patch guard, runOverlay, assist re
               enabled: true,
               status: "ready",
               models: [
-                {
-                  id: "gpt-5",
-                  label: "GPT-5",
-                  isSelectable: true,
-                  thinkingOptions: [{ id: "low" }],
-                },
+                { id: "gpt-5", label: "GPT-5", isSelectable: true, thinkingOptions: [{ id: "low" }] },
+                { id: "gpt-5-mini", label: "GPT-5 Mini", isSelectable: true, thinkingOptions: [{ id: "low" }] },
               ],
             },
           ],
@@ -863,7 +729,7 @@ describe("v1.2.0 Stage 3A: verify.yaml, hooks patch guard, runOverlay, assist re
         agentId: "designer-patch-1",
         mode: "patch",
         async: true,
-        message: "switch planner-fast to openai/gpt-5",
+        message: "change engineer model",
       },
       { paseo: fakePaseo },
     )) as OrchTeamsAssistOutput;
@@ -878,21 +744,16 @@ describe("v1.2.0 Stage 3A: verify.yaml, hooks patch guard, runOverlay, assist re
     expect(rpcHandle.isPatchTurnActive("designer-patch-1")).toBe(true);
     expect(sentPrompts[0]).toContain("orch_config_propose_patch");
 
-    // Attempt 0: propose switching stallTriage tier to openai (supportsReadOnlySandbox=false) -> must fail validation and trigger retry!
+    // Attempt 0: propose a model absent from provider catalog -> validation fails + retry.
     expect(
       rpcHandle.proposePatch("designer-patch-1", {
         ops: [
           {
-            op: "update_tier_field",
-            tierId: "planner-fast",
-            field: "primary.provider",
-            value: "openai",
-          },
-          {
-            op: "update_tier_field",
-            tierId: "planner-fast",
-            field: "primary.model",
-            value: "gpt-5",
+            op: "update_role_field",
+            teamId: "flat-team",
+            roleId: "engineer",
+            field: "model",
+            value: "gpt-missing",
           },
         ],
       }).ok,
@@ -904,17 +765,18 @@ describe("v1.2.0 Stage 3A: verify.yaml, hooks patch guard, runOverlay, assist re
     }
     expect(deferred).toHaveLength(1);
     expect(sentPrompts).toHaveLength(2);
-    expect(sentPrompts[1]).toContain("supportsReadOnlySandbox=false");
+    expect(sentPrompts[1]).toContain("no fallback model is substituted");
 
-    // Attempt 1: self-heal by choosing anthropic/claude-sonnet-4-5 (supportsReadOnlySandbox=true).
+    // Attempt 1: self-heal with a real model on the same provider.
     expect(
       rpcHandle.proposePatch("designer-patch-1", {
         ops: [
           {
-            op: "update_tier_field",
-            tierId: "planner-fast",
-            field: "primary.model",
-            value: "claude-sonnet-4-5",
+            op: "update_role_field",
+            teamId: "flat-team",
+            roleId: "engineer",
+            field: "model",
+            value: "gpt-5-mini",
           },
         ],
       }).ok,
@@ -965,7 +827,6 @@ describe("v1.2.0 Stage 3A: verify.yaml, hooks patch guard, runOverlay, assist re
       mergeQueue,
       sweepIntervalMs: 0,
       loadTeams: async () => ({ [team.name]: team }),
-      loadRoutes: async () => makeRichProfile(),
     });
     await engine.start();
 
@@ -1078,7 +939,6 @@ describe("v1.2.0 Stage 3A: verify.yaml, hooks patch guard, runOverlay, assist re
       sweepIntervalMs: 0,
       loadTeams: async () =>
         Object.fromEntries(makeRichTeams().map((t) => [t.name, t])),
-      loadRoutes: async () => makeRichProfile(),
     });
     await engine.start();
 
@@ -1094,7 +954,6 @@ describe("v1.2.0 Stage 3A: verify.yaml, hooks patch guard, runOverlay, assist re
     const rpcHandle = registerOrchestratorRpcHandlers(mock.server as never, {
       engine,
       loadSavedTeams: async () => makeRichTeams(),
-      loadSavedRoutes: async () => makeRichProfile(),
       waitForTurn: async () => waitResults.shift() ?? "timeout",
     });
 
@@ -1232,13 +1091,12 @@ describe("v1.2.0 Stage 3A: verify.yaml, hooks patch guard, runOverlay, assist re
     await engine.stop();
   });
 
-  it("F-02 enforces immutable base revisions, ignores null client revisions, and blocks concurrent double apply", async () => {
+  it("F-02 enforces immutable flat teams base revision, ignores null client revisions, and blocks concurrent double apply", async () => {
     const repoRoot = await createTempRepo("baton-v12-f02-");
     tempDirs.push(repoRoot);
     const store = new FsStore(path.join(repoRoot, ".baton", "runs"));
     const git = new GitExec();
     let persistedTeams = makeRichTeams();
-    let persistedProfile = makeRichProfile();
     const driver = new MockHostDriver({
       hosts: makeRichHosts(),
       providers: makeRichProviders(),
@@ -1253,7 +1111,6 @@ describe("v1.2.0 Stage 3A: verify.yaml, hooks patch guard, runOverlay, assist re
       sweepIntervalMs: 0,
       loadTeams: async () =>
         Object.fromEntries(persistedTeams.map((t) => [t.name, t])),
-      loadRoutes: async () => persistedProfile,
     });
     await engine.start();
 
@@ -1261,14 +1118,9 @@ describe("v1.2.0 Stage 3A: verify.yaml, hooks patch guard, runOverlay, assist re
     const rpcHandle = registerOrchestratorRpcHandlers(mock.server as never, {
       engine,
       loadSavedTeams: async () => persistedTeams,
-      loadSavedRoutes: async () => persistedProfile,
       onTeamsChanged: async (next) => {
         await new Promise((r) => setTimeout(r, 15));
         persistedTeams = next.teams;
-      },
-      onRoutesChanged: async (next) => {
-        await new Promise((r) => setTimeout(r, 15));
-        persistedProfile = next;
       },
     });
 
@@ -1278,23 +1130,21 @@ describe("v1.2.0 Stage 3A: verify.yaml, hooks patch guard, runOverlay, assist re
         recipeId: "cost_saver",
         mode: "patch",
         teamsRevision: null,
-        routesRevision: null,
       },
       { paseo: {} },
     )) as OrchTeamsAssistOutput;
     expect(preview1.validation?.ok).toBe(true);
     expect(preview1.requiresApply).toBe(true);
-    // F-03: No hardcoded Chinese text from server fallback.
     expect(preview1.reply ?? "").not.toMatch(/[\u4e00-\u9fff]/);
 
     // 2. Concurrent double apply: strictly one succeeds, second fails with ERR_INVALID_STATE.
     const [r1, r2] = await Promise.allSettled([
       mock.handlers.get(orchTeamsAssistApplyRpc.name)!(
-        { jobId: preview1.jobId, teamsRevision: null, routesRevision: null },
+        { jobId: preview1.jobId, teamsRevision: null },
         { paseo: {} },
       ),
       mock.handlers.get(orchTeamsAssistApplyRpc.name)!(
-        { jobId: preview1.jobId, teamsRevision: null, routesRevision: null },
+        { jobId: preview1.jobId, teamsRevision: null },
         { paseo: {} },
       ),
     ]);
@@ -1310,16 +1160,13 @@ describe("v1.2.0 Stage 3A: verify.yaml, hooks patch guard, runOverlay, assist re
       { paseo: {} },
     )) as OrchTeamsAssistOutput;
     expect(preview2.requiresApply).toBe(true);
-    const updatedProfile = structuredClone(persistedProfile);
-    updatedProfile.tiers["core-builder"]!.primary.reasoningEffort = "low";
-    await rpcHandle.saveRoutes(updatedProfile);
-    const freshRoutes = (await mock.handlers.get(orchRoutesReadRpc.name)!(
-      {},
-      { paseo: {} },
-    )) as { revision: string };
+    const updatedTeams = structuredClone(persistedTeams);
+    updatedTeams[0]!.roles[0]!.whenToUse = "Updated externally before stale apply";
+    await rpcHandle.saveTeams(updatedTeams);
+    const freshTeams = await rpcHandle.readTeams();
     await expect(
       mock.handlers.get(orchTeamsAssistApplyRpc.name)!(
-        { jobId: preview2.jobId, routesRevision: freshRoutes.revision },
+        { jobId: preview2.jobId, teamsRevision: freshTeams.revision },
         { paseo: {} },
       ),
     ).rejects.toThrow(/ERR_CONFLICT/);
@@ -1373,7 +1220,6 @@ describe("v1.2.0 Stage 3A: verify.yaml, hooks patch guard, runOverlay, assist re
       sweepIntervalMs: 0,
       loadTeams: async () =>
         Object.fromEntries(makeRichTeams().map((t) => [t.name, t])),
-      loadRoutes: async () => makeRichProfile(),
     });
     await engine.start();
 
@@ -1381,7 +1227,6 @@ describe("v1.2.0 Stage 3A: verify.yaml, hooks patch guard, runOverlay, assist re
     const rpcHandle = registerOrchestratorRpcHandlers(mock.server as never, {
       engine,
       loadSavedTeams: async () => makeRichTeams(),
-      loadSavedRoutes: async () => makeRichProfile(),
     });
 
     const preview = (await mock.handlers.get(orchTeamsAssistRpc.name)!(
@@ -1415,7 +1260,6 @@ describe("v1.2.0 Stage 3A: verify.yaml, hooks patch guard, runOverlay, assist re
       sweepIntervalMs: 0,
       loadTeams: async () =>
         Object.fromEntries(makeRichTeams().map((t) => [t.name, t])),
-      loadRoutes: async () => makeRichProfile(),
     });
     await engine.start();
 
@@ -1423,7 +1267,6 @@ describe("v1.2.0 Stage 3A: verify.yaml, hooks patch guard, runOverlay, assist re
     const rpcHandle = registerOrchestratorRpcHandlers(mock.server as never, {
       engine,
       loadSavedTeams: async () => makeRichTeams(),
-      loadSavedRoutes: async () => makeRichProfile(),
       waitForTurn: async () => "completed",
     });
 

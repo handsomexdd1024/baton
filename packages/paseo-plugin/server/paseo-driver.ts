@@ -2,12 +2,9 @@ import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import type { OrchestratorLogger } from "@baton/core";
-import type {
-  AgentRef,
-  FallbackTrigger,
-  RouteEndpoint,
-  TargetOs,
-} from "@baton/protocol";
+import type { AgentRef } from "@baton/protocol";
+import type { RoleRouteEndpoint } from "@baton/core";
+import type { CatalogProfile } from "../shared/rpc.js";
 import type {
   AgentActivityItem,
   AgentActivitySnapshot,
@@ -15,10 +12,20 @@ import type {
   HostDriver,
   HostInfo,
   ProviderCatalogEntry,
+  ProviderErrorTrigger,
+  ResolvedAgentProfile,
   SendMessageOpts,
   SpawnAgentSpec,
   StatelessTriageRequest,
+  TargetOs,
 } from "@baton/server";
+import {
+  appendNativeOrchestration,
+  listNativeAgentProfiles,
+  nativeProfileLaunchConfig,
+  readNativeAgentProfile,
+  type NativeAgentConfig,
+} from "./native-profiles.js";
 import {
   clearLivePaseo,
   onLivePaseo,
@@ -346,7 +353,7 @@ function providerCatalogFromAvailability(
     }));
 }
 
-function triggerForError(message: string): FallbackTrigger {
+function triggerForError(message: string): ProviderErrorTrigger {
   if (/rate[\s_-]?limit|429|too many requests/i.test(message)) return "RATE_LIMIT";
   if (/quota|billing|credit|insufficient|usage limit/i.test(message)) return "QUOTA";
   if (/auth|unauthori[sz]ed|forbidden|401|403|api key|token.*(expired|invalid)/i.test(message)) {
@@ -377,7 +384,11 @@ function attemptIdFromSpec(spec: SpawnAgentSpec): string | undefined {
   return undefined;
 }
 
-function buildAgentLabels(spec: SpawnAgentSpec, attemptId: string | undefined): Record<string, string> {
+function buildAgentLabels(
+  spec: SpawnAgentSpec,
+  attemptId: string | undefined,
+  options: { promptInjectedByConfig: boolean },
+): Record<string, string> {
   const labels: Record<string, string> = { ...spec.labels };
   const lead = spec.role === "captain" || spec.role === "lead";
   if (labels["orchestrator"] === undefined) labels["orchestrator"] = lead ? "lead" : "member";
@@ -396,15 +407,40 @@ function buildAgentLabels(spec: SpawnAgentSpec, attemptId: string | undefined): 
   if (attempt !== undefined && labels["orchestrator.attempt"] === undefined) {
     labels["orchestrator.attempt"] = attempt;
   }
-  // The engine already sets `config.systemPrompt` for spawned members; mark
-  // that so `agent.open.before` does not append the same prompt a second time.
+  // Mark persisted Baton prompt delivery so `agent.open.before` does not
+  // append the same prompt a second time. Profile roles delivered through the
+  // local hook leave this label unset on purpose.
   if (
-    spec.systemPrompt.trim().length > 0 &&
+    options.promptInjectedByConfig &&
     labels["orchestrator.system-prompt"] === undefined
   ) {
     labels["orchestrator.system-prompt"] = "injected";
   }
   return labels;
+}
+
+function profileLaunchToAgentConfig(profile: ResolvedAgentProfile): NativeAgentConfig {
+  const launch = profile.launch;
+  return {
+    provider: launch.provider,
+    ...(launch.thinkingOptionId !== undefined
+      ? { thinkingOptionId: launch.thinkingOptionId }
+      : {}),
+    ...(launch.modeId !== undefined ? { modeId: launch.modeId } : {}),
+    ...(launch.featureValues !== undefined
+      ? { featureValues: launch.featureValues }
+      : {}),
+    ...(launch.options !== undefined ? { options: launch.options } : {}),
+    ...(launch.toolPolicy !== undefined && launch.toolPolicy !== null
+      ? { toolPolicy: launch.toolPolicy as NativeAgentConfig["toolPolicy"] }
+      : {}),
+    ...(launch.systemPrompt !== undefined
+      ? { systemPrompt: launch.systemPrompt }
+      : {}),
+    ...(launch.mcpServers !== undefined
+      ? { mcpServers: launch.mcpServers as NativeAgentConfig["mcpServers"] }
+      : {}),
+  };
 }
 
 function mcpServersForSpec(
@@ -813,6 +849,104 @@ export class PaseoHostDriver implements HostDriver {
     return result;
   }
 
+  /** Enumerate native profiles in each host's own namespace for the team editor. */
+  async listNativeAgentProfiles(hostId?: string): Promise<CatalogProfile[]> {
+    let hosts: HostInfo[];
+    try {
+      hosts = await this.listHosts();
+    } catch (error) {
+      this.noteDegradation(`listNativeProfiles:${errorText(error)}`);
+      hosts = [{
+        hostId: LOCAL_HOST,
+        serverId: null,
+        label: "Local Paseo",
+        online: true,
+        os: localOs(),
+        capabilities: [localOs(), process.arch, "paseo"],
+      }];
+    }
+    const requested = hostId?.trim();
+    const selected = hosts.filter((host) => !requested || host.hostId === requested);
+    const result: CatalogProfile[] = [];
+    for (const host of selected) {
+      try {
+        const target = await this.getTarget(host.hostId, false);
+        if (target.api === null) continue;
+        const profiles = await listNativeAgentProfiles(target.api);
+        result.push(...profiles.map((profile) => ({ ...profile, hostId: target.hostId })));
+      } catch (error) {
+        this.noteDegradation(`listNativeProfiles:${host.hostId}:${errorText(error)}`);
+      }
+    }
+    return result;
+  }
+
+  async resolveAgentProfile(
+    hostId: string,
+    profileId: string,
+  ): Promise<ResolvedAgentProfile> {
+    const fail = (message: string): Error =>
+      Object.assign(new Error(`ERR_ROLE_UNRESOLVED: ${message}`), {
+        code: "ERR_ROLE_UNRESOLVED",
+      });
+    let target: HostTarget;
+    try {
+      target = await this.getTarget(hostId, true);
+    } catch (error) {
+      throw fail(
+        `cannot resolve native AgentProfile "${profileId}" on host "${hostId}": ${errorText(error)}`,
+      );
+    }
+    if (target.api === null) {
+      throw fail(
+        `cannot resolve native AgentProfile "${profileId}" on host "${hostId}": host is offline`,
+      );
+    }
+    try {
+      const profile = await readNativeAgentProfile(target.api, profileId);
+      const launch = nativeProfileLaunchConfig(profile);
+      const provider = profile.provider.trim();
+      if (!provider) {
+        throw fail(`native AgentProfile "${profileId}" has no provider`);
+      }
+      return {
+        id: profile.id,
+        hostId: target.hostId,
+        provider,
+        ...(profile.model !== undefined ? { model: profile.model } : {}),
+        launch: {
+          provider: launch.provider,
+          ...(launch.thinkingOptionId !== undefined
+            ? { thinkingOptionId: launch.thinkingOptionId }
+            : {}),
+          ...(launch.modeId !== undefined ? { modeId: launch.modeId } : {}),
+          ...(launch.featureValues !== undefined
+            ? { featureValues: launch.featureValues }
+            : {}),
+          ...(launch.options !== undefined ? { options: launch.options } : {}),
+          ...(launch.toolPolicy !== undefined && launch.toolPolicy !== null
+            ? { toolPolicy: launch.toolPolicy }
+            : {}),
+          ...(launch.systemPrompt !== undefined
+            ? { systemPrompt: launch.systemPrompt }
+            : {}),
+          ...(launch.mcpServers !== undefined
+            ? {
+                mcpServers:
+                  launch.mcpServers as unknown as Record<string, unknown>,
+              }
+            : {}),
+        },
+      };
+    } catch (error) {
+      const message = errorText(error);
+      if (message.startsWith("ERR_ROLE_UNRESOLVED:")) throw error;
+      throw fail(
+        `cannot resolve native AgentProfile "${profileId}" on host "${hostId}": ${message}`,
+      );
+    }
+  }
+
   async spawnAgent(spec: SpawnAgentSpec): Promise<{ agentRef: AgentRef; degraded: string[] }> {
     const degraded: string[] = [];
     const target = await this.getTarget(spec.hostId, true);
@@ -825,32 +959,64 @@ export class PaseoHostDriver implements HostDriver {
     if (spec.mcpEndpoint !== undefined && spec.transportMode !== "direct-mcp") {
       degraded.push("mcpEndpoint-ignored-for-proxy-relay");
     }
-    // Local Paseo agents receive native in-process `member_*` tools via the
-    // `agent.open.before` hook, so persisting `config.mcpServers["orchestrator"]`
-    // is unnecessary on the local host and would collide with plugin MCP config.
-    // Remote hosts still receive HTTP MCP credentials in `config.mcpServers`.
-    const mcpServers =
-      spec.mcpEndpoint !== undefined && target.hostId !== LOCAL_HOST
-        ? mcpServersForSpec(spec.mcpEndpoint)
-        : undefined;
+    const isLocalTarget = target.hostId === LOCAL_HOST;
+    const profileHookAppend =
+      spec.profile !== undefined &&
+      isLocalTarget &&
+      spec.appendMemberPromptViaHook === true;
+    let config: NativeAgentConfig;
+    if (spec.profile !== undefined) {
+      const profileConfig = profileLaunchToAgentConfig(spec.profile);
+      if (profileHookAppend) {
+        // Local hook appends the Baton member prompt and the :18787 orchestrator
+        // MCP; keep the profile's own systemPrompt and external MCP servers.
+        config = profileConfig;
+      } else if (isLocalTarget) {
+        // Provider without appendSystemPrompt support still needs Baton's
+        // prompt, so persist it with the profile prompt; local orchestrator MCP
+        // remains hook-owned.
+        config = appendNativeOrchestration({
+          config: profileConfig,
+          systemPrompt: spec.systemPrompt,
+        });
+      } else {
+        config = appendNativeOrchestration({
+          config: profileConfig,
+          systemPrompt: spec.systemPrompt,
+          ...(spec.mcpEndpoint !== undefined
+            ? { mcpEndpoint: spec.mcpEndpoint }
+            : {}),
+        });
+      }
+    } else {
+      // Local Paseo agents receive native in-process `member_*` tools via the
+      // `agent.open.before` hook, so persisting `config.mcpServers["orchestrator"]`
+      // is unnecessary on the local host and would collide with plugin MCP config.
+      // Remote hosts still receive HTTP MCP credentials in `config.mcpServers`.
+      const mcpServers =
+        spec.mcpEndpoint !== undefined && !isLocalTarget
+          ? mcpServersForSpec(spec.mcpEndpoint)
+          : undefined;
+      config = {
+        provider: `${spec.endpoint.provider}/${spec.endpoint.model}`,
+        ...(spec.endpoint.thinking !== undefined
+          ? { thinkingOptionId: spec.endpoint.thinking }
+          : {}),
+        systemPrompt: spec.systemPrompt,
+        ...(mcpServers !== undefined ? { mcpServers } : {}),
+      };
+    }
     const title = spec.title?.trim() || spec.role;
     const metadata: Record<string, string> = { hostId: target.hostId };
     if (spec.parentAgentId) metadata["orchestrator.parentAgentId"] = spec.parentAgentId;
     const baseOptions = {
-      config: {
-        provider: `${spec.endpoint.provider}/${spec.endpoint.model}`,
-        ...(spec.endpoint.modeId !== undefined ? { modeId: spec.endpoint.modeId } : {}),
-        ...(spec.endpoint.reasoningEffort !== undefined
-          ? { thinkingOptionId: spec.endpoint.reasoningEffort }
-          : {}),
-        ...(spec.endpoint.features !== undefined ? { options: spec.endpoint.features } : {}),
-        systemPrompt: spec.systemPrompt,
-        ...(mcpServers !== undefined ? { mcpServers } : {}),
-      },
+      config,
       title,
       env: spec.env,
       ...(spec.initialPrompt.length > 0 ? { prompt: spec.initialPrompt } : {}),
-      labels: buildAgentLabels(spec, attemptId),
+      labels: buildAgentLabels(spec, attemptId, {
+        promptInjectedByConfig: !profileHookAppend && spec.systemPrompt.trim().length > 0,
+      }),
       metadata,
     };
 
@@ -1345,7 +1511,7 @@ export class PaseoHostDriver implements HostDriver {
 
   async runStatelessTriage(
     req: StatelessTriageRequest,
-  ): Promise<{ rawText: string; durationMs: number; endpointUsed: RouteEndpoint } | null> {
+  ): Promise<{ rawText: string; durationMs: number; endpointUsed: RoleRouteEndpoint } | null> {
     if (req.signal?.aborted) return null;
     const hostId = req.hostId?.trim() || LOCAL_HOST;
     const timeoutMs = Math.max(
@@ -1437,7 +1603,20 @@ export class PaseoHostDriver implements HostDriver {
       return null;
     }
 
-    const desiredThinking = req.endpoint.reasoningEffort;
+    const profileConfig = req.profile
+      ? profileLaunchToAgentConfig(req.profile)
+      : undefined;
+    const profileModeId = req.profile?.launch.modeId;
+    const profileSafeModeId =
+      profileModeId !== undefined && providerModes !== undefined
+        ? selectSafeSidecarModeId(
+            providerModes.filter((mode) => mode.id === profileModeId),
+          )
+        : null;
+    const sidecarModeId = profileSafeModeId ?? safeModeId;
+
+    const desiredThinking =
+      profileConfig?.thinkingOptionId ?? req.endpoint.thinking;
     const sanitizedThinking = sanitizeThinkingOption({
       thinkingCatalog,
       provider: req.endpoint.provider,
@@ -1455,12 +1634,12 @@ export class PaseoHostDriver implements HostDriver {
 
     if (req.signal?.aborted) return null;
 
-    const endpointUsed: RouteEndpoint = {
-      ...req.endpoint,
-      modeId: safeModeId,
+    const { thinking: _requestedThinking, ...endpointBase } = req.endpoint;
+    const endpointUsed: RoleRouteEndpoint = {
+      ...endpointBase,
       ...(sanitizedThinking.thinking
-        ? { reasoningEffort: sanitizedThinking.thinking as RouteEndpoint["reasoningEffort"] }
-        : { reasoningEffort: undefined }),
+        ? { thinking: sanitizedThinking.thinking as RoleRouteEndpoint["thinking"] }
+        : {}),
     };
 
     let tmpDir: string | null = null;
@@ -1484,17 +1663,30 @@ export class PaseoHostDriver implements HostDriver {
       // - background: true + autoArchive: true + prompt bound at create so outputSchema/autoArchive apply
       // - mcpServers: {} + toolPolicy: unmatched:"deny" + non-unattended safe modeId
       // - outputSchema + dual-write labels/metadata for hooks early exit
+      const effectiveSystemPrompt = profileConfig
+        ? [profileConfig.systemPrompt, req.systemPrompt]
+            .filter(
+              (part): part is string =>
+                typeof part === "string" && part.length > 0,
+            )
+            .join("\n\n")
+        : req.systemPrompt;
       handle = await target.api.agents.create({
         config: {
-          provider: `${req.endpoint.provider}/${req.endpoint.model}`,
-          modeId: safeModeId,
+          provider:
+            profileConfig?.provider ??
+            `${req.endpoint.provider}/${req.endpoint.model}`,
+          modeId: sidecarModeId,
+          ...(profileConfig?.featureValues !== undefined
+            ? { featureValues: profileConfig.featureValues }
+            : {}),
+          ...(profileConfig?.options !== undefined
+            ? { options: profileConfig.options }
+            : {}),
           ...(sanitizedThinking.thinking
             ? { thinkingOptionId: sanitizedThinking.thinking }
             : {}),
-          ...(req.endpoint.features !== undefined
-            ? { options: req.endpoint.features }
-            : {}),
-          systemPrompt: req.systemPrompt,
+          systemPrompt: effectiveSystemPrompt,
           mcpServers: {},
           toolPolicy: {
             preapproved: [],

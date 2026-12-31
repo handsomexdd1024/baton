@@ -19,7 +19,6 @@ import {
 } from "@baton/isolation";
 import {
   type AgentRef,
-  type HostRouteProfile,
   type TeamTopology,
 } from "@baton/protocol";
 import {
@@ -30,8 +29,8 @@ import {
   dispatchReadyTasks,
 } from "@baton/server";
 import {
-  makeRouteProfile,
   makeTaskInput,
+  makeTeamRole,
   makeTopology,
 } from "../../core/test/fixtures.js";
 
@@ -62,62 +61,35 @@ async function createTempRepo(prefix: string): Promise<string> {
 
 function makeLifecycleTopology(): TeamTopology {
   const base = makeTopology();
-  return {
+  return makeTopology({
     ...base,
     maxActiveMembers: 10,
-    dynamicRoles: [
-      ...base.dynamicRoles,
-      {
-        pattern: "reviewer-*",
-        tier: "reviewer",
-        upgradeTiers: [],
-        maxInstances: 2,
-        isolation: "read-only",
-        toolPolicy: "read-only",
-        instructions: "Independent review via member_verdict.",
-      },
-      {
-        pattern: "researcher-*",
-        tier: "dev",
-        upgradeTiers: [],
-        maxInstances: 2,
-        isolation: "read-only",
-        toolPolicy: "read-only",
-        instructions: "Read-only research tasks.",
-      },
+    roles: [
+      ...base.roles,
+      makeTeamRole({
+        id: "reviewer-1",
+        permissions: "read-only",
+        allowBash: false,
+        maxConcurrency: 1,
+        enabledInModes: ["delegation", "team", "contract"],
+        provider: "google",
+        model: "gemini-helium",
+        thinking: "high",
+        whenToUse: "Independent review via member_verdict.",
+      }),
+      makeTeamRole({
+        id: "researcher-1",
+        permissions: "read-only",
+        allowBash: false,
+        maxConcurrency: 1,
+        enabledInModes: ["delegation", "team", "contract"],
+        provider: "byr",
+        model: "deepseek-flash-fast",
+        thinking: "medium",
+        whenToUse: "Read-only research tasks.",
+      }),
     ],
-  };
-}
-
-function makeLifecycleRoutes(opts?: {
-  devTransportMode?: "direct-mcp" | "proxy-relay";
-  reviewerTransportMode?: "direct-mcp" | "proxy-relay";
-}): HostRouteProfile {
-  const base = makeRouteProfile();
-  return {
-    ...base,
-    tiers: {
-      ...base.tiers,
-      dev: {
-        ...base.tiers.dev!,
-        transportMode: opts?.devTransportMode ?? "direct-mcp",
-        maxConcurrency: 4,
-        fallback: [
-          {
-            provider: "anthropic",
-            model: "claude-sonnet-4",
-            reasoningEffort: "medium",
-            on: ["RATE_LIMIT", "TIMEOUT"],
-          },
-        ],
-      },
-      reviewer: {
-        ...base.tiers.reviewer!,
-        transportMode: opts?.reviewerTransportMode ?? "direct-mcp",
-        maxConcurrency: 2,
-      },
-    },
-  };
+  });
 }
 
 function archiveCallsFor(driver: MockHostDriver, ref?: AgentRef): AgentRef[] {
@@ -157,7 +129,7 @@ describe("Member lifecycle: archive superseded idle agents on fresh spawn replac
       workspaceId: "ws-lifecycle",
       title: "captain",
       cwd: null,
-      endpoint: { provider: "openai", model: "gpt-5" },
+      endpoint: { host: "local", provider: "openai", model: "gpt-5" },
       systemPrompt: "captain",
       initialPrompt: "",
       env: {},
@@ -167,10 +139,7 @@ describe("Member lifecycle: archive superseded idle agents on fresh spawn replac
     return res.agentRef;
   }
 
-  async function createRig(opts?: {
-    routes?: HostRouteProfile;
-    driver?: MockHostDriver;
-  }) {
+  async function createRig(opts?: { driver?: MockHostDriver }) {
     const repoRoot = await createTempRepo("dpo-member-lifecycle-");
     tempDirs.push(repoRoot);
     const store = new FsStore(path.join(repoRoot, ".orchestrator", "runs"));
@@ -202,7 +171,6 @@ describe("Member lifecycle: archive superseded idle agents on fresh spawn replac
       sweepIntervalMs: 0,
       captainDebounceMs: 0,
       loadTeams: async () => ({ "default-dev": makeLifecycleTopology() }),
-      loadRoutes: async () => opts?.routes ?? makeLifecycleRoutes(),
     });
     await engine.start();
     closers.push(async () => {
@@ -223,6 +191,7 @@ describe("Member lifecycle: archive superseded idle agents on fresh spawn replac
       mode: "contract",
       gate: "risk-gate",
       captainRef: rig.captainRef,
+      testAuthorExempt: true,
       integrationSmokeCommands: ['node -e "process.exit(0)"'],
     });
     await rig.router.callCaptainTool(
@@ -266,12 +235,7 @@ describe("Member lifecycle: archive superseded idle agents on fresh spawn replac
   }
 
   it("archives superseded idle agents sequentially for engineer and reviewer under direct-mcp (at most 1 non-closed per role, archived only after new lease persisted)", async () => {
-    const rig = await createRig({
-      routes: makeLifecycleRoutes({
-        devTransportMode: "direct-mcp",
-        reviewerTransportMode: "direct-mcp",
-      }),
-    });
+    const rig = await createRig();
     const run = await createActiveRun(rig, "run-direct-mcp-seq");
 
     const archiveSnapshots: Array<{
@@ -316,6 +280,7 @@ describe("Member lifecycle: archive superseded idle agents on fresh spawn replac
           makeTaskInput({
             id: "t-rev-1",
             kind: "review",
+            reviewQuorum: 1,
             title: "Review task 1",
             role: "reviewer-1",
             reviewedTaskId: "t-eng-1",
@@ -385,6 +350,7 @@ describe("Member lifecycle: archive superseded idle agents on fresh spawn replac
           makeTaskInput({
             id: "t-rev-2",
             kind: "review",
+            reviewQuorum: 1,
             title: "Review task 2",
             role: "reviewer-1",
             reviewedTaskId: "t-eng-2",
@@ -464,9 +430,7 @@ describe("Member lifecycle: archive superseded idle agents on fresh spawn replac
   });
 
   it("ignores agent_closed emitted when archiving the superseded idle agent (new active member stays working)", async () => {
-    const rig = await createRig({
-      routes: makeLifecycleRoutes({ devTransportMode: "direct-mcp" }),
-    });
+    const rig = await createRig();
     const run = await createActiveRun(rig, "run-direct-mcp-closed-event");
 
     const origHandleHostEvent = rig.engine.handleHostEvent.bind(rig.engine);
@@ -559,9 +523,7 @@ describe("Member lifecycle: archive superseded idle agents on fresh spawn replac
   });
 
   it("archives superseded idle agent after pauseRun -> orch_run(resume) when old lease remains interrupted (and ignores detached stalled/host_offline)", async () => {
-    const rig = await createRig({
-      routes: makeLifecycleRoutes({ devTransportMode: "direct-mcp" }),
-    });
+    const rig = await createRig();
     const run = await createActiveRun(rig, "run-pause-resume-direct-mcp");
 
     await rig.router.callCaptainTool(
@@ -653,11 +615,9 @@ describe("Member lifecycle: archive superseded idle agents on fresh spawn replac
     }
   });
 
-  it("reuses the idle agent without archiving under whitelisted proxy-relay researcher dispatch (no fallback)", async () => {
-    const rig = await createRig({
-      routes: makeLifecycleRoutes({ devTransportMode: "proxy-relay" }),
-    });
-    const run = await createActiveRun(rig, "run-proxy-relay-reuse");
+  it("reuses the idle agent without archiving for flat researcher-1 direct-mcp dispatch (no fallback)", async () => {
+    const rig = await createRig();
+    const run = await createActiveRun(rig, "run-direct-reuse");
 
     await rig.router.callCaptainTool(
       "orch_tasks",
@@ -681,7 +641,7 @@ describe("Member lifecycle: archive superseded idle agents on fresh spawn replac
     const s1 = (await rig.engine.getRun(run.runId))!;
     const ref1 = s1.members["researcher-1"]!.agentRef;
     const att1 = s1.tasks["t-reuse-1"]!.activeAttemptId!;
-    expect(s1.members["researcher-1"]!.transportMode).toBe("proxy-relay");
+    expect(s1.members["researcher-1"]!.transportMode).toBe("direct-mcp");
 
     const done1 = await rig.router.callMemberTool(
       "member_task",
@@ -719,9 +679,7 @@ describe("Member lifecycle: archive superseded idle agents on fresh spawn replac
   });
 
   it("does NOT archive newly leased active agent when a post-commit logger sink throws", async () => {
-    const rig = await createRig({
-      routes: makeLifecycleRoutes({ devTransportMode: "direct-mcp" }),
-    });
+    const rig = await createRig();
     const run = await createActiveRun(rig, "run-post-commit-logger-throw");
 
     await rig.router.callCaptainTool(
@@ -792,90 +750,9 @@ describe("Member lifecycle: archive superseded idle agents on fresh spawn replac
     expect(await rig.driver.getAgentState(ref2)).toBe("working");
   });
 
-  it("archives superseded idle agent when canReuseIdle is false due to fallback replacement on proxy-relay", async () => {
-    const rig = await createRig({
-      routes: makeLifecycleRoutes({ devTransportMode: "proxy-relay" }),
-    });
-    const run = await createActiveRun(rig, "run-fallback-replace");
-
-    await rig.router.callCaptainTool(
-      "orch_tasks",
-      {
-        action: "add",
-        runId: run.runId,
-        tasks: [
-          makeTaskInput({
-            id: "t-fb-1",
-            kind: "research",
-            title: "Task 1",
-            role: "engineer-1",
-            isolation: "read-only",
-            inScope: [],
-            verifyCommands: [],
-          }),
-        ],
-      },
-      rig.captainRef,
-    );
-    const s1 = (await rig.engine.getRun(run.runId))!;
-    const ref1 = s1.members["engineer-1"]!.agentRef;
-    const att1 = s1.tasks["t-fb-1"]!.activeAttemptId!;
-    expect(s1.members["engineer-1"]!.transportMode).toBe("proxy-relay");
-
-    const done1 = await rig.router.callMemberTool(
-      "member_task",
-      { action: "done", runId: run.runId, taskId: "t-fb-1", attemptId: att1, summary: "done" },
-      ref1,
-    );
-    expect(done1.isError, done1.text).toBe(false);
-
-    // Add task 2 without auto-dispatch yet, configure a fallback override, then dispatch.
-    await rig.store.withRunLock(run.runId, async () => {
-      const cur = (await rig.store.loadSnapshot(run.runId))!;
-      const added = addTasksToRun(
-        cur,
-        [
-          makeTaskInput({
-            id: "t-fb-2",
-            kind: "research",
-            title: "Task 2 with fallback",
-            role: "engineer-1",
-            isolation: "read-only",
-            inScope: [],
-            verifyCommands: [],
-          }),
-        ],
-        Date.now(),
-      );
-      if (!added.ok) throw new Error(added.error.message);
-      await rig.engine.persistAndEmit(added.value.state, added.value.events);
-    });
-
-    (
-      rig.engine as unknown as {
-        fallbackEndpointByTask: Map<string, { provider: string; model: string; reasoningEffort?: string }>;
-      }
-    ).fallbackEndpointByTask.set(`${run.runId}:t-fb-2`, {
-      provider: "anthropic",
-      model: "claude-sonnet-4",
-      reasoningEffort: "medium",
-    });
-
-    await dispatchReadyTasks(rig.engine, run.runId);
-    const s2 = (await rig.engine.getRun(run.runId))!;
-    const ref2 = s2.members["engineer-1"]!.agentRef;
-    expect(ref2.agentId).not.toBe(ref1.agentId);
-    expect(s2.members["engineer-1"]!.model).toBe("claude-sonnet-4");
-    expect(await rig.driver.getAgentState(ref1)).toBe("closed");
-    expect(await rig.driver.getAgentState(ref2)).toBe("working");
-    expect(archiveCallsFor(rig.driver, ref1)).toHaveLength(1);
-  });
-
   it("does NOT archive old idle member when spawnAgent throws, issueLease/lock rejects, persistAndEmit throws, or idle reuse sendMessage fails", async () => {
     // Part A: direct-mcp spawnAgent / lock / persist failures
-    const directRig = await createRig({
-      routes: makeLifecycleRoutes({ devTransportMode: "direct-mcp" }),
-    });
+    const directRig = await createRig();
     const directRun = await createActiveRun(directRig, "run-rollback-direct");
 
     await directRig.router.callCaptainTool(
@@ -994,11 +871,9 @@ describe("Member lifecycle: archive superseded idle agents on fresh spawn replac
     expect(archiveCallsFor(directRig.driver, oldRef)).toHaveLength(0);
     vi.spyOn(directRig.engine, "persistAndEmit").mockImplementation(origPersist);
 
-    // Part B: proxy-relay idle reuse sendMessage failure triggers rollback and never archives old member
-    const relayRig = await createRig({
-      routes: makeLifecycleRoutes({ devTransportMode: "proxy-relay" }),
-    });
-    const relayRun = await createActiveRun(relayRig, "run-rollback-relay");
+    // Part B: idle reuse sendMessage failure triggers rollback and never archives old member
+    const relayRig = await createRig();
+    const relayRun = await createActiveRun(relayRig, "run-rollback-reuse");
     await relayRig.router.callCaptainTool(
       "orch_tasks",
       {
@@ -1064,9 +939,7 @@ describe("Member lifecycle: archive superseded idle agents on fresh spawn replac
   });
 
   it("never archives an old member that still holds an active or waiting_dependency lease, shares the same agentId, or belongs to another role", async () => {
-    const rig = await createRig({
-      routes: makeLifecycleRoutes({ devTransportMode: "direct-mcp" }),
-    });
+    const rig = await createRig();
     const run = await createActiveRun(rig, "run-safety-guards");
 
     // Dispatch engineer-1 and engineer-2 concurrently on separate tasks
@@ -1213,7 +1086,7 @@ describe("Member lifecycle: archive superseded idle agents on fresh spawn replac
         ...added.value.events,
       ]);
     });
-    rig.engine.releaseLeaseTier(e1Att2);
+    rig.engine.releaseLeaseRole(e1Att2);
 
     vi.spyOn(rig.driver, "spawnAgent").mockResolvedValueOnce({
       agentRef: e1Ref2,
@@ -1232,7 +1105,7 @@ describe("Member lifecycle: archive superseded idle agents on fresh spawn replac
       if (!rev.ok) throw new Error(rev.error.message);
       await rig.engine.persistAndEmit(rev.value.state, rev.value.events);
     });
-    if (revokedAttId) rig.engine.releaseLeaseTier(revokedAttId);
+    if (revokedAttId) rig.engine.releaseLeaseRole(revokedAttId);
     const infoSpy = vi.spyOn(rig.engine.logger, "info");
     const warnSpy = vi.spyOn(rig.engine.logger, "warn");
     const archiveFailSpy = vi
@@ -1317,7 +1190,7 @@ describe("Member lifecycle: archive superseded idle agents on fresh spawn replac
         activeLease.value.events,
       );
     });
-    rig.engine.releaseLeaseTier(e1Att3);
+    rig.engine.releaseLeaseRole(e1Att3);
     await dispatchReadyTasks(rig.engine, run.runId);
     const s4 = (await rig.engine.getRun(run.runId))!;
     expect(s4.members["engineer-1"]!.agentRef.agentId).not.toBe(e1Ref3.agentId);
@@ -1360,7 +1233,7 @@ describe("Member lifecycle: archive superseded idle agents on fresh spawn replac
         [...completed.value.events, ...added.value.events],
       );
     });
-    rig.engine.releaseLeaseTier(e1Att4);
+    rig.engine.releaseLeaseRole(e1Att4);
     await dispatchReadyTasks(rig.engine, run.runId);
     const s5 = (await rig.engine.getRun(run.runId))!;
     expect(s5.members["engineer-1"]!.agentRef.agentId).not.toBe(e1Ref4.agentId);

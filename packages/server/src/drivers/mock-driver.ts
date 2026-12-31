@@ -1,11 +1,13 @@
-import type { AgentRef, FallbackTrigger, TargetOs } from "@baton/protocol";
+import type { AgentRef } from "@baton/protocol";
 import type {
   HostAgentEvent,
   HostDriver,
   HostInfo,
   ProviderCatalogEntry,
+  ProviderErrorTrigger,
   SendMessageOpts,
   SpawnAgentSpec,
+  TargetOs,
 } from "../driver.js";
 
 type AgentState = "idle" | "working" | "attention" | "closed";
@@ -28,7 +30,7 @@ export type MockEventDraft =
   | { type: "turn_finished"; lastText?: string; agentRef?: AgentRef; at?: number }
   | { type: "permission_waiting"; reason: string; agentRef?: AgentRef; at?: number }
   | { type: "agent_closed"; agentRef?: AgentRef; at?: number }
-  | { type: "provider_error"; trigger: FallbackTrigger; message: string; agentRef?: AgentRef; at?: number }
+  | { type: "provider_error"; trigger: ProviderErrorTrigger; message: string; agentRef?: AgentRef; at?: number }
   | { type: "host_status_changed"; online: boolean; hostId?: string; at?: number };
 
 export interface MockRuleContext {
@@ -191,7 +193,7 @@ export class MockHostDriver implements HostDriver {
     this.emitEvent({ type: "permission_waiting", agentRef: copyRef(agentRef), reason, at: this.now() });
   }
 
-  emitProviderError(agentRef: AgentRef, trigger: FallbackTrigger, message: string): void {
+  emitProviderError(agentRef: AgentRef, trigger: ProviderErrorTrigger, message: string): void {
     this.emitEvent({ type: "provider_error", agentRef: copyRef(agentRef), trigger, message, at: this.now() });
   }
 
@@ -241,7 +243,7 @@ export class MockHostDriver implements HostDriver {
     }
     const caps = provider?.capabilities ?? ALL_CAPS;
     const degraded: string[] = [];
-    if (spec.endpoint.reasoningEffort !== undefined && !caps.supportsReasoningEffort) degraded.push("reasoningEffort");
+    if (spec.endpoint.thinking !== undefined && !caps.supportsReasoningEffort) degraded.push("thinking");
     if (!caps.supportsToolPolicies) degraded.push("toolPolicies");
     if (!caps.supportsMcpServers) degraded.push("mcpServers");
     if (!caps.supportsAppendSystemPrompt) degraded.push("appendSystemPrompt");

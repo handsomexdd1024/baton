@@ -1,16 +1,10 @@
-import {
-  HIGH_COST_TIER_BLOCKLIST,
-  SIDECAR_FALLBACK_TIERS,
-  applyConfigPatchOps,
-  validateTopologyAgainstRoutes,
-} from "@baton/core";
+import { applyConfigPatchOps } from "@baton/core";
 import {
   ConfigPatchOpSchema,
-  FOLLOW_SESSION_TIER,
   type ConfigPatchOp,
   type DryRunValidation,
-  type HostRouteProfile,
   type SemanticDiffEntry,
+  type TeamRole,
   type TeamTopology,
 } from "@baton/protocol";
 import type { HostInfo, ProviderCatalogEntry } from "./driver.js";
@@ -44,14 +38,14 @@ function isNonRetryableAbortError(error: unknown): boolean {
 }
 
 /**
- * Pure dependency-injected dry-run validator for `orch.teams.assist` patch mode
- * (RFC §3.3). Intentionally imports only `@baton/protocol`, `@baton/core`, and
- * local driver types — NEVER imports `@baton/paseo-plugin`.
+ * Pure dependency-injected dry-run validator for `orch.teams.assist` patch mode.
+ * Flat teams/roles only: no tier routing, host-route profile, fallback chain or
+ * stall-triage tier. Intentionally imports only protocol/core/driver types and
+ * never touches disk or `@baton/paseo-plugin`.
  */
 export interface RunConfigAssistDryRunDeps {
   baseTeams: readonly TeamTopology[];
-  baseProfile: HostRouteProfile;
-  /** Must preserve authoritative `capabilities.supportsReadOnlySandbox` from `driver.listProviders()`. */
+  /** Must preserve authoritative provider catalog capability/readiness data. */
   providers: readonly ProviderCatalogEntry[];
   hosts: readonly HostInfo[];
   /** LLM mode supplies retryable generation; recipe mode passes deterministic ops with `allowRetry: false`. */
@@ -67,7 +61,6 @@ export interface RunConfigAssistDryRunResult {
   patchOps: ConfigPatchOp[];
   diffSummary: SemanticDiffEntry[];
   candidateTeams?: TeamTopology[];
-  candidateProfile?: HostRouteProfile;
 }
 
 const MAX_RETRY_ERRORS = 12;
@@ -83,260 +76,120 @@ function formatZodIssues(
     .join("; ");
 }
 
-function collectAffectedTiers(ops: readonly ConfigPatchOp[]): {
-  tierIds: Set<string>;
-  touchedStallTriage: boolean;
-  explicitStallTierSet: boolean;
-} {
-  const tierIds = new Set<string>();
-  let touchedStallTriage = false;
-  let explicitStallTierSet = false;
-  for (const op of ops) {
-    if (op.op === "set_tier_route" || op.op === "update_tier_field") {
-      tierIds.add(op.tierId);
-    } else if (op.op === "set_stall_triage") {
-      touchedStallTriage = true;
-      if (op.patch.tier !== undefined) {
-        explicitStallTierSet = true;
-      }
-    }
-  }
-  return { tierIds, touchedStallTriage, explicitStallTierSet };
+interface TouchedRoleRef {
+  teamId: string;
+  teamName: string;
+  roleId: string;
+  action: "upsert" | "update";
 }
 
-function validateOnlineTierRoute(
-  tierId: string,
-  profile: HostRouteProfile,
+function collectTouchedRoles(ops: readonly ConfigPatchOp[]): TouchedRoleRef[] {
+  const refs: TouchedRoleRef[] = [];
+  for (const op of ops) {
+    if (op.op === "upsert_role") {
+      refs.push({
+        teamId: op.teamId,
+        teamName: op.teamId,
+        roleId: op.role.id,
+        action: "upsert",
+      });
+    } else if (op.op === "update_role_field") {
+      refs.push({
+        teamId: op.teamId,
+        teamName: op.teamId,
+        roleId: op.roleId,
+        action: "update",
+      });
+    }
+  }
+  return refs;
+}
+
+function validateOnlineRoleBinding(
+  teamName: string,
+  role: TeamRole,
   hosts: readonly HostInfo[],
   providers: readonly ProviderCatalogEntry[],
   errors: string[],
   warnings: string[],
 ): void {
-  if (!Object.prototype.hasOwnProperty.call(profile.tiers, tierId)) return;
-  const route = profile.tiers[tierId]!;
+  const label = `Team "${teamName}" role "${role.id}"`;
+  const roleHost = role.host ?? "local";
 
-  // Host liveness check.
   if (hosts.length === 0) {
     warnings.push(
-      `Host list is empty; skipped online host check for tier "${tierId}" (host="${route.host}")`,
+      `Host list is empty; skipped online host check for ${label} (host="${roleHost}")`,
     );
   } else {
-    const hostInfo = hosts.find((h) => h.hostId === route.host);
+    const hostInfo = hosts.find((h) => h.hostId === roleHost);
     if (!hostInfo) {
       errors.push(
-        `Host "${route.host}" for tier "${tierId}" is not available in online hosts`,
+        `Host "${roleHost}" for ${label} is not available in online hosts`,
       );
     } else if (!hostInfo.online) {
-      errors.push(
-        `Host "${route.host}" for tier "${tierId}" is currently offline`,
-      );
+      errors.push(`Host "${roleHost}" for ${label} is currently offline`);
     }
   }
 
-  // Provider & model readiness check.
+  if (role.profileId !== undefined) {
+    warnings.push(
+      `${label} uses host native Profile "${role.profileId}" on host "${roleHost}"; host native Profile is resolved at dispatch, no provider/model catalog or fallback model check is performed, and Profile existence itself is not verified here`,
+    );
+    return;
+  }
+
   if (providers.length === 0) {
     warnings.push(
-      `Provider catalog is empty; skipped provider/model check for tier "${tierId}" (${route.primary.provider}/${route.primary.model})`,
+      `Provider catalog is empty; skipped provider/model check for ${label} (${role.provider}/${role.model})`,
     );
     return;
   }
 
-  const hostProviders = providers.filter((p) => p.hostId === route.host);
+  const hostProviders = providers.filter((p) => p.hostId === roleHost);
   if (hostProviders.length === 0) {
     warnings.push(
-      `No provider catalog entries reported for host "${route.host}"; skipped provider/model check for tier "${tierId}"`,
+      `No provider catalog entries reported for host "${roleHost}"; skipped provider/model check for ${label}`,
     );
     return;
   }
 
-  const entry = hostProviders.find((p) => p.provider === route.primary.provider);
+  const entry = hostProviders.find((p) => p.provider === role.provider);
   if (!entry) {
     errors.push(
-      `Provider "${route.primary.provider}" for tier "${tierId}" is not available on host "${route.host}"`,
+      `Provider "${role.provider}" for ${label} is not available on host "${roleHost}"`,
     );
     return;
   }
   if (!entry.ready) {
     errors.push(
-      `Provider "${route.primary.provider}" for tier "${tierId}" is not ready on host "${route.host}"`,
+      `Provider "${role.provider}" for ${label} is not ready on host "${roleHost}"`,
     );
     return;
   }
   if (entry.models.length === 0) {
     warnings.push(
-      `Provider "${route.primary.provider}" on host "${route.host}" returned an empty model list; skipped model existence check for "${route.primary.model}"`,
+      `Provider "${role.provider}" on host "${roleHost}" returned an empty model list; skipped model existence check for "${role.model}"`,
     );
     return;
   }
-  if (!entry.models.some((m) => m.id === route.primary.model)) {
+  if (!entry.models.some((m) => m.id === role.model)) {
     errors.push(
-      `Model "${route.primary.model}" for tier "${tierId}" was not found in provider "${route.primary.provider}" catalog on host "${route.host}"`,
+      `Model "${role.model}" for ${label} was not found in provider "${role.provider}" catalog on host "${roleHost}"; no fallback model is substituted`,
     );
   }
-}
-
-function validateDeclaredTeamTiersAndPolicies(
-  teams: readonly TeamTopology[],
-  profile: HostRouteProfile,
-  errors: string[],
-): void {
-  const toolPolicies = profile.toolPolicies ?? {};
-  const hasToolPolicies = Object.keys(toolPolicies).length > 0;
-  const hasPolicy = (name: string): boolean =>
-    Object.prototype.hasOwnProperty.call(toolPolicies, name);
-
-  for (const team of teams) {
-    const hasTeamTier = (tier: string): boolean =>
-      Object.prototype.hasOwnProperty.call(team.tiers, tier);
-
-    if (
-      team.orchestratorTier !== FOLLOW_SESSION_TIER &&
-      !hasTeamTier(team.orchestratorTier)
-    ) {
-      errors.push(
-        `Team "${team.name}": orchestratorTier "${team.orchestratorTier}" is not declared in team.tiers`,
-      );
-    }
-
-    for (const anchor of team.anchors) {
-      if (!hasTeamTier(anchor.tier)) {
-        errors.push(
-          `Team "${team.name}": anchor "${anchor.role}" references undeclared tier "${anchor.tier}" missing from team.tiers`,
-        );
-      }
-      if (
-        hasToolPolicies &&
-        anchor.toolPolicy !== undefined &&
-        anchor.toolPolicy !== null &&
-        !hasPolicy(anchor.toolPolicy)
-      ) {
-        errors.push(
-          `Team "${team.name}": anchor "${anchor.role}" references undefined toolPolicy "${anchor.toolPolicy}" missing from profile.toolPolicies`,
-        );
-      }
-    }
-
-    for (const dynamic of team.dynamicRoles) {
-      if (!hasTeamTier(dynamic.tier)) {
-        errors.push(
-          `Team "${team.name}": dynamic role "${dynamic.pattern}" references undeclared tier "${dynamic.tier}" missing from team.tiers`,
-        );
-      }
-      for (const upgradeTier of dynamic.upgradeTiers) {
-        if (!hasTeamTier(upgradeTier)) {
-          errors.push(
-            `Team "${team.name}": dynamic role "${dynamic.pattern}" upgradeTier "${upgradeTier}" is not declared in team.tiers`,
-          );
-        }
-      }
-      if (
-        hasToolPolicies &&
-        dynamic.toolPolicy !== undefined &&
-        dynamic.toolPolicy !== null &&
-        !hasPolicy(dynamic.toolPolicy)
-      ) {
-        errors.push(
-          `Team "${team.name}": dynamic role "${dynamic.pattern}" references undefined toolPolicy "${dynamic.toolPolicy}" missing from profile.toolPolicies`,
-        );
-      }
-    }
-  }
-
-  if (hasToolPolicies) {
-    for (const [tierId, route] of Object.entries(profile.tiers)) {
-      if (
-        route.toolPolicy !== undefined &&
-        route.toolPolicy !== null &&
-        !hasPolicy(route.toolPolicy)
-      ) {
-        errors.push(
-          `Tier "${tierId}" references undefined toolPolicy "${route.toolPolicy}" missing from profile.toolPolicies`,
-        );
-      }
-    }
-  }
-}
-
-function validateStallTriageSafety(
-  profile: HostRouteProfile,
-  hosts: readonly HostInfo[],
-  providers: readonly ProviderCatalogEntry[],
-  validatedOnlineTiers: ReadonlySet<string>,
-  explicitStallTierSet: boolean,
-  errors: string[],
-  warnings: string[],
-): void {
-  const stall = profile.stallTriage;
-  if (!stall || stall.enabled === false) return;
-
-  const triageTier = stall.tier;
-  if (HIGH_COST_TIER_BLOCKLIST.has(triageTier)) {
+  if (
+    role.thinking !== undefined &&
+    !entry.capabilities.supportsReasoningEffort
+  ) {
     errors.push(
-      `stallTriage.tier "${triageTier}" is forbidden by HIGH_COST_TIER_BLOCKLIST`,
-    );
-    return;
-  }
-
-  let effectiveTier: string | null = null;
-  let usedFallback = false;
-
-  if (Object.prototype.hasOwnProperty.call(profile.tiers, triageTier)) {
-    effectiveTier = triageTier;
-  } else if (explicitStallTierSet) {
-    errors.push(
-      `stallTriage.tier "${triageTier}" is not bound in profile.tiers`,
-    );
-    return;
-  } else {
-    for (const candidate of SIDECAR_FALLBACK_TIERS) {
-      if (Object.prototype.hasOwnProperty.call(profile.tiers, candidate)) {
-        effectiveTier = candidate;
-        usedFallback = true;
-        break;
-      }
-    }
-    if (!effectiveTier) {
-      errors.push(
-        `stallTriage.tier "${triageTier}" is not bound in profile.tiers and no SIDECAR_FALLBACK_TIERS (${SIDECAR_FALLBACK_TIERS.join(", ")}) are bound`,
-      );
-      return;
-    }
-    warnings.push(
-      `stallTriage.tier "${triageTier}" is not bound in profile.tiers; falling back to "${effectiveTier}" at runtime`,
-    );
-  }
-
-  if (usedFallback && !validatedOnlineTiers.has(effectiveTier)) {
-    validateOnlineTierRoute(
-      effectiveTier,
-      profile,
-      hosts,
-      providers,
-      errors,
-      warnings,
-    );
-  }
-
-  const triageRoute = profile.tiers[effectiveTier]!;
-  const entry = providers.find(
-    (p) =>
-      p.hostId === triageRoute.host &&
-      p.provider === triageRoute.primary.provider,
-  );
-  // Preserve authoritative supportsReadOnlySandbox === false rejection.
-  if (entry && entry.capabilities.supportsReadOnlySandbox === false) {
-    const label = usedFallback
-      ? `stallTriage fallback tier "${effectiveTier}" (from "${triageTier}")`
-      : `stallTriage tier "${effectiveTier}"`;
-    errors.push(
-      `${label} uses provider "${triageRoute.primary.provider}" on host "${triageRoute.host}" with supportsReadOnlySandbox=false`,
+      `Role ${label} binds thinking="${role.thinking}" but provider "${role.provider}" on host "${roleHost}" does not support reasoning effort`,
     );
   }
 }
 
 /**
- * Execute an in-memory dry-run validation pipeline against `structuredClone`
- * copies of `baseTeams` and `baseProfile`, never touching disk.
+ * Execute an in-memory dry-run validation pipeline against a structuredClone
+ * copy of `baseTeams`, never touching disk.
  * When `allowRetry` is true and attempt 0 fails validation, calls
  * `generatePatchOps` once more with concise structured `previousErrors`.
  */
@@ -358,7 +211,6 @@ export async function runConfigAssistDryRun(
 
   for (const attempt of maxAttempts) {
     const baseTeamsCopy = structuredClone(deps.baseTeams) as TeamTopology[];
-    const baseProfileCopy = structuredClone(deps.baseProfile);
 
     let rawOps: ConfigPatchOp[];
     try {
@@ -420,7 +272,7 @@ export async function runConfigAssistDryRun(
       continue;
     }
 
-    const applied = applyConfigPatchOps(baseTeamsCopy, baseProfileCopy, validOps);
+    const applied = applyConfigPatchOps(baseTeamsCopy, validOps);
     if (!applied.ok) {
       const detailIssues = Array.isArray(applied.error.details?.issues)
         ? ` (${applied.error.details.issues.map(String).join("; ")})`
@@ -440,54 +292,25 @@ export async function runConfigAssistDryRun(
       continue;
     }
 
-    const { teams: candidateTeams, profile: candidateProfile, diff: diffSummary } =
+    const { teams: candidateTeams, diff: diffSummary, warnings: patchWarnings } =
       applied.value;
-    warnings.push(...applied.value.warnings);
+    warnings.push(...patchWarnings);
 
-    // 2. Topology-to-routes consistency, hostPolicy guardrails, team.tiers & toolPolicies boundary checks.
-    for (const team of candidateTeams) {
-      const topoIssues = validateTopologyAgainstRoutes(team, candidateProfile);
-      for (const issue of topoIssues) {
-        errors.push(`Team "${team.name}": ${issue}`);
-      }
-    }
-    validateDeclaredTeamTiersAndPolicies(candidateTeams, candidateProfile, errors);
-
-    // 3. Online host / provider / model check for affected tiers (+ bound stallTriage tier when enabled).
-    const { tierIds, touchedStallTriage, explicitStallTierSet } =
-      collectAffectedTiers(validOps);
-    if (
-      touchedStallTriage &&
-      candidateProfile.stallTriage?.enabled !== false &&
-      candidateProfile.stallTriage?.tier &&
-      Object.prototype.hasOwnProperty.call(
-        candidateProfile.tiers,
-        candidateProfile.stallTriage.tier,
-      )
-    ) {
-      tierIds.add(candidateProfile.stallTriage.tier);
-    }
-    for (const tierId of tierIds) {
-      validateOnlineTierRoute(
-        tierId,
-        candidateProfile,
-        deps.hosts,
-        deps.providers,
-        errors,
-        warnings,
+    // Real dry-run: validate every touched role binding against online hosts and
+    // provider/model catalogs; never substitute a fallback model or mock readiness.
+    for (const ref of collectTouchedRoles(validOps)) {
+      const team = candidateTeams.find(
+        (candidate) => candidate.id === ref.teamId || candidate.name === ref.teamId,
       );
+      const role = team?.roles.find((candidate) => candidate.id === ref.roleId);
+      if (!team || !role) {
+        errors.push(
+          `Touched role "${ref.roleId}" in team "${ref.teamId}" is missing after applying patch ops`,
+        );
+        continue;
+      }
+      validateOnlineRoleBinding(team.name, role, deps.hosts, deps.providers, errors, warnings);
     }
-
-    // 4. Read-only sandbox & high-cost blocklist check for stallTriage (including SIDECAR_FALLBACK_TIERS).
-    validateStallTriageSafety(
-      candidateProfile,
-      deps.hosts,
-      deps.providers,
-      tierIds,
-      explicitStallTierSet,
-      errors,
-      warnings,
-    );
 
     const ok = errors.length === 0;
     lastResult = {
@@ -500,7 +323,6 @@ export async function runConfigAssistDryRun(
       patchOps: validOps,
       diffSummary,
       candidateTeams,
-      candidateProfile,
     };
 
     if (ok) {

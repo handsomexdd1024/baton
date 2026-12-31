@@ -17,7 +17,7 @@ import {
   resolveRunsDir,
   runCli,
 } from "@baton/server";
-import { makeRouteProfile, makeTaskInput, makeTopology } from "../../core/test/fixtures.js";
+import { makeTaskInput, makeTopology } from "../../core/test/fixtures.js";
 
 const execFile = promisify(execFileCb);
 
@@ -111,7 +111,6 @@ describe("HTTP IPC + SSE + CLI", () => {
       mergeQueue,
       sweepIntervalMs: 0,
       loadTeams: async () => ({ "default-dev": makeTopology() }),
-      loadRoutes: async () => makeRouteProfile(),
     });
     await engine.start();
     closers.push(async () => {
@@ -122,6 +121,7 @@ describe("HTTP IPC + SSE + CLI", () => {
       repoRoot,
       teamName: "default-dev",
       mode: "contract",
+      testAuthorExempt: true,
       gate: "risk-gate",
       captainRef: CAPTAIN_REF,
     });
@@ -132,8 +132,8 @@ describe("HTTP IPC + SSE + CLI", () => {
       const added = addTasksToRun(
         { ...current, status: "active" },
         [
-          makeTaskInput({ id: "t1", title: "Base slice", role: "engineer-1" }),
-          makeTaskInput({ id: "t2", title: "Dependent slice", role: "engineer-2", after: ["t1"] }),
+          makeTaskInput({ id: "t1", title: "Base slice", role: "engineer-1", reviewQuorum: 1 }),
+          makeTaskInput({ id: "t2", title: "Dependent slice", role: "engineer-2", after: ["t1"], reviewQuorum: 1 }),
         ],
         engine.now(),
       );
@@ -409,8 +409,7 @@ describe("HTTP IPC + SSE + CLI", () => {
         mergeQueue,
         sweepIntervalMs: 0,
         loadTeams: async () => ({ "default-dev": makeTopology() }),
-        loadRoutes: async () => makeRouteProfile(),
-      });
+        });
       await engine.start();
       try {
         await engine.createRun({
@@ -418,6 +417,7 @@ describe("HTTP IPC + SSE + CLI", () => {
           repoRoot: repo,
           teamName: "default-dev",
           mode: "contract",
+          testAuthorExempt: true,
           gate: "risk-gate",
           captainRef: CAPTAIN_REF,
         });

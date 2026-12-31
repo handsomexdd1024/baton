@@ -1,10 +1,8 @@
-import type {
-  AgentRef,
-  FallbackTrigger,
-  RouteEndpoint,
-  TargetOs,
-  TransportMode,
-} from "@baton/protocol";
+import type { RoleRouteEndpoint } from "@baton/core";
+import type { AgentRef, TransportMode } from "@baton/protocol";
+
+export type TargetOs = "linux" | "macos" | "windows" | "unknown";
+export type ProviderErrorTrigger = "RATE_LIMIT" | "QUOTA" | "TIMEOUT" | "SERVER" | "AUTH";
 
 export interface HostInfo {
   hostId: string;
@@ -40,13 +38,53 @@ export interface SpawnAgentSpec {
   parentAgentId?: string;
   title?: string;
   cwd: string | null;
-  endpoint: RouteEndpoint;
+  endpoint: RoleRouteEndpoint;
   systemPrompt: string;
   initialPrompt: string;
   env: Record<string, string>;
   labels: Record<string, string>;
   mcpEndpoint?: { url: string; bearerToken: string; artifactsUrl: string };
   transportMode: TransportMode;
+  /** Effective file/command policy derived from role permissions + task kind. */
+  effectivePermissions?: {
+    permissions: "read-only" | "write";
+    allowBash: boolean;
+  };
+  /** Present for roles bound to a native host Agent Profile. */
+  profile?: ResolvedAgentProfile;
+  /**
+   * The local `agent.open.before` appendSystemPrompt hook should append the
+   * Baton member prompt instead of the driver persisting it in config.
+   */
+  appendMemberPromptViaHook?: boolean;
+}
+
+/**
+ * Native host Agent Profile launch values copied from
+ * `api.config.get().config.agentProfiles`. The host create API has no
+ * `profileId` parameter, so Baton expands these fields itself.
+ */
+export interface ResolvedAgentProfileLaunchConfig {
+  /** Native Paseo launch `provider` (provider or provider/model). */
+  provider: string;
+  thinkingOptionId?: string;
+  modeId?: string;
+  featureValues?: Record<string, unknown>;
+  options?: Record<string, unknown>;
+  /** Native tool policy from the chosen host profile; Baton has no model fallback. */
+  toolPolicy?: unknown;
+  /** Creation-only profile system prompt; Baton appends its own prompt. */
+  systemPrompt?: string;
+  /** Optional host-profile MCP extension; never contains Baton's key. */
+  mcpServers?: Record<string, unknown>;
+}
+
+export interface ResolvedAgentProfile {
+  id: string;
+  hostId: string;
+  provider: string;
+  model?: string;
+  launch: ResolvedAgentProfileLaunchConfig;
 }
 
 export type HostAgentEvent =
@@ -57,7 +95,7 @@ export type HostAgentEvent =
   | {
       type: "provider_error";
       agentRef: AgentRef;
-      trigger: FallbackTrigger;
+      trigger: ProviderErrorTrigger;
       message: string;
       at: number;
     }
@@ -106,7 +144,9 @@ export interface AgentActivitySnapshot {
 export interface StatelessTriageRequest {
   /** Target host ID bound to `TierRouteSpec.host` (defaults to `"local"`). */
   hostId: string;
-  endpoint: RouteEndpoint;
+  endpoint: RoleRouteEndpoint;
+  /** Expanded native profile for profile-bound triage roles. */
+  profile?: ResolvedAgentProfile;
   systemPrompt: string;
   userPayload: string;
   outputSchema: Record<string, unknown>;
@@ -118,6 +158,8 @@ export interface HostDriver {
   readonly name: string;
   listHosts(): Promise<HostInfo[]>;
   listProviders(hostId?: string): Promise<ProviderCatalogEntry[]>;
+  /** Expand a host-native Agent Profile by id from the selected host config. */
+  resolveAgentProfile?(hostId: string, profileId: string): Promise<ResolvedAgentProfile>;
   spawnAgent(
     spec: SpawnAgentSpec,
   ): Promise<{ agentRef: AgentRef; degraded: string[] }>;
@@ -159,6 +201,6 @@ export interface HostDriver {
    */
   runStatelessTriage?(
     req: StatelessTriageRequest,
-  ): Promise<{ rawText: string; durationMs: number; endpointUsed: RouteEndpoint } | null>;
+  ): Promise<{ rawText: string; durationMs: number; endpointUsed: RoleRouteEndpoint } | null>;
   subscribeEvents(listener: (ev: HostAgentEvent) => void): () => void;
 }

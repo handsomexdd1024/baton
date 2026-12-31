@@ -35,6 +35,11 @@ export const NewTaskInputSchema = z
     isolation: TaskIsolationSchema.optional(),
     reviewedTaskId: z.string().optional(),
     reviewQuorum: ReviewQuorumSchema.optional(),
+    reviewScope: z.enum(["task", "run", "delivery"]).optional(),
+    reviewTargetHead: z.string().min(1).optional(),
+    testAuthor: z.boolean().optional(),
+    mergeAfter: z.array(z.string().min(1)).default([]),
+    riskGate: z.boolean().optional(),
     rootTaskId: z.string().trim().min(1).optional(),
     maxRepairRounds: z.number().int().min(0).default(2),
     planApprovalRequired: z.boolean().default(false),
@@ -99,6 +104,8 @@ export const OrchRunInputSchema = z.discriminatedUnion("action", [
     budget: BudgetLimitsSchema.optional(),
     runOverlay: RunOverlaySchema.optional(),
     integrationSmokeCommands: z.array(z.string()).optional(),
+    enabledRoles: z.array(z.string().min(1)).optional(),
+    testAuthorExempt: z.boolean().optional(),
   }),
   z.object({
     action: z.literal("brief"),
@@ -139,11 +146,6 @@ export const OrchRunInputSchema = z.discriminatedUnion("action", [
     "Only call close with confirmDisband=true when the user explicitly requests disbanding or rebuilding the team. 仅在用户明确要求解散或重建团队时才传 confirmDisband=true 调用 close。",
   ),
   z.object({
-    action: z.literal("set_mode"),
-    runId: z.string().min(1),
-    mode: RunModeSchema,
-  }),
-  z.object({
     action: z.literal("set_merge_strategy"),
     runId: z.string().min(1),
     mergeStrategy: MergeStrategySchema,
@@ -156,42 +158,21 @@ export const OrchRunInputSchema = z.discriminatedUnion("action", [
 ]);
 export type OrchRunInput = z.infer<typeof OrchRunInputSchema>;
 
-export const OrchRoleInputSchema = z.discriminatedUnion("action", [
-  z.object({
-    action: z.literal("spawn"),
-    runId: z.string().min(1),
-    role: z.string().min(1),
-    tier: z.string().min(1).optional(),
-    instructions: z.string().optional(),
-  }),
-  z.object({
-    action: z.literal("upgrade"),
-    runId: z.string().min(1),
-    role: z.string().min(1),
-    targetTier: z.string().min(1),
-    reason: z.string().min(1),
-  }),
-  z.object({
-    action: z.literal("retire"),
-    runId: z.string().min(1),
-    role: z.string().min(1),
-    reason: z.string().optional(),
-  }).describe(
-    "Only call retire when the user explicitly requests disbanding or rebuilding the team. 仅在用户明确要求解散或重建团队时才调用 retire。",
-  ),
-  z.object({
-    action: z.literal("list"),
-    runId: z.string().min(1),
-  }),
-]);
-export type OrchRoleInput = z.infer<typeof OrchRoleInputSchema>;
-
 export const OrchTasksInputSchema = z.discriminatedUnion("action", [
   z.object({
     action: z.literal("add"),
     runId: z.string().min(1),
     tasks: z.array(NewTaskInputSchema).min(1),
   }),
+  z
+    .object({
+      action: z.literal("create"),
+      runId: z.string().min(1),
+      tasks: z.array(NewTaskInputSchema).min(1),
+    })
+    .describe(
+      "Alias for action=\"add\": create contract-complete tasks over the core DAG; no promotion/tier interface is implied.",
+    ),
   TaskAmendInputSchema.extend({
     action: z.literal("amend"),
   }),
@@ -365,7 +346,6 @@ export type OrchApproveInput = z.infer<typeof OrchApproveInputSchema>;
 export const CAPTAIN_TOOL_NAMES = [
   "orch_status",
   "orch_run",
-  "orch_role",
   "orch_tasks",
   "orch_message",
   "orch_note",
@@ -377,7 +357,6 @@ export type CaptainToolName = (typeof CAPTAIN_TOOL_NAMES)[number];
 export const CAPTAIN_TOOL_SCHEMAS = {
   orch_status: OrchStatusInputSchema,
   orch_run: OrchRunInputSchema,
-  orch_role: OrchRoleInputSchema,
   orch_tasks: OrchTasksInputSchema,
   orch_message: OrchMessageInputSchema,
   orch_note: OrchNoteInputSchema,

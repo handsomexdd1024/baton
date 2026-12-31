@@ -520,7 +520,7 @@ export function formatStallTriageCard(input: TriageCardInput): string {
   const signalLine = `信号: silent=${silentSec}s, dirty=${input.dirtyBytes}B, turn=${input.agentState}, tokensΔ=${formatSignedDelta(input.contextTokensDelta)}(${input.signalSource}), seqΔ=${formatSignedDelta(input.timelineSeqDelta)}, acts=${input.activityCount}, grace=${input.stallGraceCount}/${maxGrace}`;
   const hintLine = input.graceGranted
     ? "提示: 仅供参考（侧车无剥离权）；Quiet Grace 不发催办，到期或触及红线自动升级。"
-    : "提示: 仅供参考（侧车无剥离权）；请结合证据决定 steer/amend/split/upgrade/reassign。";
+    : "提示: 仅供参考（侧车无剥离权）；请结合证据决定 steer/amend/split/reassign。";
   const modelLine = `模型: ${input.modelUsed.hostId}/${input.modelUsed.provider}/${input.modelUsed.model} (${input.modelUsed.reasoningEffort}, ${latencySec}s)`;
 
   const cleanSummary = redactSensitiveTrace(
@@ -606,7 +606,7 @@ export function formatHardCeilingSummary(
       ? redactSensitiveTrace(input.recommendation, input.homeDir)
           .replace(/\s+/g, " ")
           .trim()
-      : "立即 amend/split 或 upgrade/reassign";
+      : "立即 amend/split 或 reassign";
   const line3 = truncateText(`建议: ${rec}（侧车仅供参考，无剥离权）`, 220);
 
   const joined = [line1, line2, line3].join("\n");

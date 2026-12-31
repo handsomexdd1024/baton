@@ -24,7 +24,7 @@ import {
   remediateCaptainError,
   remediateMemberError,
 } from "@baton/server";
-import { makeRouteProfile, makeTaskInput, makeTopology } from "../../core/test/fixtures.js";
+import { makeMember, makeTaskInput, makeTopology } from "../../core/test/fixtures.js";
 
 const execFile = promisify(execFileCb);
 
@@ -50,6 +50,11 @@ const CAPTAIN_REF: AgentRef = {
   hostId: "local",
   workspaceId: "ws-error-hints",
   agentId: "ag-captain-hints",
+};
+const SEED_ENG_REF: AgentRef = {
+  hostId: "local",
+  workspaceId: "ws-error-hints",
+  agentId: "ag-seeded-engineer-1",
 };
 const OTHER_REF: AgentRef = {
   hostId: "local",
@@ -113,7 +118,6 @@ describe("actionable tool error hints", () => {
       sweepIntervalMs: 0,
       captainDebounceMs: 0,
       loadTeams: loadTeams ?? (async () => ({ "default-dev": makeTopology() })),
-      loadRoutes: async () => makeRouteProfile(),
     });
     engines.push(engine);
     await engine.start();
@@ -130,6 +134,7 @@ describe("actionable tool error hints", () => {
       mode: "contract",
       captainRef: CAPTAIN_REF,
       teamTopology: makeTopology(),
+      testAuthorExempt: true,
     });
     await ctx.store.withRunLock(run.runId, async () => {
       const latest = (await ctx.store.loadSnapshot(run.runId))!;
@@ -147,14 +152,12 @@ describe("actionable tool error hints", () => {
       );
       const added = addTasksToRun(latest, tasks, ctx.engine.now());
       if (!added.ok) throw new Error(added.error.message);
-      await ctx.engine.persistAndEmit(added.value.state, added.value.events);
+      const seededMember = makeMember("engineer-1", SEED_ENG_REF);
+      await ctx.engine.persistAndEmit(
+        { ...added.value.state, members: { ...added.value.state.members, "engineer-1": seededMember } },
+        added.value.events,
+      );
     });
-    const spawned = await ctx.router.callCaptainTool(
-      "orch_role",
-      { action: "spawn", runId: run.runId, role: "engineer-1" },
-      CAPTAIN_REF,
-    );
-    expect(spawned.isError, spawned.text).toBeFalsy();
     const state = (await ctx.engine.getRun(run.runId))!;
     const engRef = state.members["engineer-1"]!.agentRef;
     return { ...ctx, run, state, engRef };
@@ -395,12 +398,13 @@ describe("actionable tool error hints", () => {
     expect(noteMissing.message).toBe('Shared note "missing" not found. Existing: none.');
     expect(noteMissing.nextSteps[0]).toContain('orch_note(action="list")');
 
-    const roleMissing = remediateCaptainError(state, "orch_role", "spawn", {
+    const roleMissing = remediateCaptainError(state, "orch_tasks", "add", {
       code: "ERR_NOT_FOUND",
       message: 'Role "architect-x" not found in run "run-hints"',
     });
     expect(roleMissing.message).toBe('Role "architect-x" not found; valid roles: engineer-1.');
-    expect(roleMissing.hint).toContain("declared or spawned role");
+    expect(roleMissing.hint).toContain("declared flat team role");
+    expect(roleMissing.hint).not.toContain("orch_role");
 
     const artifactPath = remediateMemberError(
       state,
@@ -479,10 +483,10 @@ describe("actionable tool error hints", () => {
     expect(closedCaptain.message).toBe(`Run "${run.runId}" is closed; cannot accept action.`);
     expect(closedCaptain.hint).toContain("cannot be reopened");
 
-    const withStack = remediateCaptainError(state, "orch_roles", "spawn", {
+    const withStack = remediateCaptainError(state, "orch_tasks", "add", {
       code: "ERR_INTERNAL",
       message: "boom",
-      details: { tool: "orch_role", stack: "Error: boom\n    at route (/srv/router.ts:1:2)" },
+      details: { tool: "orch_tasks", stack: "Error: boom\n    at route (/srv/router.ts:1:2)" },
       hint: "Retry after fixing Authorization: Bearer top-secret\n    at leak (/srv/leak.ts:9:9)",
     });
     expect(withStack.hint).not.toContain("top-secret");
@@ -761,10 +765,10 @@ describe("actionable tool error hints", () => {
           makeTaskInput({
             id: "t-verify-fail",
             title: "Failing verify",
-            kind: "research",
+            kind: "implementation",
             role: "engineer-1",
-            isolation: "read-only",
-            inScope: [],
+            isolation: "worktree",
+            inScope: ["README.md"],
             verifyCommands: [`"${process.execPath}" -e "process.exit(1)"`],
           }),
         ],
@@ -823,11 +827,21 @@ describe("actionable tool error hints", () => {
       await engine.persistAndEmit({ ...latest, status: "closed" }, []);
     });
     const closedSpawn = await router.callCaptainTool(
-      "orch_role",
+      "orch_tasks",
       {
-        action: "spawn",
+        action: "add",
         runId: run.runId,
-        role: "engineer-2",
+        tasks: [
+          makeTaskInput({
+            id: "t-closed-add",
+            title: "Closed add",
+            kind: "research",
+            role: "engineer-2",
+            isolation: "read-only",
+            inScope: [],
+            verifyCommands: [],
+          }),
+        ],
       },
       CAPTAIN_REF,
     );
@@ -838,7 +852,7 @@ describe("actionable tool error hints", () => {
     expectRemediationShape(closedPayload);
   });
 
-  it("covers remaining remediation branches (draft, tier/merge/topology missing, plan states, concurrency, brief)", async () => {
+  it("covers remaining remediation branches (draft, role/merge/topology missing, plan states, concurrency, brief)", async () => {
     const { state, run, engRef } = await seedRun();
 
     const draftState: RunState = { ...state, status: "draft" };
@@ -848,12 +862,14 @@ describe("actionable tool error hints", () => {
     });
     expect(draftCap.nextSteps.some((s) => s.includes("kickoff"))).toBe(true);
 
-    const tierMissing = remediateCaptainError(state, "orch_role", "spawn", {
+    const roleMissing = remediateCaptainError(state, "orch_tasks", "add", {
       code: "ERR_NOT_FOUND",
-      message: 'Tier "nonexistent-tier" not found',
+      message: 'ERR_ROLE_UNRESOLVED: role "nonexistent-role" is not declared in the run topology',
+      details: { reason: "ERR_ROLE_UNRESOLVED", role: "nonexistent-role" },
     });
-    expect(tierMissing.message).toContain('Tier "nonexistent-tier" not found');
-    expect(tierMissing.message).toContain("valid tiers:");
+    expect(roleMissing.message).toContain('Role "nonexistent-role"');
+    expect(roleMissing.hint).toContain("flat team role");
+    expect(roleMissing.nextSteps.some((s) => s.includes("create a new run"))).toBe(true);
 
     const mergeMissing = remediateCaptainError(state, "orch_merge", "resolve", {
       code: "ERR_NOT_FOUND",
@@ -861,7 +877,7 @@ describe("actionable tool error hints", () => {
     });
     expect(mergeMissing.message).toContain('Merge queue entry "mq-999" not found');
 
-    const topoMissing = remediateCaptainError(state, "orch_role", "spawn", {
+    const topoMissing = remediateCaptainError(state, "orch_tasks", "add", {
       code: "ERR_NOT_FOUND",
       message: 'Team topology "default-dev" not found',
     });
@@ -887,14 +903,21 @@ describe("actionable tool error hints", () => {
     });
     expect(blankPlan.hint).toContain("blank plan");
 
-    const tierLimit = remediateMemberError(state, "member_task", "claim", engRef, {
+    const roleLimit = remediateMemberError(state, "member_task", "claim", engRef, {
       code: "ERR_CONCURRENCY_LIMIT",
-      message: 'Concurrency limit reached for tier "dev" (max=2)',
-      details: { tier: "dev", maxConcurrency: 2 },
+      message: 'Concurrency limit reached for role "engineer-1" (max=2)',
+      details: { role: "engineer-1", roleFamily: "engineer", maxConcurrency: 2 },
     });
-    expect(tierLimit.message).toBe('Tier "dev" limit reached (max=2); task not claimed.');
+    expect(roleLimit.message).toBe('Role "engineer-1" concurrency limit reached (max=2); task not claimed.');
 
-    const rosterLimit = remediateCaptainError(state, "orch_role", "spawn", {
+    const instanceLimit = remediateCaptainError(state, "orch_tasks", "add", {
+      code: "ERR_CONCURRENCY_LIMIT",
+      message: 'All 2 live instance slots for role "engineer" are busy',
+      details: { role: "engineer", maxConcurrency: 2 },
+    });
+    expect(instanceLimit.message).toContain('All live instance slots for role "engineer" are busy (max=2)');
+
+    const rosterLimit = remediateCaptainError(state, "orch_tasks", "add", {
       code: "ERR_CONCURRENCY_LIMIT",
       message: "Roster cap reached: maxActiveMembers (4)",
     });
@@ -1100,12 +1123,6 @@ describe("actionable tool error hints", () => {
     expect(afterClaim.tasks["t-1"]?.activeAttemptId).toBe(victimAttemptId);
     expect(afterClaim.members["engineer-1"]?.activeAttemptId).toBe(victimAttemptId);
 
-    const spawnedOther = await router.callCaptainTool(
-      "orch_role",
-      { action: "spawn", runId: run.runId, role: "engineer-2" },
-      CAPTAIN_REF,
-    );
-    expect(spawnedOther.isError, spawnedOther.text).toBeFalsy();
     const addedOtherTask = await router.callCaptainTool(
       "orch_tasks",
       {
@@ -1194,8 +1211,8 @@ describe("actionable tool error hints", () => {
     expectNoAuthContextLeak(stalePayload);
 
     const retired = await router.callCaptainTool(
-      "orch_role",
-      { action: "retire", runId: run.runId, role: "engineer-1", reason: "f01 probe" },
+      "orch_run",
+      { action: "close", runId: run.runId, confirmDisband: true, reason: "f01 probe" },
       CAPTAIN_REF,
     );
     expect(retired.isError, retired.text).toBeFalsy();
@@ -1207,8 +1224,11 @@ describe("actionable tool error hints", () => {
     expect(retiredRevoked.isError).toBe(true);
     const retiredPayload = parse(retiredRevoked);
     expect(retiredPayload.code).toBe("ERR_LEASE_REVOKED");
-    expect(retiredPayload.message).toContain("revoked or inactive");
+    expect(String(retiredPayload.message)).toContain("revoked or inactive");
     expectNoAuthContextLeak(retiredPayload);
+    const closedState = (await engine.getRun(run.runId))!;
+    expect(closedState.status).toBe("closed");
+    expect(Object.values(closedState.members).every((member) => member.state === "retired")).toBe(true);
 
     const maliciousDetails = {
       context: { activeAttemptId: victimAttemptId, runStatus: "active" },
@@ -1246,47 +1266,51 @@ describe("actionable tool error hints", () => {
     expectNoAuthContextLeak(maliciousPayload);
   });
 
-  it("F-02: tier remediation matches undeclared and unrouted tier errors and includes topology tiers", async () => {
+  it("F-02: flat role remediation reports unresolved roles with topology role ids, never tiers", async () => {
     const { router, run, state } = await seedRun();
-    expect(state.teamTopology?.tiers).toBeDefined();
-    const undeclared = await router.callCaptainTool(
-      "orch_role",
-      { action: "spawn", runId: run.runId, role: "engineer-2", tier: "nonexistent-tier" },
+    expect(state.teamTopology?.roles.map((role) => role.id)).toEqual(
+      expect.arrayContaining(["researcher", "engineer", "reviewer"]),
+    );
+    expect((state.teamTopology as unknown as Record<string, unknown>).tiers).toBeUndefined();
+
+    const outOfBounds = await router.callCaptainTool(
+      "orch_tasks",
+      { action: "reassign", runId: run.runId, taskId: "t-1", targetRole: "engineer-99", reason: "f02 out of bounds" },
       CAPTAIN_REF,
     );
-    expect(undeclared.isError).toBe(true);
-    const payload = parse(undeclared);
-    expect(payload.code).toBe("ERR_NOT_FOUND");
-    expect(payload.message).toBe(
-      'Tier "nonexistent-tier" not found; valid tiers: cua, dev, lead, reviewer.',
-    );
+    expect(outOfBounds.isError).toBe(true);
+    const payload = parse(outOfBounds);
+    expect(payload.code).toBe("ERR_CONTRACT_VIOLATION");
+    expect(String(payload.message)).toContain("engineer-99");
+    expect(String(payload.message)).toContain("4 instance slot");
+    expect(String(payload.message)).not.toContain("tier");
     expectRemediationShape(payload);
-    expect(payload.hint).toContain("Use a tier declared by the topology");
-    expect(payload.hint).toContain("dev");
-    const context = (payload.details as { context?: Record<string, unknown> }).context!;
-    expect(context.tiers).toEqual(["cua", "dev", "lead", "reviewer"]);
 
-    const notDeclared = remediateCaptainError(state, "orch_role", "spawn", {
+    const disabledRole = await router.callCaptainTool(
+      "orch_tasks",
+      { action: "reassign", runId: run.runId, taskId: "t-1", targetRole: "ghost-role", reason: "f02 disabled role" },
+      CAPTAIN_REF,
+    );
+    expect(disabledRole.isError).toBe(true);
+    const disabledPayload = parse(disabledRole);
+    expect(disabledPayload.code).toBe("ERR_PERMISSION_DENIED");
+    expect(String(disabledPayload.message)).toContain("ghost-role");
+    expect(String(disabledPayload.message)).toContain("not enabled");
+    expectRemediationShape(disabledPayload);
+
+    const remediated = remediateCaptainError(state, "orch_tasks", "reassign", {
       code: "ERR_NOT_FOUND",
       message:
-        'ERR_ROUTE_UNRESOLVED: tier "ghost-tier" is not declared in team topology "default-dev"',
-      details: { reason: "ERR_ROUTE_UNRESOLVED", tier: "ghost-tier" },
+        'ERR_ROLE_UNRESOLVED: role "ghost-role" is not declared in team topology "default-dev"',
+      details: { reason: "ERR_ROLE_UNRESOLVED", role: "ghost-role" },
     });
-    expect(notDeclared.message).toBe(
-      'Tier "ghost-tier" not found; valid tiers: cua, dev, lead, reviewer.',
-    );
-    expect(notDeclared.hint).toContain("Use a tier declared by the topology");
-
-    const noRoute = remediateCaptainError(state, "orch_role", "spawn", {
-      code: "ERR_NOT_FOUND",
-      message:
-        'ERR_ROUTE_UNRESOLVED: tier "dev" has no host route binding in the local route profile',
-      details: { reason: "ERR_ROUTE_UNRESOLVED", tier: "dev" },
+    expectRemediationShape({
+      ok: false,
+      code: remediated.code ?? "ERR_NOT_FOUND",
+      message: remediated.message ?? "missing",
+      hint: remediated.hint,
+      nextSteps: remediated.nextSteps,
     });
-    expect(noRoute.message).toBe(
-      'Tier "dev" not found; valid tiers: cua, dev, lead, reviewer.',
-    );
-    expect(noRoute.hint).toContain("Use a tier declared by the topology");
   });
 
   it("F-03: applyRemediation falls back to payload.hint for a whitespace remediation hint and truncates by code points", () => {
@@ -1333,22 +1357,49 @@ describe("actionable tool error hints", () => {
     );
   });
 
-  it("remediates ERR_TIER_LIMIT and mode-transition blocker errors with escalation steps", () => {
+  it("remediates ERR_TIER_LIMIT and legacy transition blockers with launch-locked recovery", () => {
+    const expectLockedRecovery = (remediation: { hint: string; nextSteps: string[] }) => {
+      const guidance = `${remediation.hint} ${remediation.nextSteps.join(" ")}`;
+      expect(remediation.hint).toContain("launch-locked");
+      expect(
+        remediation.nextSteps.some(
+          (step) => step.includes("current mode") || step.includes("locked mode"),
+        ),
+      ).toBe(true);
+      expect(
+        remediation.nextSteps.some(
+          (step) =>
+            step.includes("create a new Run") && step.includes("flat role bindings"),
+        ),
+      ).toBe(true);
+      expect(guidance).not.toContain("set_mode");
+      expect(guidance).not.toMatch(/action="promote"|request (?:tier )?escalat|to escalate/i);
+    };
+
     const l1Rem = remediateCaptainError(null, "orch_note", "write", {
       code: "ERR_TIER_LIMIT",
       message: "L1 (delegation) does not enable SharedNotes",
       details: { runId: "run-l1", mode: "delegation", tier: "L1", recommendedMode: "team" },
     });
-    expect(l1Rem.hint).toContain("L1 (delegation)");
-    expect(l1Rem.nextSteps.some((s) => s.includes('mode="team"'))).toBe(true);
+    expect(l1Rem.hint).toContain("Run mode (delegation)");
+    expect(l1Rem.hint).toContain("frozen enabledRoles are launch-locked");
+    expect(
+      l1Rem.nextSteps.some(
+        (s) => s.includes("Reduce this task") && s.includes("available role/tool policy"),
+      ),
+    ).toBe(true);
+    expectLockedRecovery(l1Rem);
+    expect(`${l1Rem.hint} ${l1Rem.nextSteps.join(" ")}`).not.toContain('mode="team"');
 
     const l0Rem = remediateCaptainError(null, "orch_tasks", "add", {
       code: "ERR_TIER_LIMIT",
       message: "L0 (none) forbids orchestration tasks",
       details: { runId: "run-l0", mode: "none", tier: "L0", recommendedMode: "delegation" },
     });
-    expect(l0Rem.hint).toContain("L0 (none)");
-    expect(l0Rem.nextSteps.some((s) => s.includes('mode="delegation"'))).toBe(true);
+    expect(l0Rem.hint).toContain("Run mode (none)");
+    expect(l0Rem.nextSteps.some((s) => s.includes("Reduce this task"))).toBe(true);
+    expectLockedRecovery(l0Rem);
+    expect(`${l0Rem.hint} ${l0Rem.nextSteps.join(" ")}`).not.toContain('mode="delegation"');
 
     const l3ReviewRem = remediateCaptainError(null, "orch_merge", "enqueue", {
       code: "ERR_TIER_LIMIT",
@@ -1363,13 +1414,16 @@ describe("actionable tool error hints", () => {
     });
     expect(l3ReviewRem.hint).toContain("independent review(pass)");
     expect(l3ReviewRem.nextSteps.some((s) => s.includes("member_verdict"))).toBe(true);
+    expect(JSON.stringify(l3ReviewRem)).not.toContain("set_mode");
 
     const l3IsoRem = remediateCaptainError(null, "orch_tasks", "add", {
       code: "ERR_TIER_LIMIT",
       message: "L3 (contract) forbids shared-soft",
       details: { runId: "run-l3", mode: "contract", tier: "L3" },
     });
-    expect(l3IsoRem.hint).toContain("shared-soft forbidden");
+    expect(l3IsoRem.message).toContain("shared-soft");
+    expect(l3IsoRem.hint).toContain("Run mode (contract)");
+    expectLockedRecovery(l3IsoRem);
 
     const upBlockerRem = remediateCaptainError(null, "orch_run", "set_mode", {
       code: "ERR_INVALID_STATE",
@@ -1381,10 +1435,12 @@ describe("actionable tool error hints", () => {
         blockers: { sharedSoftWriteLeases: ["att-1"] },
       },
     });
-    expect(upBlockerRem.hint).toContain("shared-soft write leases");
-    expect(upBlockerRem.nextSteps.some((s) => s.includes('mode="contract"'))).toBe(true);
+    expect(upBlockerRem.hint).toContain("sharedSoftWriteLeases=1");
+    expect(upBlockerRem.nextSteps.join(" ")).not.toMatch(/promote/i);
+    expectLockedRecovery(upBlockerRem);
+    expect(upBlockerRem.nextSteps.join(" ")).not.toContain('mode="contract"');
 
-    // R2-03: L3 upgrade blocked solely by incompatibleTasks must be classified as escalation, not downgrade.
+    // Legacy incompatibleTasks remain diagnostic details, not instructions to migrate this Run.
     const upIncompatOnly = remediateCaptainError(null, "orch_run", "set_mode", {
       code: "ERR_INVALID_STATE",
       message: "Cannot escalate to contract",
@@ -1398,12 +1454,11 @@ describe("actionable tool error hints", () => {
         },
       },
     });
-    expect(upIncompatOnly.hint).toContain("Cannot escalate");
     expect(upIncompatOnly.hint).not.toContain("downgrade");
     expect(upIncompatOnly.hint).toContain("incompatibleTasks=1");
-    expect(upIncompatOnly.nextSteps.some((s) => s.includes("inScope/worktree"))).toBe(true);
     expect(upIncompatOnly.nextSteps.join(" ")).not.toContain("MergeQueue");
-    expect(upIncompatOnly.nextSteps.some((s) => s.includes('mode="contract"'))).toBe(true);
+    expect(upIncompatOnly.nextSteps.join(" ")).not.toMatch(/promote|mode="contract"/i);
+    expectLockedRecovery(upIncompatOnly);
     expectRemediationShape({
       ok: false,
       code: "ERR_INVALID_STATE",
@@ -1412,7 +1467,7 @@ describe("actionable tool error hints", () => {
       nextSteps: upIncompatOnly.nextSteps,
     });
 
-    // R2-03: L3 upgrade blocked by both sharedSoftWriteLeases and incompatibleTasks covers both.
+    // Both blocker classes stay visible while recovery remains inside the locked Run or a new Run.
     const upBoth = remediateCaptainError(null, "orch_run", "set_mode", {
       code: "ERR_INVALID_STATE",
       message: "Cannot escalate to contract",
@@ -1426,9 +1481,10 @@ describe("actionable tool error hints", () => {
         },
       },
     });
-    expect(upBoth.hint).toContain("Cannot escalate");
-    expect(upBoth.nextSteps.join(" ")).toContain("sharedSoftWriteLeases");
-    expect(upBoth.nextSteps.join(" ")).toContain("incompatibleTasks");
+    expect(upBoth.hint).toContain("sharedSoftWriteLeases=1");
+    expect(upBoth.hint).toContain("incompatibleTasks=1");
+    expect(upBoth.nextSteps.join(" ")).not.toMatch(/promote|mode="contract"/i);
+    expectLockedRecovery(upBoth);
     expectRemediationShape({
       ok: false,
       code: "ERR_INVALID_STATE",
@@ -1448,7 +1504,10 @@ describe("actionable tool error hints", () => {
       },
     });
     expect(downBlockerRem.hint).toContain("activeWorktrees=1");
-    expect(downBlockerRem.nextSteps.some((s) => s.includes('mode="team"'))).toBe(true);
+    expect(downBlockerRem.nextSteps.some((s) => s.includes("do not clear worktrees"))).toBe(true);
+    expect(downBlockerRem.nextSteps.join(" ")).not.toMatch(/promote/i);
+    expect(downBlockerRem.nextSteps.join(" ")).not.toContain('mode="team"');
+    expectLockedRecovery(downBlockerRem);
 
     // F-07: member ERR_TIER_LIMIT remediation must NOT recommend Captain-only tools.
     for (const sample of [
@@ -1464,8 +1523,53 @@ describe("actionable tool error hints", () => {
       });
       const joined = memRem.nextSteps.join(" ");
       expect(joined).toContain("member_report");
-      expect(joined).not.toMatch(/\borch_(?:run|status|tasks|merge)\b/);
+      expect(`${memRem.hint} ${joined}`).not.toMatch(/\borch_[a-z_]+\b/);
+      expect(`${memRem.hint} ${joined}`).not.toContain("set_mode");
+      expect(`${memRem.hint} ${joined}`).not.toMatch(/request (?:tier )?escalat|recommendedMode/i);
+      if (sample.reason === "independent_review_required") {
+        expect(memRem.hint).toContain("independent review(pass)");
+      } else {
+        expect(memRem.hint).toContain("launch-locked");
+        expect(joined).toContain("current role's isolation and task contract");
+      }
     }
+  });
+
+  it("rejects legacy set_mode input without changing the creation-locked mode or enabledRoles", async () => {
+    const { engine, router } = await setupEngine();
+    const created = parse(
+      await router.callCaptainTool(
+        "orch_run",
+        {
+          action: "create",
+          teamName: "default-dev",
+          mode: "team",
+          enabledRoles: ["engineer"],
+        },
+        CAPTAIN_REF,
+      ),
+    );
+    expect(created.ok, JSON.stringify(created)).toBe(true);
+    const runId = String(created.runId);
+    const before = (await engine.getRun(runId))!;
+    expect(before.mode).toBe("team");
+    expect(before.enabledRoles).toEqual(["engineer"]);
+
+    const rejected = await router.callCaptainTool(
+      "orch_run",
+      { action: "set_mode", runId, mode: "contract" },
+      CAPTAIN_REF,
+    );
+    expect(rejected.isError).toBe(true);
+    const payload = parse(rejected);
+    expect(payload.code).toBe("ERR_CONTRACT_VIOLATION");
+    expectRemediationShape(payload);
+    expect(`${payload.hint} ${(payload.nextSteps as string[]).join(" ")}`).not.toContain(
+      "set_mode",
+    );
+    const after = (await engine.getRun(runId))!;
+    expect(after.mode).toBe("team");
+    expect(after.enabledRoles).toEqual(["engineer"]);
   });
 
   it("M1-5b: remediates ERR_RISK_GATE_REQUIRED for orch_run(close) missing confirmDisband", async () => {
@@ -1543,25 +1647,36 @@ describe("actionable tool error hints", () => {
     expect(memberCloseToolJoined).not.toMatch(/\borch_(?:run|role|tasks|status|merge)\b/);
   });
 
-  it("normalizes legacy team -> teamName alias on orch_run(create) and emits exact signatures on schema violations", async () => {
+  it("rejects legacy team on orch_run(create), requires teamName, and emits exact signatures on schema violations", async () => {
     const { router } = await setupEngine(async () => ({
       "agy-team": makeTopology({ name: "agy-team" }),
       "explicit-team": makeTopology({ name: "explicit-team" }),
     }));
 
-    // 1. Legacy `team` alias works when `teamName` is absent or blank.
+    // 1. Legacy `team` field is rejected explicitly; `teamName` is required.
     const aliased = await router.callCaptainTool(
       "orch_run",
       { action: "create", team: "agy-team", mode: "team", gate: "auto" },
       CAPTAIN_REF,
     );
-    expect(aliased.isError).toBeUndefined();
+    expect(aliased.isError).toBe(true);
     const aliasedPayload = parse(aliased);
-    expect(aliasedPayload.ok).toBe(true);
-    expect(aliasedPayload.teamName).toBe("agy-team");
+    expect(aliasedPayload.code).toBe("ERR_CONTRACT_VIOLATION");
+    expect(String(aliasedPayload.message)).toContain("teamName");
+    expect((aliasedPayload.details as Record<string, unknown>).replacement).toBe("teamName");
 
-    // 2. Explicit non-empty `teamName` always takes precedence over legacy `team`.
-    const explicit = await router.callCaptainTool(
+    // 2. Explicit teamName creation succeeds; passing legacy team alongside is still rejected.
+    const valid = await router.callCaptainTool(
+      "orch_run",
+      { action: "create", teamName: "agy-team", mode: "team", gate: "auto" },
+      CAPTAIN_REF,
+    );
+    expect(valid.isError).toBeUndefined();
+    const validPayload = parse(valid);
+    expect(validPayload.ok).toBe(true);
+    expect(validPayload.teamName).toBe("agy-team");
+
+    const mixed = await router.callCaptainTool(
       "orch_run",
       {
         action: "create",
@@ -1572,13 +1687,11 @@ describe("actionable tool error hints", () => {
       },
       CAPTAIN_REF,
     );
-    expect(explicit.isError).toBeUndefined();
-    const explicitPayload = parse(explicit);
-    expect(explicitPayload.ok).toBe(true);
-    expect(explicitPayload.teamName).toBe("explicit-team");
+    expect(mixed.isError).toBe(true);
+    expect(parse(mixed).code).toBe("ERR_CONTRACT_VIOLATION");
 
     // 3. Captain orch_tasks(add) missing nested task fields emits field paths + intact signature (no truncation).
-    const runId = String(aliasedPayload.runId);
+    const runId = String(validPayload.runId);
     const badTasks = await router.callCaptainTool(
       "orch_tasks",
       { action: "add", runId, tasks: [{ kind: "implementation" }, { kind: "review" }] },
@@ -1604,10 +1717,10 @@ describe("actionable tool error hints", () => {
     expect(String(badTasksPayload.hint)).toContain("tasks.0.role");
     expect(String(badTasksPayload.hint)).toContain("orch_tasks(add)");
 
-    // 4. Captain orch_run(create) missing teamName (and blank team) gives intact create signature in hint & nextSteps[1].
+    // 4. Captain orch_run(create) missing teamName gives intact create signature in hint & nextSteps[1].
     const badCreate = await router.callCaptainTool(
       "orch_run",
-      { action: "create", team: "   ", mode: "team" },
+      { action: "create", mode: "team" },
       CAPTAIN_REF,
     );
     expect(badCreate.isError).toBe(true);

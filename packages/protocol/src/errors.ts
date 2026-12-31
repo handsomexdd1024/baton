@@ -158,7 +158,7 @@ const DEFAULT_ERROR_REMEDIATION_TABLE: Record<
     ],
   },
   ERR_CONCURRENCY_LIMIT: {
-    hint: "The tier or roster concurrency cap is reached; new work waits for a slot.",
+    hint: "The role or roster concurrency cap is reached; new work waits for a slot.",
     nextSteps: [
       "Finish or release an active task/slot before retrying.",
       "Ask the Captain/user to raise the cap or reassign work.",
@@ -166,11 +166,11 @@ const DEFAULT_ERROR_REMEDIATION_TABLE: Record<
     ],
   },
   ERR_TIER_LIMIT: {
-    hint: "Action exceeds the current run mode tier policy; escalate mode before retrying.",
+    hint: "Action exceeds the current run mode policy, which is immutable after run creation.",
     nextSteps: [
       "Inspect current mode constraints via orch_status(runId).",
-      "Call orch_run(action=\"set_mode\", mode=\"team\") or mode=\"contract\" to escalate the tier.",
-      "Do not retry the blocked action unchanged under the current tier.",
+      "Revise the task or its inputs to fit the selected mode instead of retrying unchanged.",
+      "If a different mode is truly required, create a new run with that mode at launch.",
     ],
   },
   ERR_PERMISSION_DENIED: {

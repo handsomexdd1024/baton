@@ -109,7 +109,7 @@ import {
   isParkedWaitingMember,
   computeShowDeliverTab,
 } from "../client/hooks/useOrchestratorState.js";
-import { makeRunState, makeTopology } from "../../core/test/fixtures.js";
+import { makeRunState, makeTeamRole, makeTopology } from "../../core/test/fixtures.js";
 import type { TaskContract } from "@baton/protocol";
 
 type ElementNode = {
@@ -379,7 +379,7 @@ describe("ui-kit & DraftNumericInput mobile touch targets (>=44px) and i18n", ()
         onPress: () => undefined,
       }),
     ) as ElementNode;
-    expect(resolveStyle(actionDesktop).minHeight).toBe(38);
+    expect(resolveStyle(actionDesktop).minHeight).toBeGreaterThanOrEqual(44);
 
     const tabBarCompact = renderStateful(() =>
       TabBar({
@@ -626,23 +626,33 @@ describe("Wave 3A hook projection helpers", () => {
     ).toBeGreaterThanOrEqual(WCAG_AA_TEXT_RATIO);
   });
 
-  it("buildMemberGroups resolves fallback topology, joins hosts/route.fallback, and sorts active vs retired", () => {
+  it("buildMemberGroups resolves flat roles from the topology snapshot, joins host catalog data, and sorts active vs retired", () => {
     const topo = makeTopology({
       name: "demo-team",
-      tiers: {
-        "core-builder": { summary: "Builds core features" },
-        "fast-worker": { summary: "Quick tasks" },
-      } as never,
-      anchors: [
-        {
-          role: "lead",
-          tier: "core-builder",
-          toolPolicy: "lead-tools",
-          instructions: "Lead architecture\nSecond line",
-          canDelegate: false,
-          maxConcurrent: 1,
-        },
-      ] as never,
+      roles: [
+        makeTeamRole({
+          id: "lead",
+          permissions: "write",
+          allowBash: true,
+          maxConcurrency: 1,
+          enabledInModes: ["contract"],
+          provider: "byr",
+          model: "deepseek-flash",
+          thinking: "high",
+          whenToUse: "Lead architecture\nSecond line",
+        }),
+        makeTeamRole({
+          id: "fast-worker",
+          permissions: "write",
+          allowBash: false,
+          maxConcurrency: 2,
+          enabledInModes: ["team"],
+          provider: "byr",
+          model: "deepseek-flash-fast",
+          thinking: "medium",
+          whenToUse: "Quick tasks",
+        }),
+      ],
     });
     const run = makeRunState({
       runId: "r-mem",
@@ -651,7 +661,6 @@ describe("Wave 3A hook projection helpers", () => {
       members: {
         "retired-clean": {
           role: "retired-clean",
-          tier: "fast-worker",
           agentRef: { agentId: "a-rc", hostId: "local", workspaceId: "ws-1" },
           transportMode: "direct-mcp",
           state: "retired",
@@ -664,7 +673,6 @@ describe("Wave 3A hook projection helpers", () => {
         },
         "retired-open": {
           role: "retired-open",
-          tier: "fast-worker",
           agentRef: { agentId: "a-ro", hostId: "local", workspaceId: "ws-1" },
           transportMode: "proxy-relay",
           state: "retired",
@@ -677,7 +685,6 @@ describe("Wave 3A hook projection helpers", () => {
         },
         lead: {
           role: "lead",
-          tier: "core-builder",
           provider: "byr",
           model: "deepseek-flash",
           agentRef: { agentId: "a-lead", hostId: "win-1", workspaceId: "ws-1" },
@@ -692,7 +699,6 @@ describe("Wave 3A hook projection helpers", () => {
         },
         stalled: {
           role: "stalled",
-          tier: "fast-worker",
           agentRef: { agentId: "a-st", hostId: "win-1", workspaceId: "ws-1" },
           transportMode: "direct-mcp",
           state: "stalled",
@@ -759,19 +765,7 @@ describe("Wave 3A hook projection helpers", () => {
         { hostId: "local", label: "Linux Host", online: true },
         { hostId: "win-1", label: "Windows Box", online: false },
       ],
-      [
-        {
-          seq: 1,
-          runId: "r-mem",
-          at: 500,
-          type: "route.fallback",
-          role: "lead",
-          tier: "core-builder",
-          fromModel: "m1",
-          toModel: "m2",
-          trigger: "timeout",
-        } as never,
-      ],
+      [],
     );
 
     expect(groups.active.map((m) => m.role)).toEqual([
@@ -782,11 +776,12 @@ describe("Wave 3A hook projection helpers", () => {
     expect(groups.retired.map((m) => m.role)).toEqual(["retired-clean"]);
 
     const lead = groups.active.find((m) => m.role === "lead")!;
-    expect(lead.tierSummary).toBe("Builds core features");
     expect(lead.roleInstructionsHeadline).toBe("Lead architecture");
+    expect(lead.provider).toBe("byr");
+    expect(lead.model).toBe("deepseek-flash");
+    expect(lead.reasoningEffort).toBe("high");
     expect(lead.hostLabel).toBe("Windows Box");
     expect(lead.hostOnline).toBe(false);
-    expect(lead.lastFallbackNote).toBe("m1 -> m2 [timeout]");
 
     const retiredOpen = groups.active.find((m) => m.role === "retired-open")!;
     expect(retiredOpen.isRetired).toBe(true);
@@ -803,7 +798,6 @@ describe("Wave 3A hook projection helpers", () => {
         members: {
           parked: {
             role: "parked",
-            tier: "core-builder",
             state: "attention",
             transportMode: "direct-mcp",
             agentRef: { agentId: "a-park", hostId: "local" },
@@ -812,7 +806,6 @@ describe("Wave 3A hook projection helpers", () => {
           },
           worker: {
             role: "worker",
-            tier: "core-builder",
             state: "working",
             transportMode: "direct-mcp",
             agentRef: { agentId: "a-work", hostId: "local" },
@@ -821,7 +814,6 @@ describe("Wave 3A hook projection helpers", () => {
           },
           realAlert: {
             role: "realAlert",
-            tier: "core-builder",
             state: "attention",
             transportMode: "direct-mcp",
             agentRef: { agentId: "a-alert", hostId: "local" },

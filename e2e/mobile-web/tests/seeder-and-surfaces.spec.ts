@@ -179,7 +179,7 @@ test.describe("Seeder isolation guards & host-gated surface matrix", () => {
     expect(singleParsed!.kernelEvents).toHaveLength(0);
     expect(singleParsed!.progressItems).toHaveLength(0);
     expect(singleParsed!.memberReports).toHaveLength(1);
-    expect(singleParsed!.memberReports[0]!.role).toBe("architect");
+    expect(singleParsed!.memberReports[0]!.role).toBe("tech-lead");
     expect(singleParsed!.memberReports[0]!.kind).toBe("progress");
     expect(singleParsed!.memberReports[0]!.refs).toContain("note:arch-plan");
 
@@ -217,7 +217,7 @@ test.describe("Seeder isolation guards & host-gated surface matrix", () => {
     // Intentionally skipped with factual reason rather than mocking away host gating.
     test.skip(
       true,
-      "Host limitation: disposable HOME has no configured provider/model credentials, so Paseo 0.22.4 does not mount addComposerItem (orch-captain-toggle-pill), addComposerPillItem (orch-run-status-pill), or an active agent timeline (orch-inbox-card-*). Covered in packages/paseo-plugin/test/{tasks-view,activity-inbox}.test.ts.",
+      "Host limitation: disposable HOME has no configured provider/model credentials, so Paseo 0.22.4 does not mount addComposerItem (orch-captain-toggle-pill), addComposerPillItem (orch-run-status-pill), or an active agent timeline (orch-inbox-card-*). Real InboxCard/InlineSharedNote source is exercised in browser via tests/inbox-fixture.spec.ts; host XML path remains in packages/paseo-plugin/test/{tasks-view,activity-inbox}.test.ts.",
     );
   });
 });

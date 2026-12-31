@@ -37,6 +37,15 @@ export type IsolationStrategy = TaskIsolation;
 export const RunModeSchema = z.enum(["none", "delegation", "team", "contract"]);
 export type RunMode = z.infer<typeof RunModeSchema>;
 
+export const STANDARD_TEAM_ROLES = [
+  "researcher",
+  "tech-lead",
+  "engineer",
+  "debugger",
+  "reviewer",
+] as const;
+export type StandardTeamRole = (typeof STANDARD_TEAM_ROLES)[number];
+
 export const HumanGateSchema = z.enum(["auto", "brief-confirm", "risk-gate"]);
 export type HumanGate = z.infer<typeof HumanGateSchema>;
 
@@ -49,22 +58,8 @@ export type PromptLanguage = z.infer<typeof PromptLanguageSchema>;
 export const ReasoningEffortSchema = z.enum(["low", "medium", "high", "xhigh"]);
 export type ReasoningEffort = z.infer<typeof ReasoningEffortSchema>;
 
-export const FallbackTriggerSchema = z.enum([
-  "RATE_LIMIT",
-  "QUOTA",
-  "TIMEOUT",
-  "SERVER",
-  "AUTH",
-]);
-export type FallbackTrigger = z.infer<typeof FallbackTriggerSchema>;
-
 export const TransportModeSchema = z.enum(["direct-mcp", "proxy-relay"]);
 export type TransportMode = z.infer<typeof TransportModeSchema>;
-
-export const TargetOsSchema = z.enum(["linux", "macos", "windows", "unknown"]);
-export type TargetOs = z.infer<typeof TargetOsSchema>;
-
-export const FOLLOW_SESSION_TIER = "follow-session" as const;
 
 export const TEAM_NAME_MAX_LENGTH = 64;
 const TEAM_NAME_PATTERN = /^[\p{L}\p{N}\p{M}][\p{L}\p{N}\p{M} _.-]*$/u;
@@ -88,9 +83,7 @@ export type TeamNameValidationResult =
 
 /**
  * Validate and normalize a user-facing team template display name. The
- * returned `name` is trimmed; callers persist the trimmed value. Kept as an
- * explicit helper (instead of tightening TeamTopologySchema globally) so
- * existing templates/tests remain backward compatible.
+ * returned `name` is trimmed; callers persist the trimmed value.
  */
 export function validateTeamName(raw: string): TeamNameValidationResult {
   const trimmed = raw.trim();
@@ -126,54 +119,77 @@ export function validateTeamName(raw: string): TeamNameValidationResult {
   return { ok: true, name: trimmed };
 }
 
-export const CapabilityTierSchema = z.object({
-  id: z.string().min(1),
-  summary: z.string().min(1),
-  forbid: z.array(z.string()).default([]),
-  requiredCapabilities: z.array(z.string()).default([]),
-  optional: z.boolean().default(false),
-});
-export type CapabilityTier = z.infer<typeof CapabilityTierSchema>;
+export const RolePermissionsSchema = z.enum(["read-only", "write"]);
+export type RolePermissions = z.infer<typeof RolePermissionsSchema>;
 
-export const AnchorRoleSpecSchema = z.object({
-  role: z.string().min(1),
-  tier: z.string().min(1),
-  singleton: z.boolean().default(false),
-  isolation: TaskIsolationSchema.default("worktree"),
-  toolPolicy: z.string().min(1),
-  instructions: z.string().default(""),
-});
-export type AnchorRoleSpec = z.infer<typeof AnchorRoleSpecSchema>;
+/**
+ * Flat, self-contained team role. A native Paseo `profileId` resolves launch
+ * settings on its host; otherwise provider/model are required. There is no
+ * capability tier or host-route fallback. `host` defaults to local and the
+ * selected host supplies the OS. `maxConcurrency=1` is a singleton; `>1`
+ * instantiates `id-1..id-N`.
+ */
+export const TeamRoleSchema = z
+  .object({
+    id: z.string().min(1),
+    permissions: RolePermissionsSchema,
+    allowBash: z.boolean().optional(),
+    maxConcurrency: z.number().int().positive(),
+    enabledInModes: z.array(RunModeSchema),
+    profileId: z.string().min(1).optional(),
+    host: z.string().min(1).optional(),
+    provider: z.string().min(1).optional(),
+    model: z.string().min(1).optional(),
+    thinking: ReasoningEffortSchema.optional(),
+    whenToUse: z.string(),
+  })
+  .strict()
+  .superRefine((role, ctx) => {
+    if (role.profileId !== undefined) {
+      if (role.provider !== undefined || role.model !== undefined || role.thinking !== undefined) {
+        ctx.addIssue({
+          code: "custom",
+          message: "A native Paseo profile role cannot override provider/model/thinking",
+        });
+      }
+      return;
+    }
+    for (const field of ["provider", "model"] as const) {
+      if (role[field] === undefined) {
+        ctx.addIssue({ code: "custom", path: [field], message: `${field} required for direct-model role` });
+      }
+    }
+  });
+export type TeamRole = z.infer<typeof TeamRoleSchema>;
 
-export const DynamicRoleTemplateSchema = z.object({
-  pattern: z.string().min(1),
-  tier: z.string().min(1),
-  upgradeTiers: z.array(z.string()).default([]),
-  isolation: TaskIsolationSchema.default("worktree"),
-  toolPolicy: z.string().min(1),
-  maxInstances: z.number().int().positive().default(4),
-  instructions: z.string().default(""),
-});
-export type DynamicRoleTemplate = z.infer<typeof DynamicRoleTemplateSchema>;
-
-export const TeamTopologySchema = z.object({
-  version: z.literal(1),
-  // Stable lookup key for references (runs, workspace bindings, composer
-  // presets). Optional for backward compatibility: when absent, `name` is
-  // the key. Renaming assigns the previous key here before changing `name`.
-  id: z.string().min(1).optional(),
-  name: z.string().min(1),
-  description: z.string().default(""),
-  defaultMode: RunModeSchema.default("contract"),
-  defaultGate: HumanGateSchema.default("risk-gate"),
-  mergeStrategy: MergeStrategySchema.default("rebase"),
-  language: PromptLanguageSchema.default("zh"),
-  orchestratorTier: z.string().min(1),
-  maxActiveMembers: z.number().int().positive().default(10),
-  tiers: z.record(z.string(), CapabilityTierSchema.omit({ id: true })),
-  anchors: z.array(AnchorRoleSpecSchema).default([]),
-  dynamicRoles: z.array(DynamicRoleTemplateSchema).default([]),
-});
+export const TeamTopologySchema = z
+  .object({
+    /** Stable team lookup key; rename preserves the previous id. */
+    id: z.string().min(1),
+    name: z.string().min(1),
+    description: z.string().default(""),
+    defaultMode: RunModeSchema.default("contract"),
+    defaultGate: HumanGateSchema.default("risk-gate"),
+    mergeStrategy: MergeStrategySchema.default("rebase"),
+    language: PromptLanguageSchema.default("zh"),
+    maxActiveMembers: z.number().int().positive().default(10),
+    defaultCaptainProfileId: z.string().min(1).optional(),
+    roles: z.array(TeamRoleSchema).min(1),
+  })
+  .strict()
+  .superRefine((team, ctx) => {
+    const seen = new Set<string>();
+    team.roles.forEach((role, index) => {
+      if (seen.has(role.id)) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["roles", index, "id"],
+          message: `Duplicate role id "${role.id}" in team "${team.name}"`,
+        });
+      }
+      seen.add(role.id);
+    });
+  });
 export type TeamTopology = z.infer<typeof TeamTopologySchema>;
 
 /** Stable lookup key for a team template; `name` is its display name. */
@@ -182,83 +198,25 @@ export function teamKey(team: Pick<TeamTopology, "id" | "name">): string {
   return id && id.length > 0 ? id : team.name;
 }
 
-export const WorkspaceTeamProfileSchema = z.object({
-  agentProfileId: z.string().optional(),
-  agentProfileName: z.string().optional(),
-  provider: z.string().min(1),
-  model: z.string().optional(),
-  modeId: z.string().optional(),
-  thinkingOptionId: z.string().optional(),
-  featureValues: z.record(z.string(), z.unknown()).optional(),
-  options: z.record(z.string(), z.unknown()).optional(),
-  systemPrompt: z.string().optional(),
-  notes: z.string().optional(),
-});
-export type WorkspaceTeamProfile = z.infer<typeof WorkspaceTeamProfileSchema>;
-
+/**
+ * Frozen workspace team topology. Profile selection belongs to the native host
+ * profile (Captain) or each flat role; there is no workspace profile OCC drawer.
+ */
 export const WorkspaceTeamConfigSchema = z.object({
   version: z.literal(1),
   id: z.string().min(1),
   baseTemplate: z.string().min(1),
-  profile: WorkspaceTeamProfileSchema,
   topology: TeamTopologySchema,
   createdAt: EpochMsSchema,
   updatedAt: EpochMsSchema,
 });
 export type WorkspaceTeamConfig = z.infer<typeof WorkspaceTeamConfigSchema>;
 
-export const ToolPolicySpecSchema = z.object({
-  allowWrite: z.boolean(),
-  writeGlobs: z.array(z.string()).optional(),
-  enforceTaskInScope: z.boolean().default(false),
-  allowShell: z.array(z.string()).default([]),
-  allowNetwork: z.boolean().default(false),
-});
-export type ToolPolicySpec = z.infer<typeof ToolPolicySpecSchema>;
-
-export const RouteEndpointSchema = z.object({
-  provider: z.string().min(1),
-  model: z.string().min(1),
-  reasoningEffort: ReasoningEffortSchema.optional(),
-  modeId: z.string().optional(),
-  features: z.record(z.string(), z.unknown()).optional(),
-});
-export type RouteEndpoint = z.infer<typeof RouteEndpointSchema>;
-
-export const FallbackRuleSchema = RouteEndpointSchema.extend({
-  on: z.array(FallbackTriggerSchema).min(1),
-});
-export type FallbackRule = z.infer<typeof FallbackRuleSchema>;
-
-export const TierRouteSpecSchema = z.object({
-  host: z.string().min(1).default("local"),
-  os: TargetOsSchema.default("linux"),
-  capabilities: z.array(z.string()).default([]),
-  transportMode: TransportModeSchema.default("direct-mcp"),
-  primary: RouteEndpointSchema,
-  fallback: z.array(FallbackRuleSchema).default([]),
-  toolPolicy: z.string().optional(),
-  maxConcurrency: z.number().int().positive().default(4),
-});
-export type TierRouteSpec = z.infer<typeof TierRouteSpecSchema>;
-
-export const HostRoleSchema = z.enum(["coordinator", "worker-only"]);
-export type HostRole = z.infer<typeof HostRoleSchema>;
-
-export const HostPolicySpecSchema = z.object({
-  role: HostRoleSchema.default("coordinator"),
-  allowedTiers: z.array(z.string().min(1)).optional(),
-  capabilities: z.array(z.string().min(1)).default([]),
-  maxTotalConcurrency: z.number().int().positive().optional(),
-});
-export type HostPolicySpec = z.infer<typeof HostPolicySpecSchema>;
-
 const STALL_TRIAGE_FIELD_SCHEMAS = {
   enabled: z.boolean(),
   phase2AutoGraceEnabled: z.boolean(),
   allowTimelineSeqFallbackWhenNoUsageDelta: z.boolean(),
   l2AttachWindowMs: z.number().int().min(0).max(6_000),
-  tier: z.string().min(1),
   reasoningEffort: z.enum(["low", "medium"]),
   timeoutMs: z.number().int().min(3_000).max(20_000),
   maxOutputTokens: z.number().int().min(64).max(512),
@@ -282,7 +240,6 @@ export const StallTriageConfigSchema = z.object({
   allowTimelineSeqFallbackWhenNoUsageDelta:
     STALL_TRIAGE_FIELD_SCHEMAS.allowTimelineSeqFallbackWhenNoUsageDelta.default(false),
   l2AttachWindowMs: STALL_TRIAGE_FIELD_SCHEMAS.l2AttachWindowMs.default(0),
-  tier: STALL_TRIAGE_FIELD_SCHEMAS.tier.default("stall-inspector"),
   reasoningEffort: STALL_TRIAGE_FIELD_SCHEMAS.reasoningEffort.default("medium"),
   timeoutMs: STALL_TRIAGE_FIELD_SCHEMAS.timeoutMs.default(15_000),
   maxOutputTokens: STALL_TRIAGE_FIELD_SCHEMAS.maxOutputTokens.default(256),
@@ -306,31 +263,108 @@ export type StallTriageConfig = z.infer<typeof StallTriageConfigSchema>;
 export const StallTriagePatchSchema = z.object(STALL_TRIAGE_FIELD_SCHEMAS).partial();
 export type StallTriagePatch = z.infer<typeof StallTriagePatchSchema>;
 
-export const HostRouteProfileSchema = z.object({
-  version: z.literal(1),
-  hosts: z.record(z.string(), HostPolicySpecSchema).default({}),
-  toolPolicies: z.record(z.string(), ToolPolicySpecSchema).default({}),
-  tiers: z.record(z.string(), TierRouteSpecSchema).default({}),
-  mcpAdvertiseHost: z.string().optional(),
-  mcpPort: z.number().int().min(1).max(65535).optional(),
-  stallTriage: StallTriageConfigSchema.optional(),
-});
-export type HostRouteProfile = z.infer<typeof HostRouteProfileSchema>;
-
-/** Per-run tier route override; toolPolicy is intentionally omitted to prevent privilege escalation. */
-export const TierRouteOverlaySchema = z.object({
-  host: z.string().min(1).optional(),
-  primary: RouteEndpointSchema.partial().optional(),
-  fallback: z.array(FallbackRuleSchema).optional(),
-  maxConcurrency: z.number().int().positive().optional(),
-});
-export type TierRouteOverlay = z.infer<typeof TierRouteOverlaySchema>;
-
-/** Ephemeral per-run overlay stored only on RunState.runOverlay (never persisted to global/repo config). */
+/**
+ * Ephemeral per-run overlay stored only on RunState.runOverlay. Concrete
+ * provider/model bindings live on TeamRole, so this overlay intentionally has
+ * no tier or route fields.
+ */
 export const RunOverlaySchema = z.object({
-  tiers: z.record(z.string().min(1), TierRouteOverlaySchema).optional(),
   maxConcurrentWriters: z.number().int().positive().optional(),
   reviewQuorum: z.union([z.literal(1), z.literal(2)]).optional(),
   stallTriage: StallTriagePatchSchema.optional(),
 });
 export type RunOverlay = z.infer<typeof RunOverlaySchema>;
+
+/**
+ * Current standard team. Each role directly owns its provider/model/thinking
+ * binding (copied from the legacy default route primaries, no fallback chain).
+ * `enabledInModes` controls default role visibility for L1 (`delegation`),
+ * `team` and `contract`. `specialist` is optional (disabled in the default
+ * modes; once enabled in a mode it can be assigned via orch_tasks reassign).
+ * `host` omitted means local / selected host.
+ */
+export const DEFAULT_STANDARD_TEAM: TeamTopology = TeamTopologySchema.parse({
+  id: "standard-team",
+  name: "standard-team",
+  description:
+    "标准团队：researcher / tech-lead / engineer / debugger / reviewer，加可选 specialist；每个角色直绑 provider/model/thinking，无 fallback 链，按 enabledInModes 决定模式可见性",
+  defaultMode: "contract",
+  defaultGate: "brief-confirm",
+  mergeStrategy: "rebase",
+  language: "zh",
+  maxActiveMembers: 8,
+  roles: [
+    {
+      id: "researcher",
+      permissions: "read-only",
+      maxConcurrency: 1,
+      enabledInModes: ["delegation", "team", "contract"],
+      provider: "deepseek-harness-native",
+      model: "byr/deepseek-v4.1-flash-fast",
+      thinking: "medium",
+      whenToUse:
+        "只读检索代码库、核验依赖与文档并给出引用；长文证据写 SharedNotes，以 note:<key> 指针交接，不改业务文件。",
+    },
+    {
+      id: "tech-lead",
+      permissions: "write",
+      allowBash: true,
+      maxConcurrency: 1,
+      enabledInModes: ["contract"],
+      provider: "antigravity",
+      model: "gemini-4-neon",
+      thinking: "high",
+      whenToUse:
+        "跨模块设计并实际落地可编译的 Code-as-Contract skeleton 与 DAG；可写代码并运行 build/test 命令验证骨架，而不只写设计文档。",
+    },
+    {
+      id: "engineer",
+      permissions: "write",
+      allowBash: true,
+      maxConcurrency: 4,
+      enabledInModes: ["delegation", "team", "contract"],
+      provider: "deepseek-harness-native",
+      model: "byr/deepseek-flash-lb",
+      thinking: "high",
+      whenToUse:
+        "在互斥 inScope 内写实现或承担 testAuthor=true 的独立测试任务，可运行 typecheck/build/test；同一 engineer 不得同时担任该任务的实现作者和测试作者。",
+    },
+    {
+      id: "debugger",
+      permissions: "write",
+      allowBash: true,
+      maxConcurrency: 1,
+      enabledInModes: ["team", "contract"],
+      provider: "deepseek-harness-native",
+      model: "byr/deepseek-v4.1-flash",
+      thinking: "high",
+      whenToUse:
+        "接管 CI 红灯与 merge/rebase 冲突，保留最小复现和原始日志；可写修复文件并运行 build/test 回归，不做新功能开发。",
+    },
+    {
+      id: "reviewer",
+      permissions: "read-only",
+      maxConcurrency: 1,
+      enabledInModes: ["team", "contract"],
+      provider: "antigravity",
+      model: "claude-sonnet-5-5",
+      thinking: "high",
+      whenToUse:
+        "只读终审漏洞、契约偏差、测试真实性与漏测；禁止用 bash 跑测试或命令验证，不改文件，只提交 findings 与 verdict。",
+    },
+    {
+      id: "specialist",
+      permissions: "read-only",
+      maxConcurrency: 1,
+      enabledInModes: [],
+      provider: "antigravity",
+      model: "gemini-4-carbon",
+      thinking: "xhigh",
+      whenToUse:
+        "仅在升级仲裁或高危 final review 时介入；只读给出 findings/verdict，不改文件、不跑命令；在模式中启用后即允许 orch_tasks reassign。",
+    },
+  ],
+});
+
+/** Only one built-in logical team: the flat standard team. */
+export const DEFAULT_LOGICAL_TEAMS: TeamTopology[] = [DEFAULT_STANDARD_TEAM];

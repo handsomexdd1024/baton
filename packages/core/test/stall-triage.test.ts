@@ -23,7 +23,9 @@ import {
   reconcileColdBoot,
   redactSensitiveTrace,
   resolveHardZeroOutputWallMs,
-  resolveSidecarRoute,
+  resolveStallTriageConfig,
+  resolveStallTriageRole,
+  resolveRoleRouteEndpoint,
   resumePausedRun,
   wrapUntrustedMemberTrace,
   type TriageActivityItem,
@@ -32,7 +34,6 @@ import {
   AttemptLeaseSchema,
   CAPTAIN_OUTBOX_MAX_TEXT_CHARS,
   CaptainOutboxItemKindSchema,
-  HostRouteProfileSchema,
   STALL_TRIAGE_RESULT_JSON_SCHEMA,
   StallTriageClassificationSchema,
   StallTriageConfigSchema,
@@ -44,7 +45,8 @@ import {
   DEV_A_REF,
   NOW,
   makeMember,
-  makeRouteProfile,
+  makeTeamRole,
+  makeTopology,
   makeRunState,
   makeTaskInput,
 } from "./fixtures.js";
@@ -57,7 +59,6 @@ describe("protocol stall triage schemas", () => {
       phase2AutoGraceEnabled: false,
       allowTimelineSeqFallbackWhenNoUsageDelta: false,
       l2AttachWindowMs: 0,
-      tier: "stall-inspector",
       reasoningEffort: "medium",
       timeoutMs: 15_000,
       maxOutputTokens: 256,
@@ -80,16 +81,14 @@ describe("protocol stall triage schemas", () => {
     expect(StallTriageConfigSchema.safeParse({ reasoningEffort: "high" }).success).toBe(false);
     expect(StallTriageConfigSchema.safeParse({ minConfidenceForGrace: 0.4 }).success).toBe(false);
 
-    const profileWithout = HostRouteProfileSchema.parse({ version: 1 });
-    expect(profileWithout.stallTriage).toBeUndefined();
-
-    const profileWith = HostRouteProfileSchema.parse({
-      version: 1,
-      stallTriage: { enabled: true, reasoningEffort: "low" },
-    });
-    expect(profileWith.stallTriage?.enabled).toBe(true);
-    expect(profileWith.stallTriage?.reasoningEffort).toBe("low");
-    expect(profileWith.stallTriage?.timeoutMs).toBe(15_000);
+    const overlay = {
+      stallTriage: { enabled: true, reasoningEffort: "low" as const },
+    };
+    const resolved = resolveStallTriageConfig(overlay);
+    expect(resolved.enabled).toBe(true);
+    expect(resolved.reasoningEffort).toBe("low");
+    expect(resolved.timeoutMs).toBe(15_000);
+    expect(resolved.tier).toBeUndefined();
   });
 
   it("defines 5 canonical classifications, strict result schema, JSON schema, and report envelope", () => {
@@ -153,7 +152,6 @@ describe("protocol stall triage schemas", () => {
         provider: "byr",
         model: "deepseek-flash",
         reasoningEffort: "medium",
-        fallbackUsed: false,
       },
       latencyMs: 4_200,
       promptTokensEst: 780,
@@ -512,102 +510,57 @@ describe("core/machine/liveness grace TTL & Layer 1 telemetry funnel", () => {
   });
 });
 
-describe("core/machine/routing resolveSidecarRoute", () => {
-  it("resolves directly from profile.tiers without topology.tiers, skips ERR_HOST_TIER_DISALLOWED, caps reasoningEffort, and blocks high-cost tiers", () => {
-    const profile = makeRouteProfile({
-      hosts: {
-        local: {
-          role: "coordinator",
-          allowedTiers: ["fast-mechanical", "planner-fast"],
-          capabilities: ["code"],
-        },
-        "worker-restricted": {
-          role: "worker-only",
-          capabilities: [],
-        },
-      },
-      tiers: {
-        "stall-inspector": {
-          host: "local",
-          os: "linux",
-          capabilities: [],
-          transportMode: "direct-mcp",
-          primary: { provider: "google", model: "gemini-flash", reasoningEffort: "high" },
-          fallback: [],
-          maxConcurrency: 2,
-        },
-        "fast-researcher": {
-          host: "worker-restricted",
-          os: "linux",
-          capabilities: [],
-          transportMode: "direct-mcp",
-          primary: { provider: "openai", model: "gpt-mini", reasoningEffort: "high" },
-          fallback: [],
-          maxConcurrency: 2,
-        },
-        "fast-mechanical": {
-          host: "local",
-          os: "linux",
-          capabilities: [],
-          transportMode: "direct-mcp",
-          primary: { provider: "byr", model: "deepseek-fast", reasoningEffort: "xhigh" },
-          fallback: [
-            {
-              provider: "openai",
-              model: "gpt-mini-fb",
-              reasoningEffort: "high",
-              on: ["RATE_LIMIT"],
-            },
-          ],
-          maxConcurrency: 2,
-        },
-        "architect-brain": {
-          host: "local",
-          os: "linux",
-          capabilities: [],
-          transportMode: "direct-mcp",
-          primary: { provider: "anthropic", model: "claude-opus", reasoningEffort: "xhigh" },
-          fallback: [],
+describe("core/machine/routing flat stall triage role resolution", () => {
+  it("resolves the triage role directly from the flat team's researcher role with no tiers or fallback", () => {
+    const topology = makeTopology({
+      roles: [
+        makeTeamRole({
+          id: "researcher",
+          permissions: "read-only",
+          allowBash: false,
           maxConcurrency: 1,
-        },
-      },
+          provider: "google",
+          model: "gemini-flash",
+          thinking: "high",
+          whenToUse: "Read-only triage",
+        }),
+      ],
+    });
+    const triageRole = resolveStallTriageRole(topology);
+    expect(triageRole?.id).toBe("researcher");
+    expect(triageRole?.provider).toBe("google");
+    expect(triageRole?.model).toBe("gemini-flash");
+    expect(triageRole?.thinking).toBe("high");
+    const endpoint = resolveRoleRouteEndpoint(triageRole!);
+    expect(endpoint).toEqual({
+      host: "local",
+      provider: "google",
+      model: "gemini-flash",
+      thinking: "high",
     });
 
-    // Both stall-inspector (not in allowedTiers) and fast-researcher (worker-only with empty allowedTiers)
-    // must be skipped via ERR_HOST_TIER_DISALLOWED -> lands on fast-mechanical capped to medium!
-    const resolved = resolveSidecarRoute(profile, "stall-inspector");
-    expect(resolved.ok).toBe(true);
-    if (!resolved.ok) return;
-    expect(resolved.value.tier).toBe("fast-mechanical");
-    expect(resolved.value.endpoint.reasoningEffort).toBe("medium");
-    expect(resolved.value.route.fallback[0]?.reasoningEffort).toBe("medium");
-    expect(resolved.value.skipped).toEqual([
-      { tier: "stall-inspector", host: "local", reason: "ERR_HOST_TIER_DISALLOWED" },
-      { tier: "fast-researcher", host: "worker-restricted", reason: "ERR_HOST_TIER_DISALLOWED" },
-    ]);
-
-    // Low reasoning effort cap
-    const lowCap = resolveSidecarRoute(profile, "fast-mechanical", {
-      maxReasoningEffort: "low",
+    const remote = resolveRoleRouteEndpoint({
+      host: "worker-2",
+      provider: "byr",
+      model: "deepseek-fast",
     });
-    expect(lowCap.ok).toBe(true);
-    if (lowCap.ok) {
-      expect(lowCap.value.endpoint.reasoningEffort).toBe("low");
-      expect(lowCap.value.route.fallback[0]?.reasoningEffort).toBe("low");
-    }
-
-    // Never uses high-cost tiers even if explicitly passed as preferredTier
-    const noHighCost = resolveSidecarRoute(profile, "architect-brain", {
-      supportsReadOnlySandbox: () => false,
+    expect(remote).toEqual({
+      host: "worker-2",
+      provider: "byr",
+      model: "deepseek-fast",
     });
-    expect(noHighCost.ok).toBe(false);
-    if (!noHighCost.ok) {
-      expect(noHighCost.error.code).toBe("ERR_NOT_FOUND");
-      expect((noHighCost.error.details as { skipped: { tier: string; reason: string }[] }).skipped[0]).toEqual({
-        tier: "architect-brain",
-        reason: "ERR_HIGH_COST_TIER_FORBIDDEN",
-      });
-    }
+
+    // Missing researcher role resolves to undefined (clear error at caller), never a tier fallback.
+    const missing = makeTopology({
+      roles: [
+        makeTeamRole({
+          id: "engineer",
+          provider: "byr",
+          model: "deepseek-flash",
+        }),
+      ],
+    });
+    expect(resolveStallTriageRole(missing)).toBeUndefined();
   });
 });
 

@@ -160,7 +160,6 @@ export function OrchestratorPanel({
           agentId: vm.activeRun.captainAgentId,
           hostId: "local",
           hostLabel: "local",
-          tier: "captain",
           wakePaused: vm.activeRun.captainWakePaused,
         }
       : null);
@@ -217,6 +216,7 @@ export function OrchestratorPanel({
             theme={theme}
             layout={layout}
             teams={vm.availableTeams}
+            profiles={vm.availableProfiles}
             standbyCaptain={vm.standbyCaptain ?? null}
             initialTeamId={vm.workspaceTeam?.logicalTeamId}
             initialMode={vm.workspaceTeam?.defaultMode}
@@ -245,17 +245,9 @@ export function OrchestratorPanel({
               theme={theme}
               layout={layout}
               activeRun={vm.activeRun}
-              workspaceTeam={vm.workspaceTeam}
-              availableTeams={vm.availableTeams}
-              availableProfiles={vm.availableProfiles}
-              occConflictDetected={vm.occConflictDetected}
-              saving={state.savingBinding}
               controlBusy={state.controlBusy}
-              onRebindRoleProfile={state.rebindRoleProfile}
-              onReloadWorkspaceTeam={state.reloadWorkspaceTeam}
               onOpenCaptain={navigation ? handleOpenCaptain : undefined}
               onPauseRun={state.pauseRun}
-              onResumeRun={state.resumeRun}
               onCloseRun={state.closeRun}
               onResumeCaptainWake={state.resumeCaptainWake}
             />
@@ -460,7 +452,11 @@ export function OrchestratorPanel({
                 onClearFocusedTask={() => setFocusedTaskId(null)}
                 onApproveTaskPlan={state.approveTaskPlan}
                 onResolveApproval={state.resolvePendingApproval}
-                onRetryOrUpgradeTask={state.retryOrUpgradeTask}
+                onRetryTask={async (taskId) => {
+                  await state.retryTask(taskId);
+                }}
+                onReassignTask={state.reassignTask}
+                roleOptions={state.roleOptions}
                 onCancelTask={state.cancelTask}
                 onInspectActivityForTask={state.inspectActivityForTask}
               />
@@ -487,9 +483,6 @@ export function OrchestratorPanel({
                   setFocusedTaskId(null);
                   setFocusedTaskRole(role);
                   state.setActiveTab("tasks");
-                }}
-                onUpgradeMember={async (_role, sampleTaskId) => {
-                  await state.retryOrUpgradeTask(sampleTaskId, true, "members");
                 }}
                 onResumeCaptainWake={state.resumeCaptainWake}
               />

@@ -36,8 +36,8 @@ import {
 } from "@baton/server";
 import {
   makeMember,
-  makeRouteProfile,
   makeTaskInput,
+  makeTeamRole,
   makeTopology,
 } from "../../core/test/fixtures.js";
 
@@ -101,8 +101,24 @@ describe("server parked state (orch_tasks park/unpark & member boundaries)", () 
       mergeQueue,
       mcpAuth: auth,
       sweepIntervalMs: 0,
-      loadTeams: async () => ({ "default-dev": makeTopology() }),
-      loadRoutes: async () => makeRouteProfile(),
+      loadTeams: async () => ({
+        "default-dev": makeTopology({
+          roles: [
+            ...makeTopology().roles,
+            makeTeamRole({
+              id: "reviewer-1",
+              permissions: "read-only",
+              allowBash: false,
+              maxConcurrency: 1,
+              enabledInModes: ["delegation", "team", "contract"],
+              provider: "google",
+              model: "gemini-helium",
+              thinking: "high",
+              whenToUse: "Independent review",
+            }),
+          ],
+        }),
+      }),
     });
 
     const created = await engine.createRun({
@@ -128,7 +144,7 @@ describe("server parked state (orch_tasks park/unpark & member boundaries)", () 
       initialPrompt: "",
       env: {},
       labels: {},
-      transportMode: "direct-ws",
+      transportMode: "direct-mcp",
     });
     const spawnedReviewer = await driver.spawnAgent({
       runId: created.runId,
@@ -142,7 +158,7 @@ describe("server parked state (orch_tasks park/unpark & member boundaries)", () 
       initialPrompt: "",
       env: {},
       labels: {},
-      transportMode: "direct-ws",
+      transportMode: "direct-mcp",
     });
     const memberRef = spawnedMember.agentRef;
     const reviewerRef = spawnedReviewer.agentRef;
@@ -153,9 +169,7 @@ describe("server parked state (orch_tasks park/unpark & member boundaries)", () 
         status: "active",
         members: {
           "engineer-1": makeMember("engineer-1", memberRef),
-          "reviewer-1": makeMember("reviewer-1", reviewerRef, {
-            tier: "reviewer",
-          }),
+          "reviewer-1": makeMember("reviewer-1", reviewerRef),
         },
       },
       [
@@ -639,7 +653,7 @@ describe("server parked state (orch_tasks park/unpark & member boundaries)", () 
       initialPrompt: "",
       env: {},
       labels: {},
-      transportMode: "direct-ws",
+      transportMode: "direct-mcp",
     });
     const captainRef = spawnedCaptain.agentRef;
     await store.saveSnapshotAtomic({
@@ -787,7 +801,7 @@ describe("server parked state (orch_tasks park/unpark & member boundaries)", () 
       initialPrompt: "",
       env: {},
       labels: {},
-      transportMode: "direct-ws",
+      transportMode: "direct-mcp",
     });
     const withEng2 = addTasksToRun(
       {

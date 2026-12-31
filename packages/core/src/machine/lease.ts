@@ -10,6 +10,7 @@ import {
   type VerificationEvidence,
 } from "@baton/protocol";
 import { pruneStaleMemberDeliveries } from "./comm.js";
+import { isRoleEnabledForRun } from "./mode.js";
 
 /** Lease statuses that still own a task or host slot and must be settled. */
 export const NON_TERMINAL_LEASE_STATUSES: ReadonlySet<AttemptLease["status"]> =
@@ -67,6 +68,18 @@ export function issueLease(
     return err("ERR_NOT_FOUND", `Task "${params.taskId}" not found`, {
       taskId: params.taskId,
     });
+  }
+
+  if (!isRoleEnabledForRun(state, params.role)) {
+    return err(
+      "ERR_PERMISSION_DENIED",
+      `Role "${params.role}" is outside the enabled role-family mask for run "${state.runId}"`,
+      {
+        taskId: params.taskId,
+        role: params.role,
+        enabledRoles: [...state.enabledRoles],
+      },
+    );
   }
 
   if (

@@ -23,7 +23,7 @@ import {
   assertSafeBindHost,
   type ActiveLeaseValidator,
 } from "@baton/server";
-import { makeRouteProfile, makeTopology } from "../../core/test/fixtures.js";
+import { makeTeamRole, makeTopology } from "../../core/test/fixtures.js";
 
 const execFile = promisify(execFileCb);
 
@@ -93,7 +93,6 @@ describe("MCP security, bind guards, artifacts & role isolation", () => {
       mcpAuth: auth,
       sweepIntervalMs: 0,
       loadTeams: options?.loadTeams ?? (async () => ({ "default-dev": makeTopology() })),
-      loadRoutes: async () => makeRouteProfile(),
     });
     const router = new ToolRouter(engine);
     const transport = new McpServerTransport(
@@ -397,7 +396,7 @@ describe("MCP security, bind guards, artifacts & role isolation", () => {
     expect(typeof unauthMcpPayload.hint).toBe("string");
     expect(Array.isArray(unauthMcpPayload.nextSteps)).toBe(true);
 
-    // Captain client sees 8 tools
+    // Captain client sees the 7 flat captain tools (no runtime orch_role adapter)
     const captainToken = auth.mintToken({
       runId: run.runId,
       taskId: "root",
@@ -419,7 +418,8 @@ describe("MCP security, bind guards, artifacts & role isolation", () => {
     expect(capTools.tools.map((t) => t.name).sort()).toEqual(
       [...CAPTAIN_TOOL_NAMES].sort(),
     );
-    expect(capTools.tools).toHaveLength(8);
+    expect(capTools.tools).toHaveLength(7);
+    expect(capTools.tools.some((t) => t.name === "orch_role")).toBe(false);
 
     // Captain cannot call member tool
     const capCallMember = await capClient.callTool({
@@ -523,8 +523,8 @@ describe("MCP security, bind guards, artifacts & role isolation", () => {
     expect(capInvalidStructured?.hint).toBe(capInvalidPayload.hint);
     expect(capInvalidStructured?.nextSteps).toEqual(capInvalidPayload.nextSteps);
 
-    // MCP captain supports legacy `team` -> `teamName` alias on orch_run(create).
-    const capAliasCreate = await capClient.callTool({
+    // Legacy `team` input is rejected with a clear migration error; `teamName` is required.
+    const capLegacyTeamCreate = await capClient.callTool({
       name: "orch_run",
       arguments: {
         action: "create",
@@ -533,12 +533,13 @@ describe("MCP security, bind guards, artifacts & role isolation", () => {
         gate: "auto",
       },
     });
-    expect(capAliasCreate.isError).toBeFalsy();
-    const capAliasPayload = JSON.parse(
-      (capAliasCreate.content as Array<{ type: string; text?: string }>)[0]!.text!,
+    expect(capLegacyTeamCreate.isError).toBe(true);
+    const capLegacyPayload = JSON.parse(
+      (capLegacyTeamCreate.content as Array<{ type: string; text?: string }>)[0]!.text!,
     ) as Record<string, unknown>;
-    expect(capAliasPayload.ok).toBe(true);
-    expect(capAliasPayload.teamName).toBe("default-dev");
+    expect(capLegacyPayload.ok).toBe(false);
+    expect(capLegacyPayload.code).toBe("ERR_CONTRACT_VIOLATION");
+    expect(String(capLegacyPayload.message)).toContain("teamName");
 
     // Direct-mcp member receives expectedSignature + validActions from ToolRouter (after scope guard).
     const memInvalidArgs = await memClient.callTool({
@@ -648,21 +649,23 @@ describe("MCP security, bind guards, artifacts & role isolation", () => {
 
   it("allows authenticated HTTP /mcp direct-mcp member and captain calls using real lease/captain AgentRefs (REV-01)", async () => {
     const baseTopology = makeTopology();
-    const topology = {
-      ...baseTopology,
-      dynamicRoles: [
-        ...baseTopology.dynamicRoles,
-        {
-          pattern: "cua-*",
-          tier: "cua",
-          upgradeTiers: [],
-          maxInstances: 1,
-          isolation: "remote-env" as const,
-          toolPolicy: "scoped-writer",
-          instructions: "Run remote GUI checks and upload artifacts via HTTP /mcp.",
-        },
+    const topology = makeTopology({
+      roles: [
+        ...baseTopology.roles,
+        makeTeamRole({
+          id: "cua-1",
+          permissions: "read-only",
+          allowBash: true,
+          maxConcurrency: 1,
+          enabledInModes: ["delegation", "team", "contract"],
+          host: "exusiai",
+          provider: "openai",
+          model: "gpt-5",
+          thinking: "medium",
+          whenToUse: "Run remote GUI checks and upload artifacts via HTTP /mcp.",
+        }),
       ],
-    };
+    });
     const { repoRoot, url, driver, auth, engine, router } = await setupEngine(undefined, {
       withLeaseValidator: true,
       loadTeams: async () => ({ "default-dev": topology }),

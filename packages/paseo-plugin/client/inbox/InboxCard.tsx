@@ -14,6 +14,12 @@ import type {
   KeepaliveMetaData,
 } from "./schema.js";
 import { isPureKeepaliveBatch } from "./parseInbox.js";
+import { InlineSharedNote, type InboxNoteReader } from "./InlineSharedNote.js";
+import {
+  inboxEntryFullText,
+  stripInboxMachinePrefix,
+  tokenizeInboxTextAndNotes,
+} from "./text.js";
 import {
   canOpenInboxBoard,
   canOpenInboxRun,
@@ -325,12 +331,12 @@ export function summarizeInboxBatch(data: InboxRenderData): InboxBatchSummary {
       );
       if (allSameMember) {
         singleSourceRole = firstRole.trim();
-        let headline = "";
-        for (const entry of memberEntries) {
-          const candidate = toSingleLineHeadline(entry.text);
-          if (candidate.length > 0) {
-            headline = candidate;
-            break;
+            let headline = "";
+            for (const entry of memberEntries) {
+              const candidate = toSingleLineHeadline(stripInboxMachinePrefix(entry.text));
+              if (candidate.length > 0) {
+                headline = stripInboxMachinePrefix(candidate);
+                break;
           }
         }
         singleSourceHeadline = headline.length > 0 ? headline : null;
@@ -430,7 +436,8 @@ export function InboxCard({
   layout,
   item,
   timestamp,
-}: PluginTimelineItemProps<InboxRenderData>) {
+  noteReader,
+}: PluginTimelineItemProps<InboxRenderData> & { noteReader?: InboxNoteReader }) {
   const { t } = useTranslation(messages);
   const [expanded, setExpanded] = useState(false);
   const data = item.data;
@@ -443,11 +450,14 @@ export function InboxCard({
   const eventsCount = data.kernelEvents.length;
   const reportsCount = data.memberReports.length;
   const progressCount = data.progressCount ?? data.progressItems.length;
-  const summary = t("inbox.summary", {
-    events: eventsCount,
-    reports: reportsCount,
-    progress: progressCount,
-  });
+  const summary = [
+    { count: eventsCount, label: t("inbox.events") },
+    { count: reportsCount, label: t("inbox.reports") },
+    { count: progressCount, label: t("inbox.progress") },
+  ]
+    .filter((part) => part.count > 0)
+    .map((part) => `${part.label} ${part.count}`)
+    .join(" · ") || t("inbox.title");
   const batchSummary = summarizeInboxBatch(data);
   const sourceCount = countDistinctSources(data);
   const primaryText = data.parseFailed ? t("inbox.parseFallback") : summary;
@@ -834,6 +844,7 @@ export function InboxCard({
     entry: InboxEntryData,
     sectionKey: string,
     index: number,
+    noteReader?: InboxNoteReader,
   ) => {
     const meta: string[] = [];
     if (entry.kind) meta.push(entry.kind);
@@ -841,16 +852,15 @@ export function InboxCard({
     if (entry.taskId) meta.push(entry.taskId);
     if (entry.seq !== null) meta.push(`#${entry.seq}`);
     if (entry.leaseEpoch !== null) meta.push(`e${entry.leaseEpoch}`);
+    const body = inboxEntryFullText(entry);
+    const parts = tokenizeInboxTextAndNotes(body);
+    const inlineNotes = new Set(
+      parts.filter((part) => part.kind === "note").map((part) => part.kind === "note" ? part.key : ""),
+    );
     return (
-      <Pressable
+      <View
         key={`${sectionKey}-${index}`}
         testID={`inbox-entry-${sectionKey}-${index}`}
-        accessibilityRole="button"
-        accessibilityState={{ disabled: !canOpenRun }}
-        disabled={!canOpenRun}
-        onPress={() => {
-          if (canOpenRun && runId) openInboxRun(runId);
-        }}
         style={[
           styles.entry,
           {
@@ -884,35 +894,61 @@ export function InboxCard({
             ))}
           </View>
         ) : null}
-        <Text
-          numberOfLines={4}
-          style={{ color: fgOnSurface2, fontSize: fontSizeBase }}
-        >
-          {entry.text}
-        </Text>
-        {entry.refs.length > 0 ? (
-          <View style={styles.chipRow}>
-            {entry.refs.map((ref, refIndex) => (
-              <View
-                key={`${ref}-${refIndex}`}
-                style={[
-                  styles.chip,
-                  { backgroundColor: theme.colors.surface0 },
-                ]}
-              >
+        {body.length > 0 ? (
+          <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "flex-start", gap: 4 }}>
+            {parts.map((part, partIndex) =>
+              part.kind === "text" ? (
                 <Text
-                  style={{
-                    color: accentOnSurface0,
-                    fontSize: fontSizeSm,
-                  }}
+                  key={`inline-text-${partIndex}`}
+                  style={{ color: fgOnSurface2, fontSize: fontSizeBase, minWidth: 0 }}
                 >
-                  {entryRefLabel(ref)}
+                  {part.text}
                 </Text>
-              </View>
-            ))}
+              ) : runId ? (
+                <InlineSharedNote
+                  key={`inline-note-${partIndex}`}
+                  testID={`orch-inbox-note-${sectionKey}-${part.key}`}
+                  runId={runId}
+                  noteKey={part.key}
+                  theme={theme}
+                  noteReader={noteReader}
+                />
+              ) : (
+                <Text key={`inline-note-${partIndex}`} style={{ color: accentOnSurface0, fontSize: fontSizeBase }}>
+                  {`note:${part.key}`}
+                </Text>
+              ),
+            )}
           </View>
         ) : null}
-      </Pressable>
+        {entry.refs.length > 0 ? (
+          <View style={styles.chipRow}>
+            {entry.refs.map((ref, refIndex) => {
+              const key = ref.startsWith("note:") ? ref.slice(5) : ref;
+              if (inlineNotes.has(key)) return null;
+              if (!/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}$/.test(key)) {
+                return (
+                  <View key={`${ref}-${refIndex}`} style={[styles.chip, { backgroundColor: theme.colors.surface0 }]}>
+                    <Text style={{ color: accentOnSurface0, fontSize: fontSizeSm }}>{entryRefLabel(ref)}</Text>
+                  </View>
+                );
+              }
+              return runId ? (
+                <InlineSharedNote
+                  key={`${ref}-${refIndex}`}
+                  testID={`orch-inbox-note-${sectionKey}-${key}`}
+                  runId={runId}
+                  noteKey={key}
+                  theme={theme}
+                  noteReader={noteReader}
+                />
+              ) : (
+                <Text key={`${ref}-${refIndex}`} style={{ color: accentOnSurface0, fontSize: fontSizeSm }}>{entryRefLabel(ref)}</Text>
+              );
+            })}
+          </View>
+        ) : null}
+      </View>
     );
   };
 
@@ -920,20 +956,23 @@ export function InboxCard({
     key: string,
     heading: string,
     entries: InboxEntryData[],
-  ) => (
-    <View key={key} style={styles.section}>
-      <Text
-        style={{
-          color: fgOnSurface1,
-          fontSize: fontSizeLg,
-          fontWeight: "600",
-        }}
-      >
-        {`${heading} (${entries.length})`}
-      </Text>
-      {entries.map((entry, index) => renderEntry(entry, key, index))}
-    </View>
-  );
+  ) => {
+    if (entries.length === 0) return null;
+    return (
+      <View key={key} style={styles.section}>
+        <Text
+          style={{
+            color: fgOnSurface1,
+            fontSize: fontSizeLg,
+            fontWeight: "600",
+          }}
+        >
+          {`${heading} (${entries.length})`}
+        </Text>
+        {entries.map((entry, index) => renderEntry(entry, key, index, noteReader))}
+      </View>
+    );
+  };
 
   const hasEntries =
     data.kernelEvents.length > 0 ||
@@ -1089,7 +1128,7 @@ export function InboxCard({
                 {t("inbox.receiving")}
               </Text>
             ) : null}
-            {!data.parseFailed && data.complete ? (
+            {!data.parseFailed && data.complete && progressCount > 0 ? (
               <Text
                 style={{
                   color: mutedOnSurface1,

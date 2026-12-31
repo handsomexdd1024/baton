@@ -1,8 +1,9 @@
 import { promises as fs } from "node:fs";
 import type { Dirent } from "node:fs";
 import { createHash } from "node:crypto";
+import { tmpdir } from "node:os";
 import path from "node:path";
-import type { TaskContract, TaskIsolation } from "@baton/protocol";
+import type { MergeStrategy, TaskContract, TaskIsolation } from "@baton/protocol";
 import type { ExecResult, GitExec } from "./git.js";
 
 export interface ProvisionedWorkspace {
@@ -45,6 +46,8 @@ export interface ProvisionWorkspaceOptions {
    * active locks held by in-flight git processes. Defaults to 10,000ms.
    */
   staleLockAgeMs?: number;
+  /** Preserve a rebase paused for this exact branch/task; never trust arbitrary dirty detaches. */
+  preserveInProgressIntegration?: boolean;
 }
 
 const ORCH_DIR = ".orchestrator";
@@ -651,6 +654,26 @@ export class WorktreeManager {
     return removed.sort();
   }
 
+  private async isPausedIntegrationForBranch(
+    gitDir: string,
+    branchName: string,
+  ): Promise<boolean> {
+    for (const directory of ["rebase-merge", "rebase-apply"]) {
+      const headName = path.resolve(gitDir, directory, "head-name");
+      this.git.assertPathInsideRoot(gitDir, headName);
+      try {
+        const stat = await fs.lstat(headName);
+        if (!stat.isFile() || stat.isSymbolicLink()) continue;
+        const name = (await fs.readFile(headName, "utf8")).trim();
+        if (name === `refs/heads/${branchName}`) return true;
+      } catch (error) {
+        if (isMissing(error)) continue;
+        throw error;
+      }
+    }
+    return false;
+  }
+
   private async writeRollbackRef(
     runId: string,
     lineageKey: string,
@@ -671,6 +694,7 @@ export class WorktreeManager {
     integrationCommit: string,
     leaseEpoch?: number,
     staleLockAgeMs: number = DEFAULT_STALE_LOCK_AGE_MS,
+    preserveInProgressIntegration = false,
   ): Promise<{ effectiveBaseCommit: string; rollbackRef?: string; cleanedLocks: string[] }> {
     await fs.mkdir(path.dirname(wtPath), { recursive: true });
     let wtStat = null;
@@ -694,7 +718,13 @@ export class WorktreeManager {
         if (dotGitStat) {
           // Validate .git pointer integrity before inspecting branch or removing the dir.
           const gitDir = await this.resolveLinkedWorktreeGitDir(wtPath);
-          if (gitDir && (await this.branchAt(wtPath)) === branchName) {
+          const attachedToLineage = gitDir
+            ? (await this.branchAt(wtPath)) === branchName
+            : false;
+          const pausedLineage = gitDir && preserveInProgressIntegration
+            ? await this.isPausedIntegrationForBranch(gitDir, branchName)
+            : false;
+          if (gitDir && (attachedToLineage || pausedLineage)) {
             const cleanedLocks = await this.cleanWorktreeLocks(wtPath, staleLockAgeMs, gitDir);
             const currentHead = await this.headOrNull(wtPath);
             let rollbackRef: string | undefined;
@@ -839,6 +869,7 @@ export class WorktreeManager {
         integrationCommit,
         opts?.leaseEpoch,
         staleLockAgeMs,
+        opts?.preserveInProgressIntegration,
       );
       const provisioned = result(worktreePath, branchName, effectiveBaseCommit, this.cacheEnv());
       if (rollbackRef !== undefined) provisioned.rollbackRef = rollbackRef;
@@ -846,6 +877,145 @@ export class WorktreeManager {
       return provisioned;
     }
     throw new Error(`Unsupported isolation strategy: ${String(isolation as unknown)}`);
+  }
+
+  /**
+   * Freeze the complete pre-debugger tree without moving the task branch or
+   * touching the engineer's real index/worktree. The detached checkpoint
+   * commit is retained under refs/baton so failing (and even uncommitted)
+   * edits remain inspectable after the original lease is revoked.
+   *
+   * The ref is create-once: a retry after a crash between ref creation and
+   * RunState persistence reuses the original failure snapshot.
+   */
+  async capturePreDebuggerCheckpoint(params: {
+    runId: string;
+    taskId: string;
+    worktreePath: string;
+  }): Promise<{ ref: string; commit: string; treeHash: string }> {
+    assertSafeSegment(params.runId, "runId");
+    assertSafeTaskKey(params.taskId, "taskId");
+    const worktreePath = this.git.assertPathInsideRoot(
+      this.root,
+      path.resolve(params.worktreePath),
+    );
+    const ref = `refs/baton/${params.runId}/${params.taskId}/pre-debugger`;
+    const existing = await this.revParse(this.root, ref);
+    if (existing) {
+      const tree = await this.git.run(this.root, ["rev-parse", `${ref}^{tree}`]);
+      if (tree.exitCode !== 0) this.fail(`git rev-parse ${ref}^{tree}`, tree);
+      return {
+        ref,
+        commit: existing,
+        treeHash: tree.stdout.trim(),
+      };
+    }
+
+    const parent = await this.headOrNull(worktreePath);
+    if (!parent) {
+      throw new Error(`Cannot capture pre-debugger checkpoint without HEAD: ${worktreePath}`);
+    }
+
+    const indexRoot = await fs.mkdtemp(
+      path.join(tmpdir(), "baton-pre-debugger-index-"),
+    );
+    const indexFile = path.join(indexRoot, "index");
+    const env = { GIT_INDEX_FILE: indexFile };
+    let treeHash: string;
+    let checkpointCommit: string;
+    try {
+      const readTree = await this.git.run(worktreePath, ["read-tree", parent], { env });
+      if (readTree.exitCode !== 0) this.fail("git read-tree for pre-debugger checkpoint", readTree);
+      const add = await this.git.run(worktreePath, ["add", "-A"], { env });
+      if (add.exitCode !== 0) this.fail("git add -A for pre-debugger checkpoint", add);
+      const writeTree = await this.git.run(worktreePath, ["write-tree"], { env });
+      if (writeTree.exitCode !== 0) this.fail("git write-tree for pre-debugger checkpoint", writeTree);
+      treeHash = writeTree.stdout.trim();
+      if (treeHash.length === 0) throw new Error("git write-tree returned an empty pre-debugger tree hash");
+
+      const commit = await this.git.run(worktreePath, [
+        "-c", "user.name=Orchestrator",
+        "-c", "user.email=orchestrator@orchestrator.local",
+        "-c", "commit.gpgsign=false",
+        "commit-tree",
+        treeHash,
+        "-p",
+        parent,
+        "-m",
+        `baton(${params.runId}): pre-debugger ${params.taskId}`,
+      ]);
+      if (commit.exitCode !== 0) this.fail("git commit-tree for pre-debugger checkpoint", commit);
+      checkpointCommit = commit.stdout.trim();
+      if (checkpointCommit.length === 0) throw new Error("git commit-tree returned an empty pre-debugger commit");
+
+      const update = await this.git.run(this.root, ["update-ref", ref, checkpointCommit, ""]);
+      if (update.exitCode !== 0) {
+        const raced = await this.revParse(this.root, ref);
+        if (!raced) this.fail(`git update-ref ${ref}`, update);
+        checkpointCommit = raced;
+      }
+    } finally {
+      await fs.rm(indexRoot, { recursive: true, force: true }).catch(() => undefined);
+    }
+
+    return { ref, commit: checkpointCommit, treeHash };
+  }
+
+  /**
+   * Recreate a failed integration attempt in the original task worktree so a
+   * debugger repairs the real conflict/integration result instead of an empty
+   * sibling branch. Expected merge conflicts are returned, never discarded.
+   */
+  async prepareLineageForMergeRecovery(params: {
+    runId: string;
+    branchName: string;
+    worktreePath: string;
+    integrationBranch: string;
+    strategy: MergeStrategy;
+  }): Promise<{ integrated: boolean; conflictFiles: string[] }> {
+    assertSafeSegment(params.runId, "runId");
+    for (const segment of params.integrationBranch.split("/")) {
+      assertSafeSegment(segment, "integrationBranch");
+    }
+    const worktreePath = this.git.assertPathInsideRoot(
+      this.root,
+      path.resolve(params.worktreePath),
+    );
+    const integrationRef = `refs/heads/${params.integrationBranch}`;
+    if ((await this.revParse(this.root, integrationRef)) === null) {
+      throw new Error(`Recovery integration branch not found: ${params.integrationBranch}`);
+    }
+    const branch = await this.branchAt(worktreePath);
+    if (branch !== params.branchName) {
+      throw new Error(
+        `Recovery worktree branch mismatch: expected ${params.branchName}, got ${branch ?? "(detached)"}`,
+      );
+    }
+    const result = params.strategy === "merge"
+      ? await this.git.run(worktreePath, [
+          "-c", "user.name=Orchestrator",
+          "-c", "user.email=orchestrator@orchestrator.local",
+          "-c", "commit.gpgsign=false",
+          "merge",
+          "--no-ff",
+          "--no-edit",
+          integrationRef,
+        ])
+      : await this.git.run(worktreePath, ["rebase", integrationRef]);
+    const conflicts = await this.git.run(worktreePath, [
+      "diff",
+      "--name-only",
+      "--diff-filter=U",
+    ]);
+    if (conflicts.exitCode !== 0) this.fail("git diff --diff-filter=U for merge recovery", conflicts);
+    const conflictFiles = conflicts.stdout
+      .split(/\r?\n/)
+      .map((file) => file.trim())
+      .filter((file) => file.length > 0);
+    if (result.exitCode !== 0 && conflictFiles.length === 0) {
+      this.fail(`git ${params.strategy} for merge recovery`, result);
+    }
+    return { integrated: result.exitCode === 0, conflictFiles };
   }
 
   async measureDirtyBytes(worktreePath: string): Promise<number> {

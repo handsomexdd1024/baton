@@ -25,25 +25,26 @@ import {
 import { DEV_A_REF, makeRunState, makeTaskInput, NOW } from "./fixtures.js";
 
 describe("core/machine/mode", () => {
-  it("transitions bidirectionally across all 4 run modes and rejects closed runs", () => {
+  it("treats mode as launch-time immutable and only allows same-mode no-ops", () => {
     const modes: RunMode[] = ["none", "delegation", "team", "contract"];
-    let state = makeRunState({ mode: "none" });
-
-    // Walk all transitions (same-mode is no-op)
     for (const from of modes) {
       for (const to of modes) {
-        const current = { ...state, mode: from, eventSeq: 0 };
+        const current = makeRunState({ mode: from });
         const res = transitionRunMode(current, to, NOW + 1);
-        expect(res.ok).toBe(true);
-        if (!res.ok) return;
-        expect(res.value.state.mode).toBe(to);
         if (from === to) {
-          expect(res.value.events).toHaveLength(0);
+          expect(res.ok).toBe(true);
+          if (res.ok) {
+            expect(res.value.state).toBe(current);
+            expect(res.value.events).toHaveLength(0);
+          }
         } else {
-          expect(res.value.events).toHaveLength(1);
-          expect(res.value.events[0]).toMatchObject({ type: "run.mode_changed", from, to });
+          expect(res.ok).toBe(false);
+          if (!res.ok) {
+            expect(res.error.code).toBe("ERR_INVALID_STATE");
+            expect(res.error.details).toMatchObject({ from, to, reason: "mode_immutable" });
+          }
+          expect(current.mode).toBe(from);
         }
-        state = res.value.state;
       }
     }
 
@@ -52,7 +53,7 @@ describe("core/machine/mode", () => {
     if (!closed.ok) expect(closed.error.code).toBe("ERR_INVALID_STATE");
   });
 
-  it("promotes light tasks to contract in place and validates non-empty fields", () => {
+  it("rejects in-place task promotion without mutating the original contract", () => {
     const base = makeRunState({ mode: "team" });
     const added = addTasksToRun(
       base,
@@ -73,84 +74,25 @@ describe("core/machine/mode", () => {
     expect(added.ok).toBe(true);
     if (!added.ok) return;
 
-    const missing = promoteTaskToContract(
-      added.value.state,
-      {
-        runId: added.value.state.runId,
-        taskId: "L1",
-        inScope: ["   "],
-        verifyCommands: [],
-        acceptance: [],
-      },
-      NOW + 1,
-    );
-    expect(missing.ok).toBe(false);
-    if (!missing.ok) {
-      expect(missing.error.code).toBe("ERR_CONTRACT_VIOLATION");
-    }
-
-    const promoted = promoteTaskToContract(
+    const rejected = promoteTaskToContract(
       added.value.state,
       {
         runId: added.value.state.runId,
         taskId: "L1",
         inScope: ["packages/core/src/fix.ts"],
         verifyCommands: ["pnpm test"],
-        acceptance: ["bug no longer reproduces"],
+        acceptance: ["bug fixed"],
       },
-      NOW + 2,
+      NOW + 1,
     );
-    expect(promoted.ok).toBe(true);
-    if (!promoted.ok) return;
-    expect(promoted.value.task.grade).toBe("contract");
-    expect(promoted.value.task.isolation).toBe("shared-soft");
-    expect(promoted.value.task.contractRevision).toBe(2);
-    expect(promoted.value.events[0]).toMatchObject({
-      type: "task.amended",
-      taskId: "L1",
-      contractRevision: 2,
-    });
-
-    // W1-H2: explicit worktree isolation during L2 promote is rejected with ERR_TIER_LIMIT recommending contract.
-    const addedForWt = addTasksToRun(
-      promoted.value.state,
-      [makeTaskInput({ id: "L2-WT", grade: "light", kind: "implementation", title: "Try worktree" })],
-      NOW + 2,
-    );
-    expect(addedForWt.ok).toBe(true);
-    if (!addedForWt.ok) return;
-    const rejectedWt = promoteTaskToContract(
-      addedForWt.value.state,
-      {
-        runId: addedForWt.value.state.runId,
-        taskId: "L2-WT",
-        inScope: ["packages/core/src/wt.ts"],
-        verifyCommands: ["pnpm test"],
-        acceptance: ["ok"],
-        isolation: "worktree",
-      },
-      NOW + 3,
-    );
-    expect(rejectedWt.ok).toBe(false);
-    if (!rejectedWt.ok) {
-      expect(rejectedWt.error.code).toBe("ERR_TIER_LIMIT");
-      expect(rejectedWt.error.details?.recommendedMode).toBe("contract");
+    expect(rejected.ok).toBe(false);
+    if (!rejected.ok) {
+      expect(rejected.error.code).toBe("ERR_INVALID_STATE");
+      expect(rejected.error.details).toMatchObject({ reason: "task_promotion_disabled" });
     }
-
-    // Promoting an already-contract task fails
-    const again = promoteTaskToContract(
-      promoted.value.state,
-      {
-        runId: promoted.value.state.runId,
-        taskId: "L1",
-        inScope: ["a.ts"],
-        verifyCommands: ["pnpm test"],
-        acceptance: ["ok"],
-      },
-      NOW + 3,
-    );
-    expect(again.ok).toBe(false);
-    if (!again.ok) expect(again.error.code).toBe("ERR_INVALID_STATE");
+    expect(added.value.state.tasks.L1?.grade).toBe("light");
+    expect(added.value.state.tasks.L1?.contractRevision).toBe(1);
+    expect(added.value.state.tasks.L1?.inScope).toEqual([]);
   });
 
   it("resolves all 5 isolation strategy branches accurately", () => {
@@ -221,132 +163,6 @@ describe("core/machine/mode", () => {
     expect(resolveDefaultIsolation("team", "implementation", "local", false)).toBe("shared-soft");
   });
 
-  it("honors optional hostIsRemote when promoting light tasks to contract and rejects promote in L1", () => {
-    const l1 = makeRunState({ mode: "delegation" });
-    const l1Added = addTasksToRun(
-      l1,
-      [makeTaskInput({ id: "L0", grade: "light", kind: "implementation", title: "L1 quick" })],
-      NOW,
-    );
-    expect(l1Added.ok).toBe(true);
-    if (!l1Added.ok) return;
-    const l1Promote = promoteTaskToContract(
-      l1Added.value.state,
-      {
-        runId: l1Added.value.state.runId,
-        taskId: "L0",
-        inScope: ["packages/core/src/fix.ts"],
-        verifyCommands: ["pnpm test"],
-        acceptance: ["bug fixed"],
-      },
-      NOW + 1,
-    );
-    expect(l1Promote.ok).toBe(false);
-    if (!l1Promote.ok) expect(l1Promote.error.code).toBe("ERR_TIER_LIMIT");
-
-    const base = makeRunState({ mode: "team" });
-    const added = addTasksToRun(
-      base,
-      [
-        makeTaskInput({ id: "L1", grade: "light", kind: "implementation", title: "Impl" }),
-        makeTaskInput({ id: "L2", grade: "light", kind: "integration", title: "Integrate" }),
-      ],
-      NOW,
-    );
-    expect(added.ok).toBe(true);
-    if (!added.ok) return;
-
-    const promotedLocal = promoteTaskToContract(
-      added.value.state,
-      {
-        runId: added.value.state.runId,
-        taskId: "L1",
-        inScope: ["packages/core/src/fix.ts"],
-        verifyCommands: ["pnpm test"],
-        acceptance: ["bug fixed"],
-      },
-      NOW + 1,
-    );
-    expect(promotedLocal.ok).toBe(true);
-    if (promotedLocal.ok) {
-      expect(promotedLocal.value.task.isolation).toBe("shared-soft");
-    }
-
-    const promotedRemote = promoteTaskToContract(
-      added.value.state,
-      {
-        runId: added.value.state.runId,
-        taskId: "L2",
-        inScope: ["packages/core/src/fix.ts"],
-        verifyCommands: ["pnpm test"],
-        acceptance: ["bug fixed"],
-      },
-      NOW + 2,
-      true,
-    );
-    expect(promotedRemote.ok).toBe(true);
-    if (promotedRemote.ok) {
-      expect(promotedRemote.value.task.grade).toBe("contract");
-      expect(promotedRemote.value.task.isolation).toBe("remote-git");
-    }
-
-    // L3 (contract) promote still defaults to worktree for local write tasks.
-    const l3PromoteState = makeRunState({ mode: "team" });
-    const l3PromoteAdded = addTasksToRun(
-      l3PromoteState,
-      [makeTaskInput({ id: "L3-P", grade: "light", kind: "implementation", title: "L3 Impl" })],
-      NOW + 3,
-    );
-    expect(l3PromoteAdded.ok).toBe(true);
-    if (!l3PromoteAdded.ok) return;
-    const l3Promoted = promoteTaskToContract(
-      { ...l3PromoteAdded.value.state, mode: "contract" },
-      {
-        runId: l3PromoteAdded.value.state.runId,
-        taskId: "L3-P",
-        inScope: ["packages/core/src/l3.ts"],
-        verifyCommands: ["pnpm test"],
-        acceptance: ["ok"],
-      },
-      NOW + 4,
-    );
-    expect(l3Promoted.ok).toBe(true);
-    if (l3Promoted.ok) {
-      expect(l3Promoted.value.task.isolation).toBe("worktree");
-    }
-
-    // L3 (contract) rejects promoting a write task explicitly down to shared-soft
-    const l3 = makeRunState({ mode: "contract" });
-    const l3Added = addTasksToRun(
-      l3,
-      [makeTaskInput({ id: "SK1", grade: "light", kind: "skeleton", title: "Skeleton" })],
-      NOW,
-    );
-    expect(l3Added.ok).toBe(true);
-    if (!l3Added.ok) return;
-    const withWriteKind = {
-      ...l3Added.value.state,
-      tasks: {
-        ...l3Added.value.state.tasks,
-        SK1: { ...l3Added.value.state.tasks.SK1!, kind: "implementation" as const },
-      },
-    };
-    const badPromoteL3 = promoteTaskToContract(
-      withWriteKind,
-      {
-        runId: l3.runId,
-        taskId: "SK1",
-        inScope: ["src/a.ts"],
-        verifyCommands: ["pnpm test"],
-        acceptance: ["ok"],
-        isolation: "shared-soft",
-      },
-      NOW + 3,
-    );
-    expect(badPromoteL3.ok).toBe(false);
-    if (!badPromoteL3.ok) expect(badPromoteL3.error.code).toBe("ERR_TIER_LIMIT");
-  });
-
   it("exposes MODE_POLICY_TABLE and summarizeTierPolicy for L0-L3", () => {
     expect(MODE_POLICY_TABLE.none.tier).toBe("L0");
     expect(MODE_POLICY_TABLE.none.maxActiveTasks).toBe(0);
@@ -410,8 +226,7 @@ describe("core/machine/mode", () => {
     });
   });
 
-  it("blocks upgrade to L3 with in-flight shared-soft write leases and blocks downgrade on dirty state", () => {
-    // 1. Upgrade L1/L2 -> L3 blocked by in-flight shared-soft write lease
+  it("keeps legacy blockers inspectable without enabling cross-mode transitions", () => {
     const l1 = makeRunState({ mode: "delegation" });
     const l1Added = addTasksToRun(
       l1,
@@ -435,103 +250,23 @@ describe("core/machine/mode", () => {
     expect(l1Leased.ok).toBe(true);
     if (!l1Leased.ok) return;
 
-    const upBlocked = transitionRunMode(l1Leased.value.state, "contract", NOW + 2);
-    expect(upBlocked.ok).toBe(false);
-    if (!upBlocked.ok) {
-      expect(upBlocked.error.code).toBe("ERR_INVALID_STATE");
-      expect(
-        (upBlocked.error.details as { blockers: { sharedSoftWriteLeases: string[] } }).blockers
-          .sharedSoftWriteLeases,
-      ).toEqual([l1Leased.value.lease.attemptId]);
+    const blockers = inspectModeTransitionBlockers(l1Leased.value.state, "contract");
+    expect(blockers.sharedSoftWriteLeases).toEqual([l1Leased.value.lease.attemptId]);
+
+    const changed = transitionRunMode(l1Leased.value.state, "contract", NOW + 2);
+    expect(changed.ok).toBe(false);
+    if (!changed.ok) {
+      expect(changed.error.details).toMatchObject({
+        from: "delegation",
+        to: "contract",
+        reason: "mode_immutable",
+      });
     }
-
-    // 2. Downgrade L3 -> L2/L1/L0 blocked when worktree, contract lease, pending review, or mergeQueue remain
-    const l3 = makeRunState({ mode: "contract" });
-    const l3Added = addTasksToRun(
-      l3,
-      [
-        makeTaskInput({ id: "C1", grade: "contract", kind: "implementation", title: "Contract wt" }),
-        makeTaskInput({
-          id: "REV1",
-          grade: "contract",
-          kind: "review",
-          title: "Pending review",
-          role: "reviewer-1",
-          reviewedTaskId: "C1",
-          isolation: "read-only",
-          inScope: [],
-          verifyCommands: [],
-        }),
-      ],
-      NOW,
-    );
-    expect(l3Added.ok).toBe(true);
-    if (!l3Added.ok) return;
-    const l3Leased = issueLease(
-      l3Added.value.state,
-      {
-        taskId: "C1",
-        role: "engineer-1",
-        agentRef: DEV_A_REF,
-        baseCommit: "abc",
-        worktreePath: "/wt/C1",
-        branchName: "orch/run-test-1/C1",
-      },
-      NOW + 1,
-    );
-    expect(l3Leased.ok).toBe(true);
-    if (!l3Leased.ok) return;
-    const dirtyL3 = {
-      ...l3Leased.value.state,
-      mergeQueue: [
-        {
-          id: "mq-1",
-          taskId: "C1",
-          attemptId: l3Leased.value.lease.attemptId,
-          branchName: "orch/run-test-1/C1",
-          resultTreeHash: "a".repeat(40),
-          strategy: "rebase" as const,
-          status: "queued" as const,
-          conflictFiles: [],
-          enqueuedAt: NOW + 1,
-          updatedAt: NOW + 1,
-        },
-      ],
-    };
-
-    const blockers = inspectModeTransitionBlockers(dirtyL3, "team");
-    expect(blockers.activeWorktrees).toEqual([l3Leased.value.lease.attemptId]);
-    expect(blockers.activeContractLeases).toEqual([l3Leased.value.lease.attemptId]);
-    expect(blockers.pendingReviews).toEqual(["REV1"]);
-    expect(blockers.mergeQueue).toEqual(["mq-1"]);
-
-    for (const target of ["team", "delegation", "none"] as const) {
-      const downBlocked = transitionRunMode(dirtyL3, target, NOW + 2);
-      expect(downBlocked.ok).toBe(false);
-      if (!downBlocked.ok) {
-        expect(downBlocked.error.code).toBe("ERR_INVALID_STATE");
-        expect(downBlocked.error.details).toMatchObject({
-          from: "contract",
-          to: target,
-          activeWorktrees: 1,
-          activeContractLeases: 1,
-          pendingReviews: 1,
-          mergeQueueCount: 1,
-          blockers: {
-            activeWorktrees: [l3Leased.value.lease.attemptId],
-            activeContractLeases: [l3Leased.value.lease.attemptId],
-            pendingReviews: ["REV1"],
-            mergeQueue: ["mq-1"],
-          },
-        });
-      }
-    }
-
-    // Downgrade into L1 locks gate to auto
-    const toL1 = transitionRunMode(makeRunState({ mode: "team", gate: "brief-confirm" }), "delegation", NOW + 3);
-    expect(toL1.ok).toBe(true);
-    if (toL1.ok) expect(toL1.value.state.gate).toBe("auto");
+    const same = transitionRunMode(l1Leased.value.state, "delegation", NOW + 3);
+    expect(same.ok).toBe(true);
+    if (same.ok) expect(same.value.events).toEqual([]);
   });
+
 });
 
 describe("core/machine/gate", () => {
@@ -677,7 +412,7 @@ describe("core/machine/gate", () => {
     const l3Added = addTasksToRun(
       l3,
       [
-        makeTaskInput({ id: "C1", grade: "contract", kind: "implementation", title: "C1", inScope: ["src/c1.ts"] }),
+        makeTaskInput({ id: "C1", grade: "contract", kind: "implementation", title: "C1", inScope: ["src/c1.ts"], reviewQuorum: 1 }),
         makeTaskInput({
           id: "R1",
           grade: "contract",
@@ -785,13 +520,15 @@ describe("core/machine/gate", () => {
     };
     expect(hasIndependentReviewPass(validReviewState, validReviewState.tasks.C1!)).toBe(true);
 
-    // F-01: completed unmerged worktree lease blocks downgrade to team
+    // F-01: completed unmerged worktree remains visible to legacy diagnostics,
+    // while all real cross-mode transitions are forbidden.
     const unmergedDown = transitionRunMode(completedState, "team", NOW + 3);
     expect(unmergedDown.ok).toBe(false);
     if (!unmergedDown.ok) {
       expect(unmergedDown.error.code).toBe("ERR_INVALID_STATE");
-      expect((unmergedDown.error.details as { blockers: { activeWorktrees: string[] } }).blockers.activeWorktrees).toContain(attId);
+      expect(unmergedDown.error.details).toMatchObject({ reason: "mode_immutable" });
     }
+    expect(inspectModeTransitionBlockers(completedState, "team").activeWorktrees).toContain(attId);
     // Revoked unmerged lease also blocks downgrade
     const revokedState: RunState = {
       ...completedState,
@@ -820,7 +557,7 @@ describe("core/machine/gate", () => {
       ],
     };
     expect(inspectModeTransitionBlockers(mergedState, "team").activeWorktrees).toHaveLength(0);
-    expect(transitionRunMode(mergedState, "team", NOW + 3).ok).toBe(true);
+    expect(transitionRunMode(mergedState, "team", NOW + 3).ok).toBe(false);
 
     // (b) Merged successor repair task when repairRound > 0 clears parent's unmerged worktree
     const withMergedRepair: RunState = {
@@ -871,20 +608,18 @@ describe("core/machine/gate", () => {
     expect(l2Queued.value.state.tasks["Q2"]?.isolation).toBe("shared-soft");
     const downL1 = transitionRunMode(l2Queued.value.state, "delegation", NOW + 1);
     expect(downL1.ok).toBe(false);
-    if (!downL1.ok) {
-      const b = (downL1.error.details as { blockers: { activeWorktrees: string[]; incompatibleTasks: string[] } }).blockers;
-      expect(b.activeWorktrees).toHaveLength(0);
-      expect(b.incompatibleTasks.some((s) => s.includes("Q3:grade=contract"))).toBe(true);
-      expect(b.incompatibleTasks.some((s) => s.includes("activeTasks=5>4"))).toBe(true);
-      expect(b.incompatibleTasks.some((s) => s.includes("concurrentWriters:Q1,Q2"))).toBe(true);
-    }
+    const queuedBlockers = inspectModeTransitionBlockers(l2Queued.value.state, "delegation");
+    expect(queuedBlockers.activeWorktrees).toHaveLength(0);
+    expect(queuedBlockers.incompatibleTasks.some((s) => s.includes("Q3:grade=contract"))).toBe(true);
+    expect(queuedBlockers.incompatibleTasks.some((s) => s.includes("activeTasks=5>4"))).toBe(true);
+    expect(queuedBlockers.incompatibleTasks.some((s) => s.includes("concurrentWriters:Q1,Q2"))).toBe(true);
 
     // Downgrade team -> none blocked by any non-terminal task
     const downL0 = transitionRunMode(l2Queued.value.state, "none", NOW + 1);
     expect(downL0.ok).toBe(false);
     if (!downL0.ok) {
       expect(downL0.error.code).toBe("ERR_INVALID_STATE");
-      expect((downL0.error.details as { blockers: { incompatibleTasks: string[] } }).blockers.incompatibleTasks.length).toBeGreaterThanOrEqual(4);
+      expect(inspectModeTransitionBlockers(l2Queued.value.state, "none").incompatibleTasks.length).toBeGreaterThanOrEqual(4);
     }
 
     // (d) Upgrade delegation -> contract blocked by queued light/shared-soft phase-2 write task
@@ -897,11 +632,9 @@ describe("core/machine/gate", () => {
     if (!l1Queued.ok) return;
     const upL3 = transitionRunMode(l1Queued.value.state, "contract", NOW + 1);
     expect(upL3.ok).toBe(false);
-    if (!upL3.ok) {
-      expect(upL3.error.code).toBe("ERR_INVALID_STATE");
-      const b = (upL3.error.details as { blockers: { incompatibleTasks: string[] } }).blockers;
-      expect(b.incompatibleTasks.some((s) => s.includes("LW1:grade=light,isolation=shared-soft"))).toBe(true);
-    }
+    expect(inspectModeTransitionBlockers(l1Queued.value.state, "contract").incompatibleTasks.some(
+      (s) => s.includes("LW1:grade=light,isolation=shared-soft"),
+    )).toBe(true);
 
     // (e) F-08: active shared-soft skeleton lease blocks upgrade to L3
     const l1Skel = addTasksToRun(
@@ -920,9 +653,9 @@ describe("core/machine/gate", () => {
     if (!skelLeased.ok) return;
     const upSkel = transitionRunMode(skelLeased.value.state, "contract", NOW + 2);
     expect(upSkel.ok).toBe(false);
-    if (!upSkel.ok) {
-      expect((upSkel.error.details as { blockers: { sharedSoftWriteLeases: string[] } }).blockers.sharedSoftWriteLeases).toContain(skelLeased.value.lease.attemptId);
-    }
+    expect(inspectModeTransitionBlockers(skelLeased.value.state, "contract").sharedSoftWriteLeases).toContain(
+      skelLeased.value.lease.attemptId,
+    );
 
     // (f) R2-02: L2 contract write task with empty inScope cannot escalate to L3
     const l2EmptyScope = addTasksToRun(
@@ -944,11 +677,9 @@ describe("core/machine/gate", () => {
     if (!l2EmptyScope.ok) return;
     const upEmptyScope = transitionRunMode(l2EmptyScope.value.state, "contract", NOW + 1);
     expect(upEmptyScope.ok).toBe(false);
-    if (!upEmptyScope.ok) {
-      expect(upEmptyScope.error.code).toBe("ERR_INVALID_STATE");
-      const b = (upEmptyScope.error.details as { blockers: { incompatibleTasks: string[] } }).blockers;
-      expect(b.incompatibleTasks.some((s) => s.includes("C_EMPTY:") && s.includes("inScope=empty"))).toBe(true);
-    }
+    expect(inspectModeTransitionBlockers(l2EmptyScope.value.state, "contract").incompatibleTasks.some(
+      (s) => s.includes("C_EMPTY:") && s.includes("inScope=empty"),
+    )).toBe(true);
   });
 
   it("handles approval lifecycle and prevents double resolution", () => {
@@ -1049,12 +780,15 @@ describe("core/machine/gate", () => {
     expect(resolveEffectiveReviewQuorum("team", { kind: "implementation", difficulty: "S", reviewQuorum: 2 })).toBe(2);
     expect(resolveEffectiveReviewQuorum("contract", { kind: "implementation", difficulty: "X", reviewQuorum: 1 })).toBe(1);
 
-    // L3 contract defaults L/X phase-2 write tasks to 2; others default to 1
-    expect(resolveEffectiveReviewQuorum("contract", { kind: "implementation", difficulty: "L" })).toBe(2);
-    expect(resolveEffectiveReviewQuorum("contract", { kind: "repair", difficulty: "X" })).toBe(2);
-    expect(resolveEffectiveReviewQuorum("contract", { kind: "integration", difficulty: "L" })).toBe(2);
+    // L3 defaults ordinary S/M writes and test authors to zero; L/X/risk stay single-seat.
+    expect(resolveEffectiveReviewQuorum("contract", { kind: "implementation", difficulty: "L" })).toBe(1);
+    expect(resolveEffectiveReviewQuorum("contract", { kind: "repair", difficulty: "X" })).toBe(1);
+    expect(resolveEffectiveReviewQuorum("contract", { kind: "integration", difficulty: "L" })).toBe(1);
     expect(resolveEffectiveReviewQuorum("contract", { kind: "skeleton", difficulty: "L" })).toBe(1);
-    expect(resolveEffectiveReviewQuorum("contract", { kind: "implementation", difficulty: "M" })).toBe(1);
+    expect(resolveEffectiveReviewQuorum("contract", { kind: "implementation", difficulty: "S" })).toBe(0);
+    expect(resolveEffectiveReviewQuorum("contract", { kind: "implementation", difficulty: "M" })).toBe(0);
+    expect(resolveEffectiveReviewQuorum("contract", { kind: "implementation", difficulty: "S", riskGate: true })).toBe(1);
+    expect(resolveEffectiveReviewQuorum("contract", { kind: "verification", testAuthor: true })).toBe(0);
     expect(resolveEffectiveReviewQuorum("team", { kind: "implementation", difficulty: "X" })).toBe(1);
 
     // hasIndependentReviewPass enforces 2 distinct reviewerRole & reviewerRef seats when quorum=2
@@ -1069,6 +803,7 @@ describe("core/machine/gate", () => {
           title: "Critical X",
           difficulty: "X",
           whyNotSplittable: "Atomic barrier",
+          reviewQuorum: 2,
           inScope: ["src/cx.ts"],
         }),
         makeTaskInput({

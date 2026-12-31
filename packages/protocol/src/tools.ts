@@ -26,17 +26,12 @@ export const CAPTAIN_TOOL_METADATA: Readonly<
   orch_run: {
     title: "Orchestrator Run Control / 运行控制",
     description:
-      "Create, submit/confirm brief, switch mode/merge strategy, pause, resume, resume_wake, or close an orchestrator run (keep the run active and reuse team members by default; only call close with confirmDisband=true when the user explicitly requests disbanding or rebuilding the team). 创建运行、提交/确认 Brief、切换模式或合并策略、暂停、恢复、恢复自动唤醒或关闭运行（默认保持 Run 活跃并复用团队成员；仅在用户明确要求解散或重建团队时才传 confirmDisband=true 调用 close）。 Actions: create{teamName,mode,gate?,mergeStrategy?} | brief{runId,title,goal,acceptance[]} | kickoff{runId} | pause|resume|resume_wake{runId,reason?} | set_mode{runId,mode} | set_merge_strategy{runId,mergeStrategy} | close{runId,confirmDisband?,reason?}.",
-  },
-  orch_role: {
-    title: "Orchestrator Role Management / 角色管理",
-    description:
-      "Spawn, upgrade, retire, or inspect team roles and their active leases (retain/reuse members by default; only call retire when the user explicitly requests disbanding or rebuilding the team). 创建、升级、退休或查看团队角色及其活跃租约（默认保留并复用成员；仅在用户明确要求解散或重建团队时才调用 retire）。 Actions: spawn{runId,role,tier?,instructions?} | upgrade{runId,role,targetTier,reason} | retire{runId,role,reason?} | list{runId}.",
+      "Create, submit/confirm brief, change merge strategy, pause, resume, resume_wake, or close an orchestrator run (mode and enabled roles are immutable after creation; keep the run active and reuse team members by default). 创建运行、提交/确认 Brief、修改合并策略、暂停、恢复、恢复自动唤醒或关闭运行（创建后模式与启用角色不可变更）。Actions: create{teamName,mode,gate?,mergeStrategy?,enabledRoles?,testAuthorExempt?} | brief{runId,title,goal,acceptance[]} | kickoff{runId} | pause|resume|resume_wake{runId,reason?} | set_merge_strategy{runId,mergeStrategy} | close{runId,confirmDisband?,reason?}.",
   },
   orch_tasks: {
     title: "Orchestrator Task DAG / 任务编排",
     description:
-      "Add, promote to contract, amend, park/unpark waiting_dependency in-place, reassign, cancel, list, or inspect full detail/evidence/diff logs of tasks in the run DAG. 新增任务、提升为契约任务、修订范围、原位暂挂/恢复（waiting_dependency）、重派、取消、列出或查看单任务完整详情与证据。 Actions: add{runId,tasks:[{kind,title,objective,role,...}]} | amend{runId,taskId,...} | promote{runId,taskId,inScope[],acceptance[]} | park{runId,taskId,reason,waitingForTaskIds?} | unpark{runId,taskId,reason?} | reassign{runId,taskId,targetRole,reason} | cancel{runId,taskId,reason} | list{runId,status?,role?} | detail{runId,taskId,includeDiffLogs?}.",
+      "Add contract-complete tasks, amend, park/unpark waiting_dependency in-place, reassign, cancel, list, or inspect full detail/evidence/diff logs of tasks in the run DAG; legacy in-place promotion is rejected, so declare grade and scope at creation. 新增带完整契约的任务、修订范围、原位暂挂/恢复（waiting_dependency）、重派、取消、列出或查看单任务完整详情与证据；不要再请求原地升档。 Actions: add{runId,tasks:[{kind,title,objective,role,...}]} (create is an add alias) | amend{runId,taskId,...} | park{runId,taskId,reason,waitingForTaskIds?} | unpark{runId,taskId,reason?} | reassign{runId,taskId,targetRole,reason} | cancel{runId,taskId,reason} | list{runId,status?,role?} | detail{runId,taskId,includeDiffLogs?}.",
   },
   orch_message: {
     title: "Orchestrator Message / 单线成员通信",

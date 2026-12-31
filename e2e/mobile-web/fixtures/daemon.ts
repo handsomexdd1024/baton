@@ -1,10 +1,10 @@
 import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import {
   assertIsolatedHome,
@@ -15,6 +15,7 @@ import {
   buildSeededLogs,
   buildSeededWorkspaceTeamConfig,
   patchPaseoWorkspaceMetadata,
+  seedLogicalTeams,
   seedLogsToFile,
   seedRunToStore,
   seedWorkspaceTeamsCache,
@@ -27,6 +28,92 @@ const MOBILE_WEB_DIR = path.resolve(HERE, "..");
 const REPO_ROOT = path.resolve(MOBILE_WEB_DIR, "..", "..");
 const PLUGIN_DIR = path.join(REPO_ROOT, "packages", "paseo-plugin");
 const MAX_BUFFER = 16 * 1024 * 1024;
+
+type SeedRouteTarget = { provider: string; model: string };
+
+type PluginRpcClient = {
+  connect(): Promise<void>;
+  invokePluginRpc(
+    pluginId: string,
+    method: string,
+    input: Record<string, unknown>,
+  ): Promise<unknown>;
+  close?(): Promise<void> | void;
+};
+
+async function withPluginRpcClient<T>(
+  home: string,
+  fn: (client: PluginRpcClient) => Promise<T>,
+): Promise<T> {
+  const packages = await readdir(path.join(REPO_ROOT, "node_modules", ".pnpm"));
+  const clientPackage = packages.find((name) => name.startsWith("@getpaseo+client@"));
+  if (!clientPackage) throw new Error("Cannot locate @getpaseo/client for the isolated catalog probe");
+  const modulePath = path.join(
+    REPO_ROOT,
+    "node_modules",
+    ".pnpm",
+    clientPackage,
+    "node_modules",
+    "@getpaseo",
+    "client",
+    "dist",
+    "node",
+    "index.js",
+  );
+  const { createHostClient } = (await import(pathToFileURL(modulePath).href)) as {
+    createHostClient(
+      endpoint: string,
+      options: Record<string, unknown>,
+    ): PluginRpcClient;
+  };
+  const pid = JSON.parse(await readFile(path.join(home, "paseo.pid"), "utf8")) as {
+    ownerEndpoint?: string;
+    listen?: string;
+  };
+  const endpoint = pid.ownerEndpoint ? `unix://${pid.ownerEndpoint}` : pid.listen;
+  if (!endpoint) throw new Error("Isolated Paseo daemon has no RPC endpoint");
+  const client = createHostClient(endpoint, {
+    clientId: (await readFile(path.join(home, "cli-client-id"), "utf8")).trim(),
+    clientType: "cli",
+    connectTimeoutMs: 10_000,
+    reconnect: { enabled: false },
+  });
+  try {
+    await client.connect();
+    return await fn(client);
+  } finally {
+    await client.close?.();
+  }
+}
+
+async function readSeedRouteTarget(home: string): Promise<SeedRouteTarget> {
+  return await withPluginRpcClient(home, async (client) => {
+    const catalog = (await client.invokePluginRpc("baton", "orch.catalog", { refresh: true })) as {
+      providers?: Array<{
+        hostId: string;
+        provider: string;
+        ready: boolean;
+        models?: Array<{ id: string }>;
+        capabilities?: { supportsReasoningEffort?: boolean };
+      }>;
+    };
+    const providers = catalog.providers ?? [];
+    console.log("[seed isolated provider catalog]", JSON.stringify(providers));
+    const ready = providers.find(
+      (entry) =>
+        entry.hostId === "local" &&
+        entry.provider === "cost-saver-e2e" &&
+        entry.ready &&
+        entry.capabilities?.supportsReasoningEffort !== false &&
+        (entry.models?.length ?? 0) > 0,
+    );
+    const model = ready?.models?.find((entry) => entry.id === "e2e-quality")?.id;
+    if (!ready || !model) {
+      throw new Error("The cost-saver-e2e provider is not ready with its configured quality model");
+    }
+    return { provider: ready.provider, model };
+  });
+}
 
 export type Workspace = {
   workspaceId: string;
@@ -56,6 +143,7 @@ export type Daemon = {
   logPath: string;
   createWorkspace(title?: string): Promise<Workspace>;
   seedMatrix(): Promise<SeededMatrix>;
+  restoreSeededTeams(matrix: SeededMatrix): Promise<void>;
   restart(): Promise<void>;
   stop(): Promise<void>;
 };
@@ -230,6 +318,28 @@ export async function startDaemon(): Promise<Daemon> {
             listen: `127.0.0.1:${port}`,
             relay: { enabled: false },
           },
+          agents: {
+            providers: {
+              "cost-saver-e2e": {
+                extends: "claude",
+                label: "Cost Saver E2E",
+                enabled: true,
+                // Paseo E2E pattern: replacement models skip discovery, while
+                // process.execPath only satisfies availability probing.
+                command: [process.execPath],
+                models: ["e2e-quality", "e2e-fast"].map((id, index) => ({
+                  id,
+                  label: index === 0 ? "E2E Quality" : "E2E Fast",
+                  isDefault: index === 0,
+                  thinkingOptions: [
+                    { id: "high", label: "High", isDefault: true },
+                    { id: "medium", label: "Medium" },
+                    { id: "low", label: "Low" },
+                  ],
+                })),
+              },
+            },
+          },
           features: {
             webUi: { enabled: true },
             dictation: { enabled: false },
@@ -327,6 +437,7 @@ export async function startDaemon(): Promise<Daemon> {
 
     const seedMatrix = async (): Promise<SeededMatrix> => {
       assertIsolatedHome(home);
+      const routeTarget = await readSeedRouteTarget(home);
       const activeWorkspace = await createWorkspace("Seeded Active L3");
       const briefWorkspace = await createWorkspace("Seeded Brief L3");
       const l1Workspace = await createWorkspace("Seeded Active L1");
@@ -334,31 +445,38 @@ export async function startDaemon(): Promise<Daemon> {
 
       const now = Date.now();
       const activeConfig = buildSeededWorkspaceTeamConfig({
-        id: "agy-team-active-seeded",
+        id: "standard-team-active-seeded",
         defaultMode: "contract",
         defaultGate: "brief-confirm",
+        provider: routeTarget.provider,
+        model: routeTarget.model,
         now,
       });
       const briefConfig = buildSeededWorkspaceTeamConfig({
-        id: "agy-team-brief-seeded",
+        id: "standard-team-brief-seeded",
         defaultMode: "contract",
         defaultGate: "brief-confirm",
+        provider: routeTarget.provider,
+        model: routeTarget.model,
         now,
       });
       const l1Config = buildSeededWorkspaceTeamConfig({
-        id: "agy-team-l1-seeded",
+        id: "standard-team-l1-seeded",
         defaultMode: "delegation",
         defaultGate: "auto",
+        provider: routeTarget.provider,
+        model: routeTarget.model,
         now,
       });
-      // Non-default team ("agy-team" vs DEFAULT_LOGICAL_TEAMS[0] "mixed-team")
-      // and non-default mode ("team" vs DEFAULT_AGY_TEAM.defaultMode "contract")
-      // so LaunchWizardCard proves Paseo loaded orchestrator.teamConfig end-to-end.
+      // A named clone, not another built-in default, plus a non-default mode
+      // proves Paseo loaded orchestrator.teamConfig end-to-end.
       const wizardConfig = buildSeededWorkspaceTeamConfig({
-        id: "agy-team-wizard-seeded",
-        baseTemplate: "agy-team",
+        id: "standard-team-wizard-seeded",
+        baseTemplate: "standard-team-wizard-seeded",
         defaultMode: "team",
         defaultGate: "brief-confirm",
+        provider: routeTarget.provider,
+        model: routeTarget.model,
         now,
       });
       const teamConfigs: Record<string, SeededWorkspaceTeamConfig> = {
@@ -384,7 +502,7 @@ export async function startDaemon(): Promise<Daemon> {
         runId: "run-seeded-wizard-closed",
         workspaceId: wizardWorkspace.workspaceId,
         repoRoot: wizardWorkspace.repoPath,
-        teamName: "agy-team",
+        teamName: "standard-team-wizard-seeded",
         now,
       });
       const briefRun = buildSeededBriefRun({
@@ -411,6 +529,7 @@ export async function startDaemon(): Promise<Daemon> {
       await waitForDaemonStopped(origin);
       await patchPaseoWorkspaceMetadata(home, teamConfigs);
       await seedWorkspaceTeamsCache(home, teamConfigs);
+      await seedLogicalTeams(home, [activeConfig.topology, wizardConfig.topology]);
       await seedRunToStore(home, activeRun);
       await seedRunToStore(home, closedRun);
       await seedRunToStore(home, wizardClosedRun);
@@ -439,6 +558,23 @@ export async function startDaemon(): Promise<Daemon> {
       };
     };
 
+    const restoreSeededTeams = async (matrix: SeededMatrix): Promise<void> => {
+      const activeConfig = matrix.teamConfigs[matrix.activeWorkspace.workspaceId];
+      const wizardConfig = matrix.teamConfigs[matrix.wizardWorkspace.workspaceId];
+      if (!activeConfig || !wizardConfig) {
+        throw new Error("SeededMatrix is missing active/wizard team configs");
+      }
+      await withPluginRpcClient(home, async (client) => {
+        const current = (await client.invokePluginRpc("baton", "orch.teams.read", {})) as {
+          revision?: string;
+        };
+        await client.invokePluginRpc("baton", "orch.teams.save", {
+          teams: [activeConfig.topology, wizardConfig.topology],
+          ...(current.revision ? { revision: current.revision } : {}),
+        });
+      });
+    };
+
     const daemon: Daemon = {
       home,
       origin,
@@ -446,6 +582,7 @@ export async function startDaemon(): Promise<Daemon> {
       logPath,
       createWorkspace,
       seedMatrix,
+      restoreSeededTeams,
       restart,
       async stop(): Promise<void> {
         if (stopped) return;

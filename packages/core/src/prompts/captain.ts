@@ -11,10 +11,6 @@ function compareStrings(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
 }
 
-function listOrNone(values: readonly string[], noneLabel: string): string {
-  return values.length > 0 ? values.join(", ") : noneLabel;
-}
-
 /**
  * Prefix-cache invariant: the output depends only on the sorted team catalog and
  * the language. It never receives or embeds run state, run ids, timestamps, task
@@ -107,12 +103,16 @@ export function buildRunTailInjection(
   const isNoneMode = state.mode === "none";
   const isDelegationMode = state.mode === "delegation";
   const isLightMode = isNoneMode || isDelegationMode;
-  const allowWorktree = MODE_POLICY_TABLE[state.mode].allowWorktree;
-  const effectiveTemplateIsolation = (iso: string): string =>
-    !allowWorktree && iso === "worktree" ? "shared-soft" : iso;
   const roleBoundaryLines: string[] = [
     t(lang, "run.tail.roleBoundaries"),
-    t(lang, "run.tail.roleBoundary.captain"),
+    t(
+      lang,
+      isNoneMode
+        ? "run.tail.roleBoundary.captain.none"
+        : isDelegationMode
+          ? "run.tail.roleBoundary.captain.delegation"
+          : "run.tail.roleBoundary.captain",
+    ),
     t(
       lang,
       isNoneMode
@@ -123,92 +123,56 @@ export function buildRunTailInjection(
     ),
   ];
   if (!isLightMode) {
-    roleBoundaryLines.push(t(lang, "run.tail.roleBoundary.review"));
+    roleBoundaryLines.push(
+      t(
+        lang,
+        state.mode === "team"
+          ? "run.tail.roleBoundary.review.team"
+          : "run.tail.roleBoundary.review",
+      ),
+    );
   }
   sections.push(roleBoundaryLines.join("\n"));
 
-  // Tier duties plus the anchor and dynamic roles declared by this topology.
-  const tiers: string[] = [t(lang, "run.tail.tiers")];
-  const tierLines = Object.entries(topology.tiers)
-    .sort(([a], [b]) => compareStrings(a, b))
-    .map(([tierId, tier]) =>
-      t(lang, "run.tail.tierLine", {
-        tier: tierId,
-        summary: tier.summary,
-        forbid: listOrNone(tier.forbid, none),
-        requiredCapabilities: listOrNone(tier.requiredCapabilities, none),
-      }),
-    );
-  const anchors = [...topology.anchors]
-    .sort(
-      (a, b) =>
-        compareStrings(a.role, b.role) || compareStrings(a.tier, b.tier),
-    );
-  const anchorLines: string[] = [];
-  for (const anchor of anchors) {
-    anchorLines.push(
-      t(lang, "run.tail.anchorLine", {
-        role: anchor.role,
-        tier: anchor.tier,
-        singleton: anchor.singleton ? yes : no,
-        isolation: effectiveTemplateIsolation(anchor.isolation),
-        toolPolicy: anchor.toolPolicy,
-      }),
-    );
-    if (anchor.instructions.trim().length > 0) {
-      anchorLines.push(
-        t(lang, "run.tail.instructions", {
-          instructions: anchor.instructions,
-        }),
-      );
-    }
-  }
-  const dynamicRoles = [...topology.dynamicRoles].sort(
-    (a, b) =>
-      compareStrings(a.pattern, b.pattern) || compareStrings(a.tier, b.tier),
+  // A non-empty enabledRoles is the immutable launch-time role-family mask.
+  // Legacy snapshots use an empty mask and retain the complete topology view.
+  const enabledRoles = new Set(state.enabledRoles ?? []);
+  const maskRoles = enabledRoles.size > 0;
+  const modeRoles = [...topology.roles]
+    .filter(
+      (role) =>
+        role.enabledInModes.includes(state.mode) &&
+        (!maskRoles || enabledRoles.has(role.id)),
+    )
+    .sort((a, b) => compareStrings(a.id, b.id));
+  const roleLines = modeRoles.map((role) =>
+    t(lang, "run.tail.roleLine", {
+      role: role.id,
+      provider: role.profileId ? `Profile:${role.profileId}` : role.provider ?? none,
+      model: role.model ?? none,
+      thinking: role.thinking ?? none,
+      permissions: role.permissions,
+      bash: role.allowBash === true ? yes : no,
+      maxConcurrency: role.maxConcurrency,
+      whenToUse: role.whenToUse,
+      host: role.host ?? "local",
+    }),
   );
-  const dynamicLines: string[] = [];
-  for (const role of dynamicRoles) {
-    dynamicLines.push(
-      t(lang, "run.tail.dynamicRoleLine", {
-        pattern: role.pattern,
-        tier: role.tier,
-        upgradeTiers: listOrNone(role.upgradeTiers, none),
-        maxInstances: role.maxInstances,
-        isolation: effectiveTemplateIsolation(role.isolation),
-        toolPolicy: role.toolPolicy,
-      }),
-    );
-    if (role.instructions.trim().length > 0) {
-      dynamicLines.push(
-        t(lang, "run.tail.instructions", {
-          instructions: role.instructions,
-        }),
-      );
-    }
-  }
-  if (
-    tierLines.length === 0 &&
-    anchorLines.length === 0 &&
-    dynamicLines.length === 0
-  ) {
-    tiers.push(t(lang, "run.tail.tiersEmpty"));
+  const roleSection: string[] = [t(lang, "run.tail.roles")];
+  if (roleLines.length === 0) {
+    roleSection.push(t(lang, "run.tail.rolesEmpty"));
   } else {
-    tiers.push(...tierLines);
-    if (anchorLines.length > 0) {
-      tiers.push(t(lang, "run.tail.anchorRoles"), ...anchorLines);
-    }
-    if (dynamicLines.length > 0) {
-      tiers.push(t(lang, "run.tail.dynamicRoles"), ...dynamicLines);
-    }
+    roleSection.push(...roleLines);
   }
-  sections.push(tiers.join("\n"));
+  roleSection.push(t(lang, "run.tail.roleDirective"));
+  sections.push(roleSection.join("\n"));
 
   // Current mode / gate rules are dynamic tail state, never static prefix state.
   sections.push(
     [
       t(lang, "run.tail.mode"),
       buildTierPolicyBrief(state.mode, lang),
+      t(lang, "run.tail.modeLock"),
     ].join("\n"),
   );
   sections.push(
@@ -230,9 +194,13 @@ export function buildRunTailInjection(
       ? t(lang, "run.tail.expansion.none")
       : state.mode === "delegation"
         ? t(lang, "run.tail.expansion.delegation")
-        : t(lang, "run.tail.expansion.body", {
-            maxActiveMembers: topology.maxActiveMembers,
-          });
+        : state.mode === "team"
+          ? t(lang, "run.tail.expansion.team", {
+              maxActiveMembers: topology.maxActiveMembers,
+            })
+          : t(lang, "run.tail.expansion.body", {
+              maxActiveMembers: topology.maxActiveMembers,
+            });
   sections.push([t(lang, "run.tail.expansion"), expansionBody].join("\n"));
 
   const smokeCommands =

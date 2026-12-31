@@ -22,9 +22,12 @@ import { pruneStaleMemberDeliveries } from "./comm.js";
 import {
   MODE_POLICY_TABLE,
   hasIndependentReviewPass,
+  isRoleEnabledForRun,
   isPhase2WriteKind,
   isReadOnlyTaskKind,
   isWorkspaceWriterKind,
+  resolveRoleFamily,
+  resolveTeamRole,
   resolveDefaultIsolation,
   resolveEffectiveReviewQuorum,
   type ModePolicy,
@@ -778,6 +781,9 @@ function resolveIsolationForMode(
     return { isolation: "shared-soft", clampedFromWorktree };
   }
   if (input.isolation !== undefined) {
+    if (input.isolation === "worktree" && !policy.allowWorktree) {
+      return { isolation: "shared-soft", clampedFromWorktree: true };
+    }
     return { isolation: input.isolation, clampedFromWorktree: false };
   }
   const resolved = resolveDefaultIsolation(
@@ -843,6 +849,22 @@ const WRITE_REVIEWED_KINDS: ReadonlySet<TaskContract["kind"]> = new Set([
   "skeleton",
 ]);
 
+function isEngineerRole(role: string): boolean {
+  return role === "engineer" || role.startsWith("engineer-");
+}
+
+function isPhase2BusinessEngineerTask(task: TaskContract): boolean {
+  return (
+    task.testAuthor !== true &&
+    task.kind === "implementation" &&
+    isEngineerRole(task.role)
+  );
+}
+
+function isIndependentTestAuthorInput(task: TaskContract): boolean {
+  return task.testAuthor === true && task.kind === "implementation";
+}
+
 function resolveRepairRole(
   state: RunState,
   reviewedTask: TaskContract,
@@ -862,11 +884,11 @@ function resolveRepairRole(
     return ok(alternateRole);
   }
 
-  const tier = preferredMember.tier;
+  const preferredFamily = resolveRoleFamily(preferredRole, state.teamTopology);
   const candidates = Object.values(state.members)
     .filter(
       (member) =>
-        member.tier === tier &&
+        resolveRoleFamily(member.role, state.teamTopology) === preferredFamily &&
         member.state !== "retired" &&
         member.role !== preferredRole &&
         member.role !== alternateRole,
@@ -882,11 +904,11 @@ function resolveRepairRole(
 
   return err(
     "ERR_INVALID_STATE",
-    `Author role "${preferredRole}" is retired and no available role remains in tier "${tier}" to spawn repair for "${reviewedTask.id}"`,
+    `Author role "${preferredRole}" is retired and no available role remains in family "${preferredFamily}" to spawn repair for "${reviewedTask.id}"`,
     {
       reviewedTaskId: reviewedTask.id,
       role: preferredRole,
-      tier,
+      roleFamily: preferredFamily,
     },
   );
 }
@@ -934,13 +956,12 @@ export function addTasksToRun(
   if (state.mode === "none") {
     return err(
       "ERR_TIER_LIMIT",
-      `L0 (none) does not allow orchestration tasks; escalate to L1 (delegation) or L2 (team)`,
+      `L0 (none) does not allow orchestration tasks`,
       {
         mode: state.mode,
         tier: policy.tier,
         limit: 0,
         requested: inputs.length,
-        recommendedMode: "delegation",
       },
     );
   }
@@ -952,14 +973,13 @@ export function addTasksToRun(
   ) {
     return err(
       "ERR_TIER_LIMIT",
-      `${policy.tier} (${state.mode}) allows at most ${policy.maxActiveTasks} active non-terminal tasks (currently ${existingActiveCount}, adding ${inputs.length}); escalate to L2 (team)`,
+      `${policy.tier} (${state.mode}) allows at most ${policy.maxActiveTasks} active non-terminal tasks (currently ${existingActiveCount}, adding ${inputs.length}); finish or cancel active work first`,
       {
         mode: state.mode,
         tier: policy.tier,
         activeTasks: existingActiveCount,
         requested: inputs.length,
         limit: policy.maxActiveTasks,
-        recommendedMode: "team",
       },
     );
   }
@@ -975,45 +995,88 @@ export function addTasksToRun(
     (normalizedContext.strict === true && normalizedContext.allowUnsplit !== true);
 
   for (const input of inputs) {
+    if (input.kind === "review" && input.reviewScope === "run" && state.mode !== "team") {
+      return err(
+        "ERR_CONTRACT_VIOLATION",
+        `Review scope "run" requires mode="team" (L2 runBase + primary workspace), got mode="${state.mode}"`,
+        {
+          taskId: input.id ?? null,
+          reviewScope: "run",
+          mode: state.mode,
+          expectedMode: "team",
+        },
+      );
+    }
+    if (
+      input.kind === "review" &&
+      input.reviewScope === "delivery" &&
+      state.mode !== "contract"
+    ) {
+      return err(
+        "ERR_CONTRACT_VIOLATION",
+        `Review scope "delivery" requires mode="contract" (L3 integrationHead), got mode="${state.mode}"`,
+        {
+          taskId: input.id ?? null,
+          reviewScope: "delivery",
+          mode: state.mode,
+          expectedMode: "contract",
+        },
+      );
+    }
+
+    if (!isRoleEnabledForRun(state, input.role)) {
+      return err(
+        "ERR_PERMISSION_DENIED",
+        `Role "${input.role}" is outside the enabled role-family mask for run "${state.runId}"`,
+        {
+          taskId: input.id ?? null,
+          role: input.role,
+          roleFamily: resolveRoleFamily(input.role, state.teamTopology),
+          enabledRoles: [...state.enabledRoles],
+        },
+      );
+    }
+
     if (state.mode === "delegation") {
       if (input.kind === "review") {
         return err(
           "ERR_TIER_LIMIT",
-          `L1 (delegation) does not allow independent review tasks ("${input.title}"); escalate to L2 (team)`,
+          `L1 (delegation) does not allow independent review tasks ("${input.title}")`,
           {
             mode: state.mode,
             tier: policy.tier,
             taskId: input.id ?? null,
             kind: input.kind,
-            recommendedMode: "team",
           },
         );
       }
       if (input.grade !== "light") {
         return err(
           "ERR_TIER_LIMIT",
-          `L1 (delegation) only allows grade='light' tasks ("${input.title}" has grade='${input.grade}'); escalate to L2 (team)`,
+          `L1 (delegation) only allows grade='light' tasks ("${input.title}" has grade='${input.grade}')`,
           {
             mode: state.mode,
             tier: policy.tier,
             taskId: input.id ?? null,
             grade: input.grade,
-            recommendedMode: "team",
           },
         );
       }
     }
 
-    if (!policy.allowWorktree && input.isolation === "worktree") {
+    if (
+      state.mode !== "team" &&
+      !policy.allowWorktree &&
+      input.isolation === "worktree"
+    ) {
       return err(
         "ERR_TIER_LIMIT",
-        `${policy.tier} (${state.mode}) forbids worktree isolation for task "${input.title}"; use "shared-soft" or escalate to L3 (contract)`,
+        `${policy.tier} (${state.mode}) forbids worktree isolation for task "${input.title}"; use "shared-soft"`,
         {
           mode: state.mode,
           tier: policy.tier,
           taskId: input.id ?? null,
           isolation: input.isolation,
-          recommendedMode: "contract",
         },
       );
     }
@@ -1133,9 +1196,18 @@ export function addTasksToRun(
       verifyCommands: [...input.verifyCommands],
       isolation: resolvedIsolation,
       reviewedTaskId: input.reviewedTaskId,
-      ...(input.reviewQuorum !== undefined
-        ? { reviewQuorum: input.reviewQuorum }
-        : {}),
+      reviewQuorum: resolveEffectiveReviewQuorum(state.mode, {
+        kind: input.kind,
+        difficulty: input.difficulty,
+        reviewQuorum: input.reviewQuorum,
+        riskGate: input.riskGate,
+        testAuthor: input.testAuthor,
+      }),
+      reviewScope: input.reviewScope ?? "task",
+      reviewTargetHead: input.reviewTargetHead ?? null,
+      testAuthor: input.testAuthor ?? false,
+      mergeAfter: [...(input.mergeAfter ?? [])],
+      riskGate: input.riskGate ?? false,
       ...(normalizedRootTaskId !== undefined
         ? { rootTaskId: normalizedRootTaskId }
         : {}),
@@ -1153,6 +1225,10 @@ export function addTasksToRun(
       verdict: null,
       summary: "",
       failureStreak: 0,
+      verifyFailCount: 0,
+      debuggerVerifyAttempts: 0,
+      verificationFailures: [],
+      preDebuggerRef: null,
       createdAt: now,
       updatedAt: now,
     };
@@ -1215,6 +1291,183 @@ export function addTasksToRun(
   const allIds = Object.keys(nextTasks).sort();
   const addedSet = new Set(addedIds);
 
+  if (state.mode === "contract") {
+    const newBusinessIds = addedIds.filter((id) =>
+      isPhase2BusinessEngineerTask(nextTasks[id]!),
+    );
+    const newTestAuthorIds = addedIds.filter(
+      (id) => isIndependentTestAuthorInput(nextTasks[id]!),
+    );
+    const allBusinessTasks = allIds
+      .map((id) => nextTasks[id]!)
+      .filter(isPhase2BusinessEngineerTask);
+    const allBusinessRoles = new Set(allBusinessTasks.map((task) => task.role));
+    const usedRoles = new Set([
+      ...Object.values(nextTasks).map((task) => task.role),
+      ...Object.keys(state.members),
+    ]);
+
+    // Test authors must use distinct engineer instances. Auto-rename only the
+    // test-author side so an ordinary engineer role is never silently moved.
+    for (const id of newTestAuthorIds) {
+      let task = nextTasks[id]!;
+      if (!isEngineerRole(task.role)) {
+        return err(
+          "ERR_CONTRACT_VIOLATION",
+          `Test-author task "${id}" must use role "engineer" or "engineer-*" (got "${task.role}")`,
+          { taskId: id, role: task.role },
+        );
+      }
+      if (allBusinessRoles.has(task.role)) {
+        let suffix = 1;
+        let candidate = `engineer-test-${suffix}`;
+        while (allBusinessRoles.has(candidate) || usedRoles.has(candidate)) {
+          suffix += 1;
+          candidate = `engineer-test-${suffix}`;
+        }
+        usedRoles.add(candidate);
+        task = { ...task, role: candidate };
+        nextTasks[id] = task;
+        warnings.push(
+          `Renamed test-author task "${id}" to distinct role "${candidate}" to avoid sharing a business-engineer role`,
+        );
+      }
+      usedRoles.add(task.role);
+
+      for (const depId of task.after) {
+        if (nextTasks[depId]?.kind !== "skeleton") {
+          return err(
+            "ERR_CONTRACT_VIOLATION",
+            `Test-author task "${id}" may depend only on skeleton tasks; dependency "${depId}" has kind "${nextTasks[depId]?.kind ?? "unknown"}"`,
+            { taskId: id, dependencyId: depId },
+          );
+        }
+      }
+    }
+
+    const phase2WaveSignature = (id: string): string =>
+      [...(ancestors.get(id) ?? [])]
+        .filter((ancestorId) => isPhase2WriteKind(nextTasks[ancestorId]!.kind))
+        .sort()
+        .join("\u0000");
+    const areTestAndBusinessConcurrent = (
+      testAuthorId: string,
+      businessId: string,
+    ): boolean =>
+      areConcurrent(testAuthorId, businessId) &&
+      phase2WaveSignature(testAuthorId) === phase2WaveSignature(businessId);
+
+    // Default mergeAfter links each test author to every same-wave business
+    // engineer, including business tasks already present in this run.
+    const allTestAuthors = allIds
+      .map((id) => nextTasks[id]!)
+      .filter(
+        (task) => isIndependentTestAuthorInput(task) && isEngineerRole(task.role),
+      );
+    for (const id of newTestAuthorIds) {
+      let task = nextTasks[id]!;
+      const sameWaveBusinessIds = allBusinessTasks
+        .filter((business) => areTestAndBusinessConcurrent(id, business.id))
+        .map((business) => business.id);
+      if (task.mergeAfter.length === 0) {
+        task = { ...task, mergeAfter: sameWaveBusinessIds };
+        nextTasks[id] = task;
+      }
+      for (const targetId of task.mergeAfter) {
+        const target = nextTasks[targetId];
+        if (!target) {
+          return err(
+            "ERR_NOT_FOUND",
+            `Test-author task "${id}" references unknown mergeAfter task "${targetId}"`,
+            { taskId: id, missingTaskId: targetId },
+          );
+        }
+        if (
+          !isPhase2BusinessEngineerTask(target) ||
+          !areTestAndBusinessConcurrent(id, targetId)
+        ) {
+          return err(
+            "ERR_CONTRACT_VIOLATION",
+            `Test-author task "${id}" mergeAfter target "${targetId}" must be a same-wave business engineer`,
+            { taskId: id, targetTaskId: targetId },
+          );
+        }
+      }
+
+      for (const business of allBusinessTasks) {
+        if (
+          scopesConflictForSharedSoft(task.inScope, business.inScope) &&
+          (addedSet.has(id) || addedSet.has(business.id))
+        ) {
+          return err(
+            "ERR_CONTRACT_VIOLATION",
+            `Test-author task "${id}" inScope overlaps business engineer "${business.id}"`,
+            { taskId: id, businessTaskId: business.id },
+          );
+        }
+      }
+      task = { ...task, mergeAfter: [...new Set(task.mergeAfter)] };
+      nextTasks[id] = task;
+    }
+
+    if (!state.testAuthorExempt && newBusinessIds.length > 0) {
+      if (!state.integrationSmokeCommands.some((command) => command.trim().length > 0)) {
+        return err(
+          "ERR_CONTRACT_VIOLATION",
+          `L3 phase-2 business-engineer batches require non-empty integrationSmokeCommands unless testAuthorExempt is enabled`,
+          { taskIds: newBusinessIds },
+        );
+      }
+
+      const existingIndependentTests = Object.values(state.tasks).filter(
+        (task) =>
+          isIndependentTestAuthorInput(task) &&
+          task.status !== "cancelled" &&
+          isEngineerRole(task.role),
+      );
+      for (const businessId of newBusinessIds) {
+        const business = nextTasks[businessId]!;
+        const globallyCovered = existingIndependentTests.some(
+          (testAuthor) => testAuthor.role !== business.role,
+        );
+        const coveredInWave = newTestAuthorIds.some((testAuthorId) => {
+          const testAuthor = nextTasks[testAuthorId]!;
+          return (
+            testAuthor.role !== business.role &&
+            testAuthor.mergeAfter.includes(businessId) &&
+            areTestAndBusinessConcurrent(testAuthorId, businessId)
+          );
+        });
+        if (!globallyCovered && !coveredInWave) {
+          return err(
+            "ERR_CONTRACT_VIOLATION",
+            `L3 phase-2 business engineer "${businessId}" requires an independent testAuthor in the same wave or an existing global testAuthor`,
+            { taskId: businessId },
+          );
+        }
+      }
+    }
+
+    // Validate overlap introduced by a new business task against a previously
+    // admitted test author as well (the reverse pair is covered above only
+    // when this batch also adds that test author).
+    if (newBusinessIds.length > 0) {
+      for (const testAuthor of allTestAuthors) {
+        if (addedSet.has(testAuthor.id)) continue;
+        for (const businessId of newBusinessIds) {
+          const business = nextTasks[businessId]!;
+          if (scopesConflictForSharedSoft(testAuthor.inScope, business.inScope)) {
+            return err(
+              "ERR_CONTRACT_VIOLATION",
+              `Business engineer "${businessId}" inScope overlaps existing testAuthor "${testAuthor.id}"`,
+              { taskId: businessId, testAuthorTaskId: testAuthor.id },
+            );
+          }
+        }
+      }
+    }
+  }
+
   // L1 (delegation): reject a 2nd concurrent non-terminal workspace writer task (includes skeleton).
   // L2 (team, maxConcurrentWriters = 3): concurrency and inScope mutex queuing happen at dispatch time.
   if (policy.maxConcurrentWriters === 1) {
@@ -1230,13 +1483,12 @@ export function addTasksToRun(
         if (areConcurrent(idA, idB)) {
           return err(
             "ERR_TIER_LIMIT",
-            `${policy.tier} (${state.mode}) allows at most ${policy.maxConcurrentWriters} concurrent write task(s); "${idA}" and "${idB}" would run concurrently. Escalate to L2 (team)`,
+            `${policy.tier} (${state.mode}) allows at most ${policy.maxConcurrentWriters} concurrent write task(s); "${idA}" and "${idB}" would run concurrently; add a dependency between them`,
             {
               mode: state.mode,
               tier: policy.tier,
               conflictingTaskIds: [idA, idB],
               limit: policy.maxConcurrentWriters,
-              recommendedMode: "team",
             },
           );
         }
@@ -1475,13 +1727,12 @@ export function amendTaskInRun(
         if (areConcurrent(idA, idB)) {
           return err(
             "ERR_TIER_LIMIT",
-            `${policy.tier} (${state.mode}) allows at most ${policy.maxConcurrentWriters} concurrent write task(s); amending "${updatedTask.id}" would let "${idA}" and "${idB}" run concurrently. Escalate to L2 (team)`,
+            `${policy.tier} (${state.mode}) allows at most ${policy.maxConcurrentWriters} concurrent write task(s); amending "${updatedTask.id}" would let "${idA}" and "${idB}" run concurrently; preserve or add a dependency`,
             {
               mode: state.mode,
               tier: policy.tier,
               conflictingTaskIds: [idA, idB],
               limit: policy.maxConcurrentWriters,
-              recommendedMode: "team",
             },
           );
         }
@@ -1676,8 +1927,16 @@ function resolveRereviewRoles(params: {
           isDistinctFromAuthor(m.role),
       )
       .sort((a, b) => {
-        const revA = a.tier.toLowerCase().includes("review") ? 0 : 1;
-        const revB = b.tier.toLowerCase().includes("review") ? 0 : 1;
+        const isReviewA =
+          resolveTeamRole(state.teamTopology, a.role)?.permissions === "read-only"
+            ? 0
+            : 1;
+        const isReviewB =
+          resolveTeamRole(state.teamTopology, b.role)?.permissions === "read-only"
+            ? 0
+            : 1;
+        const revA = isReviewA;
+        const revB = isReviewB;
         if (revA !== revB) return revA - revB;
         const idleA = a.state === "idle" ? 0 : 1;
         const idleB = b.state === "idle" ? 0 : 1;
@@ -1690,17 +1949,39 @@ function resolveRereviewRoles(params: {
     }
   }
 
-  let fallbackIdx = 2;
-  while (roles.length < effectiveQuorum) {
-    const candidate = `${primaryReviewerRole}-${fallbackIdx}`;
-    if (
-      !roles.includes(candidate) &&
-      isActiveRole(candidate) &&
-      isDistinctFromAuthor(candidate)
-    ) {
-      roles.push(candidate);
+  // Flat roles: dual quorum may only add a distinct mode-enabled read-only
+  // role (for example `specialist`) or another instance of a multi-instance
+  // role. Singleton role ids must never be fabricated as `id-2`.
+  const reviewRoleCandidates = (state.teamTopology?.roles ?? [])
+    .filter(
+      (entry) =>
+        entry.permissions === "read-only" &&
+        entry.enabledInModes.includes(state.mode) &&
+        !roles.includes(entry.id) &&
+        isDistinctFromAuthor(entry.id) &&
+        isRoleEnabledForRun(state, entry.id),
+    )
+    .map((entry) => entry.id)
+    .sort((a, b) => a.localeCompare(b));
+  for (const candidate of reviewRoleCandidates) {
+    if (roles.length >= effectiveQuorum) break;
+    if (state.members[candidate]?.state === "retired") continue;
+    roles.push(candidate);
+  }
+  const primaryRole = resolveTeamRole(state.teamTopology, primaryReviewerRole);
+  if (primaryRole && primaryRole.maxConcurrency > 1) {
+    let fallbackIdx = 2;
+    while (roles.length < effectiveQuorum && fallbackIdx <= primaryRole.maxConcurrency) {
+      const candidate = `${primaryRole.id}-${fallbackIdx}`;
+      if (
+        !roles.includes(candidate) &&
+        isActiveRole(candidate) &&
+        isDistinctFromAuthor(candidate)
+      ) {
+        roles.push(candidate);
+      }
+      fallbackIdx += 1;
     }
-    fallbackIdx += 1;
   }
 
   return roles.slice(0, effectiveQuorum);
@@ -1899,11 +2180,12 @@ export function applyReviewVerdict(
     );
   }
 
-  const effectiveQuorum = resolveEffectiveReviewQuorum(
-    state.mode,
-    reviewedTask,
-    state.runOverlay,
-  );
+  // A zero-quorum task may still have an explicitly created advisory review;
+  // process such a verdict through the existing single-review lifecycle.
+  const effectiveQuorum: 1 | 2 =
+    resolveEffectiveReviewQuorum(state.mode, reviewedTask, state.runOverlay) === 2
+      ? 2
+      : 1;
 
   if (
     effectiveQuorum === 2 &&
@@ -2011,6 +2293,10 @@ export function applyReviewVerdict(
       type: "review.verdict",
       taskId: reviewTaskId,
       reviewedTaskId,
+      reviewScope: reviewTask.reviewScope ?? "task",
+      ...(reviewTask.reviewTargetHead
+        ? { reviewTargetHead: reviewTask.reviewTargetHead }
+        : {}),
       verdict: verdict.verdict,
     });
   }
@@ -2257,6 +2543,11 @@ export function applyReviewVerdict(
       ...(reviewedTask.reviewQuorum !== undefined
         ? { reviewQuorum: reviewedTask.reviewQuorum }
         : {}),
+      reviewScope: reviewedTask.reviewScope ?? "task",
+      reviewTargetHead: null,
+      testAuthor: reviewedTask.testAuthor ?? false,
+      mergeAfter: [...(reviewedTask.mergeAfter ?? [])],
+      riskGate: reviewedTask.riskGate ?? false,
       rootTaskId: reviewedTask.rootTaskId ?? reviewedTask.id,
       maxRepairRounds: reviewedTask.maxRepairRounds,
       repairRound: nextRound,
@@ -2272,6 +2563,10 @@ export function applyReviewVerdict(
       verdict: null,
       summary: "",
       failureStreak: 0,
+      verifyFailCount: 0,
+      debuggerVerifyAttempts: 0,
+      verificationFailures: [],
+      preDebuggerRef: null,
       createdAt: now,
       updatedAt: now,
     };
@@ -2303,6 +2598,11 @@ export function applyReviewVerdict(
         verifyCommands: [],
         isolation: reviewTask.isolation,
         reviewedTaskId: repairTaskId,
+        reviewScope: reviewTask.reviewScope ?? "task",
+        reviewTargetHead: reviewTask.reviewTargetHead ?? null,
+        testAuthor: false,
+        mergeAfter: [],
+        riskGate: false,
         maxRepairRounds: reviewedTask.maxRepairRounds,
         repairRound: nextRound,
         contractRevision: 1,
@@ -2317,6 +2617,10 @@ export function applyReviewVerdict(
         verdict: null,
         summary: "",
         failureStreak: 0,
+        verifyFailCount: 0,
+        debuggerVerifyAttempts: 0,
+        verificationFailures: [],
+        preDebuggerRef: null,
         createdAt: now,
         updatedAt: now,
       };

@@ -231,6 +231,8 @@ export interface OrchestratorToolFactoryOptions {
   defaultHostId?: string;
   /** Optional custom caller-identity resolver used to build `AgentRef` for each tool invocation. */
   resolveCallerRef?: (context: AgentToolContext) => AgentRef;
+  /** Static launch-tool mask; omitted preserves the complete legacy catalog. */
+  toolNames?: readonly CaptainToolName[];
 }
 
 function nonEmptyString(value: unknown): string | null {
@@ -314,7 +316,8 @@ export function createCaptainAgentTools(
   router: ToolRouter,
   options: OrchestratorToolFactoryOptions = {},
 ): AgentToolDefinition[] {
-  return CAPTAIN_TOOL_NAMES.map((name) =>
+  const names = options.toolNames ?? CAPTAIN_TOOL_NAMES;
+  return names.map((name) =>
     buildAgentTool(
       name,
       CAPTAIN_TOOL_METADATA[name],

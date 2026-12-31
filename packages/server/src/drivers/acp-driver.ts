@@ -1,6 +1,6 @@
 import { spawn, type ChildProcess } from "node:child_process";
-import type { AgentRef, FallbackTrigger } from "@baton/protocol";
-import type { HostAgentEvent, HostDriver, HostInfo, ProviderCatalogEntry, SendMessageOpts, SpawnAgentSpec } from "../driver.js";
+import type { AgentRef } from "@baton/protocol";
+import type { HostAgentEvent, HostDriver, HostInfo, ProviderCatalogEntry, ProviderErrorTrigger, SendMessageOpts, SpawnAgentSpec } from "../driver.js";
 
 type AgentState = "idle" | "working" | "attention" | "closed";
 type JsonObject = Record<string, unknown>;
@@ -90,7 +90,7 @@ export class AcpHostDriver implements HostDriver {
     if (provider !== undefined && !provider.ready) throw new Error(`PROVIDER_NOT_READY: ${spec.endpoint.provider} on "${spec.hostId}"`);
     const caps = provider?.capabilities ?? ALL_CAPS;
     const degraded: string[] = [];
-    if (spec.endpoint.reasoningEffort !== undefined && !caps.supportsReasoningEffort) degraded.push("reasoningEffort");
+    if (spec.endpoint.thinking !== undefined && !caps.supportsReasoningEffort) degraded.push("thinking");
     if (!caps.supportsToolPolicies) degraded.push("toolPolicies");
     if (!caps.supportsMcpServers) degraded.push("mcpServers");
     if (!caps.supportsAppendSystemPrompt) degraded.push("appendSystemPrompt");
@@ -285,7 +285,7 @@ export class AcpHostDriver implements HostDriver {
     if (type === "agent_closed") return { type, agentRef, at };
     if (type === "provider_error") {
       if (typeof raw.trigger !== "string" || !FALLBACK_TRIGGERS.has(raw.trigger) || typeof raw.message !== "string") return null;
-      return { type, agentRef, at, trigger: raw.trigger as FallbackTrigger, message: raw.message };
+      return { type, agentRef, at, trigger: raw.trigger as ProviderErrorTrigger, message: raw.message };
     }
     return null;
   }

@@ -21,6 +21,8 @@ export const inboxEntrySchema = z.object({
   leaseEpoch: z.number().int().nonnegative().nullable(),
   refs: z.array(z.string().max(128)).max(MAX_REFS_PER_ENTRY),
   text: z.string().max(MAX_ENTRY_TEXT_CHARS),
+  /** Full decoded report; `text` remains a compact preview. */
+  fullText: z.string().optional(),
 });
 
 export const keepaliveMetaSchema = z.object({

@@ -369,7 +369,7 @@ describe("TasksView (M2-Slice-A)", () => {
       },
       recentClosedRuns: [makeClosedDigest("run-prev-1")],
       onApproveTaskPlan: vi.fn(async () => undefined),
-      onRetryOrUpgradeTask: vi.fn(async () => undefined),
+      onRetryTask: vi.fn(async () => undefined),
       onCancelTask: vi.fn(async () => undefined),
       onInspectActivityForTask: vi.fn(),
     };
@@ -383,8 +383,14 @@ describe("TasksView (M2-Slice-A)", () => {
     expect(findByTestId(initial, "orch-task-card-t-done")).toHaveLength(0);
     expect(findByTestId(initial, "orch-recent-run-run-prev-1")).toHaveLength(0);
     expect(findByTestId(initial, "orch-task-verify-list-t-att")).toHaveLength(0);
-    // Cancel is visible on non-terminal tasks
-    expect(findByTestId(initial, "orch-task-cancel-t-att")).toHaveLength(1);
+    // Cancel is a compact top-right icon on non-terminal tasks (not a footer twin)
+    const cancelBtn = findByTestId(initial, "orch-task-cancel-t-att")[0]!;
+    expect(collectElements(cancelBtn, (el) => el.type === "Icon")).toHaveLength(1);
+    expect(collectElements(cancelBtn, (el) => el.type === "Text")).toHaveLength(0);
+    // Detail/verify/activity only appear after clicking the card to expand
+    expect(findByTestId(initial, "orch-task-detail-t-att")).toHaveLength(0);
+    expect(findByTestId(initial, "orch-task-verify-toggle-t-att")).toHaveLength(0);
+    expect(findByTestId(initial, "orch-task-activity-t-att")).toHaveLength(0);
 
     const completedToggle = findByTestId(initial, "orch-tasks-completed-toggle")[0]!;
     expect(completedToggle.props.accessibilityRole).toBe("button");
@@ -396,27 +402,34 @@ describe("TasksView (M2-Slice-A)", () => {
     expect(recentToggle.props.accessibilityState).toEqual({ expanded: false });
     expect((recentToggle.props.style as { minHeight?: number }).minHeight).toBeGreaterThanOrEqual(44);
 
-    const verifyToggle = findByTestId(initial, "orch-task-verify-toggle-t-att")[0]!;
+    // Expand the attention card first, then its verify section, plus completed/recent toggles
+    (findByTestId(initial, "orch-task-card-t-att")[0]!.props.onPress as () => void)();
+    const cardExpanded = renderStateful(() => TasksView(props));
+    expect(findByTestId(cardExpanded, "orch-task-detail-t-att")).toHaveLength(1);
+    expect(findByTestId(cardExpanded, "orch-task-summary-t-att")).toHaveLength(0);
+    const verifyToggle = findByTestId(cardExpanded, "orch-task-verify-toggle-t-att")[0]!;
     expect((verifyToggle.props.style as { minHeight?: number }).minHeight).toBeGreaterThanOrEqual(44);
-
-    // Expand all three
+    (verifyToggle.props.onPress as () => void)();
     (completedToggle.props.onPress as () => void)();
     (recentToggle.props.onPress as () => void)();
-    (verifyToggle.props.onPress as () => void)();
 
     const expanded = renderStateful(() => TasksView(props));
     expect(findByTestId(expanded, "orch-task-card-t-done")).toHaveLength(1);
     expect(findByTestId(expanded, "orch-task-card-t-cancelled")).toHaveLength(1);
-    // Terminal completed/cancelled tasks hide retry/upgrade/cancel and retain inspect-activity (M2A-03)
     for (const terminalId of ["t-done", "t-cancelled"]) {
-      expect(findByTestId(expanded, `orch-task-retry-${terminalId}`)).toHaveLength(0);
-      expect(findByTestId(expanded, `orch-task-upgrade-${terminalId}`)).toHaveLength(0);
-      expect(findByTestId(expanded, `orch-task-cancel-${terminalId}`)).toHaveLength(0);
-      expect(findByTestId(expanded, `orch-task-activity-${terminalId}`)).toHaveLength(1);
+      (findByTestId(expanded, `orch-task-card-${terminalId}`)[0]!.props.onPress as () => void)();
     }
-    expect(findByTestId(expanded, "orch-recent-run-run-prev-1")).toHaveLength(1);
-    expect(findByTestId(expanded, "orch-task-verify-list-t-att")).toHaveLength(1);
-    expect(collectText(findByTestId(expanded, "orch-task-verify-list-t-att")[0])).toContain(
+    const terminalExpanded = renderStateful(() => TasksView(props));
+    // Terminal completed/cancelled tasks hide retry/upgrade/cancel and retain activity inside detail
+    for (const terminalId of ["t-done", "t-cancelled"]) {
+      expect(findByTestId(terminalExpanded, `orch-task-retry-${terminalId}`)).toHaveLength(0);
+      expect(findByTestId(terminalExpanded, `orch-task-upgrade-${terminalId}`)).toHaveLength(0);
+      expect(findByTestId(terminalExpanded, `orch-task-cancel-${terminalId}`)).toHaveLength(0);
+      expect(findByTestId(terminalExpanded, `orch-task-activity-${terminalId}`)).toHaveLength(1);
+    }
+    expect(findByTestId(terminalExpanded, "orch-recent-run-run-prev-1")).toHaveLength(1);
+    expect(findByTestId(terminalExpanded, "orch-task-verify-list-t-att")).toHaveLength(1);
+    expect(collectText(findByTestId(terminalExpanded, "orch-task-verify-list-t-att")[0])).toContain(
       "pnpm typecheck",
     );
   });
@@ -434,43 +447,45 @@ describe("TasksView (M2-Slice-A)", () => {
         createdAt: 100,
       },
     ];
-    const tree = renderStateful(() =>
-      TasksView({
-        theme: lightTheme,
-        compact: true,
-        locale: "en",
-        runId: "run-1",
-        mode: "contract",
-        groups: {
-          attention: [
-            makeTask({
-              id: "t-plan",
-              status: "todo",
-              group: "attention",
-              planStatus: "pending",
-              planText: "Step 1: edit\nStep 2: test",
-            }),
-          ],
-          active: [],
-          queued: [],
-          completed: [],
-        },
-        recentClosedRuns: [],
-        pendingApprovals,
-        onApproveTaskPlan,
-        onResolveApproval,
-        onRetryOrUpgradeTask: vi.fn(async () => undefined),
-        onCancelTask: vi.fn(async () => undefined),
-        onInspectActivityForTask: vi.fn(),
-      }),
-    );
+    const planProps = {
+      theme: lightTheme,
+      compact: true,
+      locale: "en" as const,
+      runId: "run-1",
+      mode: "contract" as const,
+      groups: {
+        attention: [
+          makeTask({
+            id: "t-plan",
+            status: "todo" as const,
+            group: "attention" as const,
+            planStatus: "pending" as const,
+            planText: "Step 1: edit\nStep 2: test",
+          }),
+        ],
+        active: [],
+        queued: [],
+        completed: [],
+      },
+      recentClosedRuns: [],
+      pendingApprovals,
+      onApproveTaskPlan,
+      onResolveApproval,
+      onRetryTask: vi.fn(async () => undefined),
+      onCancelTask: vi.fn(async () => undefined),
+      onInspectActivityForTask: vi.fn(),
+    };
+    const tree = renderStateful(() => TasksView(planProps));
+    expect(findByTestId(tree, "orch-task-plan-box-t-plan")).toHaveLength(0);
+    (findByTestId(tree, "orch-task-card-t-plan")[0]!.props.onPress as () => void)();
+    const expandedPlanTree = renderStateful(() => TasksView(planProps));
 
-    const planBox = findByTestId(tree, "orch-task-plan-box-t-plan")[0]!;
+    const planBox = findByTestId(expandedPlanTree, "orch-task-plan-box-t-plan")[0]!;
     const planScroll = collectElements(planBox, (el) => el.type === "HostScrollView")[0]!;
     expect(planScroll.props.keyboardShouldPersistTaps).toBe("handled");
     expect(planScroll.props.nestedScrollEnabled).toBe(true);
 
-    (findByTestId(tree, "orch-task-plan-approve-t-plan")[0]!.props.onPress as () => void)();
+    (findByTestId(expandedPlanTree, "orch-task-plan-approve-t-plan")[0]!.props.onPress as () => void)();
     expect(onApproveTaskPlan).toHaveBeenCalledWith("t-plan", true);
     // Allow plan approval promise to settle so cross-card lock releases for t-plan
     await Promise.resolve();
@@ -482,7 +497,7 @@ describe("TasksView (M2-Slice-A)", () => {
 
   it("guards retry/upgrade/cancel against double-taps, honors pendingTaskId, links to Activity, and surfaces errors inline", async () => {
     let resolveRetry!: () => void;
-    const onRetryOrUpgradeTask = vi.fn(
+    const onRetryTask = vi.fn(
       () =>
         new Promise<void>((resolve) => {
           resolveRetry = resolve;
@@ -512,26 +527,28 @@ describe("TasksView (M2-Slice-A)", () => {
       },
       recentClosedRuns: [],
       onApproveTaskPlan: vi.fn(async () => undefined),
-      onRetryOrUpgradeTask,
+      onRetryTask,
       onCancelTask,
       onInspectActivityForTask,
     };
 
     const tree = renderStateful(() => TasksView(props));
     const retryBtn = findByTestId(tree, "orch-task-retry-t-busy")[0]!;
-    const upgradeBtn = findByTestId(tree, "orch-task-upgrade-t-busy")[0]!;
+    expect(findByTestId(tree, "orch-task-upgrade-t-busy")).toHaveLength(0);
+    const cancelIcon = findByTestId(tree, "orch-task-cancel-t-busy")[0]!;
+    expect(collectElements(cancelIcon, (el) => el.type === "Icon")).toHaveLength(1);
+    expect(collectElements(cancelIcon, (el) => el.type === "Text")).toHaveLength(0);
 
     // Trigger synchronous double-tap before Promise resolves
     (retryBtn.props.onPress as () => void)();
     (retryBtn.props.onPress as () => void)();
-    (upgradeBtn.props.onPress as () => void)();
-    expect(onRetryOrUpgradeTask).toHaveBeenCalledTimes(1);
-    expect(onRetryOrUpgradeTask).toHaveBeenCalledWith("t-busy", false);
+    expect(onRetryTask).toHaveBeenCalledTimes(1);
+    expect(onRetryTask).toHaveBeenCalledWith("t-busy");
 
-    // Re-render while in flight: retry & upgrade are disabled/busy
+    // Re-render while in flight: retry & cancel are disabled/busy
     const busyTree = renderStateful(() => TasksView(props));
     expect(findByTestId(busyTree, "orch-task-retry-t-busy")[0]!.props.disabled).toBe(true);
-    expect(findByTestId(busyTree, "orch-task-upgrade-t-busy")[0]!.props.disabled).toBe(true);
+    expect(findByTestId(busyTree, "orch-task-cancel-t-busy")[0]!.props.disabled).toBe(true);
 
     resolveRetry();
     await Promise.resolve();
@@ -557,16 +574,18 @@ describe("TasksView (M2-Slice-A)", () => {
     expect(errText).toContain("Wait for lease expiry");
     expect(errText).toContain("Retry later");
 
-    // Inspect activity link works even on error state
-    (findByTestId(errTree, "orch-task-activity-t-busy")[0]!.props.onPress as () => void)();
+    // Inspect activity link lives in expanded detail and works even on error state
+    (findByTestId(errTree, "orch-task-card-t-busy")[0]!.props.onPress as () => void)();
+    const detailTree = renderStateful(() => TasksView(props));
+    (findByTestId(detailTree, "orch-task-activity-t-busy")[0]!.props.onPress as () => void)();
     expect(onInspectActivityForTask).toHaveBeenCalledWith("t-busy");
 
-    // External prop pendingTaskId also disables buttons
+    // External prop pendingTaskId also disables controls
     const extBusy = renderStateful(() =>
       TasksView({ ...props, pendingTaskId: "t-busy" }),
     );
     expect(findByTestId(extBusy, "orch-task-retry-t-busy")[0]!.props.disabled).toBe(true);
-    expect(findByTestId(extBusy, "orch-task-upgrade-t-busy")[0]!.props.disabled).toBe(true);
+    expect(findByTestId(extBusy, "orch-task-cancel-t-busy")[0]!.props.disabled).toBe(true);
   });
 
   it("uses compact single-column button stack (>=44px) and light/dark theme tokens", () => {
@@ -583,7 +602,7 @@ describe("TasksView (M2-Slice-A)", () => {
       },
       recentClosedRuns: [],
       onApproveTaskPlan: vi.fn(async () => undefined),
-      onRetryOrUpgradeTask: vi.fn(async () => undefined),
+      onRetryTask: vi.fn(async () => undefined),
       onCancelTask: vi.fn(async () => undefined),
       onInspectActivityForTask: vi.fn(),
     };
@@ -595,26 +614,27 @@ describe("TasksView (M2-Slice-A)", () => {
     expect((lightCard.props.style as { backgroundColor?: string }).backgroundColor).toBe(
       "#f5f7fa",
     );
-    const compactActions = collectElements(
-      lightCard,
-      (el) =>
-        el.type === "View" &&
-        (el.props.style as { flexDirection?: string } | undefined)?.flexDirection === "column" &&
-        Array.isArray(el.props.children) &&
-        el.props.children.some(
-          (c) => (c as ElementNode | undefined)?.props?.testID === "orch-task-retry-t-theme",
-        ),
+    // Only necessary recovery retry is visible collapsed; cancel is a compact top-right icon
+    const retryBtn = findByTestId(lightCard, "orch-task-retry-t-theme")[0]!;
+    expect((retryBtn.props.style as { minHeight?: number }).minHeight).toBeGreaterThanOrEqual(44);
+    const cancelBtn = findByTestId(lightCard, "orch-task-cancel-t-theme")[0]!;
+    const cancelStyle = cancelBtn.props.style as { width?: number; height?: number; flex?: number };
+    // A 14px icon is visually light, while its whole touch target stays >=44px.
+    expect(cancelStyle.width).toBeGreaterThanOrEqual(44);
+    expect(cancelStyle.height).toBeGreaterThanOrEqual(44);
+    expect(cancelStyle.flex).toBeUndefined();
+    expect(collectElements(cancelBtn, (el) => el.type === "Icon")).toHaveLength(1);
+    expect(collectElements(cancelBtn, (el) => el.type === "Text")).toHaveLength(0);
+    expect(findByTestId(lightCard, "orch-task-upgrade-t-theme")).toHaveLength(0);
+    expect(findByTestId(lightCard, "orch-task-activity-t-theme")).toHaveLength(0);
+
+    // Expanded detail exposes activity as a >=44px button
+    (findByTestId(lightTree, "orch-task-card-t-theme")[0]!.props.onPress as () => void)();
+    const expandedLight = renderStateful(() =>
+      TasksView({ ...baseProps, theme: lightTheme }),
     );
-    expect(compactActions).toHaveLength(1);
-    for (const id of [
-      "orch-task-retry-t-theme",
-      "orch-task-upgrade-t-theme",
-      "orch-task-cancel-t-theme",
-      "orch-task-activity-t-theme",
-    ]) {
-      const btn = findByTestId(lightCard, id)[0]!;
-      expect((btn.props.style as { minHeight?: number }).minHeight).toBeGreaterThanOrEqual(44);
-    }
+    const activityBtn = findByTestId(expandedLight, "orch-task-activity-t-theme")[0]!;
+    expect((activityBtn.props.style as { minHeight?: number }).minHeight).toBeGreaterThanOrEqual(44);
 
     const darkTree = renderStateful(() =>
       TasksView({ ...baseProps, theme: darkTheme }),
@@ -624,30 +644,10 @@ describe("TasksView (M2-Slice-A)", () => {
       "#141a22",
     );
 
-    // M2A-01: compact header column container must NOT have flex: 1 on its text child
-    const compactHeader = collectElements(
-      lightCard,
-      (el) =>
-        el.type === "View" &&
-        (el.props.style as { flexDirection?: string; justifyContent?: string } | undefined)
-          ?.flexDirection === "column" &&
-        (el.props.style as { justifyContent?: string } | undefined)?.justifyContent ===
-          "space-between",
-    )[0]!;
-    expect(compactHeader).toBeDefined();
-    const headerChildren = Array.isArray(compactHeader.props.children)
-      ? compactHeader.props.children
-      : [compactHeader.props.children];
-    for (const child of headerChildren) {
-      if (child && typeof child === "object" && "props" in child) {
-        const style = (child as ElementNode).props.style as
-          | { flex?: number; alignSelf?: string }
-          | undefined;
-        expect(style?.flex).not.toBe(1);
-      }
-    }
-    const headerTextChild = headerChildren[0] as ElementNode;
-    expect((headerTextChild.props.style as { alignSelf?: string }).alignSelf).toBe("stretch");
+    // Goal line wraps normally (no one-line truncation / numberOfLines)
+    const goalToggle = findByTestId(lightCard, "orch-task-expand-t-theme")[0]!;
+    expect(goalToggle.props.numberOfLines).toBeUndefined();
+    expect(collectText(goalToggle)).toContain("Implement TasksView");
 
     // M2A-01: approval metadata row must wrap on narrow viewports
     const approvalTree = renderStateful(() =>
@@ -682,7 +682,7 @@ describe("TasksView (M2-Slice-A)", () => {
   it("locks multiple tasks and approvals independently and cross-locks matching plan/approval cards (M2A-02)", async () => {
     const taskResolvers = new Map<string, () => void>();
     const approvalResolvers = new Map<string, () => void>();
-    const onRetryOrUpgradeTask = vi.fn(
+    const onRetryTask = vi.fn(
       (taskId: string) =>
         new Promise<void>((resolve) => {
           taskResolvers.set(taskId, resolve);
@@ -747,7 +747,7 @@ describe("TasksView (M2-Slice-A)", () => {
       ],
       onApproveTaskPlan,
       onResolveApproval,
-      onRetryOrUpgradeTask,
+      onRetryTask,
       onCancelTask: vi.fn(async () => undefined),
       onInspectActivityForTask: vi.fn(),
     };
@@ -757,7 +757,7 @@ describe("TasksView (M2-Slice-A)", () => {
     (findByTestId(tree1, "orch-task-retry-t-a")[0]!.props.onPress as () => void)();
     (findByTestId(tree1, "orch-task-retry-t-b")[0]!.props.onPress as () => void)();
     (findByTestId(tree1, "orch-task-retry-t-a")[0]!.props.onPress as () => void)();
-    expect(onRetryOrUpgradeTask).toHaveBeenCalledTimes(2);
+    expect(onRetryTask).toHaveBeenCalledTimes(2);
 
     const bothBusy = renderStateful(() => TasksView(props));
     expect(findByTestId(bothBusy, "orch-task-retry-t-a")[0]!.props.disabled).toBe(true);
@@ -799,7 +799,9 @@ describe("TasksView (M2-Slice-A)", () => {
 
     // 3) Cross-card locking: task plan -> approval card
     const tree3 = renderStateful(() => TasksView(props));
-    (findByTestId(tree3, "orch-task-plan-approve-t-plan")[0]!.props.onPress as () => void)();
+    (findByTestId(tree3, "orch-task-card-t-plan")[0]!.props.onPress as () => void)();
+    const tree3Expanded = renderStateful(() => TasksView(props));
+    (findByTestId(tree3Expanded, "orch-task-plan-approve-t-plan")[0]!.props.onPress as () => void)();
     (findByTestId(tree3, "orch-approval-approve-appr-plan")[0]!.props.onPress as () => void)();
     expect(onApproveTaskPlan).toHaveBeenCalledTimes(1);
     expect(onResolveApproval).toHaveBeenCalledTimes(2);
@@ -845,7 +847,7 @@ describe("TasksView (M2-Slice-A)", () => {
           hint: "Check server logs",
         },
         onApproveTaskPlan: vi.fn(async () => undefined),
-        onRetryOrUpgradeTask: vi.fn(async () => undefined),
+        onRetryTask: vi.fn(async () => undefined),
         onCancelTask: vi.fn(async () => undefined),
         onInspectActivityForTask: vi.fn(),
       }),
@@ -891,7 +893,7 @@ describe("TasksView (M2-Slice-A)", () => {
           makeClosedDigest("run-prev-legacy"),
         ],
         onApproveTaskPlan: vi.fn(async () => undefined),
-        onRetryOrUpgradeTask: vi.fn(async () => undefined),
+        onRetryTask: vi.fn(async () => undefined),
         onCancelTask: vi.fn(async () => undefined),
         onInspectActivityForTask: vi.fn(),
       }),
@@ -928,7 +930,7 @@ describe("TasksView (M2-Slice-A)", () => {
           makeClosedDigest("run-prev-legacy"),
         ],
         onApproveTaskPlan: vi.fn(async () => undefined),
-        onRetryOrUpgradeTask: vi.fn(async () => undefined),
+        onRetryTask: vi.fn(async () => undefined),
         onCancelTask: vi.fn(async () => undefined),
         onInspectActivityForTask: vi.fn(),
       }),
@@ -1000,7 +1002,7 @@ describe("TasksView (M2-Slice-A)", () => {
           },
           recentClosedRuns: [],
           onApproveTaskPlan: vi.fn(async () => undefined),
-          onRetryOrUpgradeTask: vi.fn(async () => undefined),
+          onRetryTask: vi.fn(async () => undefined),
           onCancelTask: vi.fn(async () => undefined),
           onInspectActivityForTask: vi.fn(),
         }),
@@ -1069,7 +1071,7 @@ describe("TasksView (M2-Slice-A)", () => {
       recentClosedRuns: [],
       onApproveTaskPlan: vi.fn(async () => undefined),
       onResolveApproval: vi.fn(async () => undefined),
-      onRetryOrUpgradeTask: vi.fn(async () => undefined),
+      onRetryTask: vi.fn(async () => undefined),
       onCancelTask: vi.fn(async () => undefined),
       onInspectActivityForTask: vi.fn(),
     };
@@ -1078,7 +1080,7 @@ describe("TasksView (M2-Slice-A)", () => {
 
     for (const id of ["t-failed", "t-stalled", "t-escalated", "t-revise"]) {
       expect(findByTestId(tree, `orch-task-retry-${id}`)).toHaveLength(1);
-      expect(findByTestId(tree, `orch-task-upgrade-${id}`)).toHaveLength(1);
+      expect(findByTestId(tree, `orch-task-upgrade-${id}`)).toHaveLength(0);
     }
 
     // REV-UX-05: non-terminal task with verdict === "needs_revision" uses statusWarning color
@@ -1094,16 +1096,13 @@ describe("TasksView (M2-Slice-A)", () => {
     for (const id of ["t-healthy-doing", "t-healthy-wait", "t-healthy-todo"]) {
       expect(findByTestId(tree, `orch-task-retry-${id}`)).toHaveLength(0);
       expect(findByTestId(tree, `orch-task-upgrade-${id}`)).toHaveLength(0);
+      expect(findByTestId(tree, `orch-task-cancel-${id}`)).toHaveLength(1);
+      expect(findByTestId(tree, `orch-task-activity-${id}`)).toHaveLength(0);
       const card = findByTestId(tree, `orch-task-card-${id}`)[0]!;
-      const pairRow = collectElements(
-        card,
-        (el) =>
-          el.type === "View" &&
-          (el.props.style as { flexDirection?: string } | undefined)?.flexDirection === "row" &&
-          findByTestId(el, `orch-task-cancel-${id}`).length === 1 &&
-          findByTestId(el, `orch-task-activity-${id}`).length === 1,
-      );
-      expect(pairRow).toHaveLength(1);
+      // No twin full-width footer action row: cancel is a compact top-right icon only
+      const cancelBtn = findByTestId(card, `orch-task-cancel-${id}`)[0]!;
+      expect((cancelBtn.props.style as { width?: number }).width).toBeGreaterThanOrEqual(44);
+      expect(collectElements(cancelBtn, (el) => el.type === "Icon")).toHaveLength(1);
     }
 
     const approveBtn = findByTestId(tree, "orch-approval-approve-appr-p14")[0]!;
@@ -1237,7 +1236,7 @@ describe("TasksView (M2-Slice-A)", () => {
       onClearFocusedRole,
       onOpenClosedRun,
       onApproveTaskPlan: vi.fn(async () => undefined),
-      onRetryOrUpgradeTask: vi.fn(async () => undefined),
+      onRetryTask: vi.fn(async () => undefined),
       onCancelTask: vi.fn(async () => undefined),
       onInspectActivityForTask: vi.fn(),
     };
@@ -1274,8 +1273,11 @@ describe("TasksView (M2-Slice-A)", () => {
     (findByTestId(tree, "orch-tasks-clear-role-focus-btn")[0]!.props.onPress as () => void)();
     expect(onClearFocusedRole).toHaveBeenCalledTimes(1);
 
-    // Relaxed verify guard shows toggle even with empty verifyCommands, with contextual a11y label
-    const verifyToggle = findByTestId(tree, "orch-task-verify-toggle-t-git")[0]!;
+    // Card expands on click; relaxed verify guard shows toggle even with empty verifyCommands
+    (findByTestId(tree, "orch-task-card-t-git")[0]!.props.onPress as () => void)();
+    const cardExpanded = renderStateful(() => TasksView(props));
+    expect(findByTestId(cardExpanded, "orch-task-detail-t-git")).toHaveLength(1);
+    const verifyToggle = findByTestId(cardExpanded, "orch-task-verify-toggle-t-git")[0]!;
     expect(String(verifyToggle.props.accessibilityLabel)).toContain("Fix cache invalidation");
     (verifyToggle.props.onPress as () => void)();
 
@@ -1311,7 +1313,9 @@ describe("TasksView (M2-Slice-A)", () => {
     const unfocusInitial = renderStateful(() => TasksView(unfocusProps));
     (findByTestId(unfocusInitial, "orch-tasks-completed-toggle")[0]!.props.onPress as () => void)();
     const withCompleted = renderStateful(() => TasksView(unfocusProps));
-    (findByTestId(withCompleted, "orch-task-verify-toggle-t-art")[0]!.props.onPress as () => void)();
+    (findByTestId(withCompleted, "orch-task-card-t-art")[0]!.props.onPress as () => void)();
+    const artCardExpanded = renderStateful(() => TasksView(unfocusProps));
+    (findByTestId(artCardExpanded, "orch-task-verify-toggle-t-art")[0]!.props.onPress as () => void)();
     const withArtifacts = renderStateful(() => TasksView(unfocusProps));
     const artBox = findByTestId(withArtifacts, "orch-task-verify-artifacts-t-art")[0]!;
     expect(collectText(artBox)).toContain("schema-valid");
@@ -1433,7 +1437,7 @@ describe("TasksView (M2-Slice-A)", () => {
         },
         onDismissActionError: vi.fn(),
         onApproveTaskPlan: vi.fn(async () => undefined),
-        onRetryOrUpgradeTask: vi.fn(async () => undefined),
+        onRetryTask: vi.fn(async () => undefined),
         onCancelTask: vi.fn(async () => undefined),
         onInspectActivityForTask: vi.fn(),
       };
@@ -1441,11 +1445,227 @@ describe("TasksView (M2-Slice-A)", () => {
       expect(findByTestId(initial, "orch-tasks-focused-task-banner")).toHaveLength(1);
       expect(findByTestId(initial, "orch-task-card-t-contrast")).toHaveLength(1);
       expect(findByTestId(initial, "orch-task-card-t-other")).toHaveLength(0);
-      (findByTestId(initial, "orch-task-verify-toggle-t-contrast")[0]!.props.onPress as () => void)();
+      (findByTestId(initial, "orch-task-card-t-contrast")[0]!.props.onPress as () => void)();
+      const cardExpanded = renderStateful(() => TasksView(props));
+      (findByTestId(cardExpanded, "orch-task-verify-toggle-t-contrast")[0]!.props.onPress as () => void)();
       const expanded = renderStateful(() => TasksView(props));
       assertContrastTree(expanded, activeTheme.colors.surface0, "root");
       (findByTestId(expanded, "orch-tasks-clear-task-focus-btn")[0]!.props.onPress as () => void)();
     }
     expect(onClearFocusedTask).toHaveBeenCalledTimes(2);
+  });
+
+  it("TaskCard shows one goal line, direct model(thinking) meta without duplicate role, human dependency titles, and empty model marker", () => {
+    clearHooks();
+    const baseProps = {
+      theme: darkTheme,
+      compact: true,
+      locale: "en" as const,
+      runId: "run-task-meta",
+      mode: "contract" as const,
+      recentClosedRuns: [],
+      onApproveTaskPlan: vi.fn(async () => undefined),
+      onRetryTask: vi.fn(async () => undefined),
+      onCancelTask: vi.fn(async () => undefined),
+      onInspectActivityForTask: vi.fn(),
+    };
+    const mainTask = {
+      ...makeTask({
+        id: "t-main",
+        title: "Fix cache",
+        role: "engineer-1",
+        kind: "implementation",
+        isolation: "worktree",
+        group: "active",
+        after: ["t-dep"],
+      }),
+      objective: "Prevent stale cache entries after invalidation",
+      model: "gpt-5.4",
+      thinking: "high",
+    } as TaskCardItem;
+    const depTask = makeTask({
+      id: "t-dep",
+      title: "Add cache index",
+      status: "todo",
+      group: "queued",
+    });
+    const noModelTask = {
+      ...makeTask({
+        id: "t-nomodel",
+        title: "Ship docs",
+        role: "writer-1",
+        kind: "implementation",
+        isolation: "shared-soft",
+        status: "todo",
+        group: "queued",
+      }),
+      model: null,
+      thinking: null,
+    } as TaskCardItem;
+    const tree = renderStateful(() =>
+      TasksView({
+        ...baseProps,
+        groups: {
+          attention: [],
+          active: [mainTask],
+          queued: [depTask, noModelTask],
+          completed: [],
+        },
+      }),
+    );
+
+    const card = findByTestId(tree, "orch-task-card-t-main")[0]!;
+    expect(collectText(findByTestId(card, "orch-task-expand-t-main")[0]!)).toContain(
+      "Prevent stale cache entries after invalidation",
+    );
+    expect(collectText(card)).not.toContain("Fix cache");
+    // Role badge appears once; meta carries model(thinking) and isolation directly
+    expect(collectText(card).split("engineer-1")).toHaveLength(2);
+    const meta = findByTestId(card, "orch-task-meta-t-main")[0]!;
+    expect(collectText(meta)).toBe(
+      ` · ${tKey("en", "taskView.metaModelThinking", { model: "gpt-5.4", thinking: "high" })} · ${tKey("en", "taskView.isolationWorktree")}`,
+    );
+    expect(collectText(card)).not.toContain("implementation");
+    expect(findByTestId(card, "orch-task-meta-t-main")[0]!.props.numberOfLines).toBeUndefined();
+
+    // Dependencies resolve related task titles, not raw ids
+    const deps = findByTestId(card, "orch-task-deps-t-main")[0]!;
+    expect(collectText(deps)).toBe(
+      tKey("en", "taskView.dependsOn", { titles: "Add cache index" }),
+    );
+    expect(collectText(deps)).not.toContain("t-dep");
+
+    // Missing model falls back to empty marker instead of tier/profile strings
+    const noModelCard = findByTestId(tree, "orch-task-card-t-nomodel")[0]!;
+    expect(collectText(findByTestId(noModelCard, "orch-task-meta-t-nomodel")[0]!)).toBe(
+      ` · ${tKey("en", "taskView.emptyValue")} · ${tKey("en", "taskView.isolationShared")}`,
+    );
+    expect(collectText(noModelCard)).not.toContain("Tier");
+  });
+
+  it("TaskCard offers compact reassign for escalated write tasks and high-risk/final reviews, invoking flat-role promise and keeping worktree", async () => {
+    clearHooks();
+    let resolveReassign!: () => void;
+    const onReassignTask = vi.fn(
+      (_taskId: string, _targetRole: string) =>
+        new Promise<void>((resolve) => {
+          resolveReassign = resolve;
+        }),
+    );
+    const roleOptions = [{ id: "engineer" }, { id: "reviewer" }, { id: "engineer-2" }];
+    const props = {
+      theme: darkTheme,
+      compact: true,
+      locale: "en" as const,
+      runId: "run-reassign",
+      mode: "contract" as const,
+      groups: {
+        attention: [
+          makeTask({
+            id: "t-esc",
+            title: "Escalated write",
+            role: "engineer-1",
+            kind: "implementation",
+            isolation: "worktree",
+            status: "escalated",
+            group: "attention",
+          }),
+          {
+            ...makeTask({
+              id: "t-risk-review",
+              title: "High-risk review",
+              role: "reviewer-1",
+              kind: "review",
+              isolation: "read-only",
+              status: "doing",
+              group: "attention",
+            }),
+            riskGate: true,
+            reviewScope: "task",
+            model: "claude",
+            thinking: "high",
+          } as TaskCardItem,
+          {
+            ...makeTask({
+              id: "t-final-review",
+              title: "Final delivery review",
+              role: "reviewer-2",
+              kind: "review",
+              isolation: "read-only",
+              status: "doing",
+              group: "attention",
+            }),
+            riskGate: false,
+            reviewScope: "delivery",
+          } as TaskCardItem,
+          makeTask({
+            id: "t-normal-review",
+            title: "Normal review",
+            role: "reviewer-1",
+            kind: "review",
+            isolation: "read-only",
+            status: "doing",
+            group: "attention",
+          }),
+        ],
+        active: [
+          makeTask({
+            id: "t-write-doing",
+            title: "Healthy write",
+            role: "engineer-1",
+            kind: "implementation",
+            isolation: "worktree",
+            status: "doing",
+            group: "active",
+          }),
+        ],
+        queued: [],
+        completed: [],
+      },
+      recentClosedRuns: [],
+      roleOptions,
+      onReassignTask,
+      onApproveTaskPlan: vi.fn(async () => undefined),
+      onRetryTask: vi.fn(async () => undefined),
+      onCancelTask: vi.fn(async () => undefined),
+      onInspectActivityForTask: vi.fn(),
+    };
+
+    const tree = renderStateful(() => TasksView(props));
+    for (const id of ["t-esc", "t-risk-review", "t-final-review"]) {
+      const reassignBtn = findByTestId(tree, `orch-task-reassign-${id}`)[0]!;
+      expect(collectText(reassignBtn)).toContain(tKey("en", "taskView.reassignRole"));
+      expect(reassignBtn.props.accessibilityLabel).toBe(tKey("en", "taskView.reassignRole"));
+      expect(findByTestId(tree, `orch-task-reassign-menu-${id}`)).toHaveLength(0);
+      expect(findByTestId(tree, `orch-task-upgrade-${id}`)).toHaveLength(0);
+    }
+    for (const id of ["t-normal-review", "t-write-doing"]) {
+      expect(findByTestId(tree, `orch-task-reassign-${id}`)).toHaveLength(0);
+    }
+
+    // Open menu on escalated write task and choose a flat role option
+    (findByTestId(tree, "orch-task-reassign-t-esc")[0]!.props.onPress as () => void)();
+    const menuTree = renderStateful(() => TasksView(props));
+    expect(findByTestId(menuTree, "orch-task-reassign-menu-t-esc")).toHaveLength(1);
+    const option = findByTestId(menuTree, "orch-task-reassign-option-t-esc-engineer")[0]!;
+    expect(collectText(option)).toContain("engineer");
+    (option.props.onPress as () => void)();
+    expect(onReassignTask).toHaveBeenCalledTimes(1);
+    expect(onReassignTask).toHaveBeenCalledWith("t-esc", "engineer");
+
+    // Promise pending -> reassign control disabled/busy; menu closes
+    const busyTree = renderStateful(() => TasksView(props));
+    expect(findByTestId(busyTree, "orch-task-reassign-t-esc")[0]!.props.disabled).toBe(true);
+    expect(findByTestId(busyTree, "orch-task-reassign-menu-t-esc")).toHaveLength(0);
+    // Worktree isolation meta remains unchanged (no profile/upgrade route)
+    expect(collectText(findByTestId(busyTree, "orch-task-meta-t-esc")[0]!)).toContain(
+      tKey("en", "taskView.isolationWorktree"),
+    );
+
+    resolveReassign();
+    await Promise.resolve();
+    await Promise.resolve();
+    const settled = renderStateful(() => TasksView(props));
+    expect(findByTestId(settled, "orch-task-reassign-t-esc")[0]!.props.disabled).toBe(false);
   });
 });

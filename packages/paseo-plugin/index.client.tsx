@@ -35,6 +35,7 @@ import { inboxRenderDataSchema } from "./client/inbox/schema.js";
 import { createInboxTimelineTransformer } from "./client/inbox/transformer.js";
 import { RunsScreen } from "./client/screens/RunsScreen.js";
 import { TeamsScreen } from "./client/screens/TeamsScreen.js";
+import { McpSettingsScreen } from "./client/screens/McpSettingsScreen.js";
 import {
   orchCatalogRpc,
   orchRunControlRpc,
@@ -306,6 +307,15 @@ export default function contribute(client: PluginClientContext) {
       Component: OrchestratorPanel,
     }),
   );
+
+  if (typeof client.addSettingsScreen === "function") {
+    cleanups.push(client.addSettingsScreen({
+      id: "mcp",
+      title: messages.message("settings.title"),
+      icon: "Settings",
+      Component: McpSettingsScreen,
+    }));
+  }
 
   cleanups.push(
     client.addSidebarHeaderItem({

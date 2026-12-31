@@ -68,13 +68,19 @@ test.describe("M2 unified OrchestratorPanel at 390x844 (light/dark dual theme)",
     const teamSelect = emptyDeck.getByTestId("orch-wizard-team-select");
     await expect(teamSelect).toHaveAttribute("role", "button");
     await teamSelect.click();
+    const standardTeamOption = emptyDeck.getByTestId(
+      "orch-wizard-team-option-standard-team",
+    );
+    await expect(standardTeamOption).toBeVisible();
+    await expect(standardTeamOption).toHaveAttribute("aria-pressed", "true");
     await expect(
       emptyDeck.getByTestId("orch-wizard-team-option-mixed-team"),
-    ).toBeVisible();
+    ).toHaveCount(0);
     await expect(
       emptyDeck.getByTestId("orch-wizard-team-option-agy-team"),
-    ).toBeVisible();
-    await emptyDeck.getByTestId("orch-wizard-team-option-agy-team").click();
+    ).toHaveCount(0);
+    await standardTeamOption.click();
+    await expect(teamSelect).toContainText("standard-team");
 
     const tierDelegation = emptyDeck.getByTestId("orch-wizard-tier-delegation");
     const tierTeam = emptyDeck.getByTestId("orch-wizard-tier-team");
@@ -136,8 +142,26 @@ test.describe("M2 unified OrchestratorPanel at 390x844 (light/dark dual theme)",
     const expectedConfig =
       seededMatrix.teamConfigs[seededMatrix.wizardWorkspace.workspaceId];
     expect(expectedConfig, "wizardWorkspace teamConfig fixture").toBeDefined();
-    expect(expectedConfig!.baseTemplate).toBe("agy-team");
+    expect(expectedConfig!.baseTemplate).toBe("standard-team-wizard-seeded");
+    expect(expectedConfig!.topology.name).toBe(expectedConfig!.baseTemplate);
     expect(expectedConfig!.topology.defaultMode).toBe("team");
+    // Flat roles carry their own direct binding and mode eligibility.
+    expect(expectedConfig!.topology.roles.map((role) => role.id)).toEqual([
+      "researcher",
+      "tech-lead",
+      "engineer",
+      "debugger",
+      "reviewer",
+      "specialist",
+    ]);
+    expect(
+      expectedConfig!.topology.roles.every(
+        (role) =>
+          role.host === "local" &&
+          role.provider === "cost-saver-e2e" &&
+          role.model === "e2e-quality",
+      ),
+    ).toBe(true);
 
     await openApp(page, daemon);
     await openWorkspace(page, seededMatrix.wizardWorkspace);
@@ -147,12 +171,22 @@ test.describe("M2 unified OrchestratorPanel at 390x844 (light/dark dual theme)",
     const wizardCard = wizardDeck.getByTestId("orch-wizard-card");
     await expect(wizardCard).toBeVisible({ timeout: 15_000 });
 
-    // Non-default team ("agy-team" vs DEFAULT_LOGICAL_TEAMS[0] "mixed-team")
-    // proves Paseo reloaded authoritative orchestrator.teamConfig metadata.
+    // A native standard-team clone with non-default name and mode proves Paseo
+    // reloaded authoritative orchestrator.teamConfig metadata and Select state.
     const teamSelect = wizardDeck.getByTestId("orch-wizard-team-select");
     await expect(teamSelect).toContainText(expectedConfig!.baseTemplate);
+    await teamSelect.click();
+    await expect(
+      wizardDeck.getByTestId("orch-wizard-team-option-standard-team"),
+    ).toBeVisible();
+    const clonedTeamOption = wizardDeck.getByTestId(
+      `orch-wizard-team-option-${expectedConfig!.baseTemplate}`,
+    );
+    await expect(clonedTeamOption).toBeVisible();
+    await expect(clonedTeamOption).toHaveAttribute("aria-pressed", "true");
+    await clonedTeamOption.click();
 
-    // Non-default tier ("team" vs DEFAULT_AGY_TEAM.defaultMode "contract")
+    // Non-default tier ("team" vs standard-team's default "contract")
     // proves the seeded topology defaultMode reached LaunchWizardCard.
     const launchBtn = wizardDeck.getByTestId("orch-wizard-launch-btn");
     const accentBg = await launchBtn.evaluate(
@@ -181,7 +215,9 @@ test.describe("M2 unified OrchestratorPanel at 390x844 (light/dark dual theme)",
     );
     await recentToggle.click();
     await expect(
-      wizardCard.getByText(/agy-team\s*·\s*Contract\s*·\s*2\/2/),
+      wizardCard.getByText(
+        new RegExp(`${expectedConfig!.topology.name}\\s*·\\s*Contract\\s*·\\s*2/2`),
+      ),
     ).toBeVisible();
 
     await expectContainerNoHorizontalOverflow(
@@ -222,7 +258,7 @@ test.describe("M2 unified OrchestratorPanel at 390x844 (light/dark dual theme)",
     await page.setViewportSize(MOBILE_VIEWPORT);
   });
 
-  test("seeded active L3 run renders header, rebind drawer, NextActionBanner, TasksView, and closed history", async ({
+  test("seeded active L3 run renders header, NextActionBanner, TasksView, and closed history", async ({
     page,
     daemon,
     seededMatrix,
@@ -246,38 +282,27 @@ test.describe("M2 unified OrchestratorPanel at 390x844 (light/dark dual theme)",
       label: "Seeded active L3 OrchestratorPanel",
     });
 
-    // Open Captain action button a11y & touch target.
+    // Secondary header actions live in the [⋯] menu; Open Captain is accessible
+    // and the removed per-role Profile rebind drawer is not mounted anywhere.
+    const moreBtn = activeDeck.getByTestId("orch-header-more-btn");
+    await expectAccessibleButton(moreBtn, "Header more actions button");
+    await moreBtn.click();
+    await expect(activeDeck.getByTestId("orch-header-more-menu")).toBeVisible();
     await expectAccessibleButton(
       activeDeck.getByTestId("orch-header-open-captain-btn"),
       "Header open Captain button",
     );
-
-    // Toggle Profile rebind drawer and assert zero horizontal overflow at 390x844.
-    const rebindToggle = activeDeck.getByTestId("orch-team-rebind-toggle");
-    await expectAccessibleButton(rebindToggle, "Profile rebind toggle");
-    await rebindToggle.click();
-    const drawer = activeDeck.getByTestId("orch-team-rebind-drawer");
-    await expect(drawer).toBeVisible();
-    await expectContainerNoHorizontalOverflow(
-      page,
-      drawer,
-      "Profile rebind drawer at 390x844",
-    );
-    // Paseo 0.22.4 rejects agentProfiles / agents.profiles in config.json, so
-    // orch.catalog.profiles returns [] in the disposable daemon; assert the
-    // real empty-profiles fallback explicitly instead of a dead conditional.
+    await moreBtn.click();
+    await expect(activeDeck.getByTestId("orch-header-more-menu")).toHaveCount(0);
+    await expect(
+      activeDeck.getByTestId("orch-team-rebind-toggle"),
+    ).toHaveCount(0);
+    await expect(
+      activeDeck.getByTestId("orch-team-rebind-drawer"),
+    ).toHaveCount(0);
     await expect(
       activeDeck.getByTestId("orch-role-profile-select-captain"),
     ).toHaveCount(0);
-    await expect(
-      drawer.getByText("No Agent Profiles available on this host."),
-    ).toBeVisible();
-    await expectThemeReadable(page, drawer, scheme, {
-      label: "Profile rebind drawer",
-    });
-    await attachScreenshot(page, testInfo, "seeded-rebind-drawer");
-    await rebindToggle.click();
-    await expect(drawer).toBeHidden();
 
     // NextActionBanner prioritizes run_paused after real cold-boot reconciliation
     // (daemon restart updates bootId), surfacing the Resume Run primary CTA.
@@ -343,13 +368,18 @@ test.describe("M2 unified OrchestratorPanel at 390x844 (light/dark dual theme)",
       "Task retry button",
     );
     await expectAccessibleButton(
-      activeDeck.getByTestId("orch-task-upgrade-task-failed"),
-      "Task upgrade button",
-    );
-    await expectAccessibleButton(
       activeDeck.getByTestId("orch-task-cancel-task-failed"),
       "Task cancel button",
     );
+    // Removed tier/profile upgrade action must not exist on flat-role cards.
+    await expect(
+      activeDeck.getByTestId("orch-task-upgrade-task-failed"),
+    ).toHaveCount(0);
+    // Expand the card Pressable first, then read its detail/dependencies/dynamic UI.
+    await activeDeck.getByTestId("orch-task-expand-task-failed").click();
+    await expect(
+      activeDeck.getByTestId("orch-task-detail-task-failed"),
+    ).toBeVisible();
     await expectAccessibleButton(
       activeDeck.getByTestId("orch-task-activity-task-failed"),
       "Task view activity button",
@@ -357,6 +387,10 @@ test.describe("M2 unified OrchestratorPanel at 390x844 (light/dark dual theme)",
 
     await expect(
       activeDeck.getByTestId("orch-task-card-task-plan-pending"),
+    ).toBeVisible();
+    await activeDeck.getByTestId("orch-task-expand-task-plan-pending").click();
+    await expect(
+      activeDeck.getByTestId("orch-task-detail-task-plan-pending"),
     ).toBeVisible();
     await expect(
       activeDeck.getByTestId("orch-task-plan-box-task-plan-pending"),
@@ -379,7 +413,7 @@ test.describe("M2 unified OrchestratorPanel at 390x844 (light/dark dual theme)",
       activeDeck.getByTestId("orch-task-card-task-queued"),
     ).toBeVisible();
 
-    // Verify commands default collapsed, expand cleanly.
+    // Verify commands default collapsed, expand cleanly inside the expanded card detail.
     const verifyToggle = activeDeck.getByTestId(
       "orch-task-verify-toggle-task-failed",
     );
@@ -393,6 +427,10 @@ test.describe("M2 unified OrchestratorPanel at 390x844 (light/dark dual theme)",
     await verifyToggle.click();
     await expect(
       activeDeck.getByTestId("orch-task-verify-list-task-failed"),
+    ).toHaveCount(0);
+    await activeDeck.getByTestId("orch-task-expand-task-failed").click();
+    await expect(
+      activeDeck.getByTestId("orch-task-detail-task-failed"),
     ).toHaveCount(0);
 
     // Completed group default collapsed, expand cleanly.
@@ -552,7 +590,11 @@ test.describe("M2 unified OrchestratorPanel at 390x844 (light/dark dual theme)",
       timeout: 15_000,
     });
 
-    // Verify KernelVerifier evidence expands cleanly on failed task.
+    // Expand the task card first, then verify KernelVerifier evidence expands cleanly.
+    await activeDeck.getByTestId("orch-task-expand-task-failed").click();
+    await expect(
+      activeDeck.getByTestId("orch-task-detail-task-failed"),
+    ).toBeVisible();
     const outerVerifyToggle = activeDeck.getByTestId("orch-task-verify-toggle-task-failed");
     await expectAccessibleButton(outerVerifyToggle, "Failed task verification toggle");
     await outerVerifyToggle.click();
@@ -599,7 +641,11 @@ test.describe("M2 unified OrchestratorPanel at 390x844 (light/dark dual theme)",
     await expect(activeDeck.getByTestId("orch-tasks-view")).toBeVisible();
     await expect(activeDeck.getByTestId("orch-tasks-focused-role-banner")).toBeVisible();
 
-    // ConfirmModal guards CompactTeamHeader Close button (cancel = no-op).
+    // ConfirmModal guards CompactTeamHeader Close action inside the [⋯] menu (cancel = no-op).
+    const headerMoreBtn = activeDeck.getByTestId("orch-header-more-btn");
+    await expectAccessibleButton(headerMoreBtn, "Header more actions button");
+    await headerMoreBtn.click();
+    await expect(activeDeck.getByTestId("orch-header-more-menu")).toBeVisible();
     const closeBtn = activeDeck.getByTestId("orch-header-close-btn");
     await expectAccessibleButton(closeBtn, "Header close run button");
     await closeBtn.click();
@@ -631,7 +677,11 @@ test.describe("M2 unified OrchestratorPanel at 390x844 (light/dark dual theme)",
       timeout: 15_000,
     });
 
-    // Cross-tab jump from task card into focused Activity timeline.
+    // Cross-tab jump from the expanded task card detail into focused Activity timeline.
+    await activeDeck.getByTestId("orch-task-expand-task-failed").click();
+    await expect(
+      activeDeck.getByTestId("orch-task-detail-task-failed"),
+    ).toBeVisible();
     await activeDeck.getByTestId("orch-task-activity-task-failed").click();
     const activityView = activeDeck.getByTestId("orch-activity-view");
     await expect(activityView).toBeVisible();

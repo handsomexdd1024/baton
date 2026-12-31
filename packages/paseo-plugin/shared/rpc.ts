@@ -6,7 +6,6 @@ import {
   ConfigPatchOpSchema,
   DryRunValidationSchema,
   EpochMsSchema,
-  HostRouteProfileSchema,
   HumanGateSchema,
   MergeStrategySchema,
   OrchEventSchema,
@@ -16,7 +15,6 @@ import {
   SemanticDiffEntrySchema,
   SharedNoteKeySchema,
   SharedNoteMetaSchema,
-  TargetOsSchema,
   TaskAmendInputSchema,
   TeamTopologySchema,
   VerifySlotNameSchema,
@@ -34,6 +32,8 @@ export const RunSummarySchema = z.object({
   displayName: z.string().min(1).optional(),
   customDisplayName: z.boolean().default(false),
   mode: RunModeSchema,
+  modeLocked: z.boolean().default(true),
+  enabledRoles: z.array(z.string().min(1)).default([]),
   gate: HumanGateSchema,
   mergeStrategy: MergeStrategySchema.default("rebase"),
   status: RunStatusSchema,
@@ -54,7 +54,6 @@ export const CatalogHostSchema = z.object({
   hostId: z.string().min(1),
   label: z.string().min(1),
   online: z.boolean(),
-  os: TargetOsSchema,
   capabilities: z.array(z.string()),
   /** Native Paseo serverId for cross-host navigation; null for local-only hosts. */
   serverId: z.string().nullable().optional(),
@@ -95,6 +94,8 @@ export const CatalogProfileSchema = z
   .object({
     id: z.string().min(1),
     name: z.string().min(1),
+    /** Discriminator of the host whose AgentProfile ID namespace defines this row. */
+    hostId: z.string().min(1).optional(),
     icon: z.string().optional(),
     color: z.string().optional(),
     provider: z.string().min(1),
@@ -123,6 +124,45 @@ export const MergeDeliveryResultSchema = z.object({
 
 export const HostSettingsSourceSchema = z.enum(["settings", "defaults"]);
 
+/** Structured legacy migration issue shown alongside teams defaults/recovery state. */
+export const TeamsMigrationIssueSchema = z.object({
+  code: z.enum([
+    "LEGACY_PARSE_ERROR",
+    "LEGACY_TEAM_INVALID",
+    "LEGACY_TEAM_EMPTY",
+    "UNRESOLVED_ROLE_POLICY",
+    "UNRESOLVED_TIER_ROUTE",
+    "DUPLICATE_ROLE_CONFLICT",
+    "UNSUPPORTED_THINKING",
+  ]),
+  teamId: z.string().optional(),
+  teamName: z.string(),
+  roleId: z.string().optional(),
+  tier: z.string().optional(),
+  message: z.string().min(1),
+});
+
+export const TeamsMigrationReportSchema = z.object({
+  version: z.literal(1),
+  migratedAt: z.number().int().nonnegative(),
+  issues: z.array(TeamsMigrationIssueSchema),
+  backupPaths: z.array(z.string()),
+  sourcePaths: z.array(z.string()),
+});
+
+/**
+ * Disk-backed migration state attached to `orch.teams.read` without changing
+ * the existing `teams` / `revision` / `source` shape.
+ */
+export const TeamsMigrationStatusSchema = z.object({
+  teams: z.array(TeamTopologySchema).nullable(),
+  source: z.enum(["teams", "migrated", "migration-failed", "defaults"]),
+  warnings: z.array(z.string()),
+  migration: TeamsMigrationReportSchema.nullable(),
+  recoveryRequired: z.boolean(),
+});
+export type TeamsMigrationStatus = z.infer<typeof TeamsMigrationStatusSchema>;
+
 // orch.wake — liveness/reconcile endpoint for the plugin server
 
 export const OrchWakeInputSchema = z.object({ runId: RunIdSchema.optional() });
@@ -138,7 +178,7 @@ export const orchWakeRpc = defineRpc({
   output: OrchWakeOutputSchema,
 });
 
-// orch.catalog — hosts and provider/model catalog for route validation
+// orch.catalog — raw hosts, provider/model catalog and global MCP status.
 
 export const OrchCatalogInputSchema = z.object({
   hostId: z.string().min(1).optional(),
@@ -196,14 +236,13 @@ export const orchRunDetailRpc = defineRpc({
   output: OrchRunDetailOutputSchema,
 });
 
-// orch.run.control — pause | resume | resume_captain_wake | close | set_mode | set_merge_strategy | gc
+// orch.run.control — pause | resume | resume_captain_wake | close | set_merge_strategy | gc
 
 const RunControlStateActionSchema = z.enum([
   "pause",
   "resume",
   "resume_captain_wake",
   "close",
-  "set_mode",
   "set_merge_strategy",
 ]);
 
@@ -227,11 +266,6 @@ export const OrchRunControlInputSchema = z.discriminatedUnion("action", [
     action: z.literal("close"),
     runId: RunIdSchema,
     reason: z.string().optional(),
-  }),
-  z.object({
-    action: z.literal("set_mode"),
-    runId: RunIdSchema,
-    mode: RunModeSchema,
   }),
   z.object({
     action: z.literal("set_merge_strategy"),
@@ -260,34 +294,6 @@ export const orchRunControlRpc = defineRpc({
   name: "orch.run.control",
   input: OrchRunControlInputSchema,
   output: OrchRunControlOutputSchema,
-});
-
-// orch.role.action — upgrade | retire
-
-export const OrchRoleActionInputSchema = z.discriminatedUnion("action", [
-  z.object({
-    action: z.literal("upgrade"),
-    runId: RunIdSchema,
-    role: z.string().min(1),
-    targetTier: z.string().min(1),
-    reason: z.string().min(1),
-  }),
-  z.object({
-    action: z.literal("retire"),
-    runId: RunIdSchema,
-    role: z.string().min(1),
-    reason: z.string().optional(),
-  }),
-]);
-
-export const OrchRoleActionOutputSchema = z.object({
-  action: z.enum(["upgrade", "retire"]),
-  run: RunStateSchema,
-});
-export const orchRoleActionRpc = defineRpc({
-  name: "orch.role.action",
-  input: OrchRoleActionInputSchema,
-  output: OrchRoleActionOutputSchema,
 });
 
 // orch.task.action — amend | reassign | cancel
@@ -380,13 +386,14 @@ export const orchApprovalResolveRpc = defineRpc({
   output: OrchApprovalResolveOutputSchema,
 });
 
-// orch.teams.read / orch.teams.save (host setting: logical-teams)
+// orch.teams.read / orch.teams.save (host settings document `teams` / teams.json)
 
 export const OrchTeamsReadInputSchema = z.object({});
 export const OrchTeamsReadOutputSchema = z.object({
   teams: z.array(TeamTopologySchema),
   revision: z.string().min(1).nullable(),
   source: HostSettingsSourceSchema,
+  migrationStatus: TeamsMigrationStatusSchema.optional(),
 });
 export const orchTeamsReadRpc = defineRpc({
   name: "orch.teams.read",
@@ -427,7 +434,7 @@ export const orchTeamsRenameRpc = defineRpc({
   output: OrchTeamsRenameOutputSchema,
 });
 
-// orch.teams.assist / orch.teams.assist.status (async job-based Team & Route customization)
+// orch.teams.assist / orch.teams.assist.status (async job-based Team work-config customization)
 
 export const OrchTeamsAssistTurnStatusSchema = z.enum([
   "completed",
@@ -460,7 +467,6 @@ export const OrchTeamsAssistInputSchema = z
     mode: OrchTeamsAssistModeSchema.optional(),
     recipeId: AssistRecipeIdSchema.optional(),
     teamsRevision: z.string().min(1).nullable().optional(),
-    routesRevision: z.string().min(1).nullable().optional(),
     /** When true (or omitted without waitMs), return immediately with jobId and status="running". */
     async: z.boolean().optional(),
     /** Optional bounded fast-wait in ms (capped server-side at <= 15_000) before returning job status. */
@@ -482,12 +488,9 @@ export const OrchTeamsAssistOutputSchema = z.object({
   validation: DryRunValidationSchema.optional(),
   requiresApply: z.boolean().optional(),
   candidateTeams: z.array(TeamTopologySchema).optional(),
-  candidateProfile: HostRouteProfileSchema.optional(),
   teamsRevision: z.string().min(1).nullable().optional(),
-  routesRevision: z.string().min(1).nullable().optional(),
   reply: z.string().optional(),
   teams: z.array(TeamTopologySchema).optional(),
-  profile: HostRouteProfileSchema.optional(),
   updated: z.boolean().optional(),
   turnStatus: OrchTeamsAssistTurnStatusSchema.optional(),
   error: z.string().optional(),
@@ -517,16 +520,13 @@ export const orchTeamsAssistStatusRpc = defineRpc({
 export const OrchTeamsAssistApplyInputSchema = z.object({
   jobId: z.string().min(1),
   teamsRevision: z.string().min(1).nullable().optional(),
-  routesRevision: z.string().min(1).nullable().optional(),
 });
 
 export const OrchTeamsAssistApplyOutputSchema = z.object({
   ok: z.boolean(),
   saved: z.boolean(),
   teams: z.array(TeamTopologySchema),
-  profile: HostRouteProfileSchema,
   teamsRevision: z.string().min(1),
-  routesRevision: z.string().min(1),
 });
 export type OrchTeamsAssistApplyOutput = z.infer<
   typeof OrchTeamsAssistApplyOutputSchema
@@ -536,36 +536,6 @@ export const orchTeamsAssistApplyRpc = defineRpc({
   name: "orch.teams.assist.apply",
   input: OrchTeamsAssistApplyInputSchema,
   output: OrchTeamsAssistApplyOutputSchema,
-});
-
-// orch.routes.read / orch.routes.save (host setting: host-routes)
-
-export const OrchRoutesReadInputSchema = z.object({});
-export const OrchRoutesReadOutputSchema = z.object({
-  profile: HostRouteProfileSchema,
-  revision: z.string().min(1).nullable(),
-  source: HostSettingsSourceSchema,
-});
-export const orchRoutesReadRpc = defineRpc({
-  name: "orch.routes.read",
-  input: OrchRoutesReadInputSchema,
-  output: OrchRoutesReadOutputSchema,
-});
-
-export const OrchRoutesSaveInputSchema = z.object({
-  profile: HostRouteProfileSchema,
-  revision: z.string().min(1).nullable().optional(),
-});
-
-export const OrchRoutesSaveOutputSchema = z.object({
-  profile: HostRouteProfileSchema,
-  saved: z.boolean(),
-  revision: z.string().min(1),
-});
-export const orchRoutesSaveRpc = defineRpc({
-  name: "orch.routes.save",
-  input: OrchRoutesSaveInputSchema,
-  output: OrchRoutesSaveOutputSchema,
 });
 
 export const OrchNoteReadInputSchema = z.object({
@@ -587,6 +557,7 @@ export const OrchCaptainCreateInputSchema = z.object({
   teamName: z.string().min(1).optional(),
   mode: RunModeSchema.optional(),
   gate: HumanGateSchema.optional(),
+  profileId: z.string().min(1).optional(),
   provider: z.string().min(1).optional(),
   model: z.string().min(1).optional(),
   thinking: z.string().min(1).optional(),
@@ -712,7 +683,6 @@ export const ORCH_RPCS = {
   "orch.runs.list": orchRunsListRpc,
   "orch.run.detail": orchRunDetailRpc,
   "orch.run.control": orchRunControlRpc,
-  "orch.role.action": orchRoleActionRpc,
   "orch.task.action": orchTaskActionRpc,
   "orch.merge.action": orchMergeActionRpc,
   "orch.approval.resolve": orchApprovalResolveRpc,
@@ -722,8 +692,6 @@ export const ORCH_RPCS = {
   "orch.teams.assist": orchTeamsAssistRpc,
   "orch.teams.assist.status": orchTeamsAssistStatusRpc,
   "orch.teams.assist.apply": orchTeamsAssistApplyRpc,
-  "orch.routes.read": orchRoutesReadRpc,
-  "orch.routes.save": orchRoutesSaveRpc,
   "orch.note.read": orchNoteReadRpc,
   "orch.captain.create": orchCaptainCreateRpc,
   "orch.workspace-team.read": orchWorkspaceTeamReadRpc,

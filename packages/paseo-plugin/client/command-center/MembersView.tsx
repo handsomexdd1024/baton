@@ -1,5 +1,5 @@
-import { useRef, useState } from "react";
-import { ActivityIndicator, Pressable, Text, View } from "react-native";
+import { useState } from "react";
+import { Pressable, Text, View } from "react-native";
 import { useTranslation } from "@getpaseo/plugin/client";
 import type {
   MemberCardItem,
@@ -37,15 +37,10 @@ export function MembersView({
   onOpenSession,
   onJumpToTask,
   onFilterTasksByRole,
-  onUpgradeMember,
   onResumeCaptainWake,
 }: MembersViewProps) {
   useTranslation(messages);
   const [retiredOpen, setRetiredOpen] = useState(false);
-  const [localUpgradingRoles, setLocalUpgradingRoles] = useState<
-    Readonly<Record<string, true>>
-  >({});
-  const upgradingRef = useRef<Set<string>>(new Set());
 
   const layout = { compact, platform: "web" as const };
   const fontSm = theme.fontSize?.sm ?? 12;
@@ -88,31 +83,10 @@ export function MembersView({
     theme.colors.accentForeground,
   );
 
-  const handleUpgrade = async (role: string, sampleTaskId: string): Promise<void> => {
-    if (!onUpgradeMember || upgradingRef.current.has(role) || pendingRole === role) {
-      return;
-    }
-    upgradingRef.current.add(role);
-    setLocalUpgradingRoles((prev) => ({ ...prev, [role]: true }));
-    try {
-      await onUpgradeMember(role, sampleTaskId);
-    } finally {
-      upgradingRef.current.delete(role);
-      setLocalUpgradingRoles((prev) => {
-        if (!(role in prev)) return prev;
-        const next = { ...prev };
-        delete next[role];
-        return next;
-      });
-    }
-  };
-
   const renderMemberCard = (member: MemberCardItem) => {
     const isHighlighted = focusedRole !== null && focusedRole === member.role;
     const topTask = member.activeTasks[0] ?? member.pendingTasks[0] ?? null;
     const openTaskCount = member.activeTasks.length + member.pendingTasks.length;
-    const isBusy =
-      pendingRole === member.role || localUpgradingRoles[member.role] === true;
     const needsAttention =
       member.state === "stalled" ||
       member.state === "offline" ||
@@ -128,7 +102,6 @@ export function MembersView({
 
     const headline =
       member.roleInstructionsHeadline.trim() ||
-      member.tierSummary.trim() ||
       tKey(locale, "members.noInstructions");
 
     const modelText = formatMemberModel(member, locale);
@@ -169,7 +142,7 @@ export function MembersView({
         key={member.role}
         testID={`orch-member-card-${member.role}`}
         accessibilityRole="summary"
-        accessibilityLabel={`${member.role} (${member.tier})`}
+        accessibilityLabel={member.role}
         style={{
           borderWidth: isHighlighted ? 2 : 1,
           borderColor,
@@ -209,26 +182,6 @@ export function MembersView({
             >
               {member.role}
             </Text>
-            <View
-              style={{
-                paddingHorizontal: 7,
-                paddingVertical: 2,
-                borderRadius: 6,
-                borderWidth: 1,
-                borderColor: theme.colors.border,
-                backgroundColor: theme.colors.surface2,
-              }}
-            >
-              <Text
-                style={{
-                  color: fgOnSurface2,
-                  fontSize: fontSm,
-                  fontWeight: "600",
-                }}
-              >
-                {member.tier}
-              </Text>
-            </View>
             {member.isRetired && member.hasOpenTasks ? (
               <View
                 testID={`orch-member-retired-open-${member.role}`}
@@ -297,7 +250,7 @@ export function MembersView({
           >
             {`${modelText}${hostSuffix} · ${headline}`}
           </Text>
-          {member.lastFallbackNote || degradedText ? (
+          {degradedText ? (
             <View
               style={{
                 flexDirection: "row",
@@ -306,44 +259,21 @@ export function MembersView({
                 gap: 6,
               }}
             >
-              {member.lastFallbackNote ? (
-                <Text
-                  testID={`orch-member-fallback-${member.role}`}
-                  selectable
-                  style={{
-                    color: warningOnSurface2,
-                    backgroundColor: theme.colors.surface2,
-                    borderWidth: 1,
-                    borderColor: theme.colors.statusWarning,
-                    borderRadius: 6,
+              <Text
+                style={{
+                  color: dangerOnSurface2,
+                  backgroundColor: theme.colors.surface2,
+                  borderWidth: 1,
+                  borderColor: theme.colors.statusDanger,
+                  borderRadius: 6,
                     paddingHorizontal: 6,
                     paddingVertical: 1,
                     fontSize: fontSm,
                     fontWeight: "600",
                   }}
                 >
-                  {tKey(locale, "members.fallbackBadge", {
-                    note: member.lastFallbackNote,
-                  })}
-                </Text>
-              ) : null}
-              {degradedText ? (
-                <Text
-                  style={{
-                    color: dangerOnSurface2,
-                    backgroundColor: theme.colors.surface2,
-                    borderWidth: 1,
-                    borderColor: theme.colors.statusDanger,
-                    borderRadius: 6,
-                    paddingHorizontal: 6,
-                    paddingVertical: 1,
-                    fontSize: fontSm,
-                    fontWeight: "600",
-                  }}
-                >
-                  {degradedText}
-                </Text>
-              ) : null}
+                {degradedText}
+              </Text>
             </View>
           ) : null}
         </View>
@@ -430,51 +360,6 @@ export function MembersView({
             </Pressable>
           ) : null}
 
-          {onUpgradeMember && topTask && !member.isRetired ? (
-            <Pressable
-              testID={`orch-member-upgrade-${member.role}`}
-              accessibilityRole="button"
-              accessibilityLabel={
-                member.canUpgrade === false
-                  ? tKey(locale, "members.upgradeUnavailableHint")
-                  : `${tKey(locale, "members.upgradeBtn")} ${member.role}`
-              }
-              accessibilityState={{
-                disabled: isBusy || member.canUpgrade === false,
-                busy: isBusy,
-              }}
-              disabled={isBusy || member.canUpgrade === false}
-              onPress={() => {
-                if (member.canUpgrade !== false) {
-                  void handleUpgrade(member.role, topTask.id);
-                }
-              }}
-              style={actionBtnStyle(
-                member.canUpgrade === false
-                  ? theme.colors.border
-                  : theme.colors.statusWarning,
-                isBusy || member.canUpgrade === false,
-                compact,
-              )}
-            >
-              {isBusy ? (
-                <ActivityIndicator size="small" color={warningOnSurface2} />
-              ) : null}
-              <Text
-                numberOfLines={1}
-                style={{
-                  color:
-                    member.canUpgrade === false
-                      ? mutedOnSurface2
-                      : warningOnSurface2,
-                  fontSize: fontSm,
-                  fontWeight: "600",
-                }}
-              >
-                {tKey(locale, "members.upgradeBtn")}
-              </Text>
-            </Pressable>
-          ) : null}
         </View>
       </View>
     );
@@ -587,26 +472,16 @@ export function MembersView({
                 >
                   {tKey(locale, "members.captainCardTitle")}
                 </Text>
-                <View
-                  style={{
-                    paddingHorizontal: 7,
-                    paddingVertical: 1,
-                    borderRadius: 6,
-                    borderWidth: 1,
-                    borderColor: theme.colors.border,
-                    backgroundColor: theme.colors.surface2,
-                  }}
-                >
+                {captain.provider || captain.model ? (
                   <Text
                     style={{
-                      color: accentOnSurface2,
+                      color: mutedOnSurface1,
                       fontSize: fontSm,
-                      fontWeight: "600",
                     }}
                   >
-                    {captain.tier}
+                    {formatMemberModel(captain, locale)}
                   </Text>
-                </View>
+                ) : null}
                 {captain.wakePaused ? (
                   <View
                     testID="orch-members-captain-wake-badge"

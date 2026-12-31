@@ -32,10 +32,7 @@ import {
   evaluateSharedSoftDispatchGate,
   verifyAndCompleteTask,
 } from "../src/engine-dispatch.js";
-import {
-  makeRouteProfile as makeBaseRouteProfile,
-  makeTopology as makeBaseTopology,
-} from "../../core/test/fixtures.js";
+import { makeTopology as makeBaseTopology } from "../../core/test/fixtures.js";
 
 const execFile = promisify(execFileCb);
 
@@ -47,20 +44,6 @@ const CAPTAIN_REF: AgentRef = {
 
 function makeTopology() {
   return makeBaseTopology();
-}
-
-function makeRouteProfile() {
-  const base = makeBaseRouteProfile();
-  return {
-    ...base,
-    tiers: {
-      ...base.tiers,
-      dev: {
-        ...base.tiers.dev!,
-        maxConcurrency: 4,
-      },
-    },
-  };
 }
 
 async function createTempRepo(): Promise<string> {
@@ -148,7 +131,6 @@ describe("Wave 1B: L1/L2 in-place dispatch scope locks, VerifyMutex, hot dirty f
       sweepIntervalMs: 0,
       now: () => nowMs,
       loadTeams: async () => ({ "default-dev": makeTopology() }),
-      loadRoutes: async () => makeRouteProfile(),
       logger: rec.logger,
     });
     engines.push(engine);
@@ -586,8 +568,11 @@ describe("Wave 1B: L1/L2 in-place dispatch scope locks, VerifyMutex, hot dirty f
       expect(res.isError).toBe(true);
       expect(res.data).toMatchObject({
         code: "ERR_TIER_LIMIT",
-        details: { recommendedMode: "contract" },
+        details: { feature: "mergeQueue", mode: "team", tier: "L2" },
       });
+      expect(res.data).not.toHaveProperty("details.recommendedMode");
+      expect((res.data as { nextSteps?: string[] }).nextSteps?.some((step) => step.includes("create a new Run"))).toBe(true);
+      expect((res.data as { nextSteps?: string[] }).nextSteps?.some((step) => step.includes("set_mode") || step.includes("promote"))).toBe(false);
     }
 
     const l1Rem = remediateCaptainError(
@@ -596,8 +581,9 @@ describe("Wave 1B: L1/L2 in-place dispatch scope locks, VerifyMutex, hot dirty f
       "add",
       { code: "ERR_TIER_LIMIT", message: "blocked", details: { mode: "delegation", tier: "L1" } },
     );
-    expect(l1Rem.hint).toContain("<=4");
-    expect(l1Rem.hint).toContain("SharedNotes");
+    expect(l1Rem.hint).toContain("launch-locked");
+    expect(l1Rem.nextSteps.some((step) => step.includes("create a new Run"))).toBe(true);
+    expect(l1Rem.nextSteps.some((step) => step.includes("set_mode") || step.includes("promote"))).toBe(false);
 
     const l2Rem = remediateCaptainError(
       await l2.engine.getRun(l2.runId),
@@ -605,9 +591,9 @@ describe("Wave 1B: L1/L2 in-place dispatch scope locks, VerifyMutex, hot dirty f
       "enqueue",
       { code: "ERR_TIER_LIMIT", message: "blocked", details: { mode: "team", tier: "L2" } },
     );
-    expect(l2Rem.hint).toContain("shared-soft");
-    expect(l2Rem.hint).toContain("<=3");
-    expect(l2Rem.hint).toContain("contract");
+    expect(l2Rem.hint).toContain("launch-locked");
+    expect(l2Rem.nextSteps.some((step) => step.includes("create a new Run"))).toBe(true);
+    expect(l2Rem.nextSteps.some((step) => step.includes("set_mode") || step.includes("promote"))).toBe(false);
   });
 
   it("W1-B1: propagates post-completion dirty fingerprints so all concurrent shared-soft writers and L2 review verdict pass while tampering still fails", async () => {
@@ -628,6 +614,7 @@ describe("Wave 1B: L1/L2 in-place dispatch scope locks, VerifyMutex, hot dirty f
           title: "Write A",
           objective: "write src/a.ts",
           role: "engineer-1",
+          reviewQuorum: 1,
           after: [],
           inScope: ["src/a.ts"],
           outOfScope: ["src/b.ts"],
@@ -1002,10 +989,10 @@ describe("Wave 1B: L1/L2 in-place dispatch scope locks, VerifyMutex, hot dirty f
     });
   });
 
-  it("W1-H4: orch_tasks(add) wires topology templateDefaultIsolation clamping with warning while explicit worktree still errors", async () => {
-    const { engine, runId } = await setup("team");
+  it("W1-H4: orch_tasks(add) defaults and clamps explicit worktree isolation to L2 shared-soft in place", async () => {
+    const { engine, repoRoot, runId } = await setup("team");
 
-    // No explicit isolation -> role template defaults to "worktree" -> silently clamped to "shared-soft" with warning.
+    // No explicit isolation -> flat default isolation for L2 resolves directly to "shared-soft" (no legacy role template).
     const clamped = await routeCaptainTool(
       engine,
       "orch_tasks",
@@ -1029,11 +1016,14 @@ describe("Wave 1B: L1/L2 in-place dispatch scope locks, VerifyMutex, hot dirty f
       CAPTAIN_REF,
     );
     expect(clamped.isError).toBeFalsy();
-    expect((clamped.data as { warnings?: string[] }).warnings?.some((w) => w.includes("Clamped role template isolation"))).toBe(true);
+    expect((clamped.data as { warnings?: string[] }).warnings ?? []).not.toEqual(
+      expect.arrayContaining([expect.stringContaining("template isolation")]),
+    );
     const snap = (await engine.getRun(runId))!;
     expect(snap.tasks["T-CLAMP"]?.isolation).toBe("shared-soft");
 
-    // Explicit isolation="worktree" -> hard ERR_TIER_LIMIT recommending "contract".
+    // Explicit isolation="worktree" is also normalized to L2's in-place shared-soft
+    // semantics; recovery never suggests dynamically migrating to L3.
     const explicit = await routeCaptainTool(
       engine,
       "orch_tasks",
@@ -1042,11 +1032,11 @@ describe("Wave 1B: L1/L2 in-place dispatch scope locks, VerifyMutex, hot dirty f
         runId,
         tasks: [
           {
-            id: "T-WT-FAIL",
+            id: "T-WT-CLAMPED",
             grade: "light",
             kind: "implementation",
             title: "Explicit worktree",
-            objective: "must fail",
+            objective: "clamp explicit worktree input",
             role: "engineer-1",
             inScope: ["src/wt.ts"],
             isolation: "worktree",
@@ -1055,11 +1045,12 @@ describe("Wave 1B: L1/L2 in-place dispatch scope locks, VerifyMutex, hot dirty f
       },
       CAPTAIN_REF,
     );
-    expect(explicit.isError).toBe(true);
-    expect(explicit.data).toMatchObject({
-      code: "ERR_TIER_LIMIT",
-      details: { recommendedMode: "contract" },
-    });
+    expect(explicit.isError, JSON.stringify(explicit.data)).toBeFalsy();
+    expect((explicit.data as { warnings?: string[] }).warnings?.some((w) => w.includes('"worktree" to "shared-soft"'))).toBe(true);
+    const afterExplicit = (await engine.getRun(runId))!;
+    expect(afterExplicit.mode).toBe("team");
+    expect(afterExplicit.tasks["T-WT-CLAMPED"]?.isolation).toBe("shared-soft");
+    expect(await gitBranchExists(repoRoot, afterExplicit.integrationBranch)).toBe(false);
   });
 
   it("W1-M1 & W1-M2: includes shared-soft verification/custom tasks in locks, serializes read-only tasks, and preserves same-taskId sibling runs", async () => {

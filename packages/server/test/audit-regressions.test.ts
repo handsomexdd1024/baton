@@ -23,7 +23,6 @@ import {
 import {
   CAPTAIN_OUTBOX_MAX_TEXT_CHARS,
   type AgentRef,
-  type HostRouteProfile,
   type MergeQueueEntry,
   type TaskContract,
   type TeamTopology,
@@ -40,8 +39,9 @@ import {
   verifyAndCompleteTask,
 } from "@baton/server";
 import {
-  makeRouteProfile,
+  makeMember,
   makeTaskInput,
+  makeTeamRole,
   makeTopology,
 } from "../../core/test/fixtures.js";
 import { isSameHostAsCaptain } from "../src/engine-dispatch.js";
@@ -77,110 +77,69 @@ function parseData(res: { data?: unknown; text: string }): Record<string, unknow
 }
 
 function makeAuditTopology(): TeamTopology {
-  const base = makeTopology();
-  return {
-    ...base,
+  return makeTopology({
     maxActiveMembers: 10,
-    tiers: {
-      ...base.tiers,
-      "no-fallback": {
-        summary: "Tier with no fallback routes",
-        requiredCapabilities: ["code"],
-      },
-    },
-    dynamicRoles: [
-      ...base.dynamicRoles,
-      {
-        pattern: "reviewer-*",
-        tier: "reviewer",
-        upgradeTiers: [],
-        maxInstances: 2,
-        isolation: "read-only",
-        toolPolicy: "read-only",
-        instructions: "Independent review via member_verdict.",
-      },
-      {
-        pattern: "cua-*",
-        tier: "cua",
-        upgradeTiers: [],
-        maxInstances: 2,
-        isolation: "remote-env",
-        toolPolicy: "scoped-writer",
-        instructions: "Remote artifact worker.",
-      },
-      {
-        pattern: "windows-ui-tester-*",
-        tier: "cua",
-        upgradeTiers: [],
-        maxInstances: 2,
-        isolation: "remote-env",
-        toolPolicy: "scoped-writer",
-        instructions: "Continuous remote Windows UI tester.",
-      },
-      {
-        pattern: "solo-*",
-        tier: "no-fallback",
-        upgradeTiers: [],
-        maxInstances: 2,
-        isolation: "worktree",
-        toolPolicy: "scoped-writer",
-        instructions: "No-fallback worker.",
-      },
-      {
-        pattern: "integrator",
-        tier: "lead",
-        upgradeTiers: [],
-        maxInstances: 1,
-        isolation: "worktree",
-        toolPolicy: "scoped-writer",
-        instructions: "Resolve merge conflicts and smoke failures.",
-      },
-    ],
-  };
-}
-
-function makeAuditRoutes(overrides?: { devMaxConcurrency?: number }): HostRouteProfile {
-  const base = makeRouteProfile();
-  return {
-    ...base,
-    tiers: {
-      ...base.tiers,
-      dev: {
-        ...base.tiers.dev!,
-        maxConcurrency: overrides?.devMaxConcurrency ?? 4,
-        fallback: [
-          {
-            provider: "anthropic",
-            model: "claude-sonnet-4",
-            reasoningEffort: "medium",
-            on: ["RATE_LIMIT", "TIMEOUT"],
-          },
-        ],
-      },
-      reviewer: {
-        ...base.tiers.reviewer!,
+    roles: [
+      ...makeTopology().roles.filter((role) => role.id !== "reviewer"),
+      makeTeamRole({
+        id: "reviewer",
+        permissions: "read-only",
+        allowBash: false,
         maxConcurrency: 2,
-      },
-      cua: {
-        ...base.tiers.cua!,
+        enabledInModes: ["delegation", "team", "contract"],
+        provider: "google",
+        model: "gemini-helium",
+        thinking: "high",
+        whenToUse: "Independent review via member_verdict.",
+      }),
+      makeTeamRole({
+        id: "cua",
+        permissions: "write",
+        allowBash: true,
+        maxConcurrency: 2,
+        enabledInModes: ["delegation", "team", "contract"],
         host: "exusiai",
-        os: "windows",
-        capabilities: ["gui"],
-        transportMode: "proxy-relay",
+        provider: "openai",
+        model: "gpt-5",
+        thinking: "medium",
+        whenToUse: "Remote artifact worker.",
+      }),
+      makeTeamRole({
+        id: "windows-ui-tester",
+        permissions: "write",
+        allowBash: true,
         maxConcurrency: 2,
-      },
-      "no-fallback": {
-        host: "local",
-        os: "linux",
-        capabilities: ["code"],
-        transportMode: "proxy-relay",
-        toolPolicy: "scoped-writer",
-        primary: { provider: "openai", model: "gpt-broken", reasoningEffort: "medium" },
-        fallback: [],
+        enabledInModes: ["delegation", "team", "contract"],
+        host: "exusiai",
+        provider: "openai",
+        model: "gpt-5",
+        thinking: "medium",
+        whenToUse: "Continuous remote Windows UI tester.",
+      }),
+      makeTeamRole({
+        id: "solo",
+        permissions: "write",
+        allowBash: true,
         maxConcurrency: 2,
-      },
-    },
-  };
+        enabledInModes: ["delegation", "team", "contract"],
+        provider: "openai",
+        model: "gpt-broken",
+        thinking: "medium",
+        whenToUse: "No-fallback worker.",
+      }),
+      makeTeamRole({
+        id: "integrator",
+        permissions: "write",
+        allowBash: true,
+        maxConcurrency: 1,
+        enabledInModes: ["delegation", "team", "contract"],
+        provider: "openai",
+        model: "gpt-5",
+        thinking: "medium",
+        whenToUse: "Resolve merge conflicts and smoke failures.",
+      }),
+    ],
+  });
 }
 
 function findFirstPrivateIpv4(): string | null {
@@ -226,7 +185,7 @@ describe("Audit regressions (server engine, tool routers & HTTP IPC)", () => {
       workspaceId: "ws-audit",
       title: "captain",
       cwd: null,
-      endpoint: { provider: "openai", model: "gpt-5" },
+      endpoint: { host: "local", provider: "openai", model: "gpt-5" },
       systemPrompt: "captain",
       initialPrompt: "",
       env: {},
@@ -240,7 +199,6 @@ describe("Audit regressions (server engine, tool routers & HTTP IPC)", () => {
     repoRoot?: string;
     driver?: MockHostDriver;
     now?: () => number;
-    routes?: HostRouteProfile;
     teams?: Record<string, TeamTopology>;
     livenessPolicy?: { maxL1Reminders: number; zeroByteStallMs: number; idleGraceMs: number };
     captainDebounceMs?: number;
@@ -279,7 +237,6 @@ describe("Audit regressions (server engine, tool routers & HTTP IPC)", () => {
       now: opts?.now,
       livenessPolicy: opts?.livenessPolicy,
       loadTeams: async () => opts?.teams ?? { "default-dev": makeAuditTopology() },
-      loadRoutes: async () => opts?.routes ?? makeAuditRoutes(),
     });
     if (opts?.autoStart !== false) {
       await engine.start();
@@ -319,15 +276,17 @@ describe("Audit regressions (server engine, tool routers & HTTP IPC)", () => {
     opts?: {
       budget?: { maxWallTimeMs?: number; maxTotalAttempts?: number; maxRepairRoundsGlobal?: number };
       smokeCommands?: string[];
+      mode?: "team" | "contract";
     },
   ) {
     const run = await rig.engine.createRun({
       runId,
       repoRoot: rig.repoRoot,
       teamName: "default-dev",
-      mode: "contract",
+      mode: opts?.mode ?? "contract",
       gate: "risk-gate",
       captainRef: rig.captainRef,
+      testAuthorExempt: true,
       ...(opts?.budget ? { budget: opts.budget } : {}),
       integrationSmokeCommands: opts?.smokeCommands ?? ['node -e "process.exit(0)"'],
     });
@@ -356,6 +315,7 @@ describe("Audit regressions (server engine, tool routers & HTTP IPC)", () => {
             id: "t-impl",
             title: "Impl for AUD-03",
             role: "engineer-1",
+            reviewQuorum: 1,
             inScope: ["src/app.ts"],
             verifyCommands: ['node -e "process.exit(0)"'],
             maxRepairRounds: 2,
@@ -469,7 +429,8 @@ describe("Audit regressions (server engine, tool routers & HTTP IPC)", () => {
     expect(afterMergeMsgs.some((m) => m.includes("[merge_succeeded]"))).toBe(true);
     expect(afterMergeMsgs.some((m) => m.includes("terminal") || m.includes("[run_ready_to_deliver]"))).toBe(true);
 
-    // Merge conflict wakes Captain & spawns integrate-* with non-empty inScope
+    // Merge conflict wakes Captain and reopens the original task under debugger,
+    // preserving its taskId/branch/worktree lineage instead of spawning integrate-*.
     const conflictRun = await createActiveRun(rig, "run-aud03-conflict");
     const conflictWt = await rig.worktrees.provisionWorkspace(
       conflictRun.runId,
@@ -541,11 +502,12 @@ describe("Audit regressions (server engine, tool routers & HTTP IPC)", () => {
     await flushMicrotasks();
     expect(captainMessages(rig.driver, rig.captainRef).some((m) => m.includes("[merge_conflict]"))).toBe(true);
     const afterConf = (await rig.engine.getRun(conflictRun.runId))!;
-    const fixTask = Object.values(afterConf.tasks).find((t) => t.id.startsWith("integrate-t-conf-"));
-    expect(fixTask).toBeDefined();
-    expect(fixTask!.inScope.length).toBeGreaterThan(0);
+    const fixTask = afterConf.tasks["t-conf"];
+    expect(fixTask).toMatchObject({ kind: "repair", role: "debugger", repairRound: 1 });
+    expect(fixTask!.inScope).toContain("src/app.ts");
+    expect(afterConf.mergeQueue.find((entry) => entry.id === "mq-conf")?.status).toBe("aborted");
 
-    // Smoke failure wakes Captain & spawns smoke-fix-*
+    // Smoke failure uses the same-lineage debugger recovery rather than smoke-fix-*.
     const smokeRun = await createActiveRun(rig, "run-aud03-smoke", {
       smokeCommands: ['node -e "process.exit(1)"'],
     });
@@ -610,7 +572,8 @@ describe("Audit regressions (server engine, tool routers & HTTP IPC)", () => {
       ),
     ).toBe(true);
     const afterSmoke = (await rig.engine.getRun(smokeRun.runId))!;
-    expect(Object.values(afterSmoke.tasks).some((t) => t.id.startsWith("smoke-fix-t-smoke-"))).toBe(true);
+    expect(afterSmoke.tasks["t-smoke"]).toMatchObject({ kind: "repair", role: "debugger", repairRound: 1 });
+    expect(afterSmoke.mergeQueue.find((entry) => entry.id === "mq-smoke")?.status).toBe("aborted");
 
     // Budget pause (under non-auto risk-gate!) pauses run & wakes Captain (AUD-03 + AUD-22)
     const budgetRun = await createActiveRun(rig, "run-aud03-budget", {
@@ -635,6 +598,7 @@ describe("Audit regressions (server engine, tool routers & HTTP IPC)", () => {
       mode: "contract",
       gate: "risk-gate",
       captainRef: rig.captainRef,
+      testAuthorExempt: true,
     });
     await coldRig.store.withRunLock(coldRun.runId, async () => {
       const cur = (await coldRig.store.loadSnapshot(coldRun.runId))!;
@@ -704,6 +668,7 @@ describe("Audit regressions (server engine, tool routers & HTTP IPC)", () => {
             kind: "research",
             title: "Shared-soft task",
             role: "engineer-1",
+            reviewQuorum: 1,
             isolation: "shared-soft",
             inScope: ["src/app.ts"],
             verifyCommands: [],
@@ -724,6 +689,7 @@ describe("Audit regressions (server engine, tool routers & HTTP IPC)", () => {
             kind: "verification",
             title: "Artifact bundle task",
             role: "cua-1",
+            reviewQuorum: 1,
             isolation: "remote-env",
             inScope: [],
             verifyCommands: [],
@@ -922,6 +888,7 @@ describe("Audit regressions (server engine, tool routers & HTTP IPC)", () => {
             id: "t-write",
             title: "Write task",
             role: "engineer-1",
+            reviewQuorum: 1,
             inScope: ["src/app.ts"],
             verifyCommands: [],
           }),
@@ -950,7 +917,7 @@ describe("Audit regressions (server engine, tool routers & HTTP IPC)", () => {
     );
 
     const s0 = (await rig.engine.getRun(run.runId))!;
-    const devBefore = rig.engine.concurrency.activeCount("dev");
+    const devBefore = rig.engine.concurrency.activeCount("engineer");
     expect(devBefore).toBe(1);
 
     // AUD-20: read-only review turn_finished must NOT trigger L2 stall
@@ -978,7 +945,7 @@ describe("Audit regressions (server engine, tool routers & HTTP IPC)", () => {
     const afterWriteTurn = (await rig.engine.getRun(run.runId))!;
     expect(afterWriteTurn.leases[engAtt]?.status).toBe("stalled");
     expect(afterWriteTurn.tasks["t-write"]?.status).toBe("escalated");
-    expect(rig.engine.concurrency.activeCount("dev")).toBe(0);
+    expect(rig.engine.concurrency.activeCount("engineer")).toBe(0);
 
     // AUD-21: host offline releases cua slot, sets task to todo & member offline
     const remoteAtt = s0.tasks["t-remote"]!.activeAttemptId!;
@@ -1019,6 +986,7 @@ describe("Audit regressions (server engine, tool routers & HTTP IPC)", () => {
             id: "t-w",
             title: "Work",
             role: "engineer-1",
+            reviewQuorum: 1,
             inScope: ["src/app.ts"],
             verifyCommands: [],
           }),
@@ -1046,7 +1014,7 @@ describe("Audit regressions (server engine, tool routers & HTTP IPC)", () => {
     // Pause run via unified pauseRun
     const paused = await rig.engine.pauseRun(run.runId, "operator pause");
     expect(paused.ok).toBe(true);
-    expect(rig.engine.concurrency.activeCount("dev")).toBe(0);
+    expect(rig.engine.concurrency.activeCount("engineer")).toBe(0);
 
     const calls = [
       rig.router.callMemberTool(
@@ -1109,6 +1077,7 @@ describe("Audit regressions (server engine, tool routers & HTTP IPC)", () => {
             id: "t-ret",
             title: "Retired role task",
             role: "engineer-2",
+            after: ["t-busy-1"],
             inScope: ["src/ret.ts"],
             verifyCommands: [],
           }),
@@ -1122,12 +1091,30 @@ describe("Audit regressions (server engine, tool routers & HTTP IPC)", () => {
     expect(s0.tasks["t-busy-1"]?.status).toBe("doing");
     expect(s0.tasks["t-busy-2"]?.status).toBe("todo");
 
-    // Retire engineer-2 and clear t-ret back to todo
-    await rig.router.callCaptainTool(
-      "orch_role",
-      { action: "retire", runId: run.runId, role: "engineer-2", reason: "test retired guard" },
-      rig.captainRef,
-    );
+    // Seed a retired engineer-2 member (post-Run-close lifecycle state) and make t-ret ready.
+    await rig.store.withRunLock(run.runId, async () => {
+      const cur = (await rig.store.loadSnapshot(run.runId))!;
+      const retTask = cur.tasks["t-ret"]!;
+      const retRef: AgentRef = {
+        hostId: "local",
+        workspaceId: rig.captainRef.workspaceId,
+        agentId: "ag-aud23-retired-engineer-2",
+      };
+      await rig.engine.persistAndEmit(
+        {
+          ...cur,
+          members: {
+            ...cur.members,
+            "engineer-2": makeMember("engineer-2", retRef, { state: "retired" }),
+          },
+          tasks: {
+            ...cur.tasks,
+            "t-ret": { ...retTask, after: [], status: "todo", activeAttemptId: null },
+          },
+        },
+        [],
+      );
+    });
     const spawnsBefore = rig.driver.calls.filter(
       (c) => c.method === "spawnAgent" && c.spec.role === "engineer-2",
     ).length;
@@ -1146,18 +1133,7 @@ describe("Audit regressions (server engine, tool routers & HTTP IPC)", () => {
   });
 
   it("AUD-25: idle reuse issues lease BEFORE sendMessage (full initial task packet) and rolls back lease/slot/pendingDeliveries if sendMessage fails", async () => {
-    const baseRoutes = makeAuditRoutes();
-    const proxyDevRoutes: HostRouteProfile = {
-      ...baseRoutes,
-      tiers: {
-        ...baseRoutes.tiers,
-        dev: {
-          ...baseRoutes.tiers.dev!,
-          transportMode: "proxy-relay",
-        },
-      },
-    };
-    const rig = await createRig({ routes: proxyDevRoutes });
+    const rig = await createRig();
     const run = await createActiveRun(rig, "run-aud25");
 
     await rig.router.callCaptainTool(
@@ -1250,7 +1226,7 @@ describe("Audit regressions (server engine, tool routers & HTTP IPC)", () => {
     expect(capturedPacket).toContain("src/app.ts");
     expect(afterFail.tasks["t-1-repair-r1"]?.status).toBe("todo");
     expect(afterFail.tasks["t-1-repair-r1"]?.activeAttemptId).toBeNull();
-    expect(rig.engine.concurrency.activeCount("dev")).toBe(0);
+    expect(rig.engine.concurrency.activeCount("engineer")).toBe(0);
     expect(
       afterFail.members["engineer-1"]?.pendingDeliveries.some((m) => m.text === "delta-mail-item"),
     ).toBe(true);
@@ -1263,11 +1239,17 @@ describe("Audit regressions (server engine, tool routers & HTTP IPC)", () => {
     expect(afterOk.members["engineer-1"]?.pendingDeliveries).toHaveLength(0);
   });
 
-  it("AUD-26: member_task(claim) enforces tier concurrency limit with ERR_CONCURRENCY_LIMIT", async () => {
-    const rig = await createRig({ routes: makeAuditRoutes({ devMaxConcurrency: 1 }) });
+  it("AUD-26: member_task(claim) enforces flat role maxConcurrency limit with ERR_CONCURRENCY_LIMIT", async () => {
+    const baseTeam = makeAuditTopology();
+    const singleSlotTopology = makeTopology({
+      ...baseTeam,
+      roles: baseTeam.roles.map((role) =>
+        role.id === "engineer" ? { ...role, maxConcurrency: 1 } : role,
+      ),
+    });
+    const rig = await createRig({ teams: { "default-dev": singleSlotTopology } });
     const run = await createActiveRun(rig, "run-aud26");
 
-    // Pre-populate two todo tasks and two idle members in dev tier without dispatching yet
     await rig.store.withRunLock(run.runId, async () => {
       const cur = (await rig.store.loadSnapshot(run.runId))!;
       const added = addTasksToRun(
@@ -1281,36 +1263,24 @@ describe("Audit regressions (server engine, tool routers & HTTP IPC)", () => {
       if (!added.ok) throw new Error(added.error.message);
       const ref1: AgentRef = { hostId: "local", workspaceId: "ws-audit", agentId: "eng-1-claim" };
       const ref2: AgentRef = { hostId: "local", workspaceId: "ws-audit", agentId: "eng-2-claim" };
+      const makeIdleMember = (role: string, ref: AgentRef) => ({
+        role,
+        agentRef: ref,
+        state: "idle",
+        activeTaskId: null,
+        activeAttemptId: null,
+        pendingDeliveries: [],
+        transportMode: "direct-mcp",
+        degradedCapabilities: [],
+        spawnedAt: Date.now(),
+        lastSeenAt: Date.now(),
+      });
       await rig.engine.persistAndEmit(
         {
           ...added.value.state,
           members: {
-            "engineer-1": {
-              role: "engineer-1",
-              tier: "dev",
-              agentRef: ref1,
-              state: "idle",
-              activeTaskId: null,
-              activeAttemptId: null,
-              pendingDeliveries: [],
-              transportMode: "proxy-relay",
-              degradedCapabilities: [],
-              spawnedAt: Date.now(),
-              lastSeenAt: Date.now(),
-            },
-            "engineer-2": {
-              role: "engineer-2",
-              tier: "dev",
-              agentRef: ref2,
-              state: "idle",
-              activeTaskId: null,
-              activeAttemptId: null,
-              pendingDeliveries: [],
-              transportMode: "proxy-relay",
-              degradedCapabilities: [],
-              spawnedAt: Date.now(),
-              lastSeenAt: Date.now(),
-            },
+            "engineer-1": makeIdleMember("engineer-1", ref1),
+            "engineer-2": makeIdleMember("engineer-2", ref2),
           },
         },
         added.value.events,
@@ -1327,7 +1297,7 @@ describe("Audit regressions (server engine, tool routers & HTTP IPC)", () => {
       ref1,
     );
     expect(c1.isError).toBe(false);
-    expect(rig.engine.concurrency.activeCount("dev")).toBe(1);
+    expect(rig.engine.concurrency.activeCount("engineer")).toBe(1);
 
     const c2 = await rig.router.callMemberTool(
       "member_task",
@@ -1336,7 +1306,8 @@ describe("Audit regressions (server engine, tool routers & HTTP IPC)", () => {
     );
     expect(c2.isError).toBe(true);
     expect(c2.text).toContain("ERR_CONCURRENCY_LIMIT");
-    expect(rig.engine.concurrency.activeCount("dev")).toBe(1);
+    expect(c2.text).toContain("max=1");
+    expect(rig.engine.concurrency.activeCount("engineer")).toBe(1);
   });
 
   it("AUD-27: member_report(blocker) wakes captain via outbox and member_task(done) preserves foreign-epoch pendingDeliveries", async () => {
@@ -1466,8 +1437,7 @@ describe("Audit regressions (server engine, tool routers & HTTP IPC)", () => {
     const after = (await rig.engine.getRun(run.runId))!;
     expect(after.tasks["t-nofb"]?.status).toBe("escalated");
     expect(after.tasks["t-nofb"]?.activeAttemptId).toBeNull();
-    expect(rig.engine.getFallbackEndpoint(run.runId, "t-nofb")).toBeUndefined();
-    expect(rig.engine.concurrency.activeCount("no-fallback")).toBe(0);
+    expect(rig.engine.concurrency.activeCount("solo")).toBe(0);
     expect(
       captainMessages(rig.driver, rig.captainRef).some(
         (m) => m.includes("[provider_error]") && m.includes("escalated"),
@@ -1590,11 +1560,36 @@ describe("Audit regressions (server engine, tool routers & HTTP IPC)", () => {
     const rig = await createRig();
     const run = await createActiveRun(rig, "run-shared-notes");
 
-    await rig.router.callCaptainTool(
-      "orch_role",
-      { action: "spawn", runId: run.runId, role: "engineer-1", tier: "dev" },
-      rig.captainRef,
+    const addWarmup = parseData(
+      await rig.router.callCaptainTool(
+        "orch_tasks",
+        {
+          action: "add",
+          runId: run.runId,
+          tasks: [
+            makeTaskInput({
+              id: "t-notes-warmup",
+              kind: "research",
+              title: "Notes member warmup",
+              role: "engineer-1",
+              isolation: "read-only",
+              inScope: [],
+              verifyCommands: [],
+            }),
+          ],
+        },
+        rig.captainRef,
+      ),
     );
+    expect(addWarmup.ok).toBe(true);
+    const cancelWarmup = parseData(
+      await rig.router.callCaptainTool(
+        "orch_tasks",
+        { action: "cancel", runId: run.runId, taskId: "t-notes-warmup", reason: "idle member for notes" },
+        rig.captainRef,
+      ),
+    );
+    expect(cancelWarmup.ok).toBe(true);
     const s0 = (await rig.engine.getRun(run.runId))!;
     const ref1 = s0.members["engineer-1"]!.agentRef;
 
@@ -1842,6 +1837,7 @@ describe("Audit regressions (server engine, tool routers & HTTP IPC)", () => {
       gate: "risk-gate",
       captainRef: rig.captainRef,
       integrationSmokeCommands: [],
+      testAuthorExempt: true,
     });
     expect(defaulted.mergeStrategy).toBe("merge");
 
@@ -1855,6 +1851,7 @@ describe("Audit regressions (server engine, tool routers & HTTP IPC)", () => {
         gate: "risk-gate",
         mergeStrategy: "rebase",
         integrationSmokeCommands: [],
+        testAuthorExempt: true,
       },
       rig.captainRef,
     );
@@ -1923,6 +1920,7 @@ describe("Audit regressions (server engine, tool routers & HTTP IPC)", () => {
       gate: "risk-gate",
       captainRef: rig.captainRef,
       integrationSmokeCommands: [],
+      testAuthorExempt: true,
     });
     expect(run.mergeStrategy).toBe("merge");
     await rig.router.callCaptainTool(
@@ -2051,18 +2049,14 @@ describe("Audit regressions (server engine, tool routers & HTTP IPC)", () => {
     );
   });
 
-  it("normalizes sameHostAsCaptain across casing, whitespace, and unambiguous host aliases, and threads parentAgentId on dispatch and orch_role spawn", async () => {
-    const baseRoutes = makeAuditRoutes();
-    const aliasedRoutes: HostRouteProfile = {
-      ...baseRoutes,
-      tiers: {
-        ...baseRoutes.tiers,
-        dev: {
-          ...baseRoutes.tiers.dev!,
-          host: " Local Dev ",
-        },
-      },
-    };
+  it("normalizes sameHostAsCaptain across casing, whitespace, and unambiguous host aliases, and threads parentAgentId on flat task dispatch", async () => {
+    const aliasBase = makeAuditTopology();
+    const aliasedTeam = makeTopology({
+      ...aliasBase,
+      roles: aliasBase.roles.map((role) =>
+        role.id === "engineer" ? { ...role, host: " Local Dev " } : role,
+      ),
+    });
     const driver = new MockHostDriver({
       hosts: [
         {
@@ -2090,16 +2084,13 @@ describe("Audit regressions (server engine, tool routers & HTTP IPC)", () => {
     });
     const rig = await createRig({
       driver,
-      routes: aliasedRoutes,
+      teams: { "default-dev": aliasedTeam },
     });
-    // Test helper matching directly while `"local dev"` uniquely aliases `"local"`
-    // and `"Shared Label"` ambiguously matches two remote hosts.
     expect(await isSameHostAsCaptain(rig.engine, "LOCAL", "local")).toBe(true);
     expect(await isSameHostAsCaptain(rig.engine, " Local Dev ", "local")).toBe(true);
     expect(await isSameHostAsCaptain(rig.engine, "Shared Label", "remote-a")).toBe(false);
     expect(await isSameHostAsCaptain(rig.engine, "remote-a", "local")).toBe(false);
 
-    // Route spawnAgent through `" Local Dev "` without adding a duplicate ambiguous host entry.
     const originalSpawn = rig.driver.spawnAgent.bind(rig.driver);
     const originalListProviders = rig.driver.listProviders.bind(rig.driver);
     vi.spyOn(rig.driver, "listProviders").mockImplementation(async (hostId) =>
@@ -2114,7 +2105,6 @@ describe("Audit regressions (server engine, tool routers & HTTP IPC)", () => {
 
     const run = await createActiveRun(rig, "run-same-host-norm");
 
-    // 1) dispatchReadyTasks path
     await rig.router.callCaptainTool(
       "orch_tasks",
       {
@@ -2142,18 +2132,26 @@ describe("Audit regressions (server engine, tool routers & HTTP IPC)", () => {
       expect(dispatchSpawn.spec.labels["orchestrator.parent"]).toBe(rig.captainRef.agentId);
     }
 
-    // 2) orch_role(action="spawn") path
     const roleSpawnRes = await rig.router.callCaptainTool(
-      "orch_role",
+      "orch_tasks",
       {
-        action: "spawn",
+        action: "add",
         runId: run.runId,
-        role: "engineer-2",
-        tier: "dev",
+        tasks: [
+          makeTaskInput({
+            id: "t-same-host-role-2",
+            kind: "research",
+            title: "Same host dispatched role 2",
+            role: "engineer-2",
+            isolation: "read-only",
+            inScope: [],
+            verifyCommands: [],
+          }),
+        ],
       },
       rig.captainRef,
     );
-    expect(roleSpawnRes.isError).toBeFalsy();
+    expect(roleSpawnRes.isError, roleSpawnRes.text).toBeFalsy();
     const roleSpawn = rig.driver.calls.find(
       (c) => c.method === "spawnAgent" && c.spec.role === "engineer-2",
     );
@@ -2164,17 +2162,13 @@ describe("Audit regressions (server engine, tool routers & HTTP IPC)", () => {
       expect(roleSpawn.spec.labels["orchestrator.parent"]).toBe(rig.captainRef.agentId);
     }
 
-    // 3) Cross-host route must NOT pass captain workspaceId/parentAgentId
-    const crossRoutes: HostRouteProfile = {
-      ...baseRoutes,
-      tiers: {
-        ...baseRoutes.tiers,
-        dev: {
-          ...baseRoutes.tiers.dev!,
-          host: "remote-a",
-        },
-      },
-    };
+    const crossBase = makeAuditTopology();
+    const crossTeam = makeTopology({
+      ...crossBase,
+      roles: crossBase.roles.map((role) =>
+        role.id === "engineer" ? { ...role, host: "remote-a" } : role,
+      ),
+    });
     const crossDriver = new MockHostDriver({
       hosts: [
         { hostId: "local", label: "Local", online: true, os: "linux", capabilities: ["git", "node", "shell"] },
@@ -2183,12 +2177,13 @@ describe("Audit regressions (server engine, tool routers & HTTP IPC)", () => {
     });
     const crossRig = await createRig({
       driver: crossDriver,
-      routes: crossRoutes,
+      teams: { "default-dev": crossTeam },
     });
+    const engineerRole = crossBase.roles.find((role) => role.id === "engineer")!;
     crossRig.driver.addProvider({
       hostId: "remote-a",
-      provider: baseRoutes.tiers.dev!.primary.provider,
-      models: [baseRoutes.tiers.dev!.primary.model],
+      provider: engineerRole.provider,
+      models: [engineerRole.model],
       capabilities: {
         supportsReasoningEffort: true,
         supportsToolPolicies: true,
@@ -2199,16 +2194,25 @@ describe("Audit regressions (server engine, tool routers & HTTP IPC)", () => {
     });
     const crossRun = await createActiveRun(crossRig, "run-cross-host");
     const crossRoleRes = await crossRig.router.callCaptainTool(
-      "orch_role",
+      "orch_tasks",
       {
-        action: "spawn",
+        action: "add",
         runId: crossRun.runId,
-        role: "engineer-1",
-        tier: "dev",
+        tasks: [
+          makeTaskInput({
+            id: "t-cross-host",
+            kind: "research",
+            title: "Cross host research",
+            role: "engineer-1",
+            isolation: "read-only",
+            inScope: [],
+            verifyCommands: [],
+          }),
+        ],
       },
       crossRig.captainRef,
     );
-    expect(crossRoleRes.isError).toBeFalsy();
+    expect(crossRoleRes.isError, crossRoleRes.text).toBeFalsy();
     const crossSpawn = crossRig.driver.calls.find(
       (c) => c.method === "spawnAgent" && c.spec.role === "engineer-1",
     );
@@ -2226,12 +2230,37 @@ describe("Audit regressions (server engine, tool routers & HTTP IPC)", () => {
     });
     const run = await createActiveRun(rig, "run-comm-push-flow");
 
-    // Spawn idle engineer-2 and working engineer-1 with task t-push (2 active members -> buffer limit 2)
-    await rig.router.callCaptainTool(
-      "orch_role",
-      { action: "spawn", runId: run.runId, role: "engineer-2", tier: "dev" },
-      rig.captainRef,
+    // Warm up idle engineer-2 via a task + cancel, then dispatch working engineer-1 with t-push.
+    const warmup2 = parseData(
+      await rig.router.callCaptainTool(
+        "orch_tasks",
+        {
+          action: "add",
+          runId: run.runId,
+          tasks: [
+            makeTaskInput({
+              id: "t-push-idle-warmup",
+              kind: "research",
+              title: "Idle member warmup",
+              role: "engineer-2",
+              isolation: "read-only",
+              inScope: [],
+              verifyCommands: [],
+            }),
+          ],
+        },
+        rig.captainRef,
+      ),
     );
+    expect(warmup2.ok).toBe(true);
+    const cancelWarmup2 = parseData(
+      await rig.router.callCaptainTool(
+        "orch_tasks",
+        { action: "cancel", runId: run.runId, taskId: "t-push-idle-warmup", reason: "keep idle for broadcast" },
+        rig.captainRef,
+      ),
+    );
+    expect(cancelWarmup2.ok).toBe(true);
     await rig.router.callCaptainTool(
       "orch_tasks",
       {
@@ -2340,6 +2369,7 @@ describe("Audit regressions (server engine, tool routers & HTTP IPC)", () => {
               id: "t-plan",
               title: "Plan task",
               role: "engineer-1",
+              reviewQuorum: 1,
               planApprovalRequired: true,
               inScope: ["src/app.ts"],
               verifyCommands: [],
@@ -2739,6 +2769,7 @@ describe("Audit regressions (server engine, tool routers & HTTP IPC)", () => {
       gate: "risk-gate",
       captainRef: rig.captainRef,
       integrationSmokeCommands: ['node -e "process.exit(0)"'],
+      testAuthorExempt: true,
     });
     await rig.router.callCaptainTool(
       "orch_run",
@@ -2756,6 +2787,7 @@ describe("Audit regressions (server engine, tool routers & HTTP IPC)", () => {
             id: "t-solo",
             title: "Solo",
             role: "engineer-1",
+            reviewQuorum: 1,
             isolation: "worktree",
             inScope: ["src/app.ts"],
             verifyCommands: [],
@@ -2999,14 +3031,27 @@ describe("Audit regressions (server engine, tool routers & HTTP IPC)", () => {
     });
     const run = await createActiveRun(rig, "run-dyn-buffer");
 
-    // Spawn 4 active members -> max(10, ceil(4 * 0.75)) = 10
-    for (const role of ["engineer-1", "engineer-2", "engineer-3", "engineer-4"]) {
-      await rig.router.callCaptainTool(
-        "orch_role",
-        { action: "spawn", runId: run.runId, role, tier: "dev" },
-        rig.captainRef,
-      );
-    }
+    // Dispatch 4 active members -> max(10, ceil(4 * 0.75)) = 10
+    const spawnBatch = await rig.router.callCaptainTool(
+      "orch_tasks",
+      {
+        action: "add",
+        runId: run.runId,
+        tasks: ["engineer-1", "engineer-2", "engineer-3", "engineer-4"].map((role, idx) =>
+          makeTaskInput({
+            id: `t-dyn-${idx + 1}`,
+            kind: "research",
+            title: `Dynamic buffer member ${idx + 1}`,
+            role,
+            isolation: "read-only",
+            inScope: [],
+            verifyCommands: [],
+          }),
+        ),
+      },
+      rig.captainRef,
+    );
+    expect(spawnBatch.isError, spawnBatch.text).toBeFalsy();
     const s0 = (await rig.engine.getRun(run.runId))!;
     const ref1 = s0.members["engineer-1"]!.agentRef;
 
@@ -3075,21 +3120,27 @@ describe("Audit regressions (server engine, tool routers & HTTP IPC)", () => {
     const rig = await createRig({ captainDebounceMs: 0 });
     const run = await createActiveRun(rig, "run-stage2a-quotas");
 
-    // Spawn 6 active members (engineer-1..4 + reviewer-1..2) -> watermark uses N=6 -> ceil(0.75*6) = 5
-    for (const [role, tier] of [
-      ["engineer-1", "dev"],
-      ["engineer-2", "dev"],
-      ["engineer-3", "dev"],
-      ["engineer-4", "dev"],
-      ["reviewer-1", "reviewer"],
-      ["reviewer-2", "reviewer"],
-    ] as const) {
-      await rig.router.callCaptainTool(
-        "orch_role",
-        { action: "spawn", runId: run.runId, role, tier },
-        rig.captainRef,
-      );
-    }
+    // Dispatch 6 active members (engineer-1..4 + reviewer-1..2) -> watermark uses N=6 -> ceil(0.75*6) = 5
+    const spawnBatch = await rig.router.callCaptainTool(
+      "orch_tasks",
+      {
+        action: "add",
+        runId: run.runId,
+        tasks: ["engineer-1", "engineer-2", "engineer-3", "engineer-4", "reviewer-1", "reviewer-2"].map((role, idx) =>
+          makeTaskInput({
+            id: `t-watermark-${idx + 1}`,
+            kind: "research",
+            title: `Watermark member ${idx + 1}`,
+            role,
+            isolation: "read-only",
+            inScope: [],
+            verifyCommands: [],
+          }),
+        ),
+      },
+      rig.captainRef,
+    );
+    expect(spawnBatch.isError, spawnBatch.text).toBeFalsy();
     // Add 4 retired members directly in snapshot and verify they are excluded from N
     await rig.store.withRunLock(run.runId, async () => {
       const cur = (await rig.store.loadSnapshot(run.runId))!;
@@ -3098,12 +3149,11 @@ describe("Audit regressions (server engine, tool routers & HTTP IPC)", () => {
           `retired-${idx}`,
           {
             role: `retired-${idx}`,
-            tier: "dev",
             agentRef: { hostId: "local", workspaceId: "ws-audit", agentId: `ag-ret-${idx}` },
             state: "retired" as const,
             activeTaskId: null,
             activeAttemptId: null,
-            transportMode: "proxy-relay" as const,
+            transportMode: "direct-mcp" as const,
             degradedCapabilities: [],
             pendingDeliveries: [],
             spawnedAt: rig.engine.now(),
@@ -3447,19 +3497,7 @@ describe("Audit regressions (server engine, tool routers & HTTP IPC)", () => {
   });
 
   it("M0-3: orch_tasks(amend) releases lease and awaits abortAgent before advanceRun spawns new attempt for same role", async () => {
-    const baseRoutes = makeAuditRoutes();
-    const routes: HostRouteProfile = {
-      ...baseRoutes,
-      tiers: {
-        ...baseRoutes.tiers,
-        cua: {
-          ...baseRoutes.tiers.cua!,
-          transportMode: "direct-mcp",
-          maxConcurrency: 1,
-        },
-      },
-    };
-    const rig = await createRig({ routes });
+    const rig = await createRig();
     const run = await createActiveRun(rig, "run-m0-3-amend-order");
 
     const addRes = parseData(
@@ -3577,20 +3615,7 @@ describe("Audit regressions (server engine, tool routers & HTTP IPC)", () => {
   });
 
   it("M0-3: concurrent advanceRun waits on abort barrier during in-flight amend abort and persist failure preserves slot", async () => {
-    const baseRoutes = makeAuditRoutes();
-    const routes: HostRouteProfile = {
-      ...baseRoutes,
-      tiers: {
-        ...baseRoutes.tiers,
-        cua: {
-          ...baseRoutes.tiers.cua!,
-          transportMode: "direct-mcp",
-          // maxConcurrency > 1 ensures the abort barrier itself (not just the tier counter) blocks racing advanceRun.
-          maxConcurrency: 2,
-        },
-      },
-    };
-    const rig = await createRig({ routes });
+    const rig = await createRig();
     const run = await createActiveRun(rig, "run-m0-3-abort-barrier");
 
     const addRes = parseData(
@@ -3721,19 +3746,7 @@ describe("Audit regressions (server engine, tool routers & HTTP IPC)", () => {
   });
 
   it("M0-3: orch_tasks(amend) handles abortAgent rejection, requiresRevoke=false advance, and error-path no-op", async () => {
-    const baseRoutes = makeAuditRoutes();
-    const routes: HostRouteProfile = {
-      ...baseRoutes,
-      tiers: {
-        ...baseRoutes.tiers,
-        cua: {
-          ...baseRoutes.tiers.cua!,
-          transportMode: "direct-mcp",
-          maxConcurrency: 1,
-        },
-      },
-    };
-    const rig = await createRig({ routes });
+    const rig = await createRig();
     const run = await createActiveRun(rig, "run-m0-3-amend-paths");
 
     const addRes = parseData(
@@ -3890,7 +3903,7 @@ describe("Audit regressions (server engine, tool routers & HTTP IPC)", () => {
     expect(advanceSpy).not.toHaveBeenCalled();
   });
 
-  it("M0-3: orch_tasks(amend) on proxy-relay immediately re-dispatches same role via idle reuse without idle_reuse_send_failed", async () => {
+  it("M0-3: orch_tasks(amend) on flat remote-env windows role re-dispatches same role via idle reuse without idle_reuse_send_failed", async () => {
     const rig = await createRig();
     const run = await createActiveRun(rig, "run-m0-3-proxy-relay-reuse");
 
@@ -3921,8 +3934,8 @@ describe("Audit regressions (server engine, tool routers & HTTP IPC)", () => {
     const before = (await rig.engine.getRun(run.runId))!;
     const att1 = before.tasks["t-proxy-amend"]!.activeAttemptId!;
     const oldRef = before.members["windows-ui-tester-1"]!.agentRef;
-    expect(before.members["windows-ui-tester-1"]!.transportMode).toBe("proxy-relay");
-    expect(rig.engine.concurrency.activeCount("cua")).toBe(1);
+    expect(before.members["windows-ui-tester-1"]!.transportMode).toBe("direct-mcp");
+    expect(rig.engine.concurrency.activeCount("windows-ui-tester")).toBe(1);
 
     const timeline: string[] = [];
     const sendCalls: Array<{ agentId: string; opts: Record<string, unknown> | undefined }> = [];
@@ -3991,25 +4004,13 @@ describe("Audit regressions (server engine, tool routers & HTTP IPC)", () => {
         (ev) => ev.type === "lease.revoked" && ev.reason === "idle_reuse_send_failed",
       ),
     ).toBe(false);
-    expect(rig.engine.concurrency.activeCount("cua")).toBe(1);
+    expect(rig.engine.concurrency.activeCount("windows-ui-tester")).toBe(1);
   });
 
   it.each(["amend-first", "advance-first"] as const)(
-    "M0-3: same-turn concurrent orch_tasks(amend) and advanceRun (%s) respect abort barrier on direct-mcp (maxConcurrency=2)",
+    "M0-3: same-turn concurrent orch_tasks(amend) and advanceRun (%s) respect abort barrier on flat cua direct-mcp (maxConcurrency=2)",
     async (order) => {
-      const baseRoutes = makeAuditRoutes();
-      const routes: HostRouteProfile = {
-        ...baseRoutes,
-        tiers: {
-          ...baseRoutes.tiers,
-          cua: {
-            ...baseRoutes.tiers.cua!,
-            transportMode: "direct-mcp",
-            maxConcurrency: 2,
-          },
-        },
-      };
-      const rig = await createRig({ routes });
+      const rig = await createRig();
       const run = await createActiveRun(rig, `run-m0-3-race-direct-${order}`);
 
       const addRes = parseData(
@@ -4102,20 +4103,9 @@ describe("Audit regressions (server engine, tool routers & HTTP IPC)", () => {
   );
 
   it.each(["amend-first", "advance-first"] as const)(
-    "M0-3: same-turn concurrent orch_tasks(amend) and advanceRun (%s) respect abort barrier on proxy-relay (maxConcurrency=2)",
+    "M0-3: same-turn concurrent orch_tasks(amend) and advanceRun (%s) respect abort barrier on flat windows-ui-tester direct-mcp (maxConcurrency=2)",
     async (order) => {
-      const baseRoutes = makeAuditRoutes();
-      const routes: HostRouteProfile = {
-        ...baseRoutes,
-        tiers: {
-          ...baseRoutes.tiers,
-          cua: {
-            ...baseRoutes.tiers.cua!,
-            maxConcurrency: 2,
-          },
-        },
-      };
-      const rig = await createRig({ routes });
+      const rig = await createRig();
       const run = await createActiveRun(rig, `run-m0-3-race-proxy-${order}`);
 
       const addRes = parseData(
@@ -4145,8 +4135,8 @@ describe("Audit regressions (server engine, tool routers & HTTP IPC)", () => {
       const before = (await rig.engine.getRun(run.runId))!;
       const att1 = before.tasks["t-race-proxy"]!.activeAttemptId!;
       const oldRef = before.members["windows-ui-tester-1"]!.agentRef;
-      expect(before.members["windows-ui-tester-1"]!.transportMode).toBe("proxy-relay");
-      expect(rig.engine.concurrency.activeCount("cua")).toBe(1);
+      expect(before.members["windows-ui-tester-1"]!.transportMode).toBe("direct-mcp");
+      expect(rig.engine.concurrency.activeCount("windows-ui-tester")).toBe(1);
 
       const timeline: string[] = [];
       const origAbort = rig.driver.abortAgent.bind(rig.driver);
@@ -4210,11 +4200,11 @@ describe("Audit regressions (server engine, tool routers & HTTP IPC)", () => {
           (ev) => ev.type === "lease.revoked" && ev.reason === "idle_reuse_send_failed",
         ),
       ).toBe(false);
-      expect(rig.engine.concurrency.activeCount("cua")).toBe(1);
+      expect(rig.engine.concurrency.activeCount("windows-ui-tester")).toBe(1);
     },
   );
 
-  it("M1-1 & M1-2: enforces L1/L2/L3 tier policies, ERR_TIER_LIMIT, tierPolicy summary, and mode transition guards across routers and dispatch", async () => {
+  it("M1-1 & M1-2: enforces L1/L2/L3 tier policies, ERR_TIER_LIMIT recovery, and launch-locked mode guards", async () => {
     const rig = await createRig();
 
     // 1. L1 (delegation): created as active with gate=auto, exposes tierPolicy, skips brief/kickoff
@@ -4251,7 +4241,8 @@ describe("Audit regressions (server engine, tool routers & HTTP IPC)", () => {
     );
     expect(l1Status.tierPolicy).toMatchObject({ tier: "L1", mode: "delegation" });
 
-    // L1 allows SharedNotes (captain & member) and rejects MergeQueue with ERR_TIER_LIMIT recommending L3 (contract)
+    // L1 allows SharedNotes (captain & member) and rejects MergeQueue without
+    // recommending that the caller escalate this launch-locked Run in place.
     const capNoteOk = parseData(
       await rig.router.callCaptainTool(
         "orch_note",
@@ -4269,8 +4260,10 @@ describe("Audit regressions (server engine, tool routers & HTTP IPC)", () => {
       ),
     );
     expect(mergeErr.code).toBe("ERR_TIER_LIMIT");
-    expect((mergeErr.details as { recommendedMode?: string }).recommendedMode).toBe("contract");
-    expect((mergeErr.nextSteps as string[]).some((s) => s.includes('mode="contract"'))).toBe(true);
+    expect(mergeErr.details).toMatchObject({ mode: "delegation", tier: "L1", feature: "mergeQueue" });
+    expect(mergeErr.details).not.toHaveProperty("recommendedMode");
+    expect((mergeErr.nextSteps as string[]).some((s) => s.includes("create a new Run"))).toBe(true);
+    expect((mergeErr.nextSteps as string[]).some((s) => s.includes("set_mode") || s.includes("promote"))).toBe(false);
 
     // Add single light write task in L1 -> dispatches immediately without brief/kickoff, shared-soft
     const addL1 = parseData(
@@ -4309,7 +4302,10 @@ describe("Audit regressions (server engine, tool routers & HTTP IPC)", () => {
     expect(memNoteOk.ok).toBe(true);
     expect(memNoteOk.count).toBe(1);
 
-    // Upgrading L1 -> L3 while shared-soft write lease is active fails with ERR_INVALID_STATE + blockers
+    const l1BeforeRejectedMigration = (await rig.engine.getRun(l1RunId))!;
+
+    // set_mode is no longer a supported captain action. Rejection happens without
+    // leaking legacy migration blockers or changing any launch state.
     const blockedL3 = parseData(
       await rig.router.callCaptainTool(
         "orch_run",
@@ -4317,10 +4313,16 @@ describe("Audit regressions (server engine, tool routers & HTTP IPC)", () => {
         rig.captainRef,
       ),
     );
-    expect(blockedL3.code).toBe("ERR_INVALID_STATE");
-    expect((blockedL3.details as { blockers: { sharedSoftWriteLeases: string[] } }).blockers.sharedSoftWriteLeases).toHaveLength(1);
+    expect(blockedL3.code).toBe("ERR_CONTRACT_VIOLATION");
+    expect(blockedL3.details).toMatchObject({ action: "set_mode" });
+    expect(blockedL3.details).not.toHaveProperty("blockers");
+    const afterBlockedL3 = (await rig.engine.getRun(l1RunId))!;
+    expect(afterBlockedL3.mode).toBe("delegation");
+    expect(afterBlockedL3.enabledRoles).toEqual(l1BeforeRejectedMigration.enabledRoles);
+    expect(afterBlockedL3.eventSeq).toBe(l1BeforeRejectedMigration.eventSeq);
+    await expect(runGit(rig.repoRoot, ["show-ref", "--verify", "--quiet", `refs/heads/orch/${l1RunId}/main`])).rejects.toThrow();
 
-    // L1 -> L2 escalation succeeds; adding 2nd disjoint write task stays in shared-soft (no worktree, no integration branch)
+    // Clearing blockers cannot enable an L1 -> L2 migration either.
     const toTeam = parseData(
       await rig.router.callCaptainTool(
         "orch_run",
@@ -4328,8 +4330,21 @@ describe("Audit regressions (server engine, tool routers & HTTP IPC)", () => {
         rig.captainRef,
       ),
     );
-    expect(toTeam.ok).toBe(true);
-    expect(toTeam.tierPolicy).toMatchObject({
+    expect(toTeam.code).toBe("ERR_CONTRACT_VIOLATION");
+    expect(toTeam.details).toMatchObject({ action: "set_mode" });
+    expect((await rig.engine.getRun(l1RunId))!).toMatchObject({
+      mode: "delegation",
+      enabledRoles: l1BeforeRejectedMigration.enabledRoles,
+      eventSeq: l1BeforeRejectedMigration.eventSeq,
+    });
+
+    // Exercise L2 in its own launch configuration instead of migrating the L1 Run.
+    const l2Run = await createActiveRun(rig, "run-m1-l2-policy", { mode: "team" });
+    const l2RunId = l2Run.runId;
+    const l2Status = parseData(
+      await rig.router.callCaptainTool("orch_status", { runId: l2RunId }, rig.captainRef),
+    );
+    expect(l2Status.tierPolicy).toMatchObject({
       tier: "L2",
       mode: "team",
       maxConcurrentWriters: 3,
@@ -4337,20 +4352,20 @@ describe("Audit regressions (server engine, tool routers & HTTP IPC)", () => {
       allowMergeQueue: false,
     });
 
-    // L2 rejects explicit worktree and MergeQueue with ERR_TIER_LIMIT recommending contract
+    // L2 clamps explicit worktree input to shared-soft and still rejects MergeQueue.
     const l2ExplicitWt = parseData(
       await rig.router.callCaptainTool(
         "orch_tasks",
         {
           action: "add",
-          runId: l1RunId,
+          runId: l2RunId,
           tasks: [
             makeTaskInput({
-              id: "l2-wt-denied",
+              id: "l2-wt-clamped",
               grade: "contract",
               kind: "implementation",
               isolation: "worktree",
-              title: "Explicit worktree denied in L2",
+              title: "Explicit worktree clamped in L2",
               role: "engineer-2",
               inScope: ["src/wt.ts"],
               verifyCommands: ['node -e "process.exit(0)"'],
@@ -4360,32 +4375,34 @@ describe("Audit regressions (server engine, tool routers & HTTP IPC)", () => {
         rig.captainRef,
       ),
     );
-    expect(l2ExplicitWt.code).toBe("ERR_TIER_LIMIT");
-    expect((l2ExplicitWt.details as { recommendedMode?: string }).recommendedMode).toBe("contract");
+    expect(l2ExplicitWt.ok).toBe(true);
+    expect((l2ExplicitWt.warnings as string[]).some((warning) => warning.includes('"worktree" to "shared-soft"'))).toBe(true);
+    expect((await rig.engine.getRun(l2RunId))!.tasks["l2-wt-clamped"]?.isolation).toBe("shared-soft");
 
     const l2MergeDenied = parseData(
       await rig.router.callCaptainTool(
         "orch_merge",
-        { action: "enqueue", runId: l1RunId, taskId: "l1-w1" },
+        { action: "enqueue", runId: l2RunId, taskId: "l2-wt-clamped" },
         rig.captainRef,
       ),
     );
     expect(l2MergeDenied.code).toBe("ERR_TIER_LIMIT");
-    expect((l2MergeDenied.details as { recommendedMode?: string }).recommendedMode).toBe("contract");
+    expect(l2MergeDenied.details).not.toHaveProperty("recommendedMode");
+    expect(l2MergeDenied.details).toMatchObject({ mode: "team", tier: "L2" });
 
     const addL2Second = parseData(
       await rig.router.callCaptainTool(
         "orch_tasks",
         {
           action: "add",
-          runId: l1RunId,
+          runId: l2RunId,
           tasks: [
             makeTaskInput({
               id: "l2-w2",
               grade: "contract",
               kind: "implementation",
               title: "Second concurrent writer",
-              role: "engineer-2",
+              role: "engineer-3",
               inScope: ["src/other.ts"],
               verifyCommands: ['node -e "process.exit(0)"'],
             }),
@@ -4395,7 +4412,7 @@ describe("Audit regressions (server engine, tool routers & HTTP IPC)", () => {
       ),
     );
     expect(addL2Second.ok).toBe(true);
-    const l2State = (await rig.engine.getRun(l1RunId))!;
+    const l2State = (await rig.engine.getRun(l2RunId))!;
     expect(l2State.tasks["l2-w2"]?.isolation).toBe("shared-soft");
     const l2Att = l2State.tasks["l2-w2"]!.activeAttemptId!;
     expect(l2State.leases[l2Att]?.branchName).toBeNull();
@@ -4405,21 +4422,26 @@ describe("Audit regressions (server engine, tool routers & HTTP IPC)", () => {
     expect(() =>
       execFileSync(
         "git",
-        ["rev-parse", "--verify", `refs/heads/orch/${l1RunId}/main`],
+        ["rev-parse", "--verify", `refs/heads/orch/${l2RunId}/main`],
         { cwd: l2State.repoRoot, encoding: "utf8", stdio: "pipe" },
       ),
     ).toThrow();
 
-    // Downgrading L2 -> L1 while contract lease is active is blocked with detailed blockers
+    // L2 -> L1 is likewise unsupported and cannot alter this Run's launch lock.
     const blockedDown = parseData(
       await rig.router.callCaptainTool(
         "orch_run",
-        { action: "set_mode", runId: l1RunId, mode: "delegation" },
+        { action: "set_mode", runId: l2RunId, mode: "delegation" },
         rig.captainRef,
       ),
     );
-    expect(blockedDown.code).toBe("ERR_INVALID_STATE");
-    expect((blockedDown.details as { activeContractLeases: number }).activeContractLeases).toBeGreaterThanOrEqual(1);
+    expect(blockedDown.code).toBe("ERR_CONTRACT_VIOLATION");
+    expect(blockedDown.details).toMatchObject({ action: "set_mode" });
+    expect((await rig.engine.getRun(l2RunId))!).toMatchObject({
+      mode: "team",
+      enabledRoles: l2State.enabledRoles,
+      eventSeq: l2State.eventSeq,
+    });
 
     // 2. L3 (contract): blocks MergeQueue enqueue until heterogeneous independent review(pass) exists
     const l3Run = await createActiveRun(rig, "run-m1-l3-merge-gate");
@@ -4433,6 +4455,7 @@ describe("Audit regressions (server engine, tool routers & HTTP IPC)", () => {
             id: "l3-impl",
             title: "L3 impl",
             role: "engineer-1",
+            reviewQuorum: 1,
             inScope: ["src/app.ts"],
             verifyCommands: ['node -e "process.exit(0)"'],
           }),
@@ -4463,7 +4486,7 @@ describe("Audit regressions (server engine, tool routers & HTTP IPC)", () => {
         rig.captainRef,
       ),
     );
-    expect(earlyEnqueue.code).toBe("ERR_TIER_LIMIT");
+    expect(earlyEnqueue.code).toBe("ERR_INVALID_STATE");
     expect((earlyEnqueue.details as { reason?: string }).reason).toBe("independent_review_required");
 
     // Add independent review and pass it -> MergeQueue enqueue now succeeds
@@ -4502,7 +4525,7 @@ describe("Audit regressions (server engine, tool routers & HTTP IPC)", () => {
     expect(verdictRes.mergeEnqueued).toBe(true);
   });
 
-  it("F-03/F-05/F-08/F-09: enforces claim tier guards, note authz-first order, L3 skeleton enqueue gate, and surfaces branch init errors", async () => {
+  it("F-03/F-05/F-08/F-09: enforces claim tier guards, note authz-first order, L3 skeleton gate, and set_mode branch side-effect prevention", async () => {
     const rig = await createRig();
 
     // --- F-05: unauthorized/retired callers on L1 member_note get ERR_PERMISSION_DENIED/ERR_LEASE_REVOKED, NOT ERR_TIER_LIMIT ---
@@ -4569,7 +4592,7 @@ describe("Audit regressions (server engine, tool routers & HTTP IPC)", () => {
     );
     expect(retiredWrite.code).toBe("ERR_LEASE_REVOKED");
 
-    // --- F-03: member_task(claim) enforces L1 concurrent writer limit and L2 auto-worktree escalation ---
+    // --- F-03: member_task(claim) stays within L1 after rejected set_mode ---
     const l1ClaimRun = parseData(
       await rig.router.callCaptainTool(
         "orch_run",
@@ -4632,7 +4655,10 @@ describe("Audit regressions (server engine, tool routers & HTTP IPC)", () => {
     );
     expect(claim2L1.code).toBe("ERR_TIER_LIMIT");
 
-    // Switch to L2 (team): claiming disjoint w2 stays in shared-soft (no auto-worktree, no branch)
+    const l1ClaimBeforeSetMode = (await rig.engine.getRun(l1ClaimRunId))!;
+
+    // set_mode cannot switch this snapshot to L2. The second disjoint claim still
+    // obeys L1, remains shared-soft, and creates no branch or lease.
     const toL2 = parseData(
       await rig.router.callCaptainTool(
         "orch_run",
@@ -4640,14 +4666,23 @@ describe("Audit regressions (server engine, tool routers & HTTP IPC)", () => {
         rig.captainRef,
       ),
     );
-    expect(toL2.ok).toBe(true);
+    expect(toL2.code).toBe("ERR_CONTRACT_VIOLATION");
+    expect(toL2.details).toMatchObject({ action: "set_mode" });
+    expect((await rig.engine.getRun(l1ClaimRunId))!).toMatchObject({
+      mode: "delegation",
+      enabledRoles: l1ClaimBeforeSetMode.enabledRoles,
+      eventSeq: l1ClaimBeforeSetMode.eventSeq,
+    });
     const claim2L2 = parseData(
       await rig.router.callMemberTool("member_task", { action: "claim", runId: l1ClaimRunId, taskId: "w2" }, eng2Ref),
     );
-    expect(claim2L2.ok).toBe(true);
+    expect(claim2L2.code).toBe("ERR_TIER_LIMIT");
+    expect(claim2L2.details).toMatchObject({ mode: "delegation", tier: "L1" });
     const afterClaim2 = (await rig.engine.getRun(l1ClaimRunId))!;
     expect(afterClaim2.tasks["w2"]?.isolation).toBe("shared-soft");
-    expect(afterClaim2.leases[afterClaim2.tasks["w2"]!.activeAttemptId!]?.branchName).toBeNull();
+    expect(afterClaim2.tasks["w2"]).toMatchObject({ status: "todo", activeAttemptId: null });
+    expect(afterClaim2.leases).toEqual(l1ClaimBeforeSetMode.leases);
+    await expect(runGit(rig.repoRoot, ["show-ref", "--verify", "--quiet", `refs/heads/orch/${l1ClaimRunId}/main`])).rejects.toThrow();
 
     // --- F-08: L3 manual orch_merge(enqueue) on an unreviewed skeleton branch is blocked ---
     const l3SkelRun = await createActiveRun(rig, "run-f08-l3-skel");
@@ -4690,10 +4725,10 @@ describe("Audit regressions (server engine, tool routers & HTTP IPC)", () => {
         rig.captainRef,
       ),
     );
-    expect(skelEnqueue.code).toBe("ERR_TIER_LIMIT");
+    expect(skelEnqueue.code, JSON.stringify(skelEnqueue)).toBe("ERR_INVALID_STATE");
     expect((skelEnqueue.details as { reason?: string }).reason).toBe("independent_review_required");
 
-    // --- F-09: set_mode surfaces ensureIntegrationBranch failures instead of swallowing ---
+    // --- F-09: removed set_mode cannot reach ensureIntegrationBranch ---
     const wtMgr = rig.engine.worktreesFor(rig.repoRoot);
     const spy = vi.spyOn(wtMgr, "ensureIntegrationBranch").mockRejectedValueOnce(new Error("git init branch failed"));
     const failSetModeRun = parseData(
@@ -4705,6 +4740,7 @@ describe("Audit regressions (server engine, tool routers & HTTP IPC)", () => {
     );
     expect(failSetModeRun.ok).toBe(true);
     const failSetModeRunId = failSetModeRun.runId as string;
+    const failLaunch = (await rig.engine.getRun(failSetModeRunId))!;
     const setModeFail = parseData(
       await rig.router.callCaptainTool(
         "orch_run",
@@ -4713,12 +4749,19 @@ describe("Audit regressions (server engine, tool routers & HTTP IPC)", () => {
       ),
     );
     expect(setModeFail.ok).toBe(false);
-    expect(setModeFail.code).toBe("ERR_INVALID_STATE");
-    expect((await rig.engine.getRun(failSetModeRunId))!.mode).toBe("delegation");
+    expect(setModeFail.code).toBe("ERR_CONTRACT_VIOLATION");
+    expect(setModeFail.details).toMatchObject({ action: "set_mode" });
+    expect((await rig.engine.getRun(failSetModeRunId))!).toMatchObject({
+      mode: "delegation",
+      enabledRoles: failLaunch.enabledRoles,
+      eventSeq: failLaunch.eventSeq,
+    });
+    expect(spy).not.toHaveBeenCalled();
+    await expect(runGit(rig.repoRoot, ["show-ref", "--verify", "--quiet", `refs/heads/orch/${failSetModeRunId}/main`])).rejects.toThrow();
     spy.mockRestore();
   });
 
-  it("R2-01: rejects unauthorized non-captain set_mode/add/promote without leaking blockers or creating integration branches", async () => {
+  it("R2-01: removed set_mode plus unauthorized add/promote leak no blockers and create no integration branches", async () => {
     const rig = await createRig();
     const outsiderRef: AgentRef = { hostId: "local", workspaceId: "ws-audit", agentId: "outsider-r201" };
 
@@ -4766,10 +4809,14 @@ describe("Audit regressions (server engine, tool routers & HTTP IPC)", () => {
       ),
     );
     expect(unauthSetContract.ok).toBe(false);
-    expect(unauthSetContract.code).toBe("ERR_PERMISSION_DENIED");
+    // OrchRunInputSchema no longer admits set_mode, so the request is rejected
+    // before reaching Captain-only state inspection.
+    expect(unauthSetContract.code).toBe("ERR_CONTRACT_VIOLATION");
+    expect(unauthSetContract.details).toMatchObject({ action: "set_mode" });
     expect((unauthSetContract.details as Record<string, unknown> | undefined)?.blockers).toBeUndefined();
     expect(branchSpy).not.toHaveBeenCalled();
     expect(await refExists(l1RunId)).toBe(false);
+    expect((await rig.engine.getRun(l1RunId))!.mode).toBe("delegation");
 
     const unauthSetTeam = parseData(
       await rig.router.callCaptainTool(
@@ -4779,7 +4826,8 @@ describe("Audit regressions (server engine, tool routers & HTTP IPC)", () => {
       ),
     );
     expect(unauthSetTeam.ok).toBe(false);
-    expect(unauthSetTeam.code).toBe("ERR_PERMISSION_DENIED");
+    expect(unauthSetTeam.code).toBe("ERR_CONTRACT_VIOLATION");
+    expect(unauthSetTeam.details).toMatchObject({ action: "set_mode" });
     expect((unauthSetTeam.details as Record<string, unknown> | undefined)?.blockers).toBeUndefined();
     expect(branchSpy).not.toHaveBeenCalled();
     expect(await refExists(l1RunId)).toBe(false);
@@ -4788,7 +4836,7 @@ describe("Audit regressions (server engine, tool routers & HTTP IPC)", () => {
     const l2Run = parseData(
       await rig.router.callCaptainTool(
         "orch_run",
-        { action: "create", repoRoot: rig.repoRoot, teamName: "default-dev", mode: "delegation" },
+        { action: "create", repoRoot: rig.repoRoot, teamName: "default-dev", mode: "team" },
         rig.captainRef,
       ),
     );
@@ -4796,9 +4844,8 @@ describe("Audit regressions (server engine, tool routers & HTTP IPC)", () => {
     const l2RunId = l2Run.runId as string;
     await rig.store.withRunLock(l2RunId, async () => {
       const cur = (await rig.store.loadSnapshot(l2RunId))!;
-      const teamState = { ...cur, mode: "team" as const };
       const added = addTasksToRun(
-        teamState,
+        cur,
         [makeTaskInput({ id: "lt-1", grade: "light", kind: "implementation", title: "Light", inScope: ["src/lt.ts"] })],
         cur.createdAt,
       );
@@ -4856,6 +4903,38 @@ describe("Audit regressions (server engine, tool routers & HTTP IPC)", () => {
     expect(branchSpy).not.toHaveBeenCalled();
     expect(await refExists(l2RunId)).toBe(false);
 
+    // Even the owning Captain cannot turn this light task into a contract task
+    // dynamically: grade and the full task contract are fixed when adding it.
+    const beforeCaptainPromote = (await rig.engine.getRun(l2RunId))!;
+    const captainPromote = parseData(
+      await rig.router.callCaptainTool(
+        "orch_tasks",
+        {
+          action: "promote",
+          runId: l2RunId,
+          taskId: "lt-1",
+          inScope: ["src/lt.ts"],
+          acceptance: ["ok"],
+          verifyCommands: ["pnpm test"],
+          isolation: "worktree",
+        },
+        rig.captainRef,
+      ),
+    );
+    expect(captainPromote.ok).toBe(false);
+    expect(captainPromote.code).toBe("ERR_INVALID_STATE");
+    expect(captainPromote.details).toMatchObject({ reason: "task_promotion_disabled", taskId: "lt-1" });
+    expect(branchSpy).not.toHaveBeenCalled();
+    const afterCaptainPromote = (await rig.engine.getRun(l2RunId))!;
+    expect(afterCaptainPromote.mode).toBe("team");
+    expect(afterCaptainPromote.enabledRoles).toEqual(beforeCaptainPromote.enabledRoles);
+    expect(afterCaptainPromote.tasks["lt-1"]).toMatchObject({
+      grade: "light",
+      contractRevision: 1,
+      isolation: "shared-soft",
+    });
+    expect(await refExists(l2RunId)).toBe(false);
+
     branchSpy.mockRestore();
   });
 
@@ -4871,8 +4950,22 @@ describe("Audit regressions (server engine, tool routers & HTTP IPC)", () => {
     // Spawn an active member to verify close guard does not retire members.
     const spawnRes = parseData(
       await rig.router.callCaptainTool(
-        "orch_role",
-        { action: "spawn", runId: run.runId, role: "engineer-1" },
+        "orch_tasks",
+        {
+          action: "add",
+          runId: run.runId,
+          tasks: [
+            makeTaskInput({
+              id: "t-close-guard-active",
+              kind: "research",
+              title: "Active member for close guard",
+              role: "engineer-1",
+              isolation: "read-only",
+              inScope: [],
+              verifyCommands: [],
+            }),
+          ],
+        },
         rig.captainRef,
       ),
     );
@@ -5040,7 +5133,7 @@ describe("Audit regressions (server engine, tool routers & HTTP IPC)", () => {
         action: "add",
         runId: run.runId,
         tasks: [
-          makeTaskInput({ id: "t-rb-impl-1", title: "Impl 1", role: "engineer-1", inScope: ["src/app.ts"], verifyCommands: [] }),
+          makeTaskInput({ id: "t-rb-impl-1", title: "Impl 1", role: "engineer-1", reviewQuorum: 1, inScope: ["src/app.ts"], verifyCommands: [] }),
           makeTaskInput({
             id: "t-rb-rev-1",
             title: "Rev 1",
@@ -5052,7 +5145,7 @@ describe("Audit regressions (server engine, tool routers & HTTP IPC)", () => {
             inScope: [],
             verifyCommands: [],
           }),
-          makeTaskInput({ id: "t-rb-impl-2", title: "Impl 2", role: "engineer-1", inScope: ["src/b.ts"], verifyCommands: [] }),
+          makeTaskInput({ id: "t-rb-impl-2", title: "Impl 2", role: "engineer-1", reviewQuorum: 1, inScope: ["src/b.ts"], verifyCommands: [] }),
           makeTaskInput({
             id: "t-rb-rev-2",
             title: "Rev 2",
@@ -5064,7 +5157,7 @@ describe("Audit regressions (server engine, tool routers & HTTP IPC)", () => {
             inScope: [],
             verifyCommands: [],
           }),
-          makeTaskInput({ id: "t-rb-impl-3", title: "Impl 3", role: "engineer-1", inScope: ["src/c.ts"], verifyCommands: [] }),
+          makeTaskInput({ id: "t-rb-impl-3", title: "Impl 3", role: "engineer-1", reviewQuorum: 1, inScope: ["src/c.ts"], verifyCommands: [] }),
           makeTaskInput({
             id: "t-rb-rev-3",
             title: "Rev 3",
@@ -5442,7 +5535,7 @@ describe("Audit regressions (server engine, tool routers & HTTP IPC)", () => {
         action: "add",
         runId: run.runId,
         tasks: [
-          makeTaskInput({ id: "t-xml-impl", title: "XML impl", role: "engineer-1", inScope: ["src/app.ts"], verifyCommands: [] }),
+          makeTaskInput({ id: "t-xml-impl", title: "XML impl", role: "engineer-1", reviewQuorum: 1, inScope: ["src/app.ts"], verifyCommands: [] }),
           makeTaskInput({
             id: "t-xml-rev",
             title: "XML rev",
@@ -5454,7 +5547,7 @@ describe("Audit regressions (server engine, tool routers & HTTP IPC)", () => {
             inScope: [],
             verifyCommands: [],
           }),
-          makeTaskInput({ id: "t-empty-impl", title: "Empty findings impl", role: "engineer-1", inScope: ["src/other.ts"], verifyCommands: [] }),
+          makeTaskInput({ id: "t-empty-impl", title: "Empty findings impl", role: "engineer-1", reviewQuorum: 1, inScope: ["src/other.ts"], verifyCommands: [] }),
           makeTaskInput({
             id: "t-empty-rev",
             title: "Empty findings rev",
@@ -5574,7 +5667,7 @@ describe("Audit regressions (server engine, tool routers & HTTP IPC)", () => {
           action: "add",
           runId: run.runId,
           tasks: [
-            makeTaskInput({ id: "t-ord-impl", title: "Order impl", role: "engineer-1", inScope: ["src/app.ts"], verifyCommands: [] }),
+            makeTaskInput({ id: "t-ord-impl", title: "Order impl", role: "engineer-1", reviewQuorum: 1, inScope: ["src/app.ts"], verifyCommands: [] }),
             makeTaskInput({
               id: "t-ord-rev",
               title: "Order rev",

@@ -1,9 +1,9 @@
 import type {
   AttemptLease,
-  CapabilityTier,
   MemberPendingDelivery,
   PromptLanguage,
   TaskContract,
+  TeamRole,
 } from "@baton/protocol";
 import { isReadOnlyTaskKind } from "../machine/mode.js";
 import { t } from "./i18n.js";
@@ -34,10 +34,6 @@ function isReviewRole(role: string): boolean {
   return normalized.includes("review") || normalized.includes("verif");
 }
 
-function listOrNone(values: readonly string[], none: string): string {
-  return values.length > 0 ? values.join(", ") : none;
-}
-
 function bulletList(values: readonly string[], none: string): string {
   return values.length > 0
     ? values.map((value) => `- ${value}`).join("\n")
@@ -45,13 +41,13 @@ function bulletList(values: readonly string[], none: string): string {
 }
 
 /**
- * Member system prompt: only this role's tier duties, forbidden areas, role
+ * Member system prompt: this role's direct-model config, permissions, role
  * instructions and the common member safety red lines. Captain dispatch rules and
  * other roles' rules are deliberately absent to keep the prompt small.
  */
 export function buildMemberSystemPrompt(
   role: string,
-  tier: CapabilityTier,
+  roleSpec: TeamRole,
   roleInstructions: string,
   lang: PromptLanguage,
   teamName: string = DEFAULT_TEAM_LABEL,
@@ -64,13 +60,14 @@ export function buildMemberSystemPrompt(
     t(lang, "member.system.header", {
       teamName: resolvedTeamName,
       role,
-      tier: tier.id,
     }),
-    t(lang, "run.tail.tierLine", {
-      tier: tier.id,
-      summary: tier.summary,
-      forbid: listOrNone(tier.forbid, none),
-      requiredCapabilities: listOrNone(tier.requiredCapabilities, none),
+    t(lang, "member.system.roleLine", {
+      provider: roleSpec.profileId ? `Profile:${roleSpec.profileId}` : roleSpec.provider ?? none,
+      model: roleSpec.model ?? none,
+      thinking: roleSpec.thinking ?? none,
+      permissions: roleSpec.permissions,
+      bash: roleSpec.allowBash === true ? t(lang, "run.tail.yes") : t(lang, "run.tail.no"),
+      whenToUse: roleSpec.whenToUse,
     }),
   ];
 
@@ -83,6 +80,7 @@ export function buildMemberSystemPrompt(
   }
 
   sections.push(
+    t(lang, "member.system.permissionRule"),
     t(lang, "member.system.boundaries"),
     t(lang, "member.system.reporting"),
   );

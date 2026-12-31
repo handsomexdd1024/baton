@@ -9,7 +9,6 @@ import { FsStore } from "@baton/core";
 import { GitExec, KernelVerifier, MergeQueue, WorktreeManager } from "@baton/isolation";
 import type {
   AgentRef,
-  HostRouteProfile,
   OrchEvent,
   TeamTopology,
 } from "@baton/protocol";
@@ -20,7 +19,7 @@ import {
   ToolRouter,
   processMergeQueueForRun,
 } from "@baton/server";
-import { makeRouteProfile, makeTaskInput, makeTopology } from "../../packages/core/test/fixtures.js";
+import { makeTaskInput, makeTeamRole, makeTopology } from "../../packages/core/test/fixtures.js";
 
 const execFile = promisify(execFileCb);
 
@@ -60,82 +59,33 @@ function makeChaosTopology(): TeamTopology {
   return {
     ...base,
     maxActiveMembers: 10,
-    tiers: {
-      ...base.tiers,
-      relay: {
-        summary: "Fallback proxy-relay remote worker",
-        requiredCapabilities: ["windows"],
-      },
-    },
-    dynamicRoles: [
-      ...base.dynamicRoles,
-      {
-        pattern: "reviewer-*",
-        tier: "reviewer",
-        upgradeTiers: [],
-        maxInstances: 2,
-        isolation: "read-only",
-        toolPolicy: "read-only",
-        instructions: "Independently review candidate tree hash.",
-      },
-      {
-        pattern: "cua-*",
-        tier: "cua",
-        upgradeTiers: [],
-        maxInstances: 2,
-        isolation: "remote-env",
-        toolPolicy: "scoped-writer",
-        instructions: "Execute Windows VM GUI verification and upload SHA-256 artifacts.",
-      },
-      {
-        pattern: "relay-*",
-        tier: "relay",
-        upgradeTiers: [],
-        maxInstances: 1,
-        isolation: "remote-env",
-        toolPolicy: "scoped-writer",
-        instructions: "Proxy-relay Windows worker.",
-      },
-    ],
-  };
-}
-
-function makeChaosRoutes(): HostRouteProfile {
-  const base = makeRouteProfile();
-  return {
-    ...base,
-    tiers: {
-      ...base.tiers,
-      dev: {
-        ...base.tiers.dev!,
-        maxConcurrency: 4,
-        fallback: [
-          {
-            provider: "anthropic",
-            model: "claude-sonnet-4",
-            reasoningEffort: "medium",
-            on: ["RATE_LIMIT", "TIMEOUT"],
-          },
-        ],
-      },
-      cua: {
-        ...base.tiers.cua!,
+    roles: [
+      ...base.roles,
+      makeTeamRole({
+        id: "cua",
+        permissions: "read-only",
+        allowBash: false,
+        maxConcurrency: 2,
+        enabledInModes: ["delegation", "team", "contract"],
         host: "exusiai",
-        os: "windows",
-        capabilities: ["gui"],
-        transportMode: "direct-mcp",
-      },
-      relay: {
-        host: "exusiai",
-        os: "windows",
-        capabilities: ["gui"],
-        transportMode: "proxy-relay",
-        toolPolicy: "scoped-writer",
-        primary: { provider: "openai", model: "gpt-5", reasoningEffort: "medium" },
-        fallback: [],
+        provider: "openai",
+        model: "gpt-5",
+        thinking: "medium",
+        whenToUse: "Execute Windows VM GUI verification and upload SHA-256 artifacts.",
+      }),
+      makeTeamRole({
+        id: "relay",
+        permissions: "read-only",
+        allowBash: false,
         maxConcurrency: 1,
-      },
-    },
+        enabledInModes: ["delegation", "team", "contract"],
+        host: "exusiai",
+        provider: "openai",
+        model: "gpt-5",
+        thinking: "medium",
+        whenToUse: "Proxy-relay Windows worker probe.",
+      }),
+    ],
   };
 }
 
@@ -186,7 +136,6 @@ describe("5 Chaos Scenarios E2E (MockHostDriver + real git/FsStore)", () => {
       now: opts?.now,
       livenessPolicy: opts?.livenessPolicy,
       loadTeams: async () => ({ "default-dev": makeChaosTopology() }),
-      loadRoutes: async () => makeChaosRoutes(),
     });
     await engine.start();
     engines.push(engine);
@@ -194,7 +143,7 @@ describe("5 Chaos Scenarios E2E (MockHostDriver + real git/FsStore)", () => {
     return { repoRoot, store, git, worktrees, verifier, mergeQueue, driver, engine, router };
   }
 
-  it("Scenario (a): delegation light fix and in-place promote to contract", async () => {
+  it("Scenario (a): delegation light fix and launch-locked run rejects in-place promote", async () => {
     const { repoRoot, engine, router } = await createRig();
 
     const created = parseToolData(
@@ -205,6 +154,8 @@ describe("5 Chaos Scenarios E2E (MockHostDriver + real git/FsStore)", () => {
           teamName: "default-dev",
           mode: "delegation",
           gate: "risk-gate",
+          enabledRoles: ["engineer"],
+          testAuthorExempt: true,
           repoRoot,
         },
         CAPTAIN_REF,
@@ -252,51 +203,8 @@ describe("5 Chaos Scenarios E2E (MockHostDriver + real git/FsStore)", () => {
     expect(beforePromote.grade).toBe("light");
     expect(beforePromote.isolation).toBe("shared-soft");
 
-    // Promoting inside L1 (delegation) is rejected with ERR_TIER_LIMIT
-    const l1Promote = await router.callCaptainTool(
-      "orch_tasks",
-      {
-        action: "promote",
-        runId,
-        taskId: "t-light",
-        inScope: ["src/base.txt"],
-        acceptance: ["src/base.txt contains fixed text"],
-        verifyCommands: ["node -e \"process.exit(0)\""],
-      },
-      CAPTAIN_REF,
-    );
-    expect(l1Promote.isError).toBe(true);
-    expect(l1Promote.text).toContain("ERR_TIER_LIMIT");
-
-    // Escalate from L1 (delegation) -> L2 (team) before promoting to contract
-    const escalated = parseToolData(
-      await router.callCaptainTool(
-        "orch_run",
-        { action: "set_mode", runId, mode: "team" },
-        CAPTAIN_REF,
-      ),
-    );
-    expect(escalated.ok).toBe(true);
-    expect(escalated.to).toBe("team");
-
-    // Promote without required verify/inScope fails contract validation
-    const badPromote = await router.callCaptainTool(
-      "orch_tasks",
-      {
-        action: "promote",
-        runId,
-        taskId: "t-light",
-        inScope: [],
-        acceptance: [],
-        verifyCommands: [],
-      },
-      CAPTAIN_REF,
-    );
-    expect(badPromote.isError).toBe(true);
-    expect(badPromote.text).toContain("ERR_CONTRACT_VIOLATION");
-
-    // Valid in-place promote upgrades grade to contract and isolation to worktree
-    const promoted = parseToolData(
+    // Grade and task contract are fixed at add time; no in-place L1 -> L3 promotion.
+    const l1Promote = parseToolData(
       await router.callCaptainTool(
         "orch_tasks",
         {
@@ -310,11 +218,56 @@ describe("5 Chaos Scenarios E2E (MockHostDriver + real git/FsStore)", () => {
         CAPTAIN_REF,
       ),
     );
-    expect(promoted.ok).toBe(true);
-    const afterPromote = (await engine.getRun(runId))!.tasks["t-light"]!;
-    expect(afterPromote.grade).toBe("contract");
-    expect(afterPromote.isolation).toBe("shared-soft");
-    expect(afterPromote.contractRevision).toBe(beforePromote.contractRevision + 1);
+    expect(l1Promote).toMatchObject({
+      ok: false,
+      code: "ERR_INVALID_STATE",
+      details: { reason: "task_promotion_disabled", taskId: "t-light" },
+    });
+
+    // A Run's mode and enabled role families are also launch-locked.
+    const rejectedSetMode = parseToolData(
+      await router.callCaptainTool(
+        "orch_run",
+        { action: "set_mode", runId, mode: "team" },
+        CAPTAIN_REF,
+      ),
+    );
+    expect(rejectedSetMode).toMatchObject({ ok: false, code: "ERR_CONTRACT_VIOLATION" });
+    const afterRejectedAttempts = (await engine.getRun(runId))!;
+    expect(afterRejectedAttempts.mode).toBe("delegation");
+    expect(afterRejectedAttempts.enabledRoles).toEqual(["engineer"]);
+    expect(afterRejectedAttempts.tasks["t-light"]).toMatchObject({
+      grade: "light",
+      isolation: "shared-soft",
+      contractRevision: beforePromote.contractRevision,
+    });
+    await expect(
+      execFile("git", ["show-ref", "--verify", "--quiet", `refs/heads/orch/${runId}/main`], {
+        cwd: repoRoot,
+      }),
+    ).rejects.toMatchObject({ code: 1 });
+
+    // The known-boundary delegation task still completes without coordination or review.
+    const lightAttempt = afterRejectedAttempts.tasks["t-light"]!.activeAttemptId!;
+    const lightDone = parseToolData(
+      await router.callMemberTool(
+        "member_task",
+        {
+          action: "done",
+          runId,
+          taskId: "t-light",
+          attemptId: lightAttempt,
+          summary: "Small typo fixed in the shared working tree",
+        },
+        afterRejectedAttempts.members["engineer-1"]!.agentRef,
+      ),
+    );
+    expect(lightDone.ok).toBe(true);
+    const completedRun = (await engine.getRun(runId))!;
+    expect(completedRun.mode).toBe("delegation");
+    expect(completedRun.enabledRoles).toEqual(["engineer"]);
+    expect(completedRun.tasks["t-light"]?.status).toBe("done");
+    expect(completedRun.mergeQueue).toEqual([]);
   });
 
   it("Scenario (b): team mode brief-confirm anti-skip & quote-repeat guard", async () => {
@@ -324,7 +277,14 @@ describe("5 Chaos Scenarios E2E (MockHostDriver + real git/FsStore)", () => {
     const created = parseToolData(
       await router.callCaptainTool(
         "orch_run",
-        { action: "create", teamName: "default-dev", mode: "team", gate: "brief-confirm", repoRoot },
+        {
+          action: "create",
+          teamName: "default-dev",
+          mode: "team",
+          gate: "brief-confirm",
+          testAuthorExempt: true,
+          repoRoot,
+        },
         CAPTAIN_REF,
       ),
     );
@@ -411,6 +371,7 @@ describe("5 Chaos Scenarios E2E (MockHostDriver + real git/FsStore)", () => {
       mode: "contract",
       gate: "risk-gate",
       captainRef: CAPTAIN_REF,
+      testAuthorExempt: true,
       integrationSmokeCommands: ['node -e "process.exit(0)"'],
     });
     await router.callCaptainTool(
@@ -433,6 +394,7 @@ describe("5 Chaos Scenarios E2E (MockHostDriver + real git/FsStore)", () => {
             role: `engineer-${id.slice(1)}`,
             inScope: [`src/${id}.ts`],
             verifyCommands: ['node -e "process.exit(0)"'],
+            reviewQuorum: 1,
             maxRepairRounds: 2,
           }),
         ),
@@ -567,7 +529,7 @@ describe("5 Chaos Scenarios E2E (MockHostDriver + real git/FsStore)", () => {
             id: "rev-1",
             kind: "review",
             title: "Review s1",
-            role: "reviewer-1",
+            role: "reviewer",
             reviewedTaskId: "s1",
             isolation: "read-only",
             after: ["s1"],
@@ -578,7 +540,7 @@ describe("5 Chaos Scenarios E2E (MockHostDriver + real git/FsStore)", () => {
     );
     const revState = (await engine.getRun(run.runId))!;
     const revAttempt = revState.tasks["rev-1"]!.activeAttemptId!;
-    const revRef = revState.members["reviewer-1"]!.agentRef;
+    const revRef = revState.members["reviewer"]!.agentRef;
 
     const revNeedsFix = parseToolData(
       await router.callMemberTool(
@@ -688,7 +650,7 @@ describe("5 Chaos Scenarios E2E (MockHostDriver + real git/FsStore)", () => {
     expect(driver.calls.length).toBeGreaterThanOrEqual(4);
   });
 
-  it("Scenario (d): remote Windows VM (exusiai) direct-mcp SHA-256 artifacts, proxy-relay fallback, host_offline suspension, and RATE_LIMIT fallback", async () => {
+  it("Scenario (d): remote Windows VM (exusiai) flat-role bindings, direct-mcp SHA-256 artifacts, host_offline suspension, and RATE_LIMIT escalation without fallback", async () => {
     let clock = 1_735_300_200_000;
     const { repoRoot, store, driver, engine, router } = await createRig({
       now: () => (clock += 100),
@@ -702,6 +664,7 @@ describe("5 Chaos Scenarios E2E (MockHostDriver + real git/FsStore)", () => {
       mode: "contract",
       gate: "risk-gate",
       captainRef: CAPTAIN_REF,
+      testAuthorExempt: true,
     });
     await router.callCaptainTool(
       "orch_run",
@@ -730,7 +693,7 @@ describe("5 Chaos Scenarios E2E (MockHostDriver + real git/FsStore)", () => {
             id: "relay-1",
             kind: "verification",
             title: "Proxy relay probe",
-            role: "relay-1",
+            role: "relay",
             isolation: "remote-env",
             inScope: [],
             verifyCommands: [],
@@ -738,11 +701,12 @@ describe("5 Chaos Scenarios E2E (MockHostDriver + real git/FsStore)", () => {
           makeTaskInput({
             id: "local-rl",
             kind: "implementation",
-            title: "Rate limit fallback check",
+            title: "Rate limit escalation check",
             role: "engineer-1",
             isolation: "worktree",
             inScope: ["src/rl.ts"],
             verifyCommands: ['node -e "process.exit(0)"'],
+            reviewQuorum: 1,
           }),
         ],
       },
@@ -758,10 +722,13 @@ describe("5 Chaos Scenarios E2E (MockHostDriver + real git/FsStore)", () => {
       `/artifacts/${run.runId}/`,
     );
 
-    // 2. proxy-relay route dispatches without mcpEndpoint
-    const relaySpawn = spawnCalls.find((c) => c.method === "spawnAgent" && c.spec.role === "relay-1");
-    expect(relaySpawn?.method === "spawnAgent" && relaySpawn.spec.transportMode).toBe("proxy-relay");
-    expect(relaySpawn?.method === "spawnAgent" && relaySpawn.spec.mcpEndpoint).toBeUndefined();
+    // 2. a second flat role on exusiai also dispatches direct-mcp with its own flat binding
+    const relaySpawn = spawnCalls.find((c) => c.method === "spawnAgent" && c.spec.role === "relay");
+    expect(relaySpawn?.method === "spawnAgent" && relaySpawn.spec.hostId).toBe("exusiai");
+    expect(relaySpawn?.method === "spawnAgent" && relaySpawn.spec.transportMode).toBe("direct-mcp");
+    expect(relaySpawn?.method === "spawnAgent" && relaySpawn.spec.mcpEndpoint).toBeDefined();
+    expect(relaySpawn?.method === "spawnAgent" && relaySpawn.spec.endpoint.provider).toBe("openai");
+    expect(relaySpawn?.method === "spawnAgent" && relaySpawn.spec.endpoint.model).toBe("gpt-5");
 
     // 3. Save artifact on disk via store.saveArtifact & complete cua-1 with SHA-256 verification
     const state1 = (await engine.getRun(run.runId))!;
@@ -803,7 +770,7 @@ describe("5 Chaos Scenarios E2E (MockHostDriver + real git/FsStore)", () => {
 
     const afterOffline = (await engine.getRun(run.runId))!;
     expect(afterOffline.leases[relayAttempt]?.status).toBe("host_offline");
-    expect(afterOffline.members["relay-1"]?.state).toBe("offline");
+    expect(afterOffline.members["relay"]?.state).toBe("offline");
     expect(events.some((e) => e.type === "lease.host_offline" && e.hostId === "exusiai")).toBe(true);
     const captainMsgs = driver.calls.filter(
       (c) => c.method === "sendMessage" && c.agentRef.agentId === CAPTAIN_REF.agentId,
@@ -817,7 +784,7 @@ describe("5 Chaos Scenarios E2E (MockHostDriver + real git/FsStore)", () => {
     await engine.reconcileSweep();
     expect((await engine.getRun(run.runId))!.leases[relayAttempt]?.status).toBe("host_offline");
 
-    // 5. RATE_LIMIT triggers fallback notification and revokes failed lease
+    // 5. RATE_LIMIT revokes the lease and escalates without substituting a fallback model
     const rlRef = (await engine.getRun(run.runId))!.members["engineer-1"]!.agentRef;
     const rlAttemptBefore = (await engine.getRun(run.runId))!.tasks["local-rl"]!.activeAttemptId!;
     driver.emitProviderError(rlRef, "RATE_LIMIT", "429 Too Many Requests");
@@ -825,6 +792,7 @@ describe("5 Chaos Scenarios E2E (MockHostDriver + real git/FsStore)", () => {
 
     const afterRl = (await engine.getRun(run.runId))!;
     expect(afterRl.leases[rlAttemptBefore]?.status).toBe("revoked");
+    expect(afterRl.tasks["local-rl"]?.status).toBe("escalated");
     const rlNote = driver.calls.find(
       (c) =>
         c.method === "sendMessage" &&
@@ -833,11 +801,11 @@ describe("5 Chaos Scenarios E2E (MockHostDriver + real git/FsStore)", () => {
     );
     expect(rlNote).toBeDefined();
     expect(rlNote?.method === "sendMessage" && rlNote.text).toContain(
-      "fallback anthropic/claude-sonnet-4",
+      "no fallback model was substituted",
     );
   });
 
-  it("Scenario (e): L1 graduated reminders → L2 stall escalation + crash restart L3 paused cold recovery", async () => {
+  it("Scenario (e): L1 graduated reminders → L2 notification escalation + crash restart L3 paused cold recovery", async () => {
     let clock = 1_735_300_300_000;
     const repoRoot = await createTempRepo("dpo-chaos-e-");
     tempDirs.push(repoRoot);
@@ -854,6 +822,7 @@ describe("5 Chaos Scenarios E2E (MockHostDriver + real git/FsStore)", () => {
       mode: "contract",
       gate: "risk-gate",
       captainRef: CAPTAIN_REF,
+      testAuthorExempt: true,
     });
     await rig1.router.callCaptainTool(
       "orch_run",
@@ -867,8 +836,8 @@ describe("5 Chaos Scenarios E2E (MockHostDriver + real git/FsStore)", () => {
         action: "add",
         runId: run.runId,
         tasks: [
-          makeTaskInput({ id: "t-stall", title: "Zero byte task", role: "engineer-1", inScope: ["src/stall.ts"] }),
-          makeTaskInput({ id: "t-draft", title: "Draft task", role: "engineer-2", inScope: ["src/draft.ts"] }),
+          makeTaskInput({ id: "t-stall", title: "Zero byte task", role: "engineer-1", inScope: ["src/stall.ts"], reviewQuorum: 1 }),
+          makeTaskInput({ id: "t-draft", title: "Draft task", role: "engineer-2", inScope: ["src/draft.ts"], reviewQuorum: 1 }),
         ],
       },
       CAPTAIN_REF,
@@ -899,7 +868,7 @@ describe("5 Chaos Scenarios E2E (MockHostDriver + real git/FsStore)", () => {
     expect(cur.leases[stallAtt]?.remindersSent).toBe(2);
     expect(cur.leases[stallAtt]?.status).toBe("active");
 
-    // L2 escalation -> stalled
+    // L2 is the stall-triage notification level, not a switch of the contract Run's mode.
     await rig1.engine.reconcileSweep();
     cur = (await rig1.engine.getRun(run.runId))!;
     expect(cur.leases[stallAtt]?.status).toBe("stalled");
@@ -908,7 +877,7 @@ describe("5 Chaos Scenarios E2E (MockHostDriver + real git/FsStore)", () => {
     expect(stalledEvt).toBeDefined();
     if (stalledEvt && stalledEvt.type === "lease.stalled") {
       expect(stalledEvt.dirtyBytes).toBe(0);
-      expect(stalledEvt.suggestions).toEqual(["amend/split", "upgrade", "reassign"]);
+      expect(stalledEvt.suggestions).toEqual(["amend/split", "reassign"]);
     }
 
     // Simulate process crash (stop rig1 without closing run) and L3 cold boot with new OrchestratorEngine (new bootId)
@@ -959,6 +928,7 @@ describe("5 Chaos Scenarios E2E (MockHostDriver + real git/FsStore)", () => {
       mode: "contract",
       gate: "risk-gate",
       captainRef: CAPTAIN_REF,
+      testAuthorExempt: true,
     });
     await router.callCaptainTool(
       "orch_run",
@@ -972,9 +942,9 @@ describe("5 Chaos Scenarios E2E (MockHostDriver + real git/FsStore)", () => {
         action: "add",
         runId: run.runId,
         tasks: [
-          makeTaskInput({ id: "t-b1", title: "Slice 1", role: "engineer-1", inScope: ["src/b1.ts"] }),
-          makeTaskInput({ id: "t-b2", title: "Slice 2", role: "engineer-2", inScope: ["src/b2.ts"] }),
-          makeTaskInput({ id: "t-b3", title: "Slice 3", role: "engineer-3", inScope: ["src/b3.ts"] }),
+          makeTaskInput({ id: "t-b1", title: "Slice 1", role: "engineer-1", inScope: ["src/b1.ts"], reviewQuorum: 1 }),
+          makeTaskInput({ id: "t-b2", title: "Slice 2", role: "engineer-2", inScope: ["src/b2.ts"], reviewQuorum: 1 }),
+          makeTaskInput({ id: "t-b3", title: "Slice 3", role: "engineer-3", inScope: ["src/b3.ts"], reviewQuorum: 1 }),
         ],
       },
       CAPTAIN_REF,
@@ -1112,6 +1082,7 @@ describe("5 Chaos Scenarios E2E (MockHostDriver + real git/FsStore)", () => {
       mode: "contract",
       gate: "risk-gate",
       captainRef: CAPTAIN_REF,
+      testAuthorExempt: true,
     });
     await router.callCaptainTool(
       "orch_run",
@@ -1125,8 +1096,8 @@ describe("5 Chaos Scenarios E2E (MockHostDriver + real git/FsStore)", () => {
         action: "add",
         runId: run.runId,
         tasks: [
-          makeTaskInput({ id: "t-a", title: "Author notes", role: "engineer-1", inScope: ["src/a.ts"] }),
-          makeTaskInput({ id: "t-b", title: "Consume notes", role: "engineer-2", inScope: ["src/b.ts"] }),
+          makeTaskInput({ id: "t-a", title: "Author notes", role: "engineer-1", inScope: ["src/a.ts"], reviewQuorum: 1 }),
+          makeTaskInput({ id: "t-b", title: "Consume notes", role: "engineer-2", inScope: ["src/b.ts"], reviewQuorum: 1 }),
         ],
       },
       CAPTAIN_REF,

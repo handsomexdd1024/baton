@@ -13,8 +13,10 @@ import {
   type TaskGrade,
   type TaskIsolation,
   type TaskKind,
+  type TeamTopology,
   type VerificationPolicy,
 } from "@baton/protocol";
+import { STANDARD_TEAM_ROLES } from "@baton/protocol";
 
 export type TierLabel = "L0" | "L1" | "L2" | "L3";
 
@@ -269,21 +271,86 @@ export function isMergeableTaskKind(kind: TaskKind): boolean {
   return WORKSPACE_WRITER_KINDS.has(kind);
 }
 
+/**
+ * Resolve a concrete member/role instance (for example `engineer-2` or
+ * `engineer-test-1`) to its flat `TeamRole.id` family.
+ */
+export function resolveRoleFamily(
+  role: string,
+  topology?: Pick<TeamTopology, "roles">,
+): string {
+  const normalized = role.trim();
+  const roleIds = topology?.roles.map((entry) => entry.id) ?? [];
+  if (roleIds.includes(normalized)) return normalized;
+  let best = "";
+  for (const id of roleIds) {
+    if (normalized.startsWith(`${id}-`) && id.length > best.length) {
+      best = id;
+    }
+  }
+  if (best.length > 0) return best;
+  for (const family of STANDARD_TEAM_ROLES) {
+    if (normalized === family || normalized.startsWith(`${family}-`)) return family;
+  }
+  // Legacy custom roles conventionally suffix instances with -<n>.
+  return normalized.replace(/-\d+$/, "");
+}
+
+/** Resolve the flat role definition for a concrete role or instance name. */
+export function resolveTeamRole(
+  topology: Pick<TeamTopology, "roles"> | undefined,
+  role: string,
+): TeamTopology["roles"][number] | undefined {
+  if (!topology) return undefined;
+  const family = resolveRoleFamily(role, topology);
+  return topology.roles.find((entry) => entry.id === family);
+}
+
+/** Roles enabled by the selected topology and launch mode, frozen at creation. */
+export function resolveModeEnabledRoles(
+  topology: Pick<TeamTopology, "roles">,
+  mode: RunMode,
+): string[] {
+  return topology.roles
+    .filter((entry) => entry.enabledInModes.includes(mode))
+    .map((entry) => entry.id);
+}
+
+/** Empty enabledRoles is the legacy opt-out; otherwise only the launch-time family mask is callable. */
+export function isRoleEnabledForRun(
+  state: Pick<RunState, "enabledRoles" | "teamTopology">,
+  role: string,
+): boolean {
+  const enabled = state.enabledRoles ?? [];
+  if (enabled.length === 0) return true;
+  const topology = state.teamTopology;
+  const family = resolveRoleFamily(role, topology);
+  return enabled.some(
+    (entry) => entry.trim() === family || resolveRoleFamily(entry, topology) === family,
+  );
+}
+
 export function resolveEffectiveReviewQuorum(
   mode: RunMode,
-  task: Pick<TaskContract, "reviewQuorum" | "difficulty" | "kind">,
+  task: Pick<
+    TaskContract,
+    "reviewQuorum" | "difficulty" | "kind" | "riskGate" | "testAuthor"
+  >,
   runOverlay?: Pick<RunOverlay, "reviewQuorum">,
-): 1 | 2 {
-  const baseQuorum: 1 | 2 =
+): 0 | 1 | 2 {
+  const baseQuorum: 0 | 1 | 2 =
     task.reviewQuorum === 1 || task.reviewQuorum === 2
       ? task.reviewQuorum
-      : mode === "contract" &&
-          isPhase2WriteKind(task.kind) &&
-          (task.difficulty === "L" || task.difficulty === "X")
-        ? 2
-        : 1;
+      : task.reviewQuorum === 0
+        ? 0
+        : mode === "contract" &&
+            (isPhase2WriteKind(task.kind) || task.testAuthor === true)
+          ? task.riskGate === true || task.difficulty === "L" || task.difficulty === "X"
+            ? 1
+            : 0
+          : 1;
   // RunOverlay may only tighten reviewQuorum, never downgrade the base floor.
-  return Math.max(baseQuorum, runOverlay?.reviewQuorum ?? 1) as 1 | 2;
+  return Math.max(baseQuorum, runOverlay?.reviewQuorum ?? baseQuorum) as 0 | 1 | 2;
 }
 
 /**
@@ -317,6 +384,7 @@ export function hasIndependentReviewPass(
     task,
     state.runOverlay,
   );
+  if (required === 0) return true;
   const doneReviews = Object.values(state.tasks).filter((candidate) => {
     if (candidate.kind !== "review") return false;
     if (candidate.reviewedTaskId !== task.id) return false;
@@ -643,7 +711,7 @@ export function inspectModeTransitionBlockers(
 export function transitionRunMode(
   state: RunState,
   targetMode: RunMode,
-  now: number,
+  _now: number,
 ): KernelResult<{ state: RunState; events: OrchEvent[] }> {
   if (state.status === "closed") {
     return err(
@@ -664,117 +732,23 @@ export function transitionRunMode(
     return ok({ state, events: [] });
   }
 
-  const fromRank = MODE_RANK[state.mode];
-  const toRank = MODE_RANK[targetMode];
-  const blockers = inspectModeTransitionBlockers(state, targetMode);
-
-  // Upgrade into L3 (contract) requires zero in-flight shared-soft write leases
-  // and no incompatible non-terminal phase-2 write tasks.
-  if (
-    targetMode === "contract" &&
-    (blockers.sharedSoftWriteLeases.length > 0 ||
-      blockers.incompatibleTasks.length > 0)
-  ) {
-    const parts: string[] = [];
-    if (blockers.sharedSoftWriteLeases.length > 0) {
-      parts.push(
-        `active shared-soft write lease(s) [${blockers.sharedSoftWriteLeases.join(", ")}]`,
-      );
-    }
-    if (blockers.incompatibleTasks.length > 0) {
-      parts.push(
-        `incompatible phase-2 write task(s) [${blockers.incompatibleTasks.join(", ")}]`,
-      );
-    }
-    return err(
-      "ERR_INVALID_STATE",
-      `Cannot escalate run "${state.runId}" from "${state.mode}" to "contract": ${parts.join("; ")}`,
-      {
-        runId: state.runId,
-        from: state.mode,
-        to: targetMode,
-        sharedSoftWriteLeases: blockers.sharedSoftWriteLeases.length,
-        incompatibleTasksCount: blockers.incompatibleTasks.length,
-        blockers: {
-          sharedSoftWriteLeases: blockers.sharedSoftWriteLeases,
-          incompatibleTasks: blockers.incompatibleTasks,
-        },
-      },
-    );
-  }
-
-  // Downgrade to a lower tier requires clean worktrees, contract leases, reviews, merge queue, and compatible queued tasks.
-  if (toRank < fromRank) {
-    const parts: string[] = [];
-    if (blockers.activeWorktrees.length > 0) {
-      parts.push(`activeWorktrees=${blockers.activeWorktrees.length} (${blockers.activeWorktrees.join(", ")})`);
-    }
-    if (blockers.activeContractLeases.length > 0) {
-      parts.push(`activeContractLeases=${blockers.activeContractLeases.length} (${blockers.activeContractLeases.join(", ")})`);
-    }
-    if (blockers.pendingReviews.length > 0) {
-      parts.push(`pendingReviews=${blockers.pendingReviews.length} (${blockers.pendingReviews.join(", ")})`);
-    }
-    if (blockers.mergeQueue.length > 0) {
-      parts.push(`mergeQueue=${blockers.mergeQueue.length} (${blockers.mergeQueue.join(", ")})`);
-    }
-    if (blockers.incompatibleTasks.length > 0) {
-      parts.push(`incompatibleTasks=${blockers.incompatibleTasks.length} (${blockers.incompatibleTasks.join(", ")})`);
-    }
-    if (parts.length > 0) {
-      return err(
-        "ERR_INVALID_STATE",
-        `Cannot downgrade run "${state.runId}" from "${state.mode}" to "${targetMode}": ${parts.join("; ")}`,
-        {
-          runId: state.runId,
-          from: state.mode,
-          to: targetMode,
-          activeWorktrees: blockers.activeWorktrees.length,
-          activeContractLeases: blockers.activeContractLeases.length,
-          pendingReviews: blockers.pendingReviews.length,
-          mergeQueueCount: blockers.mergeQueue.length,
-          incompatibleTasksCount: blockers.incompatibleTasks.length,
-          blockers: {
-            activeWorktrees: blockers.activeWorktrees,
-            activeContractLeases: blockers.activeContractLeases,
-            pendingReviews: blockers.pendingReviews,
-            mergeQueue: blockers.mergeQueue,
-            incompatibleTasks: blockers.incompatibleTasks,
-          },
-        },
-      );
-    }
-  }
-
-  const targetPolicy = MODE_POLICY_TABLE[targetMode];
-  const nextSeq = state.eventSeq + 1;
-  const events: OrchEvent[] = [
+  return err(
+    "ERR_INVALID_STATE",
+    `Run "${state.runId}" mode is immutable after creation; create a new run with the required mode instead`,
     {
-      seq: nextSeq,
       runId: state.runId,
-      at: now,
-      type: "run.mode_changed",
       from: state.mode,
       to: targetMode,
+      reason: "mode_immutable",
     },
-  ];
-
-  const nextState: RunState = {
-    ...state,
-    mode: targetMode,
-    gate: targetPolicy.lockedGate ?? state.gate,
-    eventSeq: nextSeq,
-    updatedAt: now,
-  };
-
-  return ok({ state: nextState, events });
+  );
 }
 
 export function promoteTaskToContract(
   state: RunState,
   input: PromoteTaskInput,
-  now: number,
-  hostIsRemote?: boolean,
+  _now: number,
+  _hostIsRemote?: boolean,
 ): KernelResult<{ state: RunState; task: TaskContract; events: OrchEvent[] }> {
   if (state.status === "closed") {
     return err(
@@ -783,7 +757,6 @@ export function promoteTaskToContract(
       { runId: state.runId, taskId: input.taskId },
     );
   }
-
   if (input.runId !== state.runId) {
     return err(
       "ERR_INVALID_STATE",
@@ -791,126 +764,19 @@ export function promoteTaskToContract(
       { runId: state.runId, inputRunId: input.runId },
     );
   }
-
-  const policy = MODE_POLICY_TABLE[state.mode];
-  if (!policy.allowedGrades.includes("contract")) {
-    return err(
-      "ERR_TIER_LIMIT",
-      `${policy.tier} (${state.mode}) only allows light tasks; escalate to L2 (team) before promoting task "${input.taskId}" to contract`,
-      {
-        runId: state.runId,
-        taskId: input.taskId,
-        mode: state.mode,
-        tier: policy.tier,
-        recommendedMode: "team",
-      },
-    );
-  }
-
-  const task = state.tasks[input.taskId];
-  if (!task) {
+  if (!state.tasks[input.taskId]) {
     return err("ERR_NOT_FOUND", `Task "${input.taskId}" not found`, {
       runId: state.runId,
       taskId: input.taskId,
     });
   }
-
-  if (task.grade !== "light") {
-    return err(
-      "ERR_INVALID_STATE",
-      `Task "${task.id}" is already grade "${task.grade}"; promote applies only to light tasks`,
-      { runId: state.runId, taskId: task.id, grade: task.grade },
-    );
-  }
-
-  const missing: string[] = [];
-  if (!input.inScope.some((entry) => entry.trim().length > 0)) {
-    missing.push("inScope");
-  }
-  if (!input.verifyCommands.some((entry) => entry.trim().length > 0)) {
-    missing.push("verifyCommands");
-  }
-  if (!input.acceptance.some((entry) => entry.trim().length > 0)) {
-    missing.push("acceptance");
-  }
-  if (missing.length > 0) {
-    return err(
-      "ERR_CONTRACT_VIOLATION",
-      `Cannot promote task "${task.id}" to contract without non-empty ${missing.join(", ")}`,
-      { runId: state.runId, taskId: task.id, missing },
-    );
-  }
-
-  if (input.isolation === "worktree" && !policy.allowWorktree) {
-    return err(
-      "ERR_TIER_LIMIT",
-      `${policy.tier} (${state.mode}) forbids worktree isolation for promoting task "${task.id}"; escalate to L3 (contract)`,
-      {
-        runId: state.runId,
-        taskId: task.id,
-        mode: state.mode,
-        tier: policy.tier,
-        isolation: input.isolation,
-        recommendedMode: "contract",
-      },
-    );
-  }
-
-  const nextIsolation =
-    input.isolation ??
-    resolveDefaultIsolation(state.mode, task.kind, undefined, hostIsRemote);
-
-  if (
-    isWriteTaskKind(task.kind) &&
-    !policy.allowedWriteIsolations.includes(nextIsolation)
-  ) {
-    return err(
-      "ERR_TIER_LIMIT",
-      `${policy.tier} (${state.mode}) requires write task "${task.id}" isolation in [${policy.allowedWriteIsolations.join(", ")}], got "${nextIsolation}"`,
-      {
-        runId: state.runId,
-        taskId: task.id,
-        mode: state.mode,
-        tier: policy.tier,
-        isolation: nextIsolation,
-        allowedWriteIsolations: [...policy.allowedWriteIsolations],
-        ...(state.mode !== "contract" ? { recommendedMode: "contract" } : {}),
-      },
-    );
-  }
-
-  const nextRevision = task.contractRevision + 1;
-  const nextTask: TaskContract = {
-    ...task,
-    grade: "contract",
-    inScope: [...input.inScope],
-    outOfScope:
-      input.outOfScope !== undefined ? [...input.outOfScope] : task.outOfScope,
-    acceptance: [...input.acceptance],
-    verifyCommands: [...input.verifyCommands],
-    isolation: nextIsolation,
-    contractRevision: nextRevision,
-    updatedAt: now,
-  };
-
-  const nextSeq = state.eventSeq + 1;
-  const events: OrchEvent[] = [
+  return err(
+    "ERR_INVALID_STATE",
+    `In-place task promotion is disabled; declare grade="contract" and its full contract when adding tasks to a suitably configured run`,
     {
-      seq: nextSeq,
       runId: state.runId,
-      at: now,
-      type: "task.amended",
-      taskId: task.id,
-      contractRevision: nextRevision,
+      taskId: input.taskId,
+      reason: "task_promotion_disabled",
     },
-  ];
-
-  const nextState: RunState = {
-    ...state,
-    tasks: { ...state.tasks, [task.id]: nextTask },
-    eventSeq: nextSeq,
-    updatedAt: now,
-  };
-
-  return ok({ state: nextState, task: nextTask, events });
+  );
 }

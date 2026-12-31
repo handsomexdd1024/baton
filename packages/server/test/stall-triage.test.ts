@@ -13,8 +13,7 @@ import {
 import { GitExec, KernelVerifier, MergeQueue, WorktreeManager } from "@baton/isolation";
 import type {
   AgentRef,
-  HostRouteProfile,
-  RouteEndpoint,
+  RunOverlay,
   StallTriageResult,
   TaskContract,
   TeamTopology,
@@ -30,7 +29,7 @@ import {
   type StatelessTriageRequest,
 } from "@baton/server";
 import {
-  makeRouteProfile as makeBaseRouteProfile,
+  makeTeamRole,
   makeTopology as makeBaseTopology,
 } from "../../core/test/fixtures.js";
 
@@ -85,53 +84,15 @@ function validResultJson(overrides: Partial<StallTriageResult> = {}): string {
   return JSON.stringify(base);
 }
 
-function makeTriageRouteProfile(
-  triageOverrides: Partial<NonNullable<HostRouteProfile["stallTriage"]>> = {},
-  extraTiers: HostRouteProfile["tiers"] = {},
-): HostRouteProfile {
-  const base = makeBaseRouteProfile();
+function makeTriageOverlay(
+  triageOverrides: Partial<NonNullable<RunOverlay["stallTriage"]>> = {},
+): RunOverlay {
   return {
-    ...base,
-    tiers: {
-      ...base.tiers,
-      dev: {
-        ...base.tiers.dev!,
-        maxConcurrency: 4,
-      },
-      "stall-inspector": {
-        host: "local",
-        os: "linux",
-        capabilities: [],
-        transportMode: "direct-mcp",
-        primary: {
-          provider: "mock-triage",
-          model: "triage-fast-v1",
-          reasoningEffort: "high",
-        },
-        fallback: [
-          {
-            provider: "mock-triage",
-            model: "triage-fallback-v1",
-            reasoningEffort: "medium",
-            on: ["TIMEOUT", "RATE_LIMIT", "SERVER"],
-          },
-          {
-            provider: "mock-triage",
-            model: "triage-fallback-v2",
-            reasoningEffort: "low",
-            on: ["TIMEOUT", "RATE_LIMIT", "SERVER"],
-          },
-        ],
-        maxConcurrency: 4,
-      },
-      ...extraTiers,
-    },
     stallTriage: {
       enabled: true,
       phase2AutoGraceEnabled: false,
       allowTimelineSeqFallbackWhenNoUsageDelta: false,
       l2AttachWindowMs: 0,
-      tier: "stall-inspector",
       reasoningEffort: "medium",
       timeoutMs: 15_000,
       maxOutputTokens: 256,
@@ -142,14 +103,36 @@ function makeTriageRouteProfile(
       maxInputTokens: 2_000,
       graceWriteTtlMs: 180_000,
       graceExploreTtlMs: 240_000,
-      hardZeroOutputWallMsSM: 480_000,
+      hardZeroWallMsSM: 480_000,
       hardZeroOutputWallMsLXExplore: 780_000,
       minConfidenceForGrace: 0.7,
       maxConcurrentTriage: 2,
       cooldownMsPerAttempt: 60_000,
       ...triageOverrides,
-    },
+    } as NonNullable<RunOverlay["stallTriage"]>,
   };
+}
+
+function makeTriageTopology(extraRoles: TeamTopology["roles"] = []): TeamTopology {
+  const base = makeBaseTopology();
+  return makeBaseTopology({
+    maxActiveMembers: 10,
+    roles: [
+      ...base.roles.filter((role) => role.id !== "researcher"),
+      makeTeamRole({
+        id: "researcher",
+        permissions: "read-only",
+        allowBash: false,
+        maxConcurrency: 1,
+        enabledInModes: ["delegation", "team", "contract"],
+        provider: "mock-triage",
+        model: "triage-fast-v1",
+        thinking: "high",
+        whenToUse: "Read-only stall triage.",
+      }),
+      ...extraRoles,
+    ],
+  });
 }
 
 class TriageMockDriver extends MockHostDriver {
@@ -159,7 +142,7 @@ class TriageMockDriver extends MockHostDriver {
   stateOverrideByAgent = new Map<string, "idle" | "working" | "attention" | "closed" | "offline">();
   triageImpl: (
     req: StatelessTriageRequest,
-  ) => Promise<{ rawText: string; durationMs: number; endpointUsed: RouteEndpoint } | null> =
+  ) => Promise<{ rawText: string; durationMs: number; endpointUsed: StatelessTriageRequest["endpoint"] } | null> =
     async (req) => ({
       rawText: validResultJson(),
       durationMs: 120,
@@ -232,6 +215,7 @@ function makeWorktreeTask(overrides: Partial<TaskContract> & { id: string; role:
     title: `Task ${overrides.id}`,
     kind: "implementation" as const,
     difficulty: "M" as const,
+    reviewQuorum: 1,
     objective: "Implement feature",
     inScope: ["src/app.ts"],
     outOfScope: [],
@@ -259,7 +243,7 @@ describe("Wave 2C: Server Layer 1 funnel, Phase 1 async annotation, and Phase 2 
   });
 
   async function setupRig(opts?: {
-    profile?: HostRouteProfile;
+    profile?: RunOverlay;
     topology?: TeamTopology;
     livenessPolicy?: { maxL1Reminders: number; zeroByteStallMs: number; idleGraceMs: number };
     initialNow?: number;
@@ -307,8 +291,8 @@ describe("Wave 2C: Server Layer 1 funnel, Phase 1 async annotation, and Phase 2 
         },
       ],
     });
-    const topology = opts?.topology ?? makeBaseTopology();
-    const profile = opts?.profile ?? makeTriageRouteProfile();
+    const topology = opts?.topology ?? makeTriageTopology();
+    const profile = opts?.profile ?? makeTriageOverlay();
     const { logger, records } = makeRecordingLogger();
 
     const engine = new OrchestratorEngine({
@@ -318,7 +302,6 @@ describe("Wave 2C: Server Layer 1 funnel, Phase 1 async annotation, and Phase 2 
       verifier,
       mergeQueue,
       loadTeams: async () => ({ [topology.name]: topology }),
-      loadRoutes: async () => profile,
       sweepIntervalMs: 0,
       captainDebounceMs: opts?.captainDebounceMs ?? 0,
       livenessPolicy: opts?.livenessPolicy ?? {
@@ -339,6 +322,8 @@ describe("Wave 2C: Server Layer 1 funnel, Phase 1 async annotation, and Phase 2 
       mode: "contract",
       gate: "auto",
       captainRef: CAPTAIN_REF,
+      testAuthorExempt: true,
+      runOverlay: profile,
     });
     const briefRes = await routeCaptainTool(
       engine,
@@ -403,7 +388,7 @@ describe("Wave 2C: Server Layer 1 funnel, Phase 1 async annotation, and Phase 2 
   }
 
   it("defaults phase2AutoGraceEnabled and allowTimelineSeqFallbackWhenNoUsageDelta to false", async () => {
-    const rig = await setupRig({ profile: makeBaseRouteProfile() });
+    const rig = await setupRig({ profile: { stallTriage: {} } });
     const cfg = rig.engine.stallTriage.resolveConfig(rig.profile);
     expect(cfg.phase2AutoGraceEnabled).toBe(false);
     expect(cfg.allowTimelineSeqFallbackWhenNoUsageDelta).toBe(false);
@@ -587,7 +572,7 @@ describe("Wave 2C: Server Layer 1 funnel, Phase 1 async annotation, and Phase 2 
 
     // 4. Hard zero-output wall ceiling (S/M = 8m) forces L2 with 3-line summary even if phase2AutoGraceEnabled=true.
     const rigCeil = await setupRig({
-      profile: makeTriageRouteProfile({ phase2AutoGraceEnabled: true }),
+      profile: makeTriageOverlay({ phase2AutoGraceEnabled: true }),
       livenessPolicy: { maxL1Reminders: 2, zeroByteStallMs: 180_000, idleGraceMs: 15_000 },
     });
     const sc0 = await rigCeil.addTasks([makeWorktreeTask({ id: "t-ceil", role: "engineer-1", difficulty: "M" })]);
@@ -713,9 +698,9 @@ describe("Wave 2C: Server Layer 1 funnel, Phase 1 async annotation, and Phase 2 
         ),
       );
     }
-    // Verify topology.tiers did not need stall-inspector and concurrency slot was NOT leaked.
-    expect(rig.topology.tiers["stall-inspector"]).toBeUndefined();
-    expect(rig.engine.concurrency.activeCount("stall-inspector")).toBe(0);
+    // Flat topology has researcher direct role binding and no tier table/slot leak.
+    expect((rig.topology as unknown as Record<string, unknown>).tiers).toBeUndefined();
+    expect(rig.engine.concurrency.activeCount("researcher")).toBe(0);
 
     // 2. TOCTOU drop when run/lease changed before sidecar completes.
     const rigStale = await setupRig({
@@ -754,7 +739,7 @@ describe("Wave 2C: Server Layer 1 funnel, Phase 1 async annotation, and Phase 2 
 
   it("Phase 1 Strategy A merges triage card within l2AttachWindowMs without duplicate follow-up", async () => {
     const rig = await setupRig({
-      profile: makeTriageRouteProfile({ l2AttachWindowMs: 500 }),
+      profile: makeTriageOverlay({ l2AttachWindowMs: 500 }),
       livenessPolicy: { maxL1Reminders: 0, zeroByteStallMs: 60_000, idleGraceMs: 15_000 },
     });
     const s0 = await rig.addTasks([makeWorktreeTask({ id: "t-win", role: "engineer-1" })]);
@@ -783,7 +768,7 @@ describe("Wave 2C: Server Layer 1 funnel, Phase 1 async annotation, and Phase 2 
 
   it("Phase 2 grants single Quiet Grace without modifying lastActivityAt or sending steer, skips while in TTL, enforces TTL expiry, and preserves across cold boot", async () => {
     const rig = await setupRig({
-      profile: makeTriageRouteProfile({ phase2AutoGraceEnabled: true, graceWriteTtlMs: 180_000 }),
+      profile: makeTriageOverlay({ phase2AutoGraceEnabled: true, graceWriteTtlMs: 180_000 }),
       livenessPolicy: { maxL1Reminders: 0, zeroByteStallMs: 60_000, idleGraceMs: 15_000 },
     });
     const s0 = await rig.addTasks([makeWorktreeTask({ id: "t-grace", role: "engineer-1", difficulty: "L" })]);
@@ -857,7 +842,7 @@ describe("Wave 2C: Server Layer 1 funnel, Phase 1 async annotation, and Phase 2 
   it("Phase 2 double-gate fail-closed and optional timeline_seq_delta fallback", async () => {
     // Default switch OFF: usageDelta === 0 refuses grace and escalates L2 without calling sidecar.
     const rigOff = await setupRig({
-      profile: makeTriageRouteProfile({
+      profile: makeTriageOverlay({
         phase2AutoGraceEnabled: true,
         allowTimelineSeqFallbackWhenNoUsageDelta: false,
       }),
@@ -894,7 +879,7 @@ describe("Wave 2C: Server Layer 1 funnel, Phase 1 async annotation, and Phase 2 
 
     // Explicit switch ON: allows grace ONLY when timelineSeqDelta > 0 AND hasCompletedNonErrorToolCallInTail === true.
     const rigOn = await setupRig({
-      profile: makeTriageRouteProfile({
+      profile: makeTriageOverlay({
         phase2AutoGraceEnabled: true,
         allowTimelineSeqFallbackWhenNoUsageDelta: true,
       }),
@@ -930,7 +915,7 @@ describe("Wave 2C: Server Layer 1 funnel, Phase 1 async annotation, and Phase 2 
 
   it("Phase 2 overthinking_no_write at L1→L2 boundary escalates to L2 without infinite steer loop", async () => {
     const rig = await setupRig({
-      profile: makeTriageRouteProfile({ phase2AutoGraceEnabled: true }),
+      profile: makeTriageOverlay({ phase2AutoGraceEnabled: true }),
       livenessPolicy: { maxL1Reminders: 0, zeroByteStallMs: 60_000, idleGraceMs: 15_000 },
     });
     rig.driver.triageImpl = async (req) => ({
@@ -983,7 +968,7 @@ describe("Wave 2C: Server Layer 1 funnel, Phase 1 async annotation, and Phase 2 
 
   it("Phase 2 non-blocking triageInFlightByAttempt does not block sibling leases, avoids cooldown mis-escalation, and aborts cleanly on engine.stop()", async () => {
     const rig = await setupRig({
-      profile: makeTriageRouteProfile({ phase2AutoGraceEnabled: true, timeoutMs: 10_000 }),
+      profile: makeTriageOverlay({ phase2AutoGraceEnabled: true, timeoutMs: 10_000 }),
       livenessPolicy: { maxL1Reminders: 0, zeroByteStallMs: 60_000, idleGraceMs: 15_000 },
     });
     let abortedSignalFired = false;
@@ -1052,10 +1037,10 @@ describe("Wave 2C: Server Layer 1 funnel, Phase 1 async annotation, and Phase 2 
     expect(rig.engine.stallTriage.pendingTriageTasks.size).toBe(0);
   });
 
-  it("fault injection: invalid JSON, fallback limit (<=1), timeout/budget guard, route missing, unsafe driver null, and 5-failure circuit breaker", async () => {
+  it("fault injection: invalid JSON, direct-role no-fallback limit, timeout/budget guard, missing researcher role, unsafe driver null, and 5-failure circuit breaker", async () => {
     // 1. Invalid JSON & extra keys -> silent degradation + 5-failure circuit breaker.
     const rig = await setupRig({
-      profile: makeTriageRouteProfile({ timeoutMs: 10_000 }),
+      profile: makeTriageOverlay({ timeoutMs: 10_000 }),
       livenessPolicy: { maxL1Reminders: 0, zeroByteStallMs: 60_000, idleGraceMs: 15_000 },
     });
     const s0 = await rig.addTasks([makeWorktreeTask({ id: "t-fi", role: "engineer-1" })]);
@@ -1105,7 +1090,7 @@ describe("Wave 2C: Server Layer 1 funnel, Phase 1 async annotation, and Phase 2 
 
     // 2. Fallback: at most 1 fallback endpoint when remaining budget >= 4,000ms.
     const rigFb = await setupRig({
-      profile: makeTriageRouteProfile({ timeoutMs: 10_000 }),
+      profile: makeTriageOverlay({ timeoutMs: 10_000 }),
     });
     const sf0 = await rigFb.addTasks([makeWorktreeTask({ id: "t-fb", role: "engineer-1" })]);
     const fbLease = sf0.leases[sf0.tasks["t-fb"]!.activeAttemptId!]!;
@@ -1131,14 +1116,17 @@ describe("Wave 2C: Server Layer 1 funnel, Phase 1 async annotation, and Phase 2 
       now: rigFb.getNow(),
     });
     expect(fbRes.ok).toBe(false);
-    // Primary + at most 1 fallback = 2 calls (even though 2 fallbacks are configured!).
-    expect(rigFb.driver.triageRequests).toHaveLength(2);
-    expect(rigFb.driver.triageRequests[0]!.endpoint.model).toBe("triage-fast-v1");
-    expect(rigFb.driver.triageRequests[1]!.endpoint.model).toBe("triage-fallback-v1");
+    // Flat researcher role binds provider/model directly: no fallback chain, exactly 1 call.
+    expect(rigFb.driver.triageRequests).toHaveLength(1);
+    expect(rigFb.driver.triageRequests[0]!.endpoint).toMatchObject({
+      host: "local",
+      provider: "mock-triage",
+      model: "triage-fast-v1",
+    });
 
     // 3. Remaining budget < 4,000ms abandons fallback.
     const rigLow = await setupRig({
-      profile: makeTriageRouteProfile({ timeoutMs: FALLBACK_MIN_REMAINING_MS - 500 }),
+      profile: makeTriageOverlay({ timeoutMs: FALLBACK_MIN_REMAINING_MS - 500 }),
     });
     const sl0 = await rigLow.addTasks([makeWorktreeTask({ id: "t-low", role: "engineer-1" })]);
     const lowLease = sl0.leases[sl0.tasks["t-low"]!.activeAttemptId!]!;
@@ -1165,21 +1153,33 @@ describe("Wave 2C: Server Layer 1 funnel, Phase 1 async annotation, and Phase 2 
     });
     expect(rigLow.driver.triageRequests).toHaveLength(1);
 
-    // 4. Route missing + driver returning null (skipped_unsafe_provider) + semaphore limit (2).
-    const emptyProfile = makeBaseRouteProfile();
-    const resRouteMissing = await rigLow.engine.stallTriage.executeSidecar({
+    // 4. Missing researcher flat role -> clear route_missing (no fallback); driver null -> skipped_unsafe_provider.
+    const noResearcherTopology = makeBaseTopology({
+      roles: makeBaseTopology().roles.filter((role) => role.id !== "researcher"),
+    });
+    const rigMissing = await setupRig({ topology: noResearcherTopology });
+    const sm0 = await rigMissing.addTasks([makeWorktreeTask({ id: "t-norole", role: "engineer-1" })]);
+    const mLease = sm0.leases[sm0.tasks["t-norole"]!.activeAttemptId!]!;
+    const mTask = sm0.tasks["t-norole"]!;
+    const mSample = await rigMissing.engine.stallTriage.collectTelemetrySample(
+      mLease,
+      rigMissing.engine.stallTriage.resolveConfig(rigMissing.profile),
+      rigMissing.getNow(),
+    );
+    const resRouteMissing = await rigMissing.engine.stallTriage.executeSidecar({
       phase: "phase1_annotate",
-      runId: rigLow.runId,
-      task: lowTask,
-      lease: lowLease,
+      runId: rigMissing.runId,
+      task: mTask,
+      lease: mLease,
       dirtyBytes: 0,
-      sample: lowSample,
-      profile: emptyProfile,
-      config: rigLow.engine.stallTriage.resolveConfig(emptyProfile),
-      livenessPolicy: rigLow.engine.livenessPolicy,
-      now: rigLow.getNow(),
+      sample: mSample,
+      profile: rigMissing.profile,
+      config: rigMissing.engine.stallTriage.resolveConfig(rigMissing.profile),
+      livenessPolicy: rigMissing.engine.livenessPolicy,
+      now: rigMissing.getNow(),
     });
     expect(resRouteMissing.outcome).toBe("route_missing");
+    expect(resRouteMissing.ok).toBe(false);
 
     rigLow.driver.triageImpl = async () => null;
     const resUnsafe = await rigLow.engine.stallTriage.executeSidecar({
@@ -1244,7 +1244,7 @@ describe("Wave 2C: Server Layer 1 funnel, Phase 1 async annotation, and Phase 2 
       now: rigLow.getNow(),
     });
     expect(pC.outcome).toBe("skipped_budget");
-    expect(rigLow.engine.concurrency.activeCount("stall-inspector")).toBe(0);
+    expect(rigLow.engine.concurrency.activeCount("researcher")).toBe(0);
     releaseSem();
     expect((await pA).ok).toBe(true);
     expect((await pB).ok).toBe(true);
@@ -1252,7 +1252,7 @@ describe("Wave 2C: Server Layer 1 funnel, Phase 1 async annotation, and Phase 2 
 
   it("Phase 2 aborts grace/escalation when live measureDirtyBytes > 0 inside withRunLock", async () => {
     const rig = await setupRig({
-      profile: makeTriageRouteProfile({ phase2AutoGraceEnabled: true }),
+      profile: makeTriageOverlay({ phase2AutoGraceEnabled: true }),
       livenessPolicy: { maxL1Reminders: 0, zeroByteStallMs: 60_000, idleGraceMs: 15_000 },
     });
     let releaseSidecar!: () => void;
@@ -1306,7 +1306,7 @@ describe("Wave 2C: Server Layer 1 funnel, Phase 1 async annotation, and Phase 2 
 
   it("W2-F1: read-only review/research/verification/architecture tasks on clean repo are never L2-killed past 8m/13m", async () => {
     const rig = await setupRig({
-      profile: makeTriageRouteProfile({ phase2AutoGraceEnabled: true }),
+      profile: makeTriageOverlay({ phase2AutoGraceEnabled: true }),
       livenessPolicy: { maxL1Reminders: 0, zeroByteStallMs: 60_000, idleGraceMs: 15_000 },
     });
     const s0 = await rig.addTasks([
@@ -1365,7 +1365,7 @@ describe("Wave 2C: Server Layer 1 funnel, Phase 1 async annotation, and Phase 2 
 
   it("W2-F2: static lastUsage with growing streaming reasoning text >120s avoids silent_dead and reaches >180s monologue sidecar", async () => {
     const rig = await setupRig({
-      profile: makeTriageRouteProfile({ phase2AutoGraceEnabled: true }),
+      profile: makeTriageOverlay({ phase2AutoGraceEnabled: true }),
       livenessPolicy: { maxL1Reminders: 2, zeroByteStallMs: 180_000, idleGraceMs: 15_000 },
     });
     rig.driver.triageImpl = async (req) => ({
@@ -1428,7 +1428,7 @@ describe("Wave 2C: Server Layer 1 funnel, Phase 1 async annotation, and Phase 2 
 
   it("W2-F3: early grey-zone sidecar sanitizes promptHint and never L2-escalates on error/timeout/uncertain", async () => {
     const rig = await setupRig({
-      profile: makeTriageRouteProfile({ phase2AutoGraceEnabled: true }),
+      profile: makeTriageOverlay({ phase2AutoGraceEnabled: true }),
       livenessPolicy: { maxL1Reminders: 2, zeroByteStallMs: 180_000, idleGraceMs: 15_000 },
     });
     const s0 = await rig.addTasks([
@@ -1549,7 +1549,7 @@ describe("Wave 2C: Server Layer 1 funnel, Phase 1 async annotation, and Phase 2 
     expect(rig.engine.stallTriage.getActiveTriageCount()).toBe(0);
   });
 
-  it("W2-F6: supportsReadOnlySandbox skips unsafe provider to fallback tier, and 5 typed failures open circuit breaker", async () => {
+  it("W2-F6: supportsReadOnlySandbox skips unsafe provider without fallback model, and 5 typed failures open circuit breaker", async () => {
     const rig = await setupRig();
     const s0 = await rig.addTasks([makeWorktreeTask({ id: "t-route", role: "engineer-1" })]);
     const lease = s0.leases[s0.tasks["t-route"]!.activeAttemptId!]!;
@@ -1557,36 +1557,13 @@ describe("Wave 2C: Server Layer 1 funnel, Phase 1 async annotation, and Phase 2 
     const cfg = rig.engine.stallTriage.resolveConfig(rig.profile);
     const sample = await rig.engine.stallTriage.collectTelemetrySample(lease, cfg, rig.getNow());
 
-    // Mark preferred stall-inspector provider as supportsReadOnlySandbox=false -> falls back to fast-researcher.
-    const fallbackProfile = makeTriageRouteProfile(
-      {},
-      {
-        "stall-inspector": {
-          host: "local",
-          os: "linux",
-          capabilities: [],
-          transportMode: "direct-mcp",
-          primary: { provider: "stall-prov", model: "unsafe-m" },
-          fallback: [],
-          maxConcurrency: 4,
-        },
-        "fast-researcher": {
-          host: "local",
-          os: "linux",
-          capabilities: [],
-          transportMode: "direct-mcp",
-          primary: { provider: "safe-prov", model: "safe-m" },
-          fallback: [],
-          maxConcurrency: 4,
-        },
-      },
-    );
+    // Mark the bound researcher provider as supportsReadOnlySandbox=false -> skipped, no fallback.
     rig.driver.listProviders = async () => [
       {
         hostId: "local",
-        provider: "stall-prov",
+        provider: "mock-triage",
         ready: true,
-        models: [{ id: "unsafe-m", label: "unsafe-m" }],
+        models: [{ id: "triage-fast-v1", label: "triage-fast-v1" }],
         capabilities: {
           supportsReasoningEffort: false,
           supportsToolPolicies: true,
@@ -1595,13 +1572,30 @@ describe("Wave 2C: Server Layer 1 funnel, Phase 1 async annotation, and Phase 2 
           supportsReadOnlySandbox: false,
         },
       },
+    ];
+    const unsafeRes = await rig.engine.stallTriage.executeSidecar({
+      phase: "phase1_annotate",
+      runId: rig.runId,
+      task,
+      lease,
+      dirtyBytes: 0,
+      sample,
+      config: cfg,
+      livenessPolicy: rig.engine.livenessPolicy,
+      now: rig.getNow(),
+    });
+    expect(unsafeRes.ok).toBe(false);
+    expect(unsafeRes.outcome).toBe("skipped_unsafe_provider");
+
+    // Restore safe provider capabilities; 5 consecutive typed runtime errors open the circuit breaker.
+    rig.driver.listProviders = async () => [
       {
         hostId: "local",
-        provider: "safe-prov",
+        provider: "mock-triage",
         ready: true,
-        models: [{ id: "safe-m", label: "safe-m" }],
+        models: [{ id: "triage-fast-v1", label: "triage-fast-v1" }],
         capabilities: {
-          supportsReasoningEffort: false,
+          supportsReasoningEffort: true,
           supportsToolPolicies: true,
           supportsMcpServers: true,
           supportsAppendSystemPrompt: true,
@@ -1609,22 +1603,6 @@ describe("Wave 2C: Server Layer 1 funnel, Phase 1 async annotation, and Phase 2 
         },
       },
     ];
-    const okRes = await rig.engine.stallTriage.executeSidecar({
-      phase: "phase1_annotate",
-      runId: rig.runId,
-      task,
-      lease,
-      dirtyBytes: 0,
-      sample,
-      profile: fallbackProfile,
-      config: cfg,
-      livenessPolicy: rig.engine.livenessPolicy,
-      now: rig.getNow(),
-    });
-    expect(okRes.ok).toBe(true);
-    expect(okRes.modelUsed?.model).toBe("safe-m");
-
-    // 5 consecutive typed runtime errors open the circuit breaker.
     rig.driver.triageImpl = async () => {
       throw Object.assign(new Error("timeout waiting for turn"), { code: "TIMEOUT" });
     };
@@ -1636,7 +1614,6 @@ describe("Wave 2C: Server Layer 1 funnel, Phase 1 async annotation, and Phase 2 
         lease,
         dirtyBytes: 0,
         sample,
-        profile: fallbackProfile,
         config: cfg,
         livenessPolicy: rig.engine.livenessPolicy,
         now: rig.getNow(),
@@ -1645,7 +1622,7 @@ describe("Wave 2C: Server Layer 1 funnel, Phase 1 async annotation, and Phase 2 
     expect(rig.engine.stallTriage.isCircuitOpen(rig.getNow())).toBe(true);
   });
 
-  it("W2-F8: requests limit>=20 & maxCharsPerItem>=1200, tracks 120s firstSeenAt window across sweeps, and clears state on releaseLeaseTier", async () => {
+  it("W2-F8: requests limit>=20 & maxCharsPerItem>=1200, tracks 120s firstSeenAt window across sweeps, and clears state on releaseLeaseRole", async () => {
     const rig = await setupRig({
       livenessPolicy: { maxL1Reminders: 2, zeroByteStallMs: 180_000, idleGraceMs: 15_000 },
     });
@@ -1708,7 +1685,7 @@ describe("Wave 2C: Server Layer 1 funnel, Phase 1 async annotation, and Phase 2 
     // Releasing lease tier clears cached attempt state (no memory leak).
     rig.engine.stallTriage.markAttemptCooldown(att, 60_000, rig.getNow());
     expect(rig.engine.stallTriage.isInCooldown(att, rig.getNow())).toBe(true);
-    rig.engine.releaseLeaseTier(att);
+    rig.engine.releaseLeaseRole(att);
     expect(rig.engine.stallTriage.isInCooldown(att, rig.getNow())).toBe(false);
   });
 });

@@ -32,8 +32,8 @@ import {
   verifyAndCompleteTask,
 } from "@baton/server";
 import {
-  makeRouteProfile,
   makeTaskInput,
+  makeTeamRole,
   makeTopology,
 } from "../../core/test/fixtures.js";
 
@@ -81,25 +81,29 @@ async function createTempRepo(prefix: string): Promise<string> {
   return dir;
 }
 
-function makeContractTopology(): TeamTopology {
+function makeFlatContractTeamTopology(): TeamTopology {
   const base = makeTopology();
-  return {
+  return makeTopology({
     ...base,
     defaultMode: "contract",
     maxActiveMembers: 10,
-    dynamicRoles: [
-      ...base.dynamicRoles,
-      {
-        pattern: "reviewer-*",
-        tier: "reviewer",
-        upgradeTiers: [],
-        maxInstances: 2,
-        isolation: "read-only",
-        toolPolicy: "read-only",
-        instructions: "Independent review.",
-      },
+    roles: [
+      ...base.roles,
+      ...(["reviewer-1", "reviewer-2"] as const).map((id) =>
+        makeTeamRole({
+          id,
+          permissions: "read-only",
+          allowBash: false,
+          maxConcurrency: 1,
+          enabledInModes: ["delegation", "team", "contract"],
+          provider: "google",
+          model: "gemini-helium",
+          thinking: "high",
+          whenToUse: "Independent review.",
+        }),
+      ),
     ],
-  };
+  });
 }
 
 function makeTaskContract(overrides: Partial<TaskContract> & { id: string }): TaskContract {
@@ -228,8 +232,7 @@ describe("engine-dispatch worktree lineage continuity & rollback refs", () => {
       mergeQueue,
       sweepIntervalMs: 0,
       captainDebounceMs: 0,
-      loadTeams: async () => ({ "default-dev": makeContractTopology() }),
-      loadRoutes: async () => makeRouteProfile(),
+      loadTeams: async () => ({ "default-dev": makeFlatContractTeamTopology() }),
     });
     engines.push(engine);
     await engine.start();
@@ -244,6 +247,7 @@ describe("engine-dispatch worktree lineage continuity & rollback refs", () => {
       teamName: "default-dev",
       mode: "contract",
       captainRef: CAPTAIN_REF,
+      testAuthorExempt: true,
     });
     const baseCommit = await runGit(repoRoot, ["rev-parse", "HEAD"]);
 
@@ -255,6 +259,7 @@ describe("engine-dispatch worktree lineage continuity & rollback refs", () => {
           makeTaskInput({
             id: "T1",
             title: "Implement feature",
+            reviewQuorum: 1,
             role: "engineer-1",
             kind: "implementation",
             grade: "contract",
@@ -343,7 +348,7 @@ describe("engine-dispatch worktree lineage continuity & rollback refs", () => {
       repair1Id = rev.value.spawnedRepairId!;
       rr1Id = rev.value.spawnedRereviewId!;
       await engine.persistAndEmit(rev.value.state, rev.value.events);
-      engine.releaseLeaseTier(r1Attempt);
+      engine.releaseLeaseRole(r1Attempt);
     });
     driver.emitTurnFinished(r1Lease.agentRef);
 
@@ -435,7 +440,7 @@ describe("engine-dispatch worktree lineage continuity & rollback refs", () => {
       repair2Id = rev.value.spawnedRepairId!;
       rr2Id = rev.value.spawnedRereviewId!;
       await engine.persistAndEmit(rev.value.state, rev.value.events);
-      engine.releaseLeaseTier(rr1Attempt);
+      engine.releaseLeaseRole(rr1Attempt);
     });
     driver.emitTurnFinished(rr1Lease.agentRef);
 
@@ -552,6 +557,7 @@ describe("engine-dispatch worktree lineage continuity & rollback refs", () => {
       teamName: "default-dev",
       mode: "contract",
       captainRef: CAPTAIN_REF,
+      testAuthorExempt: true,
     });
 
     // Preserve optional `rootTaskId` across FsStore Zod parsing in this test
@@ -580,6 +586,7 @@ describe("engine-dispatch worktree lineage continuity & rollback refs", () => {
           makeTaskInput({
             id: "T1",
             title: "Root task",
+            reviewQuorum: 1,
             role: "engineer-1",
             kind: "implementation",
             grade: "contract",
@@ -698,7 +705,7 @@ describe("engine-dispatch worktree lineage continuity & rollback refs", () => {
         { ...rev.value.state, mergeQueue: [...rev.value.state.mergeQueue, entry] },
         rev.value.events,
       );
-      engine.releaseLeaseTier(r1Attempt);
+      engine.releaseLeaseRole(r1Attempt);
     });
 
     // (c) Queued/merging MergeQueueEntry guard: T1-follow stays blocked while queued or merging.
@@ -731,7 +738,7 @@ describe("engine-dispatch worktree lineage continuity & rollback refs", () => {
     expect(followLease.branchName).toBe(`orch/${run.runId}/T1`);
   });
 
-  it("preserves worktree and writes attempt-<leaseEpoch> rollback ref on same-task revoke/reassign/upgrade", async () => {
+  it("preserves worktree and writes attempt-<leaseEpoch> rollback ref on same-task revoke/reassign", async () => {
     const { repoRoot, store, engine } = await setupEngine();
     const run = await engine.createRun({
       runId: "run-reassign-lin",
@@ -739,6 +746,7 @@ describe("engine-dispatch worktree lineage continuity & rollback refs", () => {
       teamName: "default-dev",
       mode: "contract",
       captainRef: CAPTAIN_REF,
+      testAuthorExempt: true,
     });
     const baseCommit = await runGit(repoRoot, ["rev-parse", "HEAD"]);
 
@@ -775,7 +783,7 @@ describe("engine-dispatch worktree lineage continuity & rollback refs", () => {
     await runGit(wt, ["commit", "-m", "partial work before reassign"]);
     const c1 = await runGit(wt, ["rev-parse", "HEAD"]);
 
-    // Revoke epoch 1 and reassign to engineer-2 (simulating orch_tasks(reassign) / orch_role(upgrade)).
+    // Revoke epoch 1 and reassign to engineer-2 (flat orch_tasks(reassign) execution target; no in-place model upgrade).
     await store.withRunLock(run.runId, async () => {
       const cur = (await store.loadSnapshot(run.runId))!;
       const revoked = revokeActiveLease(cur, "T2", "reassigned", engine.now());
@@ -817,6 +825,7 @@ describe("engine-dispatch worktree lineage continuity & rollback refs", () => {
       teamName: "default-dev",
       mode: "contract",
       captainRef: CAPTAIN_REF,
+      testAuthorExempt: true,
     });
 
     const origLoadSnapshot = store.loadSnapshot.bind(store);
@@ -842,6 +851,7 @@ describe("engine-dispatch worktree lineage continuity & rollback refs", () => {
           makeTaskInput({
             id: "T1",
             title: "Root task",
+            reviewQuorum: 1,
             role: "engineer-1",
             kind: "implementation",
             grade: "contract",
@@ -908,7 +918,7 @@ describe("engine-dispatch worktree lineage continuity & rollback refs", () => {
       if (!resumed.ok) return;
       await engine.persistAndEmit(resumed.value.state, [...cold.events, ...resumed.value.events]);
     });
-    engine.releaseLeaseTier(att2);
+    engine.releaseLeaseRole(att2);
     const afterResume2 = (await store.loadSnapshot(run.runId))!;
     expect(afterResume2.leases[att2]!.status).toBe("interrupted");
 
@@ -954,7 +964,7 @@ describe("engine-dispatch worktree lineage continuity & rollback refs", () => {
       expect(rev.ok).toBe(true);
       if (!rev.ok) return;
       await engine.persistAndEmit(rev.value.state, rev.value.events);
-      engine.releaseLeaseTier(r1Attempt);
+      engine.releaseLeaseRole(r1Attempt);
     });
     driver.emitTurnFinished(r1Lease.agentRef);
 
@@ -1117,6 +1127,7 @@ describe("engine-dispatch worktree lineage continuity & rollback refs", () => {
       teamName: "default-dev",
       mode: "contract",
       captainRef: CAPTAIN_REF,
+      testAuthorExempt: true,
     });
 
     await store.withRunLock(run.runId, async () => {
@@ -1181,6 +1192,7 @@ describe("engine-dispatch worktree lineage continuity & rollback refs", () => {
       teamName: "default-dev",
       mode: "contract",
       captainRef: CAPTAIN_REF,
+      testAuthorExempt: true,
     });
 
     const origLoadSnapshot = store.loadSnapshot.bind(store);
@@ -1206,6 +1218,7 @@ describe("engine-dispatch worktree lineage continuity & rollback refs", () => {
           makeTaskInput({
             id: "T1",
             title: "Root task",
+            reviewQuorum: 1,
             role: "engineer-1",
             kind: "implementation",
             grade: "contract",
@@ -1306,7 +1319,7 @@ describe("engine-dispatch worktree lineage continuity & rollback refs", () => {
         },
         rev.value.events,
       );
-      engine.releaseLeaseTier(r1Attempt);
+      engine.releaseLeaseRole(r1Attempt);
     });
 
     // While queued, T1-follow is blocked.

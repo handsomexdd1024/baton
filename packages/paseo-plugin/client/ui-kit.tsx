@@ -433,7 +433,7 @@ export function ActionButton({
   const { bg, border, fg } = buttonPalette(theme, variant);
   const base: ViewStyle = {
     flexDirection: "row", alignItems: "center", justifyContent: "center", gap: compact ? 4 : 6,
-    minHeight: compact ? 44 : 38, paddingHorizontal: compact ? 10 : 14, paddingVertical: compact ? 6 : 8,
+    minHeight: 44, paddingHorizontal: compact ? 10 : 14, paddingVertical: compact ? 6 : 8,
     borderRadius: 8, borderWidth: 1, backgroundColor: bg, borderColor: border,
     alignSelf: fullWidth ? "stretch" : "flex-start",
   };

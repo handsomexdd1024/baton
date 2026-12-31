@@ -17,6 +17,7 @@ import {
   type WorkspaceBindingDraft,
 } from "../shared/ui-contracts.js";
 import { resolveUiLocale, tKey } from "../client/i18n.js";
+import type { TeamRole } from "@baton/protocol";
 
 const execFile = promisify(execFileCb);
 
@@ -191,6 +192,15 @@ function findByTestId(root: unknown, testID: string): ElementNode[] {
   return collectElements(root, (el) => el.props.testID === testID);
 }
 
+function collectText(node: unknown): string {
+  if (typeof node === "string" || typeof node === "number") return String(node);
+  if (Array.isArray(node)) return node.map(collectText).join(" ");
+  if (node && typeof node === "object" && "props" in node) {
+    return collectText((node as ElementNode).props.children);
+  }
+  return "";
+}
+
 const theme = {
   colors: {
     surface0: "#111",
@@ -210,6 +220,12 @@ const theme = {
 
 const compactLayout = { compact: true, platform: "ios" as const };
 const desktopLayout = { compact: false, platform: "web" as const };
+
+function collectedHeaderText(tree: unknown): string {
+  return collectElements(tree, (el) => el.type === "Text")
+    .map((el) => String(el.props.children ?? ""))
+    .join(" ");
+}
 
 function makeRun(overrides: Partial<RunSnapshotSummary> = {}): RunSnapshotSummary {
   return {
@@ -260,6 +276,23 @@ function makeTask(overrides: Partial<TaskCardItem> = {}): TaskCardItem {
   };
 }
 
+function makeTestRole(
+  id: string,
+  enabledInModes: TeamRole["enabledInModes"] = ["delegation", "team", "contract"],
+): TeamRole {
+  return {
+    id,
+    permissions: "write",
+    allowBash: true,
+    maxConcurrency: 1,
+    enabledInModes,
+    provider: "openai",
+    model: "gpt-5",
+    thinking: "high",
+    whenToUse: `Role ${id}`,
+  };
+}
+
 function makeMergeItem(overrides: Partial<MergeQueueCardItem> = {}): MergeQueueCardItem {
   return {
     id: "mq-1",
@@ -285,6 +318,7 @@ function makeBaseInput(overrides: Partial<DeriveNextActionInput> = {}): DeriveNe
         defaultMode: "contract",
         defaultGate: "brief-confirm",
         roleIds: ["architect", "engineer"],
+        roles: [makeTestRole("architect"), makeTestRole("engineer")],
       },
     ],
     workspaceTeam: {
@@ -828,6 +862,7 @@ describe("M2 command-center skeleton component contracts", () => {
             defaultMode: "contract",
             defaultGate: "brief-confirm",
             roleIds: ["architect"],
+            roles: [makeTestRole("architect")],
           },
         ],
         recentClosedRuns: [
@@ -881,6 +916,7 @@ describe("M2 command-center skeleton component contracts", () => {
             defaultMode: "contract",
             defaultGate: "brief-confirm",
             roleIds: ["architect"],
+            roles: [makeTestRole("architect")],
           },
           {
             id: "agy-team",
@@ -889,6 +925,7 @@ describe("M2 command-center skeleton component contracts", () => {
             defaultMode: "team",
             defaultGate: "brief-confirm",
             roleIds: ["architect"],
+            roles: [makeTestRole("architect")],
           },
         ],
         onLaunch: () => undefined,
@@ -914,6 +951,7 @@ describe("M2 command-center skeleton component contracts", () => {
             defaultMode: "contract",
             defaultGate: "brief-confirm",
             roleIds: ["architect"],
+            roles: [makeTestRole("architect")],
           },
         ],
         onLaunch: () => undefined,
@@ -933,55 +971,144 @@ describe("M2 command-center skeleton component contracts", () => {
     expect(launchBtn.props.accessibilityLabel).toBeTruthy();
   });
 
-  it("CompactTeamHeader shows OCC conflict alert and opens single-column Captain profile drawer", () => {
+  it("shows selected-mode enabled flat roles, no legacy fallback chip, launch lock guidance, and a locked active mode", () => {
+    const standardTeam = {
+      id: "standard-team",
+      name: "Standard Team",
+      description: "Five core role families",
+      defaultMode: "delegation" as const,
+      defaultGate: "auto" as const,
+      roleIds: ["researcher", "tech-lead", "engineer", "debugger", "reviewer"],
+      roles: [
+        makeTestRole("researcher", ["delegation", "contract"]),
+        makeTestRole("tech-lead", ["delegation", "contract"]),
+        makeTestRole("engineer", ["team", "contract"]),
+        makeTestRole("debugger", ["team", "contract"]),
+        makeTestRole("reviewer", ["contract"]),
+      ],
+    };
+    clearHooks();
+    const renderWizard = () =>
+      renderStateful(() =>
+        LaunchWizardCard({
+          theme,
+          layout: compactLayout,
+          teams: [standardTeam],
+          initialTeamId: "standard-team",
+          initialMode: "delegation",
+          onLaunch: vi.fn(),
+        }),
+      );
+    let wizard = renderWizard();
+    expect(findByTestId(wizard, "orch-wizard-enabled-role-researcher")).toHaveLength(1);
+    expect(findByTestId(wizard, "orch-wizard-enabled-role-tech-lead")).toHaveLength(1);
+    expect(findByTestId(wizard, "orch-wizard-enabled-role-engineer")).toHaveLength(0);
+    expect(findByTestId(wizard, "orch-wizard-legacy-role-preset")).toHaveLength(0);
+    expect(collectText(findByTestId(wizard, "orch-wizard-mode-lock-hint"))).toContain(
+      tKey("en", "wizard.modeLockHint", { tier: tKey("en", "tier.delegation.name") }),
+    );
+
+    (findByTestId(wizard, "orch-wizard-tier-team")[0]!.props.onPress as () => void)();
+    wizard = renderWizard();
+    expect(findByTestId(wizard, "orch-wizard-enabled-role-researcher")).toHaveLength(0);
+    expect(findByTestId(wizard, "orch-wizard-enabled-role-engineer")).toHaveLength(1);
+    expect(findByTestId(wizard, "orch-wizard-enabled-role-debugger")).toHaveLength(1);
+
+    clearHooks();
+    const disabledRoleWizard = renderStateful(() =>
+      LaunchWizardCard({
+        theme,
+        layout: desktopLayout,
+        teams: [
+          {
+            id: "inactive-team",
+            name: "Inactive Team",
+            description: "Roles disabled in contract mode",
+            defaultMode: "contract",
+            defaultGate: "brief-confirm",
+            roleIds: ["specialist"],
+            roles: [makeTestRole("specialist", [])],
+          },
+        ],
+        initialMode: "contract",
+        onLaunch: vi.fn(),
+      }),
+    );
+    expect(findByTestId(disabledRoleWizard, "orch-wizard-enabled-role-specialist")).toHaveLength(0);
+    expect(findByTestId(disabledRoleWizard, "orch-wizard-no-enabled-roles")).toHaveLength(1);
+    expect(findByTestId(disabledRoleWizard, "orch-wizard-legacy-role-preset")).toHaveLength(0);
+
+    clearHooks();
+    const activeHeader = renderStateful(() =>
+      CompactTeamHeader({
+        theme,
+        layout: compactLayout,
+        activeRun: makeRun({ mode: "team", modeLocked: true }),
+      }),
+    );
+    // Header title stays plain human-readable (no tier/mode lock badge clutter)
+    expect(collectText(findByTestId(activeHeader, "orch-header-display-name"))).not.toContain(
+      tKey("en", "mode.team"),
+    );
+    expect(findByTestId(activeHeader, "orch-header-change-mode")).toHaveLength(0);
+    expect(tKey("zh", "wizard.modeLockTitle")).toBe("启动后锁定模式");
+    expect(tKey("zh", "teams.rolePresetsTitle")).toBe("L1/L2/L3 角色启用预设");
+  });
+
+  it("CompactTeamHeader keeps two-row full title/progress and moves secondary actions into top-right more menu (no profile config/OCC/tier UI)", () => {
     clearHooks();
     const props = {
       theme,
       layout: compactLayout,
-      activeRun: makeRun(),
-      workspaceTeam: {
-        logicalTeamId: "default-dev",
-        defaultMode: "contract" as const,
-        roleBindings: { captain: "prof-1" },
-        revision: "rev-1",
-      },
-      availableTeams: [
-        {
-          id: "default-dev",
-          name: "Default Dev",
-          description: "Main team",
-          defaultMode: "contract" as const,
-          defaultGate: "brief-confirm" as const,
-          roleIds: ["architect", "engineer-*"],
-        },
-      ],
-      availableProfiles: [
-        { id: "prof-1", name: "Primary", provider: "openai", model: "gpt-5" },
-        { id: "prof-2", name: "Fast", provider: "anthropic", model: "sonnet" },
-      ],
-      occConflictDetected: true,
-      onRebindRoleProfile: vi.fn(),
-      onReloadWorkspaceTeam: vi.fn(),
+      activeRun: makeRun({
+        displayName: "Ship cache invalidation",
+        mode: "contract",
+        modeLocked: true,
+        taskCount: 4,
+        completedTaskCount: 2,
+      }),
+      controlBusy: false,
+      onOpenCaptain: vi.fn(),
+      onPauseRun: vi.fn(async () => undefined),
+      onCloseRun: vi.fn(async () => undefined),
+      onResumeCaptainWake: vi.fn(async () => undefined),
     };
-    const closedTree = renderStateful(() => CompactTeamHeader(props));
-    const toggle = findByTestId(closedTree, "orch-team-rebind-toggle")[0]!;
-    const reload = findByTestId(closedTree, "orch-occ-reload-btn")[0]!;
-    expect(reload.props.accessibilityRole).toBe("button");
-    expect(reload.props.accessibilityLabel).toBeTruthy();
+    const tree = renderStateful(() => CompactTeamHeader(props));
+    expect(findByTestId(tree, "orch-header-row-1")).toHaveLength(1);
+    expect(findByTestId(tree, "orch-header-row-2")).toHaveLength(1);
+    const title = findByTestId(tree, "orch-header-display-name")[0]!;
+    expect(title.props.numberOfLines).toBeUndefined();
+    expect(collectText(title)).toBe("Ship cache invalidation");
+    expect(collectText(findByTestId(tree, "orch-header-progress-count")[0]!)).toContain(
+      tKey("en", "header.taskSummary", { done: 2, total: 4 }),
+    );
+    expect(collectedHeaderText(tree)).not.toMatch(/\bM\.\.\.|…/);
 
-    // Open rebind drawer and assert ScrollView props + honest Captain-only profile options
-    (toggle.props.onPress as () => void)();
+    // Profile/rebind/OCC/tier controls and duplicate resume are removed completely
+    for (const gone of [
+      "orch-team-rebind-toggle",
+      "orch-team-rebind-drawer",
+      "orch-role-profile-select-captain",
+      "orch-role-profile-option-captain-prof-1",
+      "orch-occ-reload-btn",
+      "orch-header-resume-btn",
+      "orch-header-change-mode",
+    ]) {
+      expect(findByTestId(tree, gone)).toHaveLength(0);
+    }
+    expect(findByTestId(tree, "orch-header-more-menu")).toHaveLength(0);
+
+    const moreBtn = findByTestId(tree, "orch-header-more-btn")[0]!;
+    expect(moreBtn.props.accessibilityRole).toBe("button");
+    expect(moreBtn.props.accessibilityLabel).toBe(tKey("en", "header.moreActionsBtn"));
+    (moreBtn.props.onPress as () => void)();
     const openTree = renderStateful(() => CompactTeamHeader(props));
-    const drawer = findByTestId(openTree, "orch-team-rebind-drawer")[0]!;
-    expect(drawer.type).toBe("HostScrollView");
-    expect(drawer.props.keyboardShouldPersistTaps).toBe("handled");
-    expect(drawer.props.nestedScrollEnabled).toBe(true);
-    expect(findByTestId(openTree, "orch-role-profile-select-captain")).toHaveLength(1);
-    expect(findByTestId(openTree, "orch-role-profile-select-engineer-*")).toHaveLength(0);
-    const opt2 = findByTestId(openTree, "orch-role-profile-option-captain-prof-2")[0]!;
-    expect(opt2.props.accessibilityRole).toBe("radio");
-    (opt2.props.onPress as () => void)();
-    expect(props.onRebindRoleProfile).toHaveBeenCalledWith("captain", "prof-2");
+    expect(findByTestId(openTree, "orch-header-more-menu")).toHaveLength(1);
+    expect(findByTestId(openTree, "orch-header-open-captain-btn")).toHaveLength(1);
+    expect(findByTestId(openTree, "orch-header-pause-btn")).toHaveLength(1);
+    expect(findByTestId(openTree, "orch-header-close-btn")).toHaveLength(1);
+    expect(findByTestId(openTree, "orch-header-resume-btn")).toHaveLength(0);
+    expect(findByTestId(openTree, "orch-header-change-mode")).toHaveLength(0);
   });
 
   it("NextActionBanner renders alert role and primary CTA testID", () => {
@@ -1028,6 +1155,8 @@ describe("M2 command-center skeleton component contracts", () => {
       approveTaskPlan: vi.fn(),
       resolvePendingApproval: vi.fn(),
       retryOrUpgradeTask: vi.fn(),
+      reassignTask: vi.fn(async () => undefined),
+      roleOptions: [],
       cancelTask: vi.fn(),
       retryMergeItem: vi.fn(),
       resolveConflictWithIntegrator: vi.fn(),
@@ -1263,14 +1392,15 @@ describe("M2 command-center skeleton component contracts", () => {
         recentClosedRuns: [],
         onApproveTaskPlan: async () => undefined,
         onResolveApproval,
-        onRetryOrUpgradeTask: async () => undefined,
+        onRetryTask: async () => undefined,
         onCancelTask: async () => undefined,
         onInspectActivityForTask: () => undefined,
       }),
     );
     expect(findByTestId(tasksTree, "orch-task-card-task-42")).toHaveLength(1);
     expect(findByTestId(tasksTree, "orch-task-retry-task-42")).toHaveLength(1);
-    expect(findByTestId(tasksTree, "orch-task-upgrade-task-42")).toHaveLength(1);
+    expect(findByTestId(tasksTree, "orch-task-upgrade-task-42")).toHaveLength(0);
+    expect(findByTestId(tasksTree, "orch-task-cancel-task-42")).toHaveLength(1);
     expect(findByTestId(tasksTree, "orch-approval-card-appr-1")).toHaveLength(1);
     (findByTestId(tasksTree, "orch-approval-approve-appr-1")[0]!.props.onPress as () => void)();
     expect(onResolveApproval).toHaveBeenCalledWith("appr-1", true);
@@ -1622,6 +1752,7 @@ describe("M2 command-center skeleton component contracts", () => {
           defaultMode: "contract" as const,
           defaultGate: "brief-confirm" as const,
           roleIds: ["architect"],
+          roles: [makeTestRole("architect")],
         },
       ],
       standbyCaptain: {
@@ -2140,94 +2271,84 @@ describe("M2 command-center skeleton component contracts", () => {
     }
   });
 
-  it("Wave 3B: CompactTeamHeader lifecycle controls (Pause/Resume/Resume wake/Close ConfirmModal) and LaunchWizardCard closed run click", async () => {
+  it("Wave 3B: CompactTeamHeader lifecycle controls live in top-right menu (Pause/Resume wake/Close ConfirmModal), paused has no header resume CTA", async () => {
     clearHooks();
     const onPauseRun = vi.fn(async () => undefined);
     const onResumeRun = vi.fn(async () => undefined);
     const onCloseRun = vi.fn(async () => undefined);
     const onResumeCaptainWake = vi.fn(async () => undefined);
-    const activeHeaderTree = renderStateful(() =>
-      CompactTeamHeader({
-        theme,
-        layout: compactLayout,
-        activeRun: makeRun({ mode: "contract", status: "active", captainWakePaused: true }),
-        workspaceTeam: null,
-        availableTeams: [],
-        availableProfiles: [],
-        occConflictDetected: false,
-        saving: false,
-        onRebindRoleProfile: vi.fn(async () => undefined),
-        onReloadWorkspaceTeam: vi.fn(async () => undefined),
-        onPauseRun,
-        onResumeRun,
-        onCloseRun,
-        onResumeCaptainWake,
-      }),
-    );
+    const activeProps = {
+      theme,
+      layout: compactLayout,
+      activeRun: makeRun({ mode: "contract", status: "active", captainWakePaused: true }),
+      onPauseRun,
+      onCloseRun,
+      onResumeCaptainWake,
+    };
+    const activeHeaderTree = renderStateful(() => CompactTeamHeader(activeProps));
 
-    const headerTexts = collectElements(activeHeaderTree, (el) => el.type === "Text").map((el) =>
-      String(el.props.children ?? ""),
-    );
-    expect(headerTexts.some((t) => t.includes("contract"))).toBe(false);
+    // Menu closed by default: no footer-style twin buttons taking header height
+    for (const id of [
+      "orch-header-pause-btn",
+      "orch-header-resume-wake-btn",
+      "orch-header-close-btn",
+      "orch-header-open-captain-btn",
+    ]) {
+      expect(findByTestId(activeHeaderTree, id)).toHaveLength(0);
+    }
+    const moreBtn = findByTestId(activeHeaderTree, "orch-header-more-btn")[0]!;
+    (moreBtn.props.onPress as () => void)();
+    const menuTree = renderStateful(() => CompactTeamHeader(activeProps));
+    expect(findByTestId(menuTree, "orch-header-more-menu")).toHaveLength(1);
 
-    const pauseBtn = findByTestId(activeHeaderTree, "orch-header-pause-btn")[0]!;
-    expect((pauseBtn.props.style as { minHeight?: number }).minHeight).toBeGreaterThanOrEqual(44);
+    const pauseBtn = findByTestId(menuTree, "orch-header-pause-btn")[0]!;
+    const pauseStyle = pauseBtn.props.style as
+      | Record<string, unknown>
+      | ((state: { pressed: boolean }) => Record<string, unknown>);
+    const pauseResolved =
+      typeof pauseStyle === "function" ? pauseStyle({ pressed: false }) : pauseStyle;
+    expect(pauseResolved.minHeight).toBeGreaterThanOrEqual(44);
     (pauseBtn.props.onPress as () => void)();
     expect(onPauseRun).toHaveBeenCalledTimes(1);
 
-    const wakeBtn = findByTestId(activeHeaderTree, "orch-header-resume-wake-btn")[0]!;
-    expect((wakeBtn.props.style as { minHeight?: number }).minHeight).toBeGreaterThanOrEqual(44);
+    const wakeBtn = findByTestId(menuTree, "orch-header-resume-wake-btn")[0]!;
+    const wakeStyle = wakeBtn.props.style as
+      | Record<string, unknown>
+      | ((state: { pressed: boolean }) => Record<string, unknown>);
+    const wakeResolved =
+      typeof wakeStyle === "function" ? wakeStyle({ pressed: false }) : wakeStyle;
+    expect(wakeResolved.minHeight).toBeGreaterThanOrEqual(44);
     (wakeBtn.props.onPress as () => void)();
     expect(onResumeCaptainWake).toHaveBeenCalledTimes(1);
 
     // Close opens ConfirmModal instead of closing immediately
-    const closeBtn = findByTestId(activeHeaderTree, "orch-header-close-btn")[0]!;
+    const closeBtn = findByTestId(menuTree, "orch-header-close-btn")[0]!;
     (closeBtn.props.onPress as () => void)();
     expect(onCloseRun).not.toHaveBeenCalled();
 
-    const confirmTree = renderStateful(() =>
-      CompactTeamHeader({
-        theme,
-        layout: compactLayout,
-        activeRun: makeRun({ mode: "contract", status: "active", captainWakePaused: true }),
-        workspaceTeam: null,
-        availableTeams: [],
-        availableProfiles: [],
-        occConflictDetected: false,
-        saving: false,
-        onRebindRoleProfile: vi.fn(async () => undefined),
-        onReloadWorkspaceTeam: vi.fn(async () => undefined),
-        onPauseRun,
-        onResumeRun,
-        onCloseRun,
-        onResumeCaptainWake,
-      }),
-    );
+    const confirmTree = renderStateful(() => CompactTeamHeader(activeProps));
     const confirmModal = findByTestId(confirmTree, "orch-header-close-confirm-modal")[0]!;
     expect(confirmModal).toBeDefined();
     await (confirmModal.props.onConfirm as () => Promise<void>)();
     expect(onCloseRun).toHaveBeenCalledTimes(1);
 
-    // Paused run shows Resume instead of Pause
+    // Paused run: unique resume CTA belongs to NextActionBanner, NOT header menu or footer
     clearHooks();
-    const pausedTree = renderStateful(() =>
-      CompactTeamHeader({
-        theme,
-        layout: compactLayout,
-        activeRun: makeRun({ status: "paused" }),
-        workspaceTeam: null,
-        availableTeams: [],
-        availableProfiles: [],
-        occConflictDetected: false,
-        saving: false,
-        onRebindRoleProfile: vi.fn(async () => undefined),
-        onReloadWorkspaceTeam: vi.fn(async () => undefined),
-        onPauseRun,
-        onResumeRun,
-      }),
-    );
-    expect(findByTestId(pausedTree, "orch-header-resume-btn")).toHaveLength(1);
-    expect(findByTestId(pausedTree, "orch-header-pause-btn")).toHaveLength(0);
+    const pausedProps = {
+      theme,
+      layout: compactLayout,
+      activeRun: makeRun({ status: "paused" }),
+      onPauseRun,
+      onCloseRun,
+    };
+    const pausedTree = renderStateful(() => CompactTeamHeader(pausedProps));
+    expect(findByTestId(pausedTree, "orch-header-resume-btn")).toHaveLength(0);
+    (findByTestId(pausedTree, "orch-header-more-btn")[0]!.props.onPress as () => void)();
+    const pausedMenu = renderStateful(() => CompactTeamHeader(pausedProps));
+    expect(findByTestId(pausedMenu, "orch-header-resume-btn")).toHaveLength(0);
+    expect(findByTestId(pausedMenu, "orch-header-pause-btn")).toHaveLength(0);
+    expect(findByTestId(pausedMenu, "orch-header-close-btn")).toHaveLength(1);
+    expect(findByTestId(pausedMenu, "orch-header-open-command-center")).toHaveLength(0);
 
     // LaunchWizardCard recent closed run is clickable and localizes digest.mode
     clearHooks();

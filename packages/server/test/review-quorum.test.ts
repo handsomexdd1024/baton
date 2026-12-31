@@ -30,7 +30,7 @@ import {
 import { formatReviewVerdictNotice } from "../src/tool-router-member.js";
 import {
   makeMember,
-  makeRouteProfile,
+  makeTeamRole,
   makeTopology,
 } from "../../core/test/fixtures.js";
 
@@ -137,8 +137,26 @@ describe("server reviewQuorum dual-review join barrier", () => {
       mergeQueue,
       sweepIntervalMs: 0,
       now: () => clock,
-      loadTeams: async () => ({ "default-dev": makeTopology() }),
-      loadRoutes: async () => makeRouteProfile(),
+      loadTeams: async () => ({
+        "default-dev": makeTopology({
+          roles: [
+            ...makeTopology().roles,
+            ...(["reviewer-1", "reviewer-2"] as const).map((id) =>
+              makeTeamRole({
+                id,
+                permissions: "read-only",
+                allowBash: false,
+                maxConcurrency: 1,
+                enabledInModes: ["delegation", "team", "contract"],
+                provider: "google",
+                model: "gemini-helium",
+                thinking: "high",
+                whenToUse: "Independent review",
+              }),
+            ),
+          ],
+        }),
+      }),
     });
     engines.push(engine);
 
@@ -150,6 +168,7 @@ describe("server reviewQuorum dual-review join barrier", () => {
       gate: "auto",
       language: "en",
       captainRef: CAPTAIN_REF,
+      testAuthorExempt: true,
     });
 
     await store.withRunLock(created.runId, async () => {
@@ -158,9 +177,9 @@ describe("server reviewQuorum dual-review join barrier", () => {
         {
           ...snap,
           members: {
-            "engineer-1": makeMember("engineer-1", ENG_REF, { tier: "dev" }),
-            "reviewer-1": makeMember("reviewer-1", REV1_REF, { tier: "reviewer" }),
-            "reviewer-2": makeMember("reviewer-2", REV2_REF, { tier: "reviewer" }),
+            "engineer-1": makeMember("engineer-1", ENG_REF),
+            "reviewer-1": makeMember("reviewer-1", REV1_REF),
+            "reviewer-2": makeMember("reviewer-2", REV2_REF),
           },
         },
         [],
@@ -240,6 +259,7 @@ describe("server reviewQuorum dual-review join barrier", () => {
               objective: "Depends on dual review",
               role: "engineer-1",
               after: ["R1", "R2"],
+              reviewQuorum: 1,
               inScope: ["src/down.ts"],
               acceptance: ["passes tests"],
               verifyCommands: ["pnpm test"],
@@ -381,7 +401,8 @@ describe("server reviewQuorum dual-review join barrier", () => {
       CAPTAIN_REF,
     );
     expect(manualEnqueue.isError).toBe(true);
-    expect((manualEnqueue.data as { code: string }).code).toBe("ERR_TIER_LIMIT");
+    expect((manualEnqueue.data as { code: string }).code).toBe("ERR_INVALID_STATE");
+    expect(manualEnqueue.text).toContain("requires 2 independent review(pass) verdicts");
 
     const afterR1 = (await rig.store.loadSnapshot(rig.runId))!;
     expect(afterR1.mergeQueue).toHaveLength(0);
@@ -620,6 +641,7 @@ describe("server reviewQuorum dual-review join barrier", () => {
     const rig = await setup("contract");
     const { attR1, attR2 } = await rig.seedDualReviewedTask({
       difficulty: "X",
+      reviewQuorum: 2,
     });
 
     const r1Res = await routeMemberTool(
@@ -709,8 +731,8 @@ describe("server reviewQuorum dual-review join barrier", () => {
       events.push(`abort:end:${ref.agentId}`);
       return origAbort(ref);
     };
-    const origRelease = rig.engine.releaseLeaseTier.bind(rig.engine);
-    rig.engine.releaseLeaseTier = (attemptId) => {
+    const origRelease = rig.engine.releaseLeaseRole.bind(rig.engine);
+    rig.engine.releaseLeaseRole = (attemptId) => {
       events.push(`release:${attemptId}`);
       return origRelease(attemptId);
     };
@@ -744,8 +766,8 @@ describe("server reviewQuorum dual-review join barrier", () => {
       sweepEvents.push(`abort:end:${ref.agentId}`);
       return origSweepAbort(ref);
     };
-    const origSweepRelease = rigSweep.engine.releaseLeaseTier.bind(rigSweep.engine);
-    rigSweep.engine.releaseLeaseTier = (attemptId) => {
+    const origSweepRelease = rigSweep.engine.releaseLeaseRole.bind(rigSweep.engine);
+    rigSweep.engine.releaseLeaseRole = (attemptId) => {
       sweepEvents.push(`release:${attemptId}`);
       return origSweepRelease(attemptId);
     };
@@ -1000,9 +1022,9 @@ describe("server reviewQuorum dual-review join barrier", () => {
     expect((dupClaim.data as { code: string }).code).toBe("ERR_SELF_REVIEW_FORBIDDEN");
   });
 
-  it("B3-R2-H1: blocks team-mode task with reviewQuorum=2 and rejects worktree isolation under L2 policy", async () => {
+  it("B3-R2-H1: blocks team-mode task with reviewQuorum=2 and clamps explicit worktree isolation under L2 policy", async () => {
     const rig = await setup("team");
-    const rejectedWt = await routeCaptainTool(
+    const clampedWt = await routeCaptainTool(
       rig.engine,
       "orch_tasks",
       {
@@ -1010,12 +1032,13 @@ describe("server reviewQuorum dual-review join barrier", () => {
         runId: rig.runId,
         tasks: [
           {
-            id: "T-TEAM-WT-DENIED",
+            id: "T-TEAM-WT-CLAMPED",
             grade: "contract",
             kind: "implementation",
-            title: "Team worktree denied",
-            objective: "Should fail in L2",
+            title: "Team worktree clamped",
+            objective: "Should clamp to shared-soft in L2",
             role: "engineer-1",
+            reviewQuorum: 1,
             inScope: ["src/team.ts"],
             acceptance: ["passes"],
             verifyCommands: ["node -e \"process.exit(0)\""],
@@ -1025,8 +1048,10 @@ describe("server reviewQuorum dual-review join barrier", () => {
       },
       CAPTAIN_REF,
     );
-    expect(rejectedWt.isError).toBe(true);
-    expect((rejectedWt.data as { code: string }).code).toBe("ERR_TIER_LIMIT");
+    expect(clampedWt.isError).toBeFalsy();
+    expect(
+      (await rig.store.loadSnapshot(rig.runId))!.tasks["T-TEAM-WT-CLAMPED"]?.isolation,
+    ).toBe("shared-soft");
 
     const addRes = await routeCaptainTool(
       rig.engine,
@@ -1301,8 +1326,8 @@ describe("server reviewQuorum dual-review join barrier", () => {
       return origAbortFail(ref);
     };
     const releasedFail: string[] = [];
-    const origRelFail = rigSnapFail.engine.releaseLeaseTier.bind(rigSnapFail.engine);
-    rigSnapFail.engine.releaseLeaseTier = (att) => {
+    const origRelFail = rigSnapFail.engine.releaseLeaseRole.bind(rigSnapFail.engine);
+    rigSnapFail.engine.releaseLeaseRole = (att) => {
       releasedFail.push(att);
       return origRelFail(att);
     };
@@ -1338,8 +1363,8 @@ describe("server reviewQuorum dual-review join barrier", () => {
       return origAbortWal(ref);
     };
     const releasedWal: string[] = [];
-    const origRelWal = rigWalFail.engine.releaseLeaseTier.bind(rigWalFail.engine);
-    rigWalFail.engine.releaseLeaseTier = (att) => {
+    const origRelWal = rigWalFail.engine.releaseLeaseRole.bind(rigWalFail.engine);
+    rigWalFail.engine.releaseLeaseRole = (att) => {
       releasedWal.push(att);
       return origRelWal(att);
     };
@@ -1389,8 +1414,8 @@ describe("server reviewQuorum dual-review join barrier", () => {
       return origAbortSweep(ref);
     };
     const releasedSweep: string[] = [];
-    const origRelSweep = rigSweepWal.engine.releaseLeaseTier.bind(rigSweepWal.engine);
-    rigSweepWal.engine.releaseLeaseTier = (att) => {
+    const origRelSweep = rigSweepWal.engine.releaseLeaseRole.bind(rigSweepWal.engine);
+    rigSweepWal.engine.releaseLeaseRole = (att) => {
       releasedSweep.push(att);
       return origRelSweep(att);
     };

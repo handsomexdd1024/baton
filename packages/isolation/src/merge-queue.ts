@@ -10,7 +10,7 @@ import {
 import type { WorktreeManager } from "./worktree.js";
 
 export type MergeEntryOutcome =
-  | { outcome: "merged"; integrationCommit: string }
+  | { outcome: "merged"; integrationCommit: string; smokeCommandsRun: CommandRunResult[] }
   | { outcome: "conflict"; conflictFiles: string[]; summary: string }
   | { outcome: "smoke_failed"; results: CommandRunResult[] }
   | { outcome: "failed"; summary: string; error: string };
@@ -258,8 +258,8 @@ export class MergeQueue {
           }
         }
 
+        const results: CommandRunResult[] = [];
         if (smokeCommands.length > 0) {
-          const results: CommandRunResult[] = [];
           const effectiveOutputBudget =
             outputBudget ?? DEFAULT_VERIFIER_OUTPUT_BUDGET;
           for (const command of smokeCommands) {
@@ -305,6 +305,7 @@ export class MergeQueue {
         return {
           outcome: "merged",
           integrationCommit: integratedCommit,
+          smokeCommandsRun: results,
         };
       } finally {
         await this.git

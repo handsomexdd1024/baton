@@ -34,7 +34,8 @@ describe("error remediation contract", () => {
     expect(unknown.nextSteps.length).toBeGreaterThan(0);
 
     const tierLimit = getDefaultRemediation("ERR_TIER_LIMIT");
-    expect(tierLimit.nextSteps.some((step) => step.includes("set_mode"))).toBe(true);
+    expect(tierLimit.hint).toContain("immutable");
+    expect(JSON.stringify(tierLimit)).not.toContain("set_mode");
   });
 
   it("builds compatible payloads with defaults, details.nextHint mirroring, and no stack", () => {

@@ -96,6 +96,7 @@ vi.mock("react", async (importOriginal) => {
 });
 
 vi.mock("react-native", () => ({
+  useWindowDimensions: () => ({ width: 1024, height: 768, scale: 1, fontScale: 1 }),
   View: "View",
   Text: "Text",
   ScrollView: "ScrollView",
@@ -107,6 +108,7 @@ vi.mock("react-native", () => ({
 }));
 
 vi.mock("@getpaseo/plugin/client/ui", () => ({
+  Icon: "Icon",
   ComposerPill: "ComposerPill",
   SidebarItem: "SidebarItem",
   SidebarRow: "SidebarRow",
@@ -167,12 +169,7 @@ import {
   orchTeamsReadRpc,
   orchTeamsSaveRpc,
 } from "../shared/rpc.js";
-import {
-  adaptDefaultRouteProfileToHosts,
-  DEFAULT_HOST_ROUTE_PROFILE,
-  DEFAULT_LOGICAL_TEAMS,
-  mergeCatalogHostsWithProviders,
-} from "../shared/settings.js";
+import { DEFAULT_LOGICAL_TEAMS } from "../shared/settings.js";
 import {
   QUERY_SCOPE,
   resolveServerId,
@@ -234,10 +231,7 @@ import {
 } from "../client/ui-kit.js";
 import { RunsScreen } from "../client/screens/RunsScreen.js";
 import {
-  AccordionCard,
-  SegmentedChoice,
   TeamsScreen,
-  TileChoice,
   buildRolePolicyBadges,
   formatHostRouteTitle,
 } from "../client/screens/TeamsScreen.js";
@@ -251,8 +245,8 @@ import { TasksView } from "../client/command-center/TasksView.js";
 import { useOrchestratorState, formatOrchEvent } from "../client/hooks/useOrchestratorState.js";
 import { deriveNextAction } from "../shared/ui-contracts.js";
 import {
-  makeRouteProfile,
   makeRunState,
+  makeTeamRole,
   makeTopology,
 } from "../../core/test/fixtures.js";
 
@@ -393,7 +387,6 @@ describe("L2 Paseo 0.22.1 strict host contract regressions", () => {
       mergeQueue,
       sweepIntervalMs: 0,
       loadTeams: async () => ({ "default-dev": makeTopology() }),
-      loadRoutes: async () => makeRouteProfile(),
     });
     const router = new ToolRouter(engine);
     await engine.start();
@@ -405,13 +398,12 @@ describe("L2 Paseo 0.22.1 strict host contract regressions", () => {
       router,
       readConfig: async () => ({
         teams: DEFAULT_LOGICAL_TEAMS,
-        profile: makeRouteProfile(),
         hosts: [],
         providers: [],
       }),
       saveConfig: async (input) => {
         savedPayloads.push(input);
-        return { teamsSaved: Boolean(input.teams), routesSaved: Boolean(input.profile) };
+        return { teamsSaved: Boolean(input.teams) };
       },
       resolveMcpEndpoint: async () => ({
         url: "http://127.0.0.1:4310/mcp",
@@ -508,6 +500,15 @@ describe("L2 Paseo 0.22.1 strict host contract regressions", () => {
     });
     expect(capRes.mcpServers).toEqual({});
 
+    vi.spyOn(engine, "getRun").mockResolvedValue(
+      makeRunState({
+        runId: "r1",
+        repoRoot,
+        teamName: "default-dev",
+        teamTopology: makeTopology(),
+        language: "en",
+      }),
+    );
     const memRes = await invokeOpenStrict({
       agentId: "mem-1",
       workspaceId: "ws-1",
@@ -928,7 +929,6 @@ describe("L2 Paseo 0.22.1 strict host contract regressions", () => {
       mergeQueue,
       sweepIntervalMs: 0,
       loadTeams: async () => ({ "default-dev": makeTopology() }),
-      loadRoutes: async () => makeRouteProfile(),
     });
     await engine.start();
 
@@ -1408,7 +1408,7 @@ describe("r3 inbox fold: parser, schema, renderer, navigator, i18n", () => {
       state,
     );
     const collapsedText = collectText(collapsed.tree);
-    expect(collapsedText).toContain("inbox.summary");
+    expect(collapsedText).toContain("inbox.mixedSources");
     expect(collapsedText).toContain("inbox.expand");
     expect(collapsedText).toContain("inbox.runLabel");
     expect(collapsedText).toContain("12:34:56");
@@ -1453,7 +1453,7 @@ describe("r3 inbox fold: parser, schema, renderer, navigator, i18n", () => {
         el.props.children.includes("NEEDLE_ENTRY_TEXT"),
     );
     expect(entryTexts).toHaveLength(1);
-    expect(entryTexts[0]!.props.numberOfLines).toBe(4);
+    expect(entryTexts[0]!.props.children).toContain("NEEDLE_ENTRY_TEXT");
   });
 
   it("caps attention badges at 3 and shows compact receiving/parseFailed fallbacks", () => {
@@ -1556,16 +1556,14 @@ describe("r3 inbox fold: parser, schema, renderer, navigator, i18n", () => {
       expanded.tree,
       (el) => el.props.testID === "inbox-entry-events-0",
     )[0]!;
-    expect(entry.props.disabled).toBe(false);
-    (entry.props.onPress as () => void)();
-    expect(openScreens).toEqual([{ screenId: "runs", params: { runId } }]);
+    expect(entry.props.onPress).toBeUndefined();
 
     const openRunButton = collectElements(
       expanded.tree,
       (el) => el.props.testID === "inbox-open-run",
     )[0]!;
     (openRunButton.props.onPress as () => void)();
-    expect(openScreens).toHaveLength(2);
+    expect(openScreens).toEqual([{ screenId: "runs", params: { runId } }]);
 
     const boardButton = collectElements(
       expanded.tree,
@@ -1619,7 +1617,7 @@ describe("r3 inbox fold: parser, schema, renderer, navigator, i18n", () => {
       expanded.tree,
       (el) => el.props.testID === "inbox-entry-events-0",
     )[0]!;
-    expect(entry.props.disabled).toBe(true);
+    expect(entry.props.onPress).toBeUndefined();
     await expect(openInboxBoard(runId)).resolves.toBe(false);
   });
 
@@ -2093,9 +2091,8 @@ describe("r3 inbox fold: parser, schema, renderer, navigator, i18n", () => {
       boardOnlyExpanded.tree,
       (el) => el.props.testID === "inbox-entry-events-0",
     )[0]!;
-    expect(boardOnlyEntry.props.disabled).toBe(true);
-    expect(boardOnlyEntry.props.accessibilityState).toEqual({ disabled: true });
-    (boardOnlyEntry.props.onPress as () => void)();
+    expect(boardOnlyEntry.props.onPress).toBeUndefined();
+    expect(boardOnlyEntry.props.disabled).toBeUndefined();
 
     // Board-only host whose rpc cannot resolve a workspace falls back to the missing
     // run action and reports failure instead of pretending success.
@@ -2476,7 +2473,7 @@ describe("closed run visibility and rebuild entry regressions (Slices A, B & C)"
         updatedAt: 1_700_000_000_000,
       }).success,
     ).toBe(true);
-    // And terminal payload with reply/turnStatus/updated/teams/profile
+    // And terminal payload with reply/turnStatus/updated/teams (flat roles only, no route profile)
     expect(
       OrchTeamsAssistStatusOutputSchema.safeParse({
         ok: true,
@@ -2487,7 +2484,6 @@ describe("closed run visibility and rebuild entry regressions (Slices A, B & C)"
         workspaceId: "ws-1",
         reply: "done",
         teams: DEFAULT_LOGICAL_TEAMS,
-        profile: makeRouteProfile(),
         updated: true,
         createdAt: 1_700_000_000_000,
         updatedAt: 1_700_000_001_000,
@@ -2504,43 +2500,17 @@ describe("closed run visibility and rebuild entry regressions (Slices A, B & C)"
       }).success,
     ).toBe(false);
 
-    // TeamsScreen uses orchTeamsAssistStatusRpc polling and cleans up timers safely
+    // Flat TeamsScreen assist flow: polling uses the current assist seq guard and revision ref.
     const teamsSrc = readFileSync(
       path.join(process.cwd(), "packages/paseo-plugin/client/screens/TeamsScreen.tsx"),
       "utf8",
     );
     expect(teamsSrc).toContain("orchTeamsAssistStatusRpc");
-    expect(teamsSrc).toContain("assistPollTimerRef");
-    expect(teamsSrc).toContain("stopAssistPolling()");
-    expect(teamsSrc).toContain("clearTimeout(assistPollTimerRef.current)");
-    expect(teamsSrc).toContain('result.status === "running"');
-    expect(teamsSrc).toContain("async: true");
-
-    // REV-M1-4-01 regression checks: mutation callbacks guard against stale requestSeq,
-    // strip requestSeq before RPC call, track local assistSubmitting cleared by stopAssistPolling(),
-    // and never call stopAssistPolling() inside onSuccess.
-    expect(teamsSrc).toContain("const [assistSubmitting, setAssistSubmitting] = useState(false);");
-    expect(teamsSrc).toContain("const assistBusy = assistSubmitting || assistJobRunning;");
-    expect(teamsSrc).toContain("const requestSeq = assistPollSeqRef.current;");
-    expect(teamsSrc).toContain("requestSeq: _requestSeq,");
-    expect(teamsSrc).toContain("setAssistSubmitting(false);");
-    const guardLine =
-      "if (!assistMountedRef.current || assistPollSeqRef.current !== variables.requestSeq) return;";
-    const assistMutationStart = teamsSrc.indexOf("const assistTeams = useMutation({");
-    const assistMutationEnd = teamsSrc.indexOf("});", assistMutationStart);
-    expect(assistMutationStart).toBeGreaterThan(-1);
-    expect(assistMutationEnd).toBeGreaterThan(assistMutationStart);
-    const assistMutationBlock = teamsSrc.slice(assistMutationStart, assistMutationEnd);
-    const onSuccessBlock = assistMutationBlock.slice(
-      assistMutationBlock.indexOf("onSuccess:"),
-      assistMutationBlock.indexOf("onError:"),
-    );
-    const onErrorBlock = assistMutationBlock.slice(assistMutationBlock.indexOf("onError:"));
-    expect(onSuccessBlock).toContain(guardLine);
-    expect(onSuccessBlock).toContain("pollAssistJob(result.jobId, variables.requestSeq, 0);");
-    expect(onSuccessBlock).not.toContain("stopAssistPolling()");
-    expect(onErrorBlock).toContain(guardLine);
-    expect(onErrorBlock).not.toContain("stopAssistPolling()");
+    expect(teamsSrc).toContain("assistSeqRef.current");
+    expect(teamsSrc).toContain("teamsRevision: revisionRef.current");
+    expect(teamsSrc).toContain("teams-assist-send");
+    expect(teamsSrc).toContain("teams-assist-validation-banner");
+    expect(teamsSrc).toContain("assistState.phase");
   });
 
   it("v1.2 Stage 3B: validates orch.teams.assist.apply contract, TeamsScreen recipes/diff/race-free apply order, and bilingual i18n keys", () => {
@@ -2566,7 +2536,6 @@ describe("closed run visibility and rebuild entry regressions (Slices A, B & C)"
       OrchTeamsAssistApplyInputSchema.safeParse({
         jobId: "assist-job-1",
         teamsRevision: "rev-t1",
-        routesRevision: "rev-r1",
       }).success,
     ).toBe(true);
     expect(
@@ -2579,112 +2548,53 @@ describe("closed run visibility and rebuild entry regressions (Slices A, B & C)"
         ok: true,
         saved: true,
         teams: DEFAULT_LOGICAL_TEAMS,
-        profile: makeRouteProfile(),
         teamsRevision: "rev-t2",
-        routesRevision: "rev-r2",
       }).success,
     ).toBe(true);
 
-    // TeamsScreen UI & race-free state machine safeguards.
+    // Flat TeamsScreen apply flow: single teams draft + revision ref; routes/profile state is gone.
     const teamsSrc = readFileSync(
       path.join(process.cwd(), "packages/paseo-plugin/client/screens/TeamsScreen.tsx"),
       "utf8",
     );
     expect(teamsSrc).toContain("orchTeamsAssistApplyRpc");
-    for (const recipeId of [
-      "cost_saver",
-      "max_quality",
-      "fast_iteration",
-      "enable_hetero_review",
-    ]) {
-      expect(teamsSrc).toContain(`id: "${recipeId}"`);
-    }
+    expect(teamsSrc).toContain("assistSeqRef.current");
+    expect(teamsSrc).toContain("teamsRevision: revisionRef.current");
     for (const testId of [
-      "teams-assist-toggle-btn",
       "teams-assist-card",
-      "teams-assist-close-btn",
       "teams-assist-send",
-      "teams-assist-recipe-${recipe.id}",
+      "teams-assist-close-btn",
       "teams-assist-validation-banner",
       "teams-assist-diff-list",
       "teams-assist-apply-btn",
-      "teams-assist-discard-btn",
-      "teams-assist-open-session-btn",
     ]) {
       expect(teamsSrc).toContain(testId);
     }
-    // Open session button only renders when assistAgentId is truthy.
-    expect(teamsSrc).toContain("Boolean(assistAgentId) && navigation?.openAgent");
-
-    // Patch mode branch must return early without overwriting drafts or lastSaved refs.
-    const applyResultStart = teamsSrc.indexOf("const applyAssistResult =");
-    const applyResultEnd = teamsSrc.indexOf("const pollAssistJob =", applyResultStart);
-    expect(applyResultStart).toBeGreaterThan(-1);
-    expect(applyResultEnd).toBeGreaterThan(applyResultStart);
-    const applyResultSrc = teamsSrc.slice(applyResultStart, applyResultEnd);
-    const patchBranchStart = applyResultSrc.indexOf('if (result.mode === "patch") {');
-    const legacyCommentStart = applyResultSrc.indexOf("// Legacy full mode:");
-    expect(patchBranchStart).toBeGreaterThan(-1);
-    expect(legacyCommentStart).toBeGreaterThan(patchBranchStart);
-    const patchBranch = applyResultSrc.slice(patchBranchStart, legacyCommentStart);
-    expect(patchBranch).toContain("setAssistPendingPatch(");
-    expect(patchBranch).toContain("return;");
-    expect(patchBranch).not.toContain("setTeamsDraft(");
-    expect(patchBranch).not.toContain("setRoutesDraft(");
-    expect(patchBranch).not.toContain("lastSavedTeamsJsonRef.current =");
-    expect(patchBranch).not.toContain("lastSavedRoutesJsonRef.current =");
-
-    // applyAssistMutation.onSuccess follows strict RFC §3.5 race-free order.
-    const mutationStart = teamsSrc.indexOf("const applyAssistMutation = useMutation({");
-    const mutationEnd = teamsSrc.indexOf("onError:", mutationStart);
-    expect(mutationStart).toBeGreaterThan(-1);
-    expect(mutationEnd).toBeGreaterThan(mutationStart);
-    const onSuccessSrc = teamsSrc.slice(mutationStart, mutationEnd);
-    const steps = [
-      "cancelPendingSaves();",
-      "const invalidateToken = ++saveSeqRef.current;",
-      "latestTeamsSaveSeqRef.current = invalidateToken;",
-      "latestRoutesSaveSeqRef.current = invalidateToken;",
-      "lastSavedTeamsJsonRef.current = JSON.stringify(applied.teams);",
-      "lastSavedRoutesJsonRef.current = JSON.stringify(applied.profile);",
-      "teamsRevisionRef.current = applied.teamsRevision;",
-      "routesRevisionRef.current = applied.routesRevision;",
-      "resetStableIds(applied.teams);",
-      "setTeamsDraft(applied.teams);",
-      "setRoutesDraft(applied.profile);",
-      "queryClient.invalidateQueries({ queryKey: teamsKey() });",
-      "queryClient.invalidateQueries({ queryKey: routesKey() });",
-      "queryClient.invalidateQueries({ queryKey: catalogKey() });",
-    ];
-    let prevPos = -1;
-    for (const step of steps) {
-      const pos = onSuccessSrc.indexOf(step);
-      expect(pos, `missing step: ${step}`).toBeGreaterThan(prevPos);
-      prevPos = pos;
-    }
+    expect(teamsSrc).not.toContain("setRoutesDraft");
+    expect(teamsSrc).not.toContain("routesRevisionRef");
+    expect(teamsSrc).toContain("setTeamsDraft(");
+    expect(teamsSrc).toContain("teamWorkbench.assistApplied");
 
     // Bilingual i18n parity & no leaked English enum literals in zh.
     const assistKeys = [
-      "assist.recipesLabel",
-      "assist.recipeCostSaver",
-      "assist.recipeMaxQuality",
-      "assist.recipeFastIteration",
-      "assist.recipeEnableHeteroReview",
-      "assist.validationPassed",
-      "assist.validationWarnings",
-      "assist.validationBlocked",
-      "assist.diffTitle",
-      "assist.diffKindAdded",
-      "assist.diffKindUpdated",
-      "assist.diffKindRemoved",
-      "assist.diffScopeTier",
-      "assist.diffScopeTeam",
-      "assist.diffScopeRole",
-      "assist.diffScopeStallTriage",
-      "assist.applyBtn",
-      "assist.discardBtn",
-      "assist.appliedBanner",
-      "assist.discardedBanner",
+      "teamWorkbench.assistEntry",
+      "teamWorkbench.assistTitle",
+      "teamWorkbench.assistIntro",
+      "teamWorkbench.assistPromptLabel",
+      "teamWorkbench.assistSubmit",
+      "teamWorkbench.assistValidationOk",
+      "teamWorkbench.assistValidationFailed",
+      "teamWorkbench.assistWarnings",
+      "teamWorkbench.assistDiffHeading",
+      "teamWorkbench.assistRequiresApplyHint",
+      "teamWorkbench.assistApply",
+      "teamWorkbench.assistApplying",
+      "teamWorkbench.assistApplyFailed",
+      "teamWorkbench.assistConflict",
+      "teamWorkbench.assistApplied",
+      "teamWorkbench.assistClose",
+      "teamWorkbench.assistNoPatch",
+      "teamWorkbench.assistJobFailed",
     ] as const;
     for (const key of assistKeys) {
       const enVal = tKey("en", key);
@@ -2748,10 +2658,12 @@ describe("closed run visibility and rebuild entry regressions (Slices A, B & C)"
     expect(tKey("en", "assist.statusCanceled")).toBe("Canceled");
     expect(tKey("en", "assist.statusTimeout")).toBe("Timed out");
     expect(tKey("en", "teams.roleBadgeWorker")).toBe("Worker-only");
-    expect(tKey("en", "teams.mergeStrategyDefaultHint")).toContain("RunPill");
+    expect(tKey("en", "teams.mergeStrategyDefaultHint")).toContain("does not modify existing runs");
     expect(tKey("en", "teams.mergeStrategyDefaultHint")).not.toContain("Deliver");
-    expect(tKey("zh", "teams.mergeStrategyDefaultHint")).toContain("RunPill");
+    expect(tKey("en", "teams.mergeStrategyDefaultHint")).not.toContain("RunPill");
+    expect(tKey("zh", "teams.mergeStrategyDefaultHint")).toContain("不会修改已有 Run");
     expect(tKey("zh", "teams.mergeStrategyDefaultHint")).not.toContain("Deliver");
+    expect(tKey("zh", "teams.mergeStrategyDefaultHint")).not.toContain("RunPill");
   });
 
   it("M2D-04: orchMergeActionRpc contract and useOrchestratorState deliver requireClean/ok:false path", async () => {
@@ -2990,7 +2902,13 @@ describe("closed run visibility and rebuild entry regressions (Slices A, B & C)"
       LaunchWizardCard({
         theme: paseoDark as never,
         layout: { compact: false } as never,
-        teams: [{ id: "team-1", name: "Default", defaultMode: "contract", defaultGate: "brief-confirm" }],
+        teams: [{
+          id: "team-1",
+          name: "Default",
+          defaultMode: "contract",
+          defaultGate: "brief-confirm",
+          roles: [makeTeamRole({ id: "engineer" })],
+        }],
         initialTeamId: "team-1",
         initialMode: "contract",
         onLaunch: () => undefined,
@@ -3159,42 +3077,48 @@ describe("closed run visibility and rebuild entry regressions (Slices A, B & C)"
     );
 
     // Component 4: TasksView "doing" pill & "View activity" button on surface2
-    const tasksRender = renderWithState(() =>
-      TasksView({
-        theme: paseoDark as never,
-        compact: false,
-        locale: "en",
-        runId: "run-contrast-1",
-        mode: "contract",
-        groups: {
-          attention: [],
-          active: [
-            {
-              id: "t-doing",
-              title: "Doing task",
-              role: "engineer-1",
-              kind: "impl",
-              isolation: "worktree",
-              status: "doing",
-              group: "active",
-              after: [],
-              verifyCommands: [],
-              failureStreak: 0,
-              repairRound: 0,
-              maxRepairRounds: 2,
-              stalled: false,
-            },
-          ],
-          queued: [],
-          completed: [],
-        },
-        recentClosedRuns: [],
-        onApproveTaskPlan: async () => undefined,
-        onRetryOrUpgradeTask: async () => undefined,
-        onCancelTask: async () => undefined,
-        onInspectActivityForTask: () => undefined,
-      }),
-    );
+    const tasksState: HookState = { slots: [], cursor: 0, effects: [] };
+    const tasksProps = {
+      theme: paseoDark as never,
+      compact: false,
+      locale: "en" as const,
+      runId: "run-contrast-1",
+      mode: "contract" as const,
+      groups: {
+        attention: [],
+        active: [
+          {
+            id: "t-doing",
+            title: "Doing task",
+            role: "engineer-1",
+            kind: "impl",
+            isolation: "worktree",
+            status: "doing",
+            group: "active",
+            after: [],
+            verifyCommands: [],
+            failureStreak: 0,
+            repairRound: 0,
+            maxRepairRounds: 2,
+            stalled: false,
+          },
+        ],
+        queued: [],
+        completed: [],
+      },
+      recentClosedRuns: [],
+      onApproveTaskPlan: async () => undefined,
+      onRetryTask: async () => undefined,
+      onCancelTask: async () => undefined,
+      onInspectActivityForTask: () => undefined,
+    };
+    const tasksInitial = renderWithState(() => TasksView(tasksProps as never), tasksState);
+    const expandTask = collectElements(
+      tasksInitial.tree,
+      (el) => el.props.testID === "orch-task-card-t-doing",
+    )[0]!;
+    (expandTask.props.onPress as () => void)();
+    const tasksRender = renderWithState(() => TasksView(tasksProps as never), tasksState);
     const doingPillText = collectElements(
       tasksRender.tree,
       (el) => el.type === "Text" && el.props.children === "doing",
@@ -3312,29 +3236,12 @@ describe("closed run visibility and rebuild entry regressions (Slices A, B & C)"
         onReloadWorkspaceTeam: () => undefined,
       }),
     );
-    const occReloadBtn = collectElements(headerRender.tree, (el) => el.props.testID === "orch-occ-reload-btn")[0]!;
-    const occReloadText = collectElements(occReloadBtn, (el) => el.type === "Text")[0]!;
-    expect(contrastRatio(styleColor(occReloadText), paseoDark.colors.surface1)).toBeGreaterThanOrEqual(
-      WCAG_AA_TEXT_RATIO,
-    );
-
-    const accordionRender = renderWithState(() =>
-      AccordionCard({
-        theme: paseoDark as never,
-        layout: { compact: false } as never,
-        title: "Team Assistant",
-        expanded: true,
-        onToggle: () => undefined,
-        expandLabel: "Expand",
-        collapseLabel: "Collapse",
-        children: null,
-      }),
-    );
-    const collapseText = collectElements(
-      accordionRender.tree,
-      (el) => el.type === "Text" && el.props.children === "Collapse",
+    const headerProgress = collectElements(
+      headerRender.tree,
+      (el) => el.props.testID === "orch-header-progress-count",
     )[0]!;
-    expect(contrastRatio(styleColor(collapseText), paseoDark.colors.surface1)).toBeGreaterThanOrEqual(
+    const headerProgressText = collectElements(headerProgress, (el) => el.type === "Text")[0]!;
+    expect(contrastRatio(styleColor(headerProgressText), paseoDark.colors.surface1)).toBeGreaterThanOrEqual(
       WCAG_AA_TEXT_RATIO,
     );
 
@@ -3342,9 +3249,6 @@ describe("closed run visibility and rebuild entry regressions (Slices A, B & C)"
       const key = opts.queryKey as readonly unknown[];
       if (key[1] === "teams") {
         return { data: { teams: DEFAULT_LOGICAL_TEAMS, revision: "rev-1" }, isPending: false, isError: false, error: null, refetch: async () => ({ data: { teams: DEFAULT_LOGICAL_TEAMS, revision: "rev-1" } }) };
-      }
-      if (key[1] === "routes") {
-        return { data: { profile: makeRouteProfile(), revision: "rev-1" }, isPending: false, isError: false, error: null, refetch: async () => ({ data: { profile: makeRouteProfile(), revision: "rev-1" } }) };
       }
       if (key[1] === "catalog") {
         return { data: { hosts: [], providers: [], workspaces: [] }, isPending: false, isError: false, error: null, refetch: async () => undefined };
@@ -3354,7 +3258,7 @@ describe("closed run visibility and rebuild entry regressions (Slices A, B & C)"
     const teamsRender = renderWithState(() =>
       TeamsScreen({ theme: paseoDark as never, layout: { compact: false } as never, params: {}, navigation: undefined } as never),
     );
-    const addTabBtn = collectElements(teamsRender.tree, (el) => el.props.testID === "teams-tab-add")[0]!;
+    const addTabBtn = collectElements(teamsRender.tree, (el) => el.props.testID === "teams-add-team-btn")[0]!;
     const plusText = collectElements(addTabBtn, (el) => el.type === "Text")[0]!;
     expect(contrastRatio(styleColor(plusText), paseoDark.colors.surface1)).toBeGreaterThanOrEqual(
       WCAG_AA_TEXT_RATIO,
@@ -3497,13 +3401,13 @@ describe("closed run visibility and rebuild entry regressions (Slices A, B & C)"
       expect(contrastRatio(styleColor(headerTitle), theme.colors.surface1)).toBeGreaterThanOrEqual(
         WCAG_AA_TEXT_RATIO,
       );
-      const headerTextNodes = collectElements(customHeader.tree, (el) => el.type === "Text");
-      const headerSummaryNode = headerTextNodes.find((el) =>
-        String(el.props.children ?? "").includes("naming.customLabel"),
-      )!;
-      expect(String(headerSummaryNode.props.children)).toContain("tasks.groupWaiting");
+      const headerProgressNode = collectElements(
+        customHeader.tree,
+        (el) => el.props.testID === "orch-header-progress-count",
+      )[0]!;
+      expect(String(headerProgressNode.props.children)).toContain("header.taskSummary");
       expect(
-        contrastRatio(styleColor(headerSummaryNode), theme.colors.surface1),
+        contrastRatio(styleColor(headerProgressNode), theme.colors.surface1),
       ).toBeGreaterThanOrEqual(WCAG_AA_TEXT_RATIO);
 
       // 2) Historical CompactTeamHeader snapshot without displayName falls back cleanly to teamName
@@ -3921,64 +3825,21 @@ describe("closed run visibility and rebuild entry regressions (Slices A, B & C)"
     expect(nextAction.kind).toBe("none");
   });
 
-  it("CUA-R1 P1/P2/P3: adaptDefaultRouteProfileToHosts, formatCaptainSessionTitle, ARIA selection semantics, and TeamsScreen polish", () => {
-    // 1) P1-1: adaptDefaultRouteProfileToHosts adapts built-in default for single-provider antigravity host
-    const ventiHosts = mergeCatalogHostsWithProviders(
-      [{ hostId: "local", online: true, os: "windows", capabilities: ["windows"] }],
-      [
-        {
-          hostId: "local",
-          provider: "antigravity",
-          ready: true,
-          models: [
-            { id: "gemini-4-neon" },
-            { id: "gemini-helium" },
-            { id: "gemini-4-carbon" },
-          ],
-        },
-      ],
-    );
-    const adapted = adaptDefaultRouteProfileToHosts(DEFAULT_HOST_ROUTE_PROFILE, ventiHosts);
-    expect(adapted.tiers["planner-fast"]!.primary).toEqual({
-      provider: "antigravity",
-      model: "gemini-4-neon",
-      reasoningEffort: "high",
-    });
-    expect(adapted.tiers["planner-fast"]!.fallback).toEqual([]);
-    expect(adapted.tiers["fast-coder"]!.primary).toEqual({
-      provider: "antigravity",
-      model: "gemini-helium",
-      reasoningEffort: "medium",
-    });
-    expect(adapted.tiers["fast-coder"]!.fallback).toEqual([]);
-    expect(adapted.tiers["core-builder"]!.primary.provider).toBe("antigravity");
-    expect(adapted.tiers["core-builder"]!.fallback).toEqual([]);
-    expect(adapted.tiers["planner-fast"]!.os).toBe("windows");
-    expect(adapted.hosts?.local?.capabilities).toEqual(["windows"]);
-
-    // Syncs local host capabilities when catalog reports non-linux os even with empty capabilities array
-    const winOsOnlyAdapted = adaptDefaultRouteProfileToHosts(
-      DEFAULT_HOST_ROUTE_PROFILE,
-      mergeCatalogHostsWithProviders(
-        [{ hostId: "local", online: true, os: "windows", capabilities: [] }],
-        [{ hostId: "local", provider: "antigravity", ready: true, models: [{ id: "gemini-4-neon" }] }],
-      ),
-    );
-    expect(winOsOnlyAdapted.hosts?.local?.capabilities).toEqual(["windows"]);
-
-    // Fallback to first ready model when default model IDs are missing
-    const customModelAdapted = adaptDefaultRouteProfileToHosts(
-      DEFAULT_HOST_ROUTE_PROFILE,
-      mergeCatalogHostsWithProviders(
-        [{ hostId: "local", online: true, os: "linux" }],
-        [{ hostId: "local", provider: "solo", ready: true, models: [{ id: "solo-v1" }] }],
-      ),
-    );
-    for (const route of Object.values(customModelAdapted.tiers)) {
-      expect(route.primary.provider).toBe("solo");
-      expect(route.primary.model).toBe("solo-v1");
-      expect(route.fallback).toEqual([]);
+  it("CUA-R1 P1/P2/P3: flat direct role bindings, formatCaptainSessionTitle, ARIA selection semantics, and TeamsScreen polish", () => {
+    // 1) Flat team roles bind provider/model/thinking directly; no tiers, fallback chains or host-route profiles.
+    const flatTeam = makeTopology();
+    expect((flatTeam as Record<string, unknown>).tiers).toBeUndefined();
+    expect((flatTeam as Record<string, unknown>).rolePresets).toBeUndefined();
+    for (const role of flatTeam.roles) {
+      expect(role.provider.length).toBeGreaterThan(0);
+      expect(role.model.length).toBeGreaterThan(0);
+      expect(role.maxConcurrency).toBeGreaterThan(0);
+      expect(Array.isArray(role.enabledInModes)).toBe(true);
     }
+    const engineerRole = flatTeam.roles.find((role) => role.id === "engineer")!;
+    expect(engineerRole.provider).toBe("byr");
+    expect(engineerRole.model).toBe("deepseek-flash");
+    expect(engineerRole.thinking).toBe("high");
 
     // 2) P2-5: formatCaptainSessionTitle places tier and #n before team name for 16-char tab truncation visibility
     const singleL2Title = formatCaptainSessionTitle({ teamName: "mixed-team", mode: "team" });
@@ -4168,39 +4029,6 @@ describe("closed run visibility and rebuild entry regressions (Slices A, B & C)"
       }),
     ).tree as ReactElement<Record<string, unknown>>;
     expect(chipOff.props["aria-pressed"]).toBe(false);
-
-    const segTree = renderWithState(() =>
-      SegmentedChoice({
-        theme: theme as never,
-        layout: { compact: false } as never,
-        label: "Mode",
-        options: ["team", "contract"] as const,
-        value: "team",
-        onChange: () => undefined,
-      }),
-    ).tree;
-    const segBtns = collectElements(segTree, (el) => el.props.accessibilityRole === "button");
-    expect(segBtns).toHaveLength(2);
-    expect(segBtns[0]!.props["aria-pressed"]).toBe(true);
-    expect(segBtns[1]!.props["aria-pressed"]).toBe(false);
-
-    const tileTree = renderWithState(() =>
-      TileChoice({
-        theme: theme as never,
-        layout: { compact: false } as never,
-        label: "Gate",
-        options: [
-          { value: "auto", label: "Auto" },
-          { value: "risk-gate", label: "Risk Gate" },
-        ] as const,
-        value: "risk-gate",
-        onChange: () => undefined,
-      }),
-    ).tree;
-    const tileBtns = collectElements(tileTree, (el) => el.props.accessibilityRole === "button");
-    expect(tileBtns).toHaveLength(2);
-    expect(tileBtns[0]!.props["aria-pressed"]).toBe(false);
-    expect(tileBtns[1]!.props["aria-pressed"]).toBe(true);
 
     const activityTree = renderWithState(() =>
       ActivityView({

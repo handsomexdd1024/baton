@@ -10,13 +10,11 @@ import {
   type RecipeProviderCatalogEntry,
 } from "@baton/core";
 import {
-  FOLLOW_SESSION_TIER,
   teamKey,
   validateTeamName,
   type ConfigPatchOp,
   type ConfigProposePatchInput,
   type DryRunValidation,
-  type HostRouteProfile,
   type OrchEvent,
   type RunState,
   type SemanticDiffEntry,
@@ -33,16 +31,11 @@ import {
   type ProviderCatalogEntry,
 } from "@baton/server";
 import {
-  adaptDefaultRouteProfileToHosts,
-  DEFAULT_HOST_ROUTE_PROFILE,
   DEFAULT_LOGICAL_TEAMS,
-  HostRoutesSettingsSchema,
-  LogicalTeamsSettingsSchema,
-  mergeCatalogHostsWithProviders,
+  TeamsSettingsSchema,
   parseWorkspaceTeamMetadata,
   WORKSPACE_TEAM_METADATA_KEY,
-  type HostRoutesSettings,
-  type LogicalTeamsSettings,
+  type TeamsSettings,
   type WorkspaceTeamReadResult,
   type WorkspaceTeamSaveResult,
 } from "../shared/settings.js";
@@ -55,9 +48,6 @@ import {
   orchLogsListRpc,
   orchMergeActionRpc,
   orchNoteReadRpc,
-  orchRoleActionRpc,
-  orchRoutesReadRpc,
-  orchRoutesSaveRpc,
   orchRunControlRpc,
   orchRunDetailRpc,
   orchRunEventsSubscription,
@@ -79,8 +69,14 @@ import {
   type OrchTeamsAssistOutput,
   type OrchTeamsAssistStatus,
   type OrchTeamsAssistTurnStatus,
+  type TeamsMigrationStatus,
 } from "../shared/rpc.js";
 import { capturing, tryLivePaseo, type PaseoApi } from "./live-paseo.js";
+import {
+  nativeProfileLaunchConfig,
+  readNativeAgentProfile,
+  type NativeAgentConfig,
+} from "./native-profiles.js";
 import {
   buildThinkingCatalogFromSnapshot,
   sanitizeThinkingOption,
@@ -91,13 +87,9 @@ type TeamsRead = {
   teams: TeamTopology[];
   revision: string | null;
   source: "settings" | "defaults";
+  migrationStatus?: TeamsMigrationStatus;
 };
-type RoutesRead = {
-  profile: HostRouteProfile;
-  revision: string | null;
-  source: "settings" | "defaults";
-};
-type SettingsOverlay = { teams?: TeamsRead; routes?: RoutesRead };
+type SettingsOverlay = { teams?: TeamsRead };
 
 export interface OrchestratorRpcDeps {
   engine: OrchestratorEngine;
@@ -106,18 +98,22 @@ export interface OrchestratorRpcDeps {
   /** Optional readable ring-buffer log store backing `orch.logs.list` / `orch.logs.clear`. */
   logStore?: OrchestratorLogStore;
   /**
-   * Handles returned by `server.registerSettings(logicalTeamsSettings)` and
-   * `server.registerSettings(hostRoutesSettings)` in `index.server.ts`.
-   * They are read-only Paseo settings documents; saves are kept in the plugin
-   * session overlay until a host settings write API is available.
+   * Handle returned by `server.registerSettings(teamsSettings)` in
+   * `index.server.ts`. It is a read-only Paseo host settings document; saves
+   * are kept in the plugin session overlay until a host settings write API is
+   * available.
    */
-  teamsSettings?: PluginSettings<typeof LogicalTeamsSettingsSchema>;
-  routesSettings?: PluginSettings<typeof HostRoutesSettingsSchema>;
+  teamsSettings?: PluginSettings<typeof TeamsSettingsSchema>;
   /** Optional hooks so the engine/integrator can react to accepted saves. */
   loadSavedTeams?: () => Promise<TeamTopology[] | null>;
-  loadSavedRoutes?: () => Promise<HostRouteProfile | null>;
-  onTeamsChanged?: (settings: LogicalTeamsSettings) => void | Promise<void>;
-  onRoutesChanged?: (profile: HostRoutesSettings) => void | Promise<void>;
+  /** Read native profiles on the requested host (undefined means all registered hosts). */
+  listNativeProfiles?: (hostId?: string) => Promise<CatalogProfile[]>;
+  onTeamsChanged?: (settings: TeamsSettings) => void | Promise<void>;
+  /**
+   * Optional synchronous disk-backed migration status; attached as-is to
+   * `orch.teams.read` responses (never copied into save/rename results).
+   */
+  getTeamsMigrationStatus?: () => TeamsMigrationStatus;
   /** MCP HTTP server health snapshot surfaced by `orch.catalog` (AUD-45). */
   getMcpStatus?: () => CatalogMcpStatus;
   /** Read a workspace's authoritative team config (metadata + cache fallback). */
@@ -146,14 +142,10 @@ export interface OrchestratorRpcDeps {
 }
 
 export interface OrchestratorRpcHandle {
-  /** Read the current logical-team catalog (host setting, then session overlay). */
+  /** Read the current flat logical-team catalog (host setting, then session overlay). */
   readTeams(): Promise<TeamsRead>;
-  /** Read the current host route profile (host setting, then session overlay). */
-  readRoutes(): Promise<RoutesRead>;
-  /** Save logical teams (used by both UI RPC and Team Designer agent tool). */
+  /** Save flat logical teams (used by both UI RPC and Team Designer agent tool). */
   saveTeams(teams: TeamTopology[]): Promise<TeamTopology[]>;
-  /** Save host routes + sync remote host capabilities to Paseo native metadata. */
-  saveRoutes(profile: HostRouteProfile, paseo?: PaseoApi): Promise<HostRouteProfile>;
   /** Returns true when the given Team Designer agent is inside an active `mode="patch"` turn. */
   isPatchTurnActive(agentId: string): boolean;
   /** Record proposed patch ops into the agent's active patch-mode draft slot (never writes disk). */
@@ -656,15 +648,11 @@ interface AssistJobRecord {
   validation?: DryRunValidation;
   requiresApply?: boolean;
   candidateTeams?: TeamTopology[];
-  candidateProfile?: HostRouteProfile;
-  /** Immutable snapshot revisions read when generating the candidate patch. Never overwritten on apply. */
+  /** Immutable snapshot revision read when generating the candidate patch. Never overwritten on apply. */
   baseTeamsRevision?: string | null;
-  baseRoutesRevision?: string | null;
   teamsRevision?: string | null;
-  routesRevision?: string | null;
   reply?: string;
   teams?: TeamTopology[];
-  profile?: HostRouteProfile;
   updated?: boolean;
   turnStatus?: OrchTeamsAssistTurnStatus;
   error?: string;
@@ -687,12 +675,9 @@ function toAssistOutput(job: AssistJobRecord): OrchTeamsAssistOutput {
     ...(job.validation !== undefined ? { validation: job.validation } : {}),
     ...(job.requiresApply !== undefined ? { requiresApply: job.requiresApply } : {}),
     ...(job.candidateTeams !== undefined ? { candidateTeams: job.candidateTeams } : {}),
-    ...(job.candidateProfile !== undefined ? { candidateProfile: job.candidateProfile } : {}),
     ...(job.teamsRevision !== undefined ? { teamsRevision: job.teamsRevision } : {}),
-    ...(job.routesRevision !== undefined ? { routesRevision: job.routesRevision } : {}),
     ...(job.reply !== undefined ? { reply: job.reply } : {}),
     ...(job.teams !== undefined ? { teams: job.teams } : {}),
-    ...(job.profile !== undefined ? { profile: job.profile } : {}),
     ...(job.updated !== undefined ? { updated: job.updated } : {}),
     ...(job.turnStatus !== undefined ? { turnStatus: job.turnStatus } : {}),
     ...(job.error !== undefined ? { error: job.error } : {}),
@@ -784,7 +769,6 @@ async function tryCancelAgentTurn(handle: unknown): Promise<void> {
 
 function resolveRecipeTargetHosts(
   hosts: readonly HostInfo[],
-  profile?: HostRouteProfile,
   teams?: readonly TeamTopology[],
   teamName?: string,
   recipeId?: string,
@@ -793,70 +777,32 @@ function resolveRecipeTargetHosts(
     hosts.length > 0
       ? new Set(hosts.filter((h) => h.online).map((h) => h.hostId))
       : null;
-
   const isOnline = (hostId: string): boolean =>
     !onlineHosts || onlineHosts.has(hostId);
-
-  if (profile) {
-    // Prefer the host of the key tier(s) affected by the recipe so multi-host
-    // setups never propose a remote-only provider for a "local" tier.
-    if (recipeId === "enable_hetero_review") {
-      const reviewHost = profile.tiers["hetero-reviewer"]?.host;
-      if (reviewHost && isOnline(reviewHost)) {
-        return new Set([reviewHost]);
-      }
-      const builderHost = profile.tiers["core-builder"]?.host;
-      if (builderHost && isOnline(builderHost)) {
-        return new Set([builderHost]);
-      }
-    }
-
-    const candidateHosts = new Set<string>();
-    const targetTeams =
-      teamName && teams
-        ? teams.filter((t) => teamKey(t) === teamName || t.name === teamName)
-        : (teams ?? []);
-    const tierKeys = new Set<string>([
-      "fast-coder",
-      "planner-fast",
-      "core-builder",
-      "architect-brain",
-      "hetero-reviewer",
-    ]);
-    if (profile.stallTriage?.tier) {
-      tierKeys.add(profile.stallTriage.tier);
-    }
-    for (const team of targetTeams) {
-      for (const tierKey of Object.keys(team.tiers)) {
-        tierKeys.add(tierKey);
-      }
-    }
-    for (const tierKey of tierKeys) {
-      const hostId = profile.tiers[tierKey]?.host;
-      if (hostId && isOnline(hostId)) {
-        candidateHosts.add(hostId);
-      }
-    }
-    if (candidateHosts.size === 1) {
-      return candidateHosts;
-    }
-    if (candidateHosts.size > 1) {
-      const primaryHost = profile.tiers["core-builder"]?.host;
-      if (primaryHost && candidateHosts.has(primaryHost)) {
-        return new Set([primaryHost]);
-      }
-      if (candidateHosts.has("local")) {
-        return new Set(["local"]);
-      }
-      return candidateHosts;
+  const targetTeams =
+    teamName && teams
+      ? teams.filter((t) => teamKey(t) === teamName || t.name === teamName)
+      : (teams ?? []);
+  const candidateHosts = new Set<string>();
+  for (const team of targetTeams) {
+    for (const role of team.roles) {
+      const hostId = role.host ?? "local";
+      if (!isOnline(hostId)) continue;
+      if (recipeId === "enable_hetero_review" && role.id !== "reviewer") continue;
+      candidateHosts.add(hostId);
     }
   }
-
+  if (recipeId === "enable_hetero_review") {
+    const reviewHost = targetTeams
+      .flatMap((team) => team.roles)
+      .find((role) => role.id === "reviewer")?.host;
+    if (reviewHost && isOnline(reviewHost)) return new Set([reviewHost]);
+  }
+  if (candidateHosts.size === 1) return candidateHosts;
+  if (candidateHosts.has("local")) return new Set(["local"]);
+  if (candidateHosts.size > 1) return candidateHosts;
   if (onlineHosts) {
-    if (onlineHosts.has("local")) {
-      return new Set(["local"]);
-    }
-    return onlineHosts;
+    return onlineHosts.has("local") ? new Set(["local"]) : onlineHosts;
   }
   return null;
 }
@@ -864,18 +810,11 @@ function resolveRecipeTargetHosts(
 function toRecipeProviders(
   providers: readonly ProviderCatalogEntry[],
   hosts: readonly HostInfo[],
-  profile?: HostRouteProfile,
   teams?: readonly TeamTopology[],
   teamName?: string,
   recipeId?: string,
 ): RecipeProviderCatalogEntry[] {
-  const targetHosts = resolveRecipeTargetHosts(
-    hosts,
-    profile,
-    teams,
-    teamName,
-    recipeId,
-  );
+  const targetHosts = resolveRecipeTargetHosts(hosts, teams, teamName, recipeId);
   const byProvider = new Map<string, RecipeProviderCatalogEntry>();
   for (const entry of providers) {
     if (targetHosts && !targetHosts.has(entry.hostId)) continue;
@@ -1019,22 +958,28 @@ export function registerOrchestratorRpcHandlers(
     const { teams: _teams, ...rest } = overlay;
     overlay = rest;
   });
-  subscribeSettings(deps.routesSettings, () => {
-    const { routes: _routes, ...rest } = overlay;
-    overlay = rest;
-  });
-
+  const withMigrationStatus = (
+    read: Omit<TeamsRead, "migrationStatus">,
+  ): TeamsRead => {
+    const migrationStatus = deps.getTeamsMigrationStatus?.();
+    return migrationStatus === undefined
+      ? read
+      : { ...read, migrationStatus };
+  };
   const readTeams = async (): Promise<TeamsRead> => {
-    if (overlay.teams) return overlay.teams;
+    if (overlay.teams) {
+      const { migrationStatus: _stale, ...rest } = overlay.teams;
+      return withMigrationStatus(rest);
+    }
     if (deps.loadSavedTeams) {
       try {
         const persisted = await deps.loadSavedTeams();
         if (persisted && persisted.length > 0) {
-          return {
+          return withMigrationStatus({
             teams: persisted,
             revision: configRevision(persisted),
             source: "settings",
-          };
+          });
         }
       } catch {
         // Fall through to host settings / defaults.
@@ -1044,72 +989,21 @@ export function registerOrchestratorRpcHandlers(
       try {
         const state = await deps.teamsSettings.read();
         if (state.status === "ready") {
-          return {
+          return withMigrationStatus({
             teams: state.values.teams,
             revision: configRevision(state.values.teams),
             source: "settings",
-          };
+          });
         }
       } catch {
         // An unreadable settings document falls back to built-in defaults.
       }
     }
-    return {
+    return withMigrationStatus({
       teams: DEFAULT_LOGICAL_TEAMS,
       revision: configRevision(DEFAULT_LOGICAL_TEAMS),
       source: "defaults",
-    };
-  };
-
-  const readRoutes = async (): Promise<RoutesRead> => {
-    if (overlay.routes) return overlay.routes;
-    if (deps.loadSavedRoutes) {
-      try {
-        const persisted = await deps.loadSavedRoutes();
-        if (persisted) {
-          return {
-            profile: persisted,
-            revision: configRevision(persisted),
-            source: "settings",
-          };
-        }
-      } catch {
-        // Fall through to host settings / defaults.
-      }
-    }
-    if (deps.routesSettings) {
-      try {
-        const state = await deps.routesSettings.read();
-        if (state.status === "ready") {
-          return {
-            profile: state.values,
-            revision: configRevision(state.values),
-            source: "settings",
-          };
-        }
-      } catch {
-        // An unreadable settings document falls back to built-in defaults.
-      }
-    }
-    let profile = DEFAULT_HOST_ROUTE_PROFILE;
-    try {
-      const [hosts, providers] = await Promise.all([
-        engine.deps.driver.listHosts(),
-        engine.deps.driver.listProviders(),
-      ]);
-      const catalogHosts = mergeCatalogHostsWithProviders(hosts, providers);
-      profile = adaptDefaultRouteProfileToHosts(
-        DEFAULT_HOST_ROUTE_PROFILE,
-        catalogHosts,
-      );
-    } catch {
-      // Driver catalog unavailable; keep raw built-in defaults.
-    }
-    return {
-      profile,
-      revision: configRevision(profile),
-      source: "defaults",
-    };
+    });
   };
 
   const resolveLaunchConfig = async (
@@ -1274,6 +1168,24 @@ export function registerOrchestratorRpcHandlers(
     };
   };
 
+  const resolveCaptainProfileLaunch = async (
+    paseo: PaseoApi | undefined,
+    profileId: string,
+  ): Promise<{ provider: string; model: string; config: NativeAgentConfig }> => {
+    if (!paseo) throw rpcError("ERR_ROLE_UNRESOLVED", "Paseo native profiles require a host API");
+    const profile = await readNativeAgentProfile(paseo, profileId);
+    // Validate availability without replacing the native profile's own settings.
+    const launch = await resolveLaunchConfig(paseo, undefined, {
+      provider: profile.provider,
+      model: profile.model,
+    });
+    return {
+      provider: launch.provider,
+      model: launch.model,
+      config: nativeProfileLaunchConfig(profile),
+    };
+  };
+
   const logger = deps.logger ?? engine.logger;
   const logWarn = (event: string, message: string, error?: unknown): void => {
     if (deps.logger) {
@@ -1363,17 +1275,24 @@ export function registerOrchestratorRpcHandlers(
     };
     let profiles: CatalogProfile[] = [];
     try {
-      const configApi = context.paseo?.config;
-      const snapshot =
-        configApi && typeof configApi.get === "function"
-          ? await configApi.get()
-          : null;
-      const rawProfiles = snapshot?.config?.agentProfiles;
-      if (Array.isArray(rawProfiles)) {
-        profiles = rawProfiles.flatMap((entry) => {
-          const parsed = CatalogProfileSchema.safeParse(entry);
-          return parsed.success ? [parsed.data] : [];
-        });
+      if (deps.listNativeProfiles) {
+        profiles = await deps.listNativeProfiles(input.hostId);
+      } else {
+        // Older test/host adapters only expose the selected daemon's config.
+        const configApi = context.paseo?.config;
+        const snapshot =
+          configApi && typeof configApi.get === "function"
+            ? await configApi.get()
+            : null;
+        const rawProfiles = snapshot?.config?.agentProfiles;
+        if (Array.isArray(rawProfiles)) {
+          profiles = rawProfiles.flatMap((entry) => {
+            const parsed = CatalogProfileSchema.safeParse(entry);
+            return parsed.success
+              ? [{ ...parsed.data, hostId: parsed.data.hostId ?? "local" }]
+              : [];
+          });
+        }
       }
     } catch (error) {
       logWarn(
@@ -1416,7 +1335,6 @@ export function registerOrchestratorRpcHandlers(
 
     const providers = await engine.deps.driver.listProviders("local");
     const readyProviders = providers.filter((entry) => entry.ready);
-    const routesRead = await readRoutes();
     const teamsRead = await readTeams();
     const requestedTeamName = input.teamName?.trim();
     const workspaceConfig = await readWorkspaceConfigForRpc(
@@ -1436,72 +1354,23 @@ export function registerOrchestratorRpcHandlers(
           (t) => teamKey(t) === requestedTeamName || t.name === requestedTeamName,
         )
       : teamsRead.teams[0];
-    const desiredTier =
-      workspaceTeam &&
-      workspaceTeam.topology.orchestratorTier !== FOLLOW_SESSION_TIER
-        ? workspaceTeam.topology.orchestratorTier
-        : !workspaceTeam &&
-            selectedTeam &&
-            selectedTeam.orchestratorTier !== FOLLOW_SESSION_TIER
-          ? selectedTeam.orchestratorTier
-        : undefined;
-    const plannerTier =
-      (desiredTier ? routesRead.profile.tiers[desiredTier] : undefined) ??
-      routesRead.profile.tiers["architect-brain"] ??
-      routesRead.profile.tiers["planner-fast"] ??
-      Object.values(routesRead.profile.tiers)[0];
-
-    const workspaceProfile = workspaceTeam?.profile;
-    const plannerPrimary = plannerTier?.primary;
-    const requestedProvider = input.provider?.trim() || "";
-    const requestedModel = input.model?.trim() || "";
-    const profileLaunch = workspaceProfile
-      ? {
-          provider: workspaceProfile.provider,
-          model: workspaceProfile.model ?? "",
-          reasoningEffort: workspaceProfile.thinkingOptionId,
-        }
-      : undefined;
-    const preferredLaunch =
-      requestedProvider &&
-      workspaceProfile &&
-      requestedProvider !== workspaceProfile.provider
-        ? plannerPrimary?.provider === requestedProvider
-          ? plannerPrimary
-          : undefined
-        : profileLaunch ?? plannerPrimary;
-    const profilePreferredUsed =
-      workspaceProfile !== undefined && preferredLaunch === profileLaunch;
-    let launch = await resolveLaunchConfig(paseo, preferredLaunch, {
-      provider: input.provider,
-      model: input.model,
-      thinking: input.thinking,
-    });
-    if (
-      profilePreferredUsed &&
-      workspaceProfile &&
-      launch.provider !== workspaceProfile.provider &&
-      !input.thinking?.trim()
-    ) {
-      launch = { provider: launch.provider, model: launch.model };
-    }
-    if (
-      workspaceProfile &&
-      launch.provider !== workspaceProfile.provider &&
-      !requestedProvider &&
-      !requestedModel
-    ) {
-      launch = await resolveLaunchConfig(paseo, plannerPrimary, {
-        provider: input.provider,
-        model: input.model,
-        thinking: input.thinking,
-      });
-    }
-    const appliedProfile =
-      workspaceProfile && launch.provider === workspaceProfile.provider
-        ? workspaceProfile
-        : undefined;
-    const providerSpec = `${launch.provider}/${launch.model}`;
+    const captainProfileId =
+      input.profileId ??
+      workspaceTeam?.topology.defaultCaptainProfileId ??
+      selectedTeam?.defaultCaptainProfileId;
+    const launch = captainProfileId
+      ? await resolveCaptainProfileLaunch(paseo, captainProfileId)
+      : await resolveLaunchConfig(paseo, undefined, {
+          provider: input.provider,
+          model: input.model,
+          thinking: input.thinking,
+        });
+    const launchConfig: NativeAgentConfig = "config" in launch
+      ? launch.config
+      : {
+          provider: `${launch.provider}/${launch.model}`,
+          ...(launch.thinking ? { thinkingOptionId: launch.thinking } : {}),
+        };
     const teamName = workspaceTeam
       ? workspaceTeam.topology.name
       : selectedTeam
@@ -1545,22 +1414,7 @@ export function registerOrchestratorRpcHandlers(
     const prompt = input.prompt?.trim();
 
     const handle = await paseo.workspaces.ref(workspace.id).agents.create({
-      config: {
-        provider: providerSpec,
-        ...(appliedProfile?.modeId !== undefined
-          ? { modeId: appliedProfile.modeId }
-          : {}),
-        ...(launch.thinking ? { thinkingOptionId: launch.thinking } : {}),
-        ...(appliedProfile?.featureValues !== undefined
-          ? { featureValues: appliedProfile.featureValues }
-          : {}),
-        ...(appliedProfile?.options !== undefined
-          ? { options: appliedProfile.options }
-          : {}),
-        ...(appliedProfile?.systemPrompt !== undefined
-          ? { systemPrompt: appliedProfile.systemPrompt }
-          : {}),
-      },
+      config: launchConfig,
       title,
       ...(prompt ? { prompt } : {}),
       labels: {
@@ -1568,6 +1422,7 @@ export function registerOrchestratorRpcHandlers(
         ...(teamName ? { "orchestrator.team": teamName } : {}),
         "orchestrator.mode": mode,
         "orchestrator.gate": gate,
+        ...(captainProfileId ? { "orchestrator.captainProfileId": captainProfileId } : {}),
         ...(workspaceTeam
           ? { "orchestrator.teamConfigId": workspaceTeam.id }
           : {}),
@@ -1577,6 +1432,7 @@ export function registerOrchestratorRpcHandlers(
         ...(teamName ? { "orchestrator.team": teamName } : {}),
         "orchestrator.mode": mode,
         "orchestrator.gate": gate,
+        ...(captainProfileId ? { "orchestrator.captainProfileId": captainProfileId } : {}),
         ...(workspaceTeam
           ? { "orchestrator.teamConfigId": workspaceTeam.id }
           : {}),
@@ -1738,12 +1594,6 @@ export function registerOrchestratorRpcHandlers(
     return { action: "gc" as const, removedPaths, removedBranches };
   });
 
-  server.handle(orchRoleActionRpc, async (input, context) => {
-    capturing(context);
-    await callCaptainTool(engine, input.runId, "orch_role", input);
-    return { action: input.action, run: await requireRun(engine, input.runId) };
-  });
-
   server.handle(orchTaskActionRpc, async (input, context) => {
     capturing(context);
     await callCaptainTool(engine, input.runId, "orch_tasks", input);
@@ -1854,77 +1704,11 @@ export function registerOrchestratorRpcHandlers(
         `Teams revision conflict: expected "${expectedRevision}", current is "${current.revision}". Reload and retry.`,
       );
     }
-    const next: LogicalTeamsSettings = { teams };
+    const next: TeamsSettings = { teams };
     await deps.onTeamsChanged?.(next);
     const revision = configRevision(next.teams);
     overlay = { ...overlay, teams: { teams: next.teams, revision, source: "settings" } };
     return { teams: next.teams, revision };
-  };
-
-  const persistRoutes = async (
-    profile: HostRouteProfile,
-    paseo?: PaseoApi,
-    expectedRevision?: string | null,
-  ): Promise<{ profile: HostRouteProfile; revision: string }> => {
-    const current = await readRoutes();
-    if (
-      expectedRevision !== undefined &&
-      expectedRevision !== current.revision
-    ) {
-      throw rpcError(
-        "ERR_CONFLICT",
-        `Routes revision conflict: expected "${expectedRevision}", current is "${current.revision}". Reload and retry.`,
-      );
-    }
-    const next: HostRoutesSettings = profile;
-    await deps.onRoutesChanged?.(next);
-    const revision = configRevision(next);
-    overlay = { ...overlay, routes: { profile: next, revision, source: "settings" } };
-
-    // Sync remote host capability tags back into Paseo's native host metadata
-    // (`paseo.hosts.update`) so other plugins and Paseo itself share the same tags.
-    const hostsApi = (paseo ?? tryLivePaseo())?.hosts;
-    if (
-      hostsApi &&
-      typeof hostsApi.list === "function" &&
-      typeof hostsApi.update === "function" &&
-      next.hosts &&
-      Object.keys(next.hosts).length > 0
-    ) {
-      try {
-        const directory = await hostsApi.list();
-        for (const host of directory.hosts) {
-          const candidates = [host.label?.trim(), host.serverId, host.registrationId].filter(
-            (v): v is string => typeof v === "string" && v.length > 0,
-          );
-          const matchedKey = candidates.find((key) =>
-            Object.prototype.hasOwnProperty.call(next.hosts, key),
-          );
-          if (!matchedKey) continue;
-          const policy = next.hosts[matchedKey];
-          if (!policy) continue;
-          const mergedMetadata: Record<string, string> = { ...host.metadata };
-          const caps = policy.capabilities
-            .map((c) => c.trim())
-            .filter((c) => c.length > 0);
-          if (caps.length > 0) {
-            mergedMetadata["capabilities"] = caps.join(",");
-          } else {
-            delete mergedMetadata["capabilities"];
-          }
-          const changed =
-            (mergedMetadata["capabilities"] ?? "") !== (host.metadata["capabilities"] ?? "");
-          if (changed) {
-            await hostsApi.update(host.registrationId, { metadata: mergedMetadata });
-          }
-        }
-      } catch (error) {
-        // Best-effort sync to Paseo native host metadata; never fail route save.
-        logWarn("host_metadata_sync_failed", "Paseo host metadata sync failed", error);
-      }
-    }
-
-    return { profile: next, revision };
   };
 
   server.handle(orchTeamsSaveRpc, async (input, context) => {
@@ -2066,18 +1850,15 @@ export function registerOrchestratorRpcHandlers(
     if (input.recipeId) {
       const createdAt = nowMs();
       const jobId = `assist-${randomUUID()}`;
-      const [beforeTeamsRead, beforeRoutesRead, catalog] = await Promise.all([
+      const [beforeTeamsRead, catalog] = await Promise.all([
         readTeams(),
-        readRoutes(),
         loadAuthoritativeCatalog(paseo),
       ]);
       const recipeRes = buildRecipePatchOps(input.recipeId, {
         teams: beforeTeamsRead.teams,
-        profile: beforeRoutesRead.profile,
         providers: toRecipeProviders(
           catalog.providers,
           catalog.hosts,
-          beforeRoutesRead.profile,
           beforeTeamsRead.teams,
           input.teamName,
           input.recipeId,
@@ -2089,7 +1870,6 @@ export function registerOrchestratorRpcHandlers(
       let patchOps: ConfigPatchOp[] = recipeRes.ops;
       let diffSummary: SemanticDiffEntry[] = [];
       let candidateTeams: TeamTopology[] | undefined;
-      let candidateProfile: HostRouteProfile | undefined;
 
       if (recipeRes.errors.length > 0 || recipeRes.ops.length === 0) {
         validation = {
@@ -2104,7 +1884,6 @@ export function registerOrchestratorRpcHandlers(
       } else {
         const dryRun = await runConfigAssistDryRun({
           baseTeams: beforeTeamsRead.teams,
-          baseProfile: beforeRoutesRead.profile,
           providers: catalog.providers,
           hosts: catalog.hosts,
           allowRetry: false,
@@ -2113,7 +1892,6 @@ export function registerOrchestratorRpcHandlers(
         patchOps = dryRun.patchOps;
         diffSummary = dryRun.diffSummary;
         candidateTeams = dryRun.candidateTeams;
-        candidateProfile = dryRun.candidateProfile;
         validation = {
           ...dryRun.validation,
           warnings: [
@@ -2140,15 +1918,10 @@ export function registerOrchestratorRpcHandlers(
         validation,
         requiresApply: validation.ok,
         ...(candidateTeams !== undefined ? { candidateTeams } : {}),
-        ...(candidateProfile !== undefined ? { candidateProfile } : {}),
         baseTeamsRevision: beforeTeamsRead.revision,
-        baseRoutesRevision: beforeRoutesRead.revision,
         teamsRevision:
           normalizeClientRevision(input.teamsRevision) ??
           beforeTeamsRead.revision,
-        routesRevision:
-          normalizeClientRevision(input.routesRevision) ??
-          beforeRoutesRead.revision,
         reply,
         updated: false,
         createdAt,
@@ -2220,12 +1993,7 @@ export function registerOrchestratorRpcHandlers(
         }
       }
     } else {
-      const routesRead = await readRoutes();
-      const designerTier =
-        routesRead.profile.tiers["architect-brain"] ??
-        routesRead.profile.tiers["planner-fast"] ??
-        Object.values(routesRead.profile.tiers)[0];
-      const launch = await resolveLaunchConfig(paseo, designerTier?.primary, {});
+      const launch = await resolveLaunchConfig(paseo, undefined, {});
       const handle = await paseo.workspaces.ref(workspace.id).agents.create({
         config: {
           provider: `${launch.provider}/${launch.model}`,
@@ -2267,7 +2035,6 @@ export function registerOrchestratorRpcHandlers(
         await withAgentAssistLock(agentId, async () => {
           const getBackgroundPaseo = (): PaseoApi => tryLivePaseo() ?? paseo;
           const beforeTeamsRead = await readTeams();
-          const beforeRoutesRead = await readRoutes();
           const bgPaseo = getBackgroundPaseo();
           const handle = bgPaseo.agents.ref(agentId);
           if (requestedAgentId) {
@@ -2309,7 +2076,6 @@ export function registerOrchestratorRpcHandlers(
 
             const dryRun = await runConfigAssistDryRun({
               baseTeams: beforeTeamsRead.teams,
-              baseProfile: beforeRoutesRead.profile,
               providers: catalog.providers,
               hosts: catalog.hosts,
               allowRetry: true,
@@ -2420,17 +2186,10 @@ export function registerOrchestratorRpcHandlers(
             if (dryRun.candidateTeams !== undefined) {
               job.candidateTeams = dryRun.candidateTeams;
             }
-            if (dryRun.candidateProfile !== undefined) {
-              job.candidateProfile = dryRun.candidateProfile;
-            }
             job.baseTeamsRevision = beforeTeamsRead.revision;
-            job.baseRoutesRevision = beforeRoutesRead.revision;
             job.teamsRevision =
               normalizeClientRevision(input.teamsRevision) ??
               beforeTeamsRead.revision;
-            job.routesRevision =
-              normalizeClientRevision(input.routesRevision) ??
-              beforeRoutesRead.revision;
             job.reply = replyText;
             job.updated = false;
             job.updatedAt = completedAt;
@@ -2466,14 +2225,10 @@ export function registerOrchestratorRpcHandlers(
             turnStatus,
           );
           const afterTeamsRead = await readTeams();
-          const afterRoutesRead = await readRoutes();
           const updated =
             beforeTeamsRead.revision !== afterTeamsRead.revision ||
-            beforeRoutesRead.revision !== afterRoutesRead.revision ||
             JSON.stringify(afterTeamsRead.teams) !==
-              JSON.stringify(beforeTeamsRead.teams) ||
-            JSON.stringify(afterRoutesRead.profile) !==
-              JSON.stringify(beforeRoutesRead.profile);
+              JSON.stringify(beforeTeamsRead.teams);
 
           let replyText = reply;
           if (!replyText) {
@@ -2487,7 +2242,7 @@ export function registerOrchestratorRpcHandlers(
               replyText = "Designer turn was canceled.";
             } else {
               replyText = updated
-                ? "Updated and saved team and route configuration."
+                ? "Updated and saved team configuration."
                 : "Agent is processing in background; open the session for live progress.";
             }
           }
@@ -2499,7 +2254,6 @@ export function registerOrchestratorRpcHandlers(
           job.mode = "full";
           job.reply = replyText;
           job.teams = afterTeamsRead.teams;
-          job.profile = afterRoutesRead.profile;
           job.updated = updated;
           job.updatedAt = completedAt;
           job.completedAt = completedAt;
@@ -2586,20 +2340,18 @@ export function registerOrchestratorRpcHandlers(
       if (
         job.mode !== "patch" ||
         job.validation?.ok !== true ||
-        !job.candidateTeams ||
-        !job.candidateProfile
+        !job.candidateTeams
       ) {
         throw rpcError(
           "ERR_CONTRACT_VIOLATION",
-          `Designer assist job "${input.jobId}" cannot be applied (validation did not pass or no candidate config exists)`,
+          `Designer assist job "${input.jobId}" cannot be applied (validation did not pass or no candidate team config exists)`,
         );
       }
 
       const candidateTeams = job.candidateTeams;
-      const candidateProfile = job.candidateProfile;
 
       return await withConfigWriteLock(async () => {
-        // Re-check requiresApply and immutable base revisions atomically under the serial write lock.
+        // Re-check requiresApply and immutable base revision atomically under the serial write lock.
         if (job.requiresApply !== true) {
           throw rpcError(
             "ERR_INVALID_STATE",
@@ -2607,13 +2359,8 @@ export function registerOrchestratorRpcHandlers(
           );
         }
 
-        const [currentTeams, currentRoutes] = await Promise.all([
-          readTeams(),
-          readRoutes(),
-        ]);
-
+        const currentTeams = await readTeams();
         const baseTeamsRev = job.baseTeamsRevision ?? job.teamsRevision;
-        const baseRoutesRev = job.baseRoutesRevision ?? job.routesRevision;
         if (
           baseTeamsRev !== undefined &&
           baseTeamsRev !== currentTeams.revision
@@ -2623,16 +2370,6 @@ export function registerOrchestratorRpcHandlers(
             `Teams base revision conflict: expected "${baseTeamsRev}", current is "${currentTeams.revision}". Reload and regenerate preview.`,
           );
         }
-        if (
-          baseRoutesRev !== undefined &&
-          baseRoutesRev !== currentRoutes.revision
-        ) {
-          throw rpcError(
-            "ERR_CONFLICT",
-            `Routes base revision conflict: expected "${baseRoutesRev}", current is "${currentRoutes.revision}". Reload and regenerate preview.`,
-          );
-        }
-
         const explicitTeamsRev = normalizeClientRevision(input.teamsRevision);
         if (
           explicitTeamsRev !== undefined &&
@@ -2643,34 +2380,10 @@ export function registerOrchestratorRpcHandlers(
             `Teams revision conflict: expected "${explicitTeamsRev}", current is "${currentTeams.revision}". Reload and retry.`,
           );
         }
-        const explicitRoutesRev = normalizeClientRevision(input.routesRevision);
-        if (
-          explicitRoutesRev !== undefined &&
-          explicitRoutesRev !== currentRoutes.revision
-        ) {
-          throw rpcError(
-            "ERR_CONFLICT",
-            `Routes revision conflict: expected "${explicitRoutesRev}", current is "${currentRoutes.revision}". Reload and retry.`,
-          );
-        }
 
-        const prevOverlay = overlay;
-        const teamsNext: LogicalTeamsSettings = { teams: candidateTeams };
-        const routesNext: HostRoutesSettings = candidateProfile;
+        const teamsNext: TeamsSettings = { teams: candidateTeams };
         await deps.onTeamsChanged?.(teamsNext);
-        try {
-          await deps.onRoutesChanged?.(routesNext);
-        } catch (error) {
-          // Best-effort rollback so both configs stay consistent on write error.
-          await Promise.resolve(
-            deps.onTeamsChanged?.({ teams: currentTeams.teams }),
-          ).catch(() => undefined);
-          overlay = prevOverlay;
-          throw error;
-        }
-
         const teamsRevision = configRevision(teamsNext.teams);
-        const routesRevision = configRevision(routesNext);
         overlay = {
           ...overlay,
           teams: {
@@ -2678,93 +2391,22 @@ export function registerOrchestratorRpcHandlers(
             revision: teamsRevision,
             source: "settings",
           },
-          routes: {
-            profile: routesNext,
-            revision: routesRevision,
-            source: "settings",
-          },
         };
-        // Mark job consumed; do NOT overwrite immutable baseTeamsRevision / baseRoutesRevision.
+        // Mark job consumed; do NOT overwrite immutable baseTeamsRevision.
         job.requiresApply = false;
         job.teams = teamsNext.teams;
-        job.profile = routesNext;
         job.updated = true;
         job.updatedAt = nowMs();
-
-        // Best-effort sync host capabilities metadata to Paseo after both writes succeed.
-        const hostsApi = (context.paseo ?? tryLivePaseo())?.hosts;
-        if (
-          hostsApi &&
-          typeof hostsApi.list === "function" &&
-          typeof hostsApi.update === "function" &&
-          routesNext.hosts &&
-          Object.keys(routesNext.hosts).length > 0
-        ) {
-          try {
-            const directory = await hostsApi.list();
-            for (const host of directory.hosts) {
-              const candidates = [
-                host.label?.trim(),
-                host.serverId,
-                host.registrationId,
-              ].filter((v): v is string => typeof v === "string" && v.length > 0);
-              const matchedKey = candidates.find((key) =>
-                Object.prototype.hasOwnProperty.call(routesNext.hosts, key),
-              );
-              if (!matchedKey) continue;
-              const policy = routesNext.hosts[matchedKey];
-              if (!policy) continue;
-              const mergedMetadata: Record<string, string> = { ...host.metadata };
-              const caps = policy.capabilities
-                .map((c) => c.trim())
-                .filter((c) => c.length > 0);
-              if (caps.length > 0) {
-                mergedMetadata["capabilities"] = caps.join(",");
-              } else {
-                delete mergedMetadata["capabilities"];
-              }
-              const changed =
-                (mergedMetadata["capabilities"] ?? "") !==
-                (host.metadata["capabilities"] ?? "");
-              if (changed) {
-                await hostsApi.update(host.registrationId, {
-                  metadata: mergedMetadata,
-                });
-              }
-            }
-          } catch (error) {
-            logWarn(
-              "host_metadata_sync_failed",
-              "Paseo host metadata sync failed",
-              error,
-            );
-          }
-        }
 
         return {
           ok: true,
           saved: true,
           teams: teamsNext.teams,
-          profile: routesNext,
           teamsRevision,
-          routesRevision,
         };
       });
     },
   );
-
-  server.handle(orchRoutesReadRpc, (_input, context) => {
-    capturing(context);
-    return readRoutes();
-  });
-
-  server.handle(orchRoutesSaveRpc, async (input, context) => {
-    capturing(context);
-    const saved = await withConfigWriteLock(() =>
-      persistRoutes(input.profile, context.paseo, input.revision),
-    );
-    return { profile: saved.profile, saved: true, revision: saved.revision };
-  });
 
   server.handle(orchNoteReadRpc, async (input, context) => {
     capturing(context);
@@ -2833,11 +2475,8 @@ export function registerOrchestratorRpcHandlers(
 
   return {
     readTeams,
-    readRoutes,
     saveTeams: async (teams) =>
       (await withConfigWriteLock(() => persistTeams(teams))).teams,
-    saveRoutes: async (profile, paseo) =>
-      (await withConfigWriteLock(() => persistRoutes(profile, paseo))).profile,
     isPatchTurnActive,
     proposePatch,
     settlePatchTurn,

@@ -23,6 +23,10 @@ import {
   type VerifySlotName,
 } from "@baton/protocol";
 import type { OrchestratorEngine } from "./engine.js";
+import {
+  computeFinalReviewTarget,
+  inspectFinalReviewGate,
+} from "./run-review.js";
 
 const BLOCKING_MERGE_STATUSES: ReadonlySet<MergeQueueEntry["status"]> = new Set([
   "queued",
@@ -251,12 +255,11 @@ function checkDeliverPreconditions(
     return {
       ok: false,
       code: "ERR_TIER_LIMIT",
-      message: `${policy.tier} (${state.mode}) does not enable MergeQueue; escalate to L3 (contract)`,
+      message: `${policy.tier} (${state.mode}) does not enable MergeQueue; choose a smaller in-scope action or start a new Run with the required workflow`,
       details: {
         mode: state.mode,
         tier: policy.tier,
         feature: "mergeQueue",
-        recommendedMode: "contract",
       },
     };
   }
@@ -369,6 +372,18 @@ export async function executeDeliverWithGate(
       },
     };
   }
+  const initialReviewTarget = await computeFinalReviewTarget(
+    engine.deps.verifier,
+    initialRun,
+    "delivery",
+  );
+  const initialReviewGate = inspectFinalReviewGate({
+    state: initialRun,
+    scope: "delivery",
+    targetHead: initialReviewTarget.head,
+    targetTreeHash: initialReviewTarget.treeHash,
+  });
+  if (initialReviewGate) return { ok: false, ...initialReviewGate, warnings };
 
   const targetCommit = await revParseCommit(
     mq,
@@ -626,6 +641,21 @@ export async function executeDeliverWithGate(
         },
         warnings,
       };
+      return;
+    }
+    const lockedReviewTarget = await computeFinalReviewTarget(
+      engine.deps.verifier,
+      state,
+      "delivery",
+    );
+    const lockedReviewGate = inspectFinalReviewGate({
+      state,
+      scope: "delivery",
+      targetHead: lockedReviewTarget.head,
+      targetTreeHash: lockedReviewTarget.treeHash,
+    });
+    if (lockedReviewGate) {
+      finalResult = { ok: false, ...lockedReviewGate, warnings };
       return;
     }
 

@@ -1,12 +1,15 @@
 import { randomUUID } from "node:crypto";
 import { mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
-import type { PluginServerContext } from "@getpaseo/plugin/server";
+import type { PluginServerContext, PluginSettings } from "@getpaseo/plugin/server";
 import {
+  clearTeamsMigrationReport,
   FsStore,
-  loadHostRouteProfile,
-  loadTeamTopologies,
-  resolveConfigDir,
+  loadTeamsConfig,
+  readTeamsMigrationStatus,
+  resolveTeamsConfigDir,
+  TeamsFileSchema,
+  type TeamsMigrationStatus,
 } from "@baton/core";
 import {
   GitExec,
@@ -15,10 +18,8 @@ import {
   WorktreeManager,
 } from "@baton/isolation";
 import {
-  HostRouteProfileSchema,
-  teamKey,
+  teamKey as protocolTeamKey,
   TeamTopologySchema,
-  type HostRouteProfile,
   type TeamTopology,
 } from "@baton/protocol";
 import {
@@ -26,6 +27,8 @@ import {
   OrchestratorEngine,
   ToolRouter,
   assertSafeBindHost,
+  normalizeMcpHostSettings,
+  type McpHostSettings,
 } from "@baton/server";
 import { registerOrchestratorHooks } from "./server/hooks.js";
 import {
@@ -35,6 +38,10 @@ import {
   type PaseoApi,
 } from "./server/live-paseo.js";
 import { FileOrchestratorLogger } from "./server/logger.js";
+import {
+  mcpSettingsDefinition,
+  readMcpHostSettings,
+} from "./server/mcp-settings.js";
 import { PaseoHostDriver } from "./server/paseo-driver.js";
 import {
   configRevision,
@@ -43,17 +50,24 @@ import {
 import { createWorkspaceTeamStore } from "./server/workspace-teams.js";
 import type { CatalogMcpStatus } from "./shared/rpc.js";
 import {
-  adaptDefaultRouteProfileToHosts,
-  DEFAULT_HOST_ROUTE_PROFILE,
   DEFAULT_LOGICAL_TEAMS,
-  mergeCatalogHostsWithProviders,
-  type HostRoutesSettings,
-  type LogicalTeamsSettings,
-  hostRoutesSettings,
-  logicalTeamsSettings,
+  TeamsSettingsSchema,
+  teamsSettings,
+  type TeamsSettings,
 } from "./shared/settings.js";
 
 const PLUGIN_TAG = "[baton]";
+
+/**
+ * Synchronously query the active teams store / legacy migration report from
+ * disk. Defaults to the same config-directory precedence the plugin uses
+ * (`resolveTeamsConfigDir`), and never mutates files.
+ */
+export function getTeamsMigrationStatus(
+  configDir: string = resolveTeamsConfigDir(),
+): TeamsMigrationStatus {
+  return readTeamsMigrationStatus({ configDir });
+}
 
 function warn(message: string, error?: unknown): void {
   if (error === undefined) {
@@ -100,8 +114,7 @@ async function readFileStamp(filePath: string): Promise<string | null> {
 function indexTeams(teams: readonly TeamTopology[]): Record<string, TeamTopology> {
   const indexed: Record<string, TeamTopology> = {};
   for (const team of teams) {
-    indexed[teamKey(team)] = team;
-    // Keep display-name lookup as a compatibility alias for older callers.
+    indexed[protocolTeamKey(team)] = team;
     if (!(team.name in indexed)) indexed[team.name] = team;
   }
   return indexed;
@@ -110,21 +123,23 @@ function indexTeams(teams: readonly TeamTopology[]): Record<string, TeamTopology
 /**
  * Paseo server contribution for Orchestrator.
  *
- * Wires the two host settings documents, durable local config persistence, the
- * Paseo host driver, the engine, the captain/member tool router, lifecycle hooks
- * and all RPC/subscription handlers.
+ * Registers the flat logical-teams host setting and the global host-scoped MCP
+ * settings document, wires durable teams persistence + legacy one-time
+ * migration, the Paseo host driver, engine, tool router, lifecycle hooks and
+ * RPC/subscription handlers. Legacy host-routes / routes.yaml / tier fallback
+ * paths are gone.
  */
 export default function contribute(server: PluginServerContext) {
-  // Paseo 0.23.0 exposes a long-lived `server.paseo` client while making
-  // handler/hook `context.paseo` caller-scoped. Capture `server.paseo` before
-  // initializing the driver, hooks, RPC handlers, or engine.
   const serverPaseo = (server as { paseo?: PaseoApi }).paseo;
   if (serverPaseo) {
     capturingServer(serverPaseo);
   }
 
   const repoRoot = resolveRepoRoot();
-  const configDir = resolveConfigDir();
+  // Use the existing legacy-aware resolver: BATON_CONFIG_DIR/~/.config/baton
+  // stay preferred, while ORCH_CONFIG_DIR/~/.config/orchestrator-only hosts
+  // migrate once from their real legacy config directory.
+  const configDir = resolveTeamsConfigDir();
   const logger = new FileOrchestratorLogger({ configDir });
   const warn = (message: string, error?: unknown): void => {
     if (error === undefined) {
@@ -135,8 +150,7 @@ export default function contribute(server: PluginServerContext) {
       details: { error: error instanceof Error ? error.stack ?? error.message : error },
     });
   };
-  const savedTeamsPath = path.join(configDir, "logical-teams.json");
-  const savedRoutesPath = path.join(configDir, "host-routes.json");
+  const savedTeamsPath = path.join(configDir, "teams.json");
   void logger.hydrateFromDisk();
   logger.info("plugin", "init", "Initializing Baton plugin", {
     details: {
@@ -147,15 +161,28 @@ export default function contribute(server: PluginServerContext) {
     },
   });
 
-  const teamsSettings = server.registerSettings(logicalTeamsSettings);
-  const routesSettings = server.registerSettings(hostRoutesSettings);
+  const teamsSettingsHandle = server.registerSettings(teamsSettings);
+  const mcpSettingsHandle = server.registerSettings(mcpSettingsDefinition);
 
   let sessionTeams: TeamTopology[] | null = null;
   let sessionTeamsStamp: string | null = null;
   let sessionTeamsSource: "file" | "settings" | null = null;
-  let sessionRoutes: HostRouteProfile | null = null;
-  let sessionRoutesStamp: string | null = null;
-  let sessionRoutesSource: "file" | "settings" | null = null;
+  let migrationWarningSignature: string | null = null;
+
+  const warnMigrationStatus = (status: TeamsMigrationStatus): void => {
+    // Built-in standard-team defaults on a fresh start are healthy; only a
+    // partial or failed legacy migration needs operator review.
+    if (status.source !== "migrated" && status.source !== "migration-failed") {
+      return;
+    }
+    if (status.warnings.length === 0) return;
+    const signature = `${status.source}:${status.warnings.join("\n")}`;
+    if (signature === migrationWarningSignature) return;
+    migrationWarningSignature = signature;
+    for (const warning of status.warnings) {
+      warn(`teams migration requires review: ${warning}`);
+    }
+  };
 
   const loadSavedTeams = async (): Promise<TeamTopology[] | null> => {
     const stamp = await readFileStamp(savedTeamsPath);
@@ -170,6 +197,28 @@ export default function contribute(server: PluginServerContext) {
       if (sessionTeamsSource === "settings" && sessionTeams !== null) {
         return sessionTeams;
       }
+      // One-shot migration input only. Once BATON_CONFIG_DIR is selected,
+      // legacy paths never become an alternate active teams source.
+      const loaded = await loadTeamsConfig({ configDir, autoMigrate: true }).catch(
+        (error) => {
+          warn("teams config migration/read failed; continuing with defaults", error);
+          return null;
+        },
+      );
+      warnMigrationStatus(readTeamsMigrationStatus({ configDir }));
+      if (
+        loaded &&
+        loaded.source === "migrated" &&
+        loaded.teams.length > 0
+      ) {
+        for (const issue of loaded.errors) {
+          warn(`teams config: ${issue}`);
+        }
+        sessionTeams = loaded.teams;
+        sessionTeamsStamp = await readFileStamp(savedTeamsPath);
+        sessionTeamsSource = "file";
+        return loaded.teams;
+      }
       sessionTeams = null;
       sessionTeamsStamp = null;
       sessionTeamsSource = null;
@@ -177,55 +226,19 @@ export default function contribute(server: PluginServerContext) {
     }
     try {
       const raw = await readFile(savedTeamsPath, "utf8");
-      const parsed = TeamTopologySchema.array().safeParse(JSON.parse(raw));
-      if (parsed.success && parsed.data.length > 0) {
-        sessionTeams = parsed.data;
+      const parsed = TeamsFileSchema.safeParse(JSON.parse(raw));
+      if (parsed.success && parsed.data.teams.length > 0) {
+        sessionTeams = parsed.data.teams;
         sessionTeamsStamp = stamp;
         sessionTeamsSource = "file";
-        return parsed.data;
+        return parsed.data.teams;
       }
     } catch {
-      // Missing or unreadable local persistence file falls back cleanly.
+      // Missing or unreadable local persistence file falls through to callers.
     }
     sessionTeams = null;
     sessionTeamsStamp = null;
     sessionTeamsSource = null;
-    return null;
-  };
-
-  const loadSavedRoutes = async (): Promise<HostRouteProfile | null> => {
-    const stamp = await readFileStamp(savedRoutesPath);
-    if (
-      sessionRoutes !== null &&
-      sessionRoutesStamp === stamp &&
-      (stamp !== null || sessionRoutesSource === "settings")
-    ) {
-      return sessionRoutes;
-    }
-    if (stamp === null) {
-      if (sessionRoutesSource === "settings" && sessionRoutes !== null) {
-        return sessionRoutes;
-      }
-      sessionRoutes = null;
-      sessionRoutesStamp = null;
-      sessionRoutesSource = null;
-      return null;
-    }
-    try {
-      const raw = await readFile(savedRoutesPath, "utf8");
-      const parsed = HostRouteProfileSchema.safeParse(JSON.parse(raw));
-      if (parsed.success) {
-        sessionRoutes = parsed.data;
-        sessionRoutesStamp = stamp;
-        sessionRoutesSource = "file";
-        return parsed.data;
-      }
-    } catch {
-      // Missing or unreadable local persistence file falls back cleanly.
-    }
-    sessionRoutes = null;
-    sessionRoutesStamp = null;
-    sessionRoutesSource = null;
     return null;
   };
 
@@ -237,51 +250,27 @@ export default function contribute(server: PluginServerContext) {
       return indexTeams(persisted);
     }
     try {
-      const state = await teamsSettings.read();
+      const state = await teamsSettingsHandle.read();
       if (state.status === "ready" && state.values.teams.length > 0) {
         return indexTeams(state.values.teams);
       }
+      if (state.status === "invalid") {
+        warn(`teams settings are invalid: ${state.error}`);
+      }
     } catch (error) {
-      warn("logical-teams settings read failed; using repository teams", error);
+      warn("teams settings read failed; using persisted/repository teams", error);
     }
-    const loaded = await loadTeamTopologies(targetRepoRoot);
-    for (const message of loaded.errors) {
-      warn(`team topology rejected: ${message}`);
+    const loaded = await loadTeamsConfig({
+      configDir,
+      autoMigrate: true,
+    }).catch(() => null);
+    if (loaded) {
+      for (const message of loaded.errors) {
+        warn(`teams config rejected: ${message}`);
+      }
+      if (loaded.teams.length > 0) return indexTeams(loaded.teams);
     }
-    if (Object.keys(loaded.teams).length > 0) return loaded.teams;
     return indexTeams(DEFAULT_LOGICAL_TEAMS);
-  };
-
-  const loadRoutes = async (): Promise<HostRouteProfile> => {
-    const persisted = await loadSavedRoutes();
-    if (persisted) return persisted;
-    try {
-      const state = await routesSettings.read();
-      if (state.status === "ready") return state.values;
-    } catch (error) {
-      warn("host-routes settings read failed; using local routes.yaml", error);
-    }
-    const routesYamlPath = path.join(configDir, "routes.yaml");
-    const loaded = await loadHostRouteProfile(routesYamlPath);
-    for (const message of loaded.errors) {
-      warn(`host route rejected: ${message}`);
-    }
-    const hasCustomRoutesYaml = (await readFileStamp(routesYamlPath)) !== null;
-    if (hasCustomRoutesYaml || loaded.errors.length > 0) {
-      return loaded.profile;
-    }
-    try {
-      const [hosts, providers] = await Promise.all([
-        driver.listHosts(),
-        driver.listProviders(),
-      ]);
-      return adaptDefaultRouteProfileToHosts(
-        DEFAULT_HOST_ROUTE_PROFILE,
-        mergeCatalogHostsWithProviders(hosts, providers),
-      );
-    } catch {
-      return DEFAULT_HOST_ROUTE_PROFILE;
-    }
   };
 
   const runsDir =
@@ -300,7 +289,15 @@ export default function contribute(server: PluginServerContext) {
     verifier,
     mergeQueue,
     loadTeams,
-    loadRoutes,
+    getMcpSettings: async (): Promise<McpHostSettings> =>
+      await readMcpHostSettings(
+        mcpSettingsHandle as unknown as {
+          read(): Promise<
+            { status: "ready"; values: unknown } | { status: "invalid"; error: string }
+          >;
+        },
+        warn,
+      ),
     resolveWorkspaceTeam: (workspaceId) =>
       workspaceTeams.loadCached(workspaceId),
     logger,
@@ -319,27 +316,12 @@ export default function contribute(server: PluginServerContext) {
   let disposed = false;
   let mcpStatus: CatalogMcpStatus = { state: "disabled", address: null };
 
-  const syncMcpServer = (profile: HostRouteProfile): void => {
-    const hasDirectMcp = Object.values(profile.tiers).some(
-      (tier) => tier.transportMode === "direct-mcp",
-    );
-    if (!hasDirectMcp) {
-      mcpStatus = { state: "disabled", address: null };
-      if (activeMcpServer) {
-        const toClose = activeMcpServer;
-        activeMcpServer = null;
-        activeMcpKey = null;
-        mcpLifecycle = mcpLifecycle.then(() =>
-          toClose.close().catch((error: unknown) => {
-            warn("MCP HTTP server close failed", error);
-          }),
-        );
-      }
-      return;
-    }
-
-    const host = profile.mcpAdvertiseHost?.trim() || "127.0.0.1";
-    const port = profile.mcpPort ?? 18787;
+  // Global direct-MCP lifecycle: one HTTP endpoint per host from plugin-level
+  // host settings. It is never tied to team roles, tiers, or route profiles.
+  const syncMcpServer = (settings: McpHostSettings): void => {
+    const normalized = normalizeMcpHostSettings(settings);
+    const host = normalized.mcpAdvertiseHost;
+    const port = normalized.mcpPort;
     const key = `${host}:${port}`;
     if (activeMcpServer && activeMcpKey === key) {
       mcpStatus = { state: "running", address: activeMcpServer.url };
@@ -429,9 +411,9 @@ export default function contribute(server: PluginServerContext) {
   };
 
   subscribeSettings(
-    teamsSettings,
+    teamsSettingsHandle,
     async (values) => {
-      const next = values as LogicalTeamsSettings;
+      const next = values as TeamsSettings;
       sessionTeams = next.teams;
       sessionTeamsStamp = await readFileStamp(savedTeamsPath);
       sessionTeamsSource = "settings";
@@ -445,20 +427,12 @@ export default function contribute(server: PluginServerContext) {
     },
   );
   subscribeSettings(
-    routesSettings,
+    mcpSettingsHandle,
     async (values) => {
-      const next = values as HostRoutesSettings;
-      sessionRoutes = next;
-      sessionRoutesStamp = await readFileStamp(savedRoutesPath);
-      sessionRoutesSource = "settings";
-      if (!disposed) syncMcpServer(next);
+      if (!disposed) syncMcpServer(normalizeMcpHostSettings(values));
     },
     () => {
-      if (sessionRoutesSource === "settings") {
-        sessionRoutes = null;
-        sessionRoutesStamp = null;
-        sessionRoutesSource = null;
-      }
+      if (!disposed) syncMcpServer({ ...normalizeMcpHostSettings({}) });
     },
   );
 
@@ -469,46 +443,30 @@ export default function contribute(server: PluginServerContext) {
     router,
     logger,
     readConfig: async () => {
-      const [teamsRead, routesRead, hosts, providers] = await Promise.all([
-        rpcHandle
-          ? rpcHandle.readTeams()
-          : Promise.resolve({
-              teams: DEFAULT_LOGICAL_TEAMS,
-              revision: configRevision(DEFAULT_LOGICAL_TEAMS),
-              source: "defaults" as const,
-            }),
-        rpcHandle
-          ? rpcHandle.readRoutes()
-          : loadRoutes().then((profile) => ({
-              profile,
-              revision: configRevision(profile),
-              source: "defaults" as const,
-            })),
+      const teamsRead = rpcHandle
+        ? await rpcHandle.readTeams()
+        : {
+            teams: DEFAULT_LOGICAL_TEAMS,
+            revision: configRevision(DEFAULT_LOGICAL_TEAMS),
+            source: "defaults" as const,
+          };
+      const [hosts, providers] = await Promise.all([
         driver.listHosts().catch(() => []),
         driver.listProviders().catch(() => []),
       ]);
       return {
         teams: teamsRead.teams,
-        profile: routesRead.profile,
         hosts,
         providers,
       };
     },
-    saveConfig: async (input, paseo) => {
+    saveConfig: async (input) => {
       let teamsSaved = false;
-      let routesSaved = false;
       if (input.teams && rpcHandle) {
         await rpcHandle.saveTeams(input.teams);
         teamsSaved = true;
       }
-      if (input.profile && rpcHandle) {
-        await rpcHandle.saveRoutes(
-          input.profile,
-          serverPaseo ?? paseo ?? tryLivePaseo() ?? undefined,
-        );
-        routesSaved = true;
-      }
-      return { teamsSaved, routesSaved };
+      return { teamsSaved };
     },
     isPatchTurnActive: (agentId) => rpcHandle?.isPatchTurnActive(agentId) ?? false,
     proposePatch: (agentId, input) =>
@@ -538,10 +496,9 @@ export default function contribute(server: PluginServerContext) {
     engine,
     logger,
     logStore: logger,
-    teamsSettings,
-    routesSettings,
+    teamsSettings: teamsSettingsHandle as unknown as PluginSettings<typeof TeamsSettingsSchema>,
     loadSavedTeams,
-    loadSavedRoutes,
+    listNativeProfiles: (hostId) => driver.listNativeAgentProfiles(hostId),
     waitForTurn: hooks.waitForTurn,
     getMcpStatus: () => mcpStatus,
     loadWorkspaceTeam: (workspaceId, paseo) =>
@@ -557,26 +514,31 @@ export default function contribute(server: PluginServerContext) {
         expectedRevision,
       ),
     onTeamsChanged: async (settings) => {
-      await writeJsonAtomic(savedTeamsPath, settings.teams);
-      sessionTeams = settings.teams;
+      const teams = settings.teams;
+      await writeJsonAtomic(savedTeamsPath, { teams });
+      // Clear the pending report only after the atomic teams.json save succeeds.
+      await clearTeamsMigrationReport({ configDir });
+      migrationWarningSignature = null;
+      sessionTeams = teams;
       sessionTeamsStamp = await readFileStamp(savedTeamsPath);
       sessionTeamsSource = "file";
     },
-    onRoutesChanged: async (profile) => {
-      await writeJsonAtomic(savedRoutesPath, profile);
-      sessionRoutes = profile;
-      sessionRoutesStamp = await readFileStamp(savedRoutesPath);
-      sessionRoutesSource = "file";
-      if (!disposed) syncMcpServer(profile);
-    },
+    getTeamsMigrationStatus: () => getTeamsMigrationStatus(configDir),
   });
 
   const started = engine
     .start()
     .then(async () => {
       if (disposed) return;
-      const profile = await loadRoutes();
-      if (!disposed) syncMcpServer(profile);
+      const settings = await readMcpHostSettings(
+        mcpSettingsHandle as unknown as {
+          read(): Promise<
+            { status: "ready"; values: unknown } | { status: "invalid"; error: string }
+          >;
+        },
+        warn,
+      );
+      if (!disposed) syncMcpServer(settings);
     })
     .catch((error: unknown) => {
       warn("engine start failed", error);
@@ -607,8 +569,6 @@ export default function contribute(server: PluginServerContext) {
       }
     }
     mcpStatus = { state: "disabled", address: null };
-    // engine.start() performs async cold-boot reconciliation; wait for it before
-    // stopping so the sweep timer, MCP HTTP server and driver subscription cannot outlive the plugin.
     void started
       .then(() => mcpLifecycle)
       .then(async () => {
@@ -619,17 +579,12 @@ export default function contribute(server: PluginServerContext) {
           await toClose.close().catch((error: unknown) => {
             warn("MCP HTTP server close failed", error);
           });
-          logger.info("mcp", "closed", "MCP HTTP server closed");
         }
-        mcpStatus = { state: "disabled", address: null };
       })
-      .then(() => engine.stop())
-      .catch((error: unknown) => {
-        warn("engine stop failed", error);
-      })
-      .finally(() => {
-        driver.dispose();
-        void logger.close();
+      .finally(async () => {
+        await engine.stop().catch((error: unknown) => {
+          warn("engine stop failed", error);
+        });
       });
   };
 }

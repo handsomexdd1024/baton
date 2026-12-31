@@ -1,17 +1,19 @@
 #!/usr/bin/env node
 import { randomUUID } from "node:crypto";
 import { existsSync, realpathSync } from "node:fs";
+import { readFile } from "node:fs/promises";
 import { lstat } from "node:fs/promises";
 import http from "node:http";
 import { homedir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { FsStore, loadHostRouteProfile, loadTeamTopologies, resumePausedRun } from "@baton/core";
-import type { HostRouteProfile, RunState } from "@baton/protocol";
+import { FsStore, loadTeamsConfig, resumePausedRun } from "@baton/core";
+import { teamKey, type RunState, type TeamTopology } from "@baton/protocol";
 import { GitExec, KernelVerifier, MergeQueue, WorktreeManager } from "@baton/isolation";
 import { AcpHostDriver } from "./drivers/acp-driver.js";
 import { MockHostDriver } from "./drivers/mock-driver.js";
 import { OrchestratorEngine } from "./engine.js";
+import { normalizeMcpHostSettings, type McpHostSettings } from "./mcp-settings.js";
 import { ToolRouter } from "./tool-router.js";
 import { HttpIpcServer, resolveIpcSocketPaths, type HttpIpcHandle } from "./transport/http-ipc.js";
 import { McpServerTransport } from "./transport/mcp-server.js";
@@ -20,7 +22,7 @@ const USAGE = `Usage: baton <command> [options] (alias: orch)
 
 Commands:
   serve [--mcp stdio|http] [--host <ip>] [--port <p>] [--ipc <sock|url>]
-        [--repo <path>] [--profile <path>] [--driver mock|acp] [--allow-public-bind]
+        [--repo <path>] [--driver mock|acp] [--allow-public-bind]
   status [--ipc <sock|url>] [--repo <path>]
   runs [--ipc <sock|url>] [--repo <path>]
   inspect <runId> [--ipc <sock|url>] [--repo <path>]
@@ -30,7 +32,6 @@ Commands:
 Options:
   --ipc <sock|url>   Unix socket path or loopback HTTP URL (default: ~/.local/share/baton/baton.sock; fallback: ~/.local/share/orchestrator/orch.sock)
   --repo <path>      Repository root (default: current directory)
-  --profile <path>   Route profile YAML path
 `;
 interface CliOptions {
   positionals: string[];
@@ -39,7 +40,6 @@ interface CliOptions {
   port?: number;
   ipc?: string;
   repo?: string;
-  profile?: string;
   driver?: "mock" | "acp";
   allowPublicBind?: boolean;
   help?: boolean;
@@ -129,11 +129,6 @@ const parseArgv = (argv: readonly string[]): { ok: true; value: CliOptions } | {
       const value = take();
       if (!value) return fail("--repo requires a value");
       opts.repo = value; continue;
-    }
-    if (name === "--profile") {
-      const value = take();
-      if (!value) return fail("--profile requires a value");
-      opts.profile = value; continue;
     }
     if (name === "--driver") {
       const value = take();
@@ -235,40 +230,59 @@ const serveCommand = async (opts: CliOptions, repoRoot: string): Promise<number>
   const mergeQueue = new MergeQueue(git, worktrees, repoRoot);
   const driver = opts.driver === "acp" ? new AcpHostDriver() : new MockHostDriver();
   const mcpHttp = opts.mcp === "http";
-  const mcpHost = opts.host ?? "127.0.0.1";
-  const mcpPort = opts.port ?? 4310;
-  const profilePath = opts.profile ? path.resolve(expandHome(opts.profile)) : undefined;
-  const loadRoutes = async (): Promise<HostRouteProfile> => {
-    const loaded = await loadHostRouteProfile(profilePath);
-    for (const error of loaded.errors) writeErr(`route profile: ${error}`);
-    let profile = loaded.profile;
-    if (mcpHttp) {
-      let advertisedPort = mcpPort;
-      if (mcpPort === 0 && mcpHandle) {
-        try {
-          const parsed = new URL(mcpHandle.url);
-          if (parsed.port) advertisedPort = Number(parsed.port);
-        } catch {
-          // keep requested port when URL cannot be parsed
-        }
-      }
-      const wildcard = mcpHost === "0.0.0.0" || mcpHost === "::" || mcpHost === "[::]";
-      profile = {
-        ...profile,
-        ...(wildcard ? {} : { mcpAdvertiseHost: mcpHost }),
-        ...(advertisedPort > 0 ? { mcpPort: advertisedPort } : {}),
-      };
+  let mcpHandle: { url: string; close: () => Promise<void> } | undefined;
+  const readPluginMcpSettings = async (): Promise<McpHostSettings> => {
+    const dataHome = process.env.XDG_DATA_HOME?.trim()
+      ? path.resolve(expandHome(process.env.XDG_DATA_HOME.trim()))
+      : path.join(homedir(), ".local", "share");
+    const filePath = path.join(dataHome, "paseo", "plugin-settings", "baton", "mcp.json");
+    try {
+      const raw = await readFile(filePath, "utf8");
+      const parsed = JSON.parse(raw) as { values?: unknown };
+      return normalizeMcpHostSettings(parsed.values);
+    } catch {
+      return normalizeMcpHostSettings({});
     }
-    return profile;
   };
-  const loadTeams = async (root: string): Promise<Record<string, never>> => {
-    const loaded = await loadTeamTopologies(root);
-    for (const error of loaded.errors) writeErr(`team topology: ${error}`);
-    return loaded.teams as unknown as Record<string, never>;
+  const resolveMcpSettings = async (): Promise<McpHostSettings> => {
+    const base = await readPluginMcpSettings();
+    const wildcard = (value: string): boolean =>
+      value === "0.0.0.0" || value === "::" || value === "[::]";
+    let advertiseHost = opts.host === undefined || wildcard(opts.host)
+      ? base.mcpAdvertiseHost
+      : opts.host;
+    let advertisedPort = opts.port ?? base.mcpPort;
+    if (opts.port === 0 && mcpHandle) {
+      try {
+        const parsed = new URL(mcpHandle.url);
+        if (parsed.port) advertisedPort = Number(parsed.port);
+      } catch {
+        // keep requested/default port when URL cannot be parsed
+      }
+    }
+    return normalizeMcpHostSettings({
+      mcpAdvertiseHost: advertiseHost,
+      mcpPort: advertisedPort,
+    });
+  };
+  const loadTeams = async (root: string): Promise<Record<string, TeamTopology>> => {
+    const loaded = await loadTeamsConfig();
+    for (const error of loaded.errors) writeErr(`teams config: ${error}`);
+    const indexed: Record<string, TeamTopology> = {};
+    for (const team of loaded.teams) {
+      indexed[teamKey(team)] = team;
+      if (!(team.name in indexed)) indexed[team.name] = team;
+    }
+    return indexed;
   };
   const engine = new OrchestratorEngine({
-    store, driver, worktrees, verifier, mergeQueue, loadRoutes,
-    loadTeams: loadTeams as unknown as ConstructorParameters<typeof OrchestratorEngine>[0]["loadTeams"],
+    store,
+    driver,
+    worktrees,
+    verifier,
+    mergeQueue,
+    loadTeams,
+    getMcpSettings: resolveMcpSettings,
   });
   const mcp = new McpServerTransport(
     new ToolRouter(engine),
@@ -278,7 +292,6 @@ const serveCommand = async (opts: CliOptions, repoRoot: string): Promise<number>
   );
   const ipc = new HttpIpcServer(engine);
   let ipcHandle: HttpIpcHandle | undefined;
-  let mcpHandle: { url: string; close: () => Promise<void> } | undefined;
   let shuttingDown = false;
   const shutdown = async (): Promise<void> => {
     if (shuttingDown) return;
@@ -301,7 +314,10 @@ const serveCommand = async (opts: CliOptions, repoRoot: string): Promise<number>
       await mcp.startStdio();
       process.stderr.write("mcp: stdio\n");
     } else if (opts.mcp === "http") {
-      mcpHandle = await mcp.startHttp({ host: mcpHost, port: mcpPort, allowPublicBind: opts.allowPublicBind === true });
+      const settings = await resolveMcpSettings();
+      const listenHost = opts.host ?? settings.mcpAdvertiseHost;
+      const listenPort = opts.port ?? settings.mcpPort;
+      mcpHandle = await mcp.startHttp({ host: listenHost, port: listenPort, allowPublicBind: opts.allowPublicBind === true });
       process.stderr.write(`mcp: ${mcpHandle.url}\n`);
     }
   } catch (error) {

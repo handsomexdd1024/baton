@@ -8,7 +8,7 @@ import { FsStore, addTasksToRun } from "@baton/core";
 import { GitExec, KernelVerifier, MergeQueue, WorktreeManager } from "@baton/isolation";
 import type { AgentRef, TeamTopology, WorkspaceTeamConfig } from "@baton/protocol";
 import { MockHostDriver, OrchestratorEngine, ToolRouter } from "@baton/server";
-import { makeMember, makeRouteProfile, makeTaskInput, makeTopology } from "../../core/test/fixtures.js";
+import { makeMember, makeTaskInput, makeTeamRole, makeTopology } from "../../core/test/fixtures.js";
 
 const execFile = promisify(execFileCb);
 
@@ -53,7 +53,6 @@ describe("Workspace team snapshot propagation across engine and tool routers", (
   async function setupEngine(options?: {
     loadTeams?: (repoRoot: string) => Promise<Record<string, TeamTopology>>;
     resolveWorkspaceTeam?: (workspaceId: string) => Promise<WorkspaceTeamConfig | null>;
-    routes?: ReturnType<typeof makeRouteProfile>;
   }) {
     const repoRoot = await createTempRepo("dpo-ws-team-srv-");
     tempDirs.push(repoRoot);
@@ -72,7 +71,6 @@ describe("Workspace team snapshot propagation across engine and tool routers", (
       sweepIntervalMs: 0,
       captainDebounceMs: 0,
       loadTeams: options?.loadTeams ?? (async () => ({ "default-dev": makeTopology() })),
-      loadRoutes: async () => options?.routes ?? makeRouteProfile(),
       ...(options?.resolveWorkspaceTeam
         ? { resolveWorkspaceTeam: options.resolveWorkspaceTeam }
         : {}),
@@ -159,7 +157,7 @@ describe("Workspace team snapshot propagation across engine and tool routers", (
     }
   });
 
-  it("resolveRunTopology prefers state.teamTopology even when loadTeams mutates or throws, and falls back when absent", async () => {
+  it("createRun snapshots the resolved flat topology; resolveRunTopology is frozen even when loadTeams mutates or throws", async () => {
     let globalTeams: Record<string, TeamTopology> = {
       "shared-name": makeTopology({ name: "shared-name", description: "GLOBAL_V1" }),
     };
@@ -186,35 +184,51 @@ describe("Workspace team snapshot propagation across engine and tool routers", (
       captainRef: CAPTAIN_REF,
     });
 
-    // Mutate global teams and even make loadTeams throw: snapshot run stays pinned
+    // Both runs freeze their creation-time flat topology snapshot.
+    expect(withSnap.teamTopology?.description).toBe("SNAPSHOT_V1");
+    expect(withoutSnap.teamTopology?.description).toBe("GLOBAL_V1");
+
     globalTeams = {
       "shared-name": makeTopology({ name: "shared-name", description: "GLOBAL_V2" }),
     };
     expect((await engine.resolveRunTopology(withSnap))?.description).toBe("SNAPSHOT_V1");
-    expect((await engine.resolveRunTopology(withoutSnap))?.description).toBe("GLOBAL_V2");
+    expect((await engine.resolveRunTopology(withoutSnap))?.description).toBe("GLOBAL_V1");
 
     shouldThrow = true;
     expect((await engine.resolveRunTopology(withSnap))?.description).toBe("SNAPSHOT_V1");
+    expect((await engine.resolveRunTopology(withoutSnap))?.description).toBe("GLOBAL_V1");
 
     shouldThrow = false;
     globalTeams = {};
-    expect(await engine.resolveRunTopology(withoutSnap)).toBeNull();
+    expect((await engine.resolveRunTopology(withoutSnap))?.description).toBe("GLOBAL_V1");
+
+    // Missing team + no snapshot fails clearly (new flat topology required, no legacy fallback).
+    await expect(
+      engine.createRun({
+        runId: "run-resolve-missing",
+        repoRoot,
+        teamName: "absent-team",
+        captainRef: CAPTAIN_REF,
+      }),
+    ).rejects.toThrow(/ERR_NOT_FOUND: Team topology "absent-team" not found/);
   });
 
-  it("dispatchReadyTasks and provider_error use state.teamTopology snapshot after global loadTeams changes", async () => {
+  it("dispatchReadyTasks and provider_error use the frozen state.teamTopology snapshot after global loadTeams changes", async () => {
     let globalTeams: Record<string, TeamTopology> = {
       "ws-snap": makeTopology({
         name: "ws-snap",
-        dynamicRoles: [
-          {
-            pattern: "worker-*",
-            tier: "cua",
-            upgradeTiers: [],
-            maxInstances: 1,
-            isolation: "read-only",
-            toolPolicy: "read-only",
-            instructions: "GLOBAL_STALE_TOKEN",
-          },
+        roles: [
+          makeTeamRole({
+            id: "worker-1",
+            permissions: "read-only",
+            allowBash: false,
+            maxConcurrency: 1,
+            enabledInModes: ["contract"],
+            provider: "google",
+            model: "gemini-old",
+            thinking: "high",
+            whenToUse: "GLOBAL_STALE_TOKEN",
+          }),
         ],
       }),
     };
@@ -225,16 +239,29 @@ describe("Workspace team snapshot propagation across engine and tool routers", (
 
     const snap = makeTopology({
       name: "ws-snap",
-      dynamicRoles: [
-        {
-          pattern: "worker-*",
-          tier: "dev",
-          upgradeTiers: ["lead"],
-          maxInstances: 2,
-          isolation: "read-only",
-          toolPolicy: "scoped-writer",
-          instructions: "SNAPSHOT_DISPATCH_TOKEN",
-        },
+      roles: [
+        makeTeamRole({
+          id: "worker-1",
+          permissions: "read-only",
+          allowBash: false,
+          maxConcurrency: 1,
+          enabledInModes: ["contract"],
+          provider: "byr",
+          model: "deepseek-flash",
+          thinking: "high",
+          whenToUse: "SNAPSHOT_DISPATCH_TOKEN",
+        }),
+        makeTeamRole({
+          id: "architect",
+          permissions: "write",
+          allowBash: true,
+          maxConcurrency: 1,
+          enabledInModes: ["contract"],
+          provider: "anthropic",
+          model: "claude-sonnet-4",
+          thinking: "high",
+          whenToUse: "Architecture",
+        }),
       ],
     });
 
@@ -281,12 +308,14 @@ describe("Workspace team snapshot propagation across engine and tool routers", (
       expect(spawnCall.spec.systemPrompt).toContain("SNAPSHOT_DISPATCH_TOKEN");
       expect(spawnCall.spec.systemPrompt).not.toContain("GLOBAL_STALE_TOKEN");
       expect(spawnCall.spec.endpoint).toMatchObject({
+        host: "local",
         provider: "byr",
         model: "deepseek-flash",
+        thinking: "high",
       });
     }
 
-    // provider_error on a member whose tier has fallbacks must resolve snapshot topology even with loadTeams={}
+    // provider_error on a snapshot-bound member escalates directly; model unavailable, no fallback substituted.
     const leadRef: AgentRef = { hostId: "local", workspaceId: "ws-team-snap", agentId: "ag-lead-err" };
     await store.withRunLock(run.runId, async () => {
       const latest = (await store.loadSnapshot(run.runId))!;
@@ -295,7 +324,7 @@ describe("Workspace team snapshot propagation across engine and tool routers", (
         [
           makeTaskInput({
             id: "t-err",
-            title: "Provider error fallback task",
+            title: "Provider error task",
             kind: "research",
             role: "architect",
             isolation: "read-only",
@@ -337,7 +366,6 @@ describe("Workspace team snapshot propagation across engine and tool routers", (
           members: {
             ...added.value.state.members,
             architect: makeMember("architect", leadRef, {
-              tier: "lead",
               state: "working",
               activeTaskId: "t-err",
               activeAttemptId: "att-err-1",
@@ -348,6 +376,7 @@ describe("Workspace team snapshot propagation across engine and tool routers", (
       );
     });
 
+    const spawnsBeforeError = driver.calls.filter((call) => call.method === "spawnAgent").length;
     await engine.handleHostEvent({
       type: "provider_error",
       agentRef: leadRef,
@@ -357,23 +386,17 @@ describe("Workspace team snapshot propagation across engine and tool routers", (
     });
 
     const afterErr = (await engine.getRun(run.runId))!;
-    expect(afterErr.tasks["t-err"]?.status).toBe("doing");
-    const retrySpawn = driver.calls.find(
-      (call) =>
-        call.method === "spawnAgent" &&
-        call.spec.role === "architect" &&
-        call.spec.endpoint.provider === "anthropic" &&
-        call.spec.endpoint.model === "claude-sonnet-4",
+    expect(afterErr.tasks["t-err"]?.status).toBe("escalated");
+    expect(afterErr.leases["att-err-1"]?.status).toBe("revoked");
+    expect(driver.calls.filter((call) => call.method === "spawnAgent")).toHaveLength(
+      spawnsBeforeError,
     );
-    expect(retrySpawn).toBeDefined();
     const errNotice = afterErr.captainOutbox.find((item) => item.kind === "provider_error");
-    expect(errNotice?.text).toContain("scheduled retry via fallback anthropic/claude-sonnet-4");
+    expect(errNotice?.text).toContain("no fallback model was substituted");
+    expect(errNotice?.text).not.toContain("fallback anthropic/claude-sonnet-4");
   });
 
-  it("resolveRoleRoute (orch_role spawn/upgrade) and resolveMemberMaxConcurrency (member_task claim) use state.teamTopology snapshot", async () => {
-    const routes = makeRouteProfile();
-    routes.tiers.dev!.maxConcurrency = 1;
-
+  it("auto-spawn dispatch and member_task claim enforce flat snapshot roles, maxActiveMembers and maxConcurrency", async () => {
     let globalTeams: Record<string, TeamTopology> = {
       "ws-routes": makeTopology({
         name: "ws-routes",
@@ -383,22 +406,34 @@ describe("Workspace team snapshot propagation across engine and tool routers", (
 
     const { repoRoot, store, driver, engine, router } = await setupEngine({
       loadTeams: async () => globalTeams,
-      routes,
     });
 
     const snap = makeTopology({
       name: "ws-routes",
       maxActiveMembers: 1,
-      dynamicRoles: [
-        {
-          pattern: "engineer-*",
-          tier: "dev",
-          upgradeTiers: ["lead"],
-          maxInstances: 4,
-          isolation: "read-only",
-          toolPolicy: "scoped-writer",
-          instructions: "SNAPSHOT_ROLE_ROUTE_TOKEN",
-        },
+      roles: [
+        makeTeamRole({
+          id: "engineer-1",
+          permissions: "write",
+          allowBash: true,
+          maxConcurrency: 1,
+          enabledInModes: ["contract"],
+          provider: "byr",
+          model: "deepseek-flash",
+          thinking: "high",
+          whenToUse: "SNAPSHOT_ROLE_ROUTE_TOKEN",
+        }),
+        makeTeamRole({
+          id: "researcher",
+          permissions: "read-only",
+          allowBash: false,
+          maxConcurrency: 1,
+          enabledInModes: ["contract"],
+          provider: "byr",
+          model: "deepseek-flash-fast",
+          thinking: "medium",
+          whenToUse: "Research",
+        }),
       ],
     });
 
@@ -417,15 +452,29 @@ describe("Workspace team snapshot propagation across engine and tool routers", (
       await engine.persistAndEmit({ ...latest, status: "active" }, []);
     });
 
-    // Clear global teams so both resolveRoleRoute and resolveMemberMaxConcurrency MUST use snapshot
+    // Clear global teams so auto-spawn/claim MUST use the frozen snapshot topology.
     globalTeams = {};
 
-    const spawn1 = await router.callCaptainTool(
-      "orch_role",
-      { action: "spawn", runId: run.runId, role: "engineer-1" },
+    const addedSpawn = await router.callCaptainTool(
+      "orch_tasks",
+      {
+        action: "add",
+        runId: run.runId,
+        tasks: [
+          makeTaskInput({
+            id: "t-spawn-1",
+            title: "Spawn snapshot role for read-only research",
+            kind: "research",
+            role: "engineer-1",
+            isolation: "read-only",
+            inScope: [],
+            verifyCommands: [],
+          }),
+        ],
+      },
       CAPTAIN_REF,
     );
-    expect(spawn1.isError, spawn1.text).toBeFalsy();
+    expect(addedSpawn.isError, addedSpawn.text).toBeFalsy();
     const eng1Spawn = driver.calls.find(
       (call) => call.method === "spawnAgent" && call.spec.role === "engineer-1",
     );
@@ -433,17 +482,43 @@ describe("Workspace team snapshot propagation across engine and tool routers", (
       "SNAPSHOT_ROLE_ROUTE_TOKEN",
     );
 
-    // Enforces snapshot maxActiveMembers=1 (not global 10)
-    const spawn2 = await router.callCaptainTool(
-      "orch_role",
-      { action: "spawn", runId: run.runId, role: "engineer-2" },
+    // Cancel the spawn task's lease so engineer-1 becomes idle while remaining a live member.
+    const cancelled = await router.callCaptainTool(
+      "orch_tasks",
+      { action: "cancel", runId: run.runId, taskId: "t-spawn-1", reason: "release slot for claim test" },
       CAPTAIN_REF,
     );
-    expect(spawn2.isError).toBe(true);
-    expect(spawn2.text).toContain("ERR_CONCURRENCY_LIMIT");
-    expect(spawn2.text).toContain("maxActiveMembers (1)");
+    expect(cancelled.isError, cancelled.text).toBeFalsy();
 
-    // member_task(action="claim") calls resolveMemberMaxConcurrency using snapshot topology
+    // Enforce snapshot maxActiveMembers=1 (not global 10): researcher needs a new member but roster is full.
+    const spawnResearcher = await router.callCaptainTool(
+      "orch_tasks",
+      {
+        action: "add",
+        runId: run.runId,
+        tasks: [
+          makeTaskInput({
+            id: "t-spawn-2",
+            title: "Researcher over roster cap",
+            kind: "research",
+            role: "researcher",
+            isolation: "read-only",
+            inScope: [],
+            verifyCommands: [],
+          }),
+        ],
+      },
+      CAPTAIN_REF,
+    );
+    expect(spawnResearcher.isError, spawnResearcher.text).toBeFalsy();
+    expect(driver.calls.some((call) => call.method === "spawnAgent" && call.spec.role === "researcher")).toBe(false);
+    const afterResearcher = (await engine.getRun(run.runId))!;
+    expect(afterResearcher.tasks["t-spawn-2"]?.status).toBe("todo");
+    const capNotice = afterResearcher.captainOutbox.find((item) => item.kind === "concurrency_limit");
+    expect(capNotice?.text).toContain("maxActiveMembers (1)");
+
+    // Seed a claim task without dispatching it, then verify member_task(claim) resolves
+    // maxConcurrency from the frozen snapshot role.
     await store.withRunLock(run.runId, async () => {
       const latest = (await store.loadSnapshot(run.runId))!;
       const added = addTasksToRun(
@@ -464,10 +539,12 @@ describe("Workspace team snapshot propagation across engine and tool routers", (
       if (!added.ok) throw new Error(added.error.message);
       await engine.persistAndEmit(added.value.state, added.value.events);
     });
-    const eng1Ref = (await engine.getRun(run.runId))!.members["engineer-1"]!.agentRef;
+    const claimMember = (await engine.getRun(run.runId))!.members["engineer-1"]!;
+    expect(claimMember.state).toBe("idle");
+    const eng1Ref = claimMember.agentRef;
 
-    // Occupy the single dev concurrency slot -> claim must fail with ERR_CONCURRENCY_LIMIT
-    expect(engine.concurrency.acquire("dev", 1)).toBe(true);
+    // Occupy the single engineer-1 slot -> claim fails with ERR_CONCURRENCY_LIMIT.
+    expect(engine.concurrency.acquire("engineer-1", 1)).toBe(true);
     const blockedClaim = await router.callMemberTool(
       "member_task",
       { action: "claim", runId: run.runId, taskId: "t-claim-1" },
@@ -475,30 +552,15 @@ describe("Workspace team snapshot propagation across engine and tool routers", (
     );
     expect(blockedClaim.isError).toBe(true);
     expect(blockedClaim.text).toContain("ERR_CONCURRENCY_LIMIT");
-    engine.concurrency.release("dev");
+    engine.concurrency.release("engineer-1");
 
-    // Release slot -> claim succeeds via snapshot topology
+    // Release slot -> claim succeeds via snapshot topology.
     const okClaim = await router.callMemberTool(
       "member_task",
       { action: "claim", runId: run.runId, taskId: "t-claim-1" },
       eng1Ref,
     );
     expect(okClaim.isError, okClaim.text).toBeFalsy();
-
-    // Upgrade also resolves snapshot topology
-    const upgraded = await router.callCaptainTool(
-      "orch_role",
-      {
-        action: "upgrade",
-        runId: run.runId,
-        role: "engineer-1",
-        targetTier: "lead",
-        reason: "escalate complexity",
-      },
-      CAPTAIN_REF,
-    );
-    expect(upgraded.isError, upgraded.text).toBeFalsy();
-    expect((await engine.getRun(run.runId))!.members["engineer-1"]?.tier).toBe("lead");
   });
 
   it("tool-router-captain orch_run(create) attaches workspace snapshot on match and falls back to global on teamName mismatch", async () => {
@@ -552,7 +614,7 @@ describe("Workspace team snapshot propagation across engine and tool routers", (
     expect(matchedRun.gate).toBe("auto");
     expect(matchedRun.language).toBe("en");
 
-    // 2. Mismatched teamName -> falls back to global template, no teamTopology snapshot
+    // 2. Mismatched teamName -> uses and snapshots the global flat template
     const fallbackRes = await router.callCaptainTool(
       "orch_run",
       {
@@ -568,10 +630,10 @@ describe("Workspace team snapshot propagation across engine and tool routers", (
     expect(fallbackData.teamName).toBe("global-team");
     expect(fallbackData.mergeStrategy).toBe("rebase");
     const fallbackRun = (await engine.getRun(fallbackData.runId))!;
-    expect(fallbackRun.teamTopology).toBeUndefined();
+    expect(fallbackRun.teamTopology).toEqual(globalTeam);
     expect((await engine.resolveRunTopology(fallbackRun))?.description).toBe("GLOBAL_TEAM_DESC");
 
-    // 3. Different caller workspaceId (no config) -> falls back to global even when teamName equals wsTeam.name
+    // 3. Different caller workspaceId (no config) -> uses and snapshots global flat template
     const otherWsRef: AgentRef = { hostId: "local", workspaceId: "ws-other", agentId: "ag-cap-2" };
     const otherWsRes = await router.callCaptainTool(
       "orch_run",
@@ -585,6 +647,6 @@ describe("Workspace team snapshot propagation across engine and tool routers", (
     );
     expect(otherWsRes.isError, otherWsRes.text).toBeFalsy();
     const otherWsData = otherWsRes.data as { runId: string };
-    expect((await engine.getRun(otherWsData.runId))!.teamTopology).toBeUndefined();
+    expect((await engine.getRun(otherWsData.runId))!.teamTopology).toEqual(globalTeam);
   });
 });

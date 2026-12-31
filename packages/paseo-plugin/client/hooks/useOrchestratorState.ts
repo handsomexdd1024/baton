@@ -12,6 +12,7 @@ import {
   type OrchEvent,
   type RunState,
   type TaskContract,
+  type TeamRole,
   type TeamTopology,
   type WorkspaceTeamConfig,
 } from "../../shared/contracts.js";
@@ -22,7 +23,6 @@ import {
   orchLogsListRpc,
   orchMergeActionRpc,
   orchNoteReadRpc,
-  orchRoleActionRpc,
   orchRunControlRpc,
   orchRunDetailRpc,
   orchRunsListRpc,
@@ -83,6 +83,58 @@ export function workspaceTeamKey(workspaceId: string) {
 
 export function standbyCaptainKey(workspaceId: string) {
   return [QUERY_SCOPE, "standby-captain", workspaceId] as const;
+}
+
+/** Flat role-domain option used by task role reassignment. */
+export interface FlatRoleOption {
+  readonly id: string;
+}
+
+function readFlatRoles(run: RunState): ReadonlyArray<TeamRole> {
+  const topology = run.teamTopology;
+  if (!Array.isArray(topology?.roles)) return [];
+  const enabled = new Set(run.enabledRoles ?? []);
+  return topology.roles.filter(
+    (role) =>
+      role.enabledInModes.includes(run.mode) &&
+      (enabled.size === 0 || enabled.has(role.id)),
+  );
+}
+
+function findFlatRoleEntry(
+  topology: TeamTopology | undefined,
+  instanceRole: string,
+): TeamTopology["roles"][number] | undefined {
+  if (!topology) return undefined;
+  const exact = topology.roles.find((role) => role.id === instanceRole);
+  if (exact) return exact;
+  return topology.roles
+    .filter((role) => instanceRole.startsWith(`${role.id}-`))
+    .sort((a, b) => b.id.length - a.id.length)[0];
+}
+
+/**
+ * Resolve the flat role entry for an actual role instance: exact `role.id`
+ * match, otherwise `role.id` prefix (`role.startsWith(role.id + "-")`).
+ * Missing role/model data falls back to null so the UI renders an empty marker
+ * instead of leaking tier/profile strings.
+ */
+export function resolveRoleModelFromRun(
+  run: RunState | null | undefined,
+  instanceRole: string,
+): { readonly model: string | null; readonly thinking: TeamRole["thinking"] | null } {
+  const match = run ? findFlatRoleEntry(run.teamTopology, instanceRole) : undefined;
+  return {
+    model: match?.model ?? null,
+    thinking: match?.thinking ?? null,
+  };
+}
+
+/** Flat role reassignment domain, sourced from `run.teamTopology.roles`. */
+export function resolveFlatRoleOptions(
+  run: RunState | null | undefined,
+): ReadonlyArray<FlatRoleOption> {
+  return run ? readFlatRoles(run).map((role) => ({ id: role.id })) : [];
 }
 
 export interface StandbyAgentHandleLike {
@@ -518,12 +570,18 @@ function toTaskCardItem(task: TaskContract, run: RunState): TaskCardItem {
       (task.status === "doing" && member?.state === "stalled"));
   const verificationPassed =
     task.evidence === null ? null : task.evidence.allPassed;
+  const roleModel = resolveRoleModelFromRun(run, task.role);
   return {
     id: task.id,
     title: task.title,
+    objective: task.objective,
     role: task.role,
     kind: task.kind,
     isolation: task.isolation,
+    reviewScope: task.reviewScope ?? "task",
+    riskGate: task.riskGate ?? false,
+    model: roleModel.model,
+    thinking: roleModel.thinking,
     status: waitingDependency ? "waiting_dependency" : task.status,
     group: classifyTaskGroup(task, stalled, waitingDependency),
     summary: task.summary,
@@ -559,13 +617,7 @@ function toMergeQueueCardItem(entry: MergeQueueEntry, run: RunState): MergeQueue
 }
 
 function buildTeamSummary(topology: TeamTopology): LogicalTeamSummary {
-  const roleIds: string[] = [];
-  for (const anchor of topology.anchors) {
-    if (!roleIds.includes(anchor.role)) roleIds.push(anchor.role);
-  }
-  for (const dynamic of topology.dynamicRoles) {
-    if (!roleIds.includes(dynamic.pattern)) roleIds.push(dynamic.pattern);
-  }
+  const roleIds = topology.roles.map((role) => role.id);
   return {
     id: teamKey(topology),
     name: topology.name,
@@ -573,6 +625,8 @@ function buildTeamSummary(topology: TeamTopology): LogicalTeamSummary {
     defaultMode: toSelectableEscalatorMode(topology.defaultMode),
     defaultGate: topology.defaultGate,
     roleIds,
+    // Pass through flat TeamRole values untouched (no legacy tier/profile reshaping).
+    roles: topology.roles,
   };
 }
 
@@ -640,6 +694,7 @@ function buildRunSnapshot(run: RunState): RunSnapshotSummary {
     displayName: run.displayName ?? run.teamName,
     customDisplayName: run.customDisplayName ?? false,
     mode: run.mode,
+    modeLocked: run.modeLocked,
     gate: run.gate,
     status: run.status,
     repoRoot: run.repoRoot,
@@ -667,6 +722,7 @@ function buildRunSnapshot(run: RunState): RunSnapshotSummary {
     captainAgentId: run.captainRef.agentId,
     captainWakePaused: run.captainWakePaused,
     updatedAt: run.updatedAt,
+    teamTopology: run.teamTopology,
   };
 }
 
@@ -684,56 +740,11 @@ function buildWorkspaceBindingDraft(
   revision: string | null,
 ): WorkspaceBindingDraft | null {
   if (!config) return null;
-  // WorkspaceTeamConfigSchema persists a single Captain Agent Profile binding.
-  // Keep roleBindings honest by exposing only `captain` instead of pretending
-  // anchors or dynamic roles have independent persisted bindings.
-  const roleBindings: Record<string, string> = {};
-  const profileId = config.profile.agentProfileId;
-  if (profileId) {
-    roleBindings.captain = profileId;
-  }
+  // The workspace keeps only its immutable team topology; no per-role/profile OCC binding.
   return {
     logicalTeamId: config.baseTemplate || teamKey(config.topology),
     defaultMode: toSelectableEscalatorMode(config.topology.defaultMode),
-    roleBindings,
     revision,
-  };
-}
-
-function buildConfigFromSelection(
-  baseTopology: TeamTopology,
-  profile: CatalogProfile | undefined,
-  existing: WorkspaceTeamConfig | null,
-  nextMode?: SelectableEscalatorMode,
-): WorkspaceTeamConfig {
-  const now = Date.now();
-  const topology: TeamTopology = {
-    ...(existing?.topology ?? baseTopology),
-    defaultMode: nextMode ?? existing?.topology.defaultMode ?? baseTopology.defaultMode,
-  };
-  return {
-    version: 1,
-    id: existing?.id ?? `${teamKey(baseTopology)}-workspace`,
-    baseTemplate: existing?.baseTemplate ?? teamKey(baseTopology),
-    profile: profile
-      ? {
-          agentProfileId: profile.id,
-          agentProfileName: profile.name,
-          provider: profile.provider,
-          model: profile.model,
-          modeId: profile.modeId,
-          thinkingOptionId: profile.thinkingOptionId,
-          featureValues: profile.featureValues,
-          options: profile.options,
-          systemPrompt: profile.systemPrompt,
-          notes: profile.notes,
-        }
-      : existing?.profile ?? {
-          provider: "follow-session",
-        },
-    topology,
-    createdAt: existing?.createdAt ?? now,
-    updatedAt: now,
   };
 }
 
@@ -819,15 +830,7 @@ function matchTopologyInstructions(
   topology: TeamTopology | undefined,
 ): string {
   if (!topology) return "";
-  const anchor = topology.anchors.find((a) => a.role === role);
-  const raw =
-    anchor?.instructions ??
-    topology.dynamicRoles.find((d) =>
-      d.pattern.endsWith("*")
-        ? role.startsWith(d.pattern.slice(0, -1))
-        : role === d.pattern,
-    )?.instructions ??
-    "";
+  const raw = findFlatRoleEntry(topology, role)?.whenToUse ?? "";
   const firstLine = raw
     .split(/\r?\n/)
     .map((line) => line.trim())
@@ -870,24 +873,12 @@ function activeMemberSortRank(member: MemberCardItem): number {
 }
 
 function canUpgradeMemberTier(
-  role: string,
-  currentTier: string,
-  topology: TeamTopology | undefined,
+  _role: string,
+  _currentTier: string,
+  _topology: TeamTopology | undefined,
 ): boolean {
-  if (!topology) return false;
-  const dyn = topology.dynamicRoles.find((d) =>
-    d.pattern.endsWith("*")
-      ? role.startsWith(d.pattern.slice(0, -1))
-      : role === d.pattern,
-  );
-  const candidateTiers = dyn?.upgradeTiers ?? [];
-  if (candidateTiers.length === 0) return false;
-  const currentIndex = candidateTiers.indexOf(currentTier);
-  const nextTier =
-    currentIndex >= 0 ? candidateTiers[currentIndex + 1] : candidateTiers[0];
-  return Boolean(
-    nextTier && (!topology.tiers || topology.tiers[nextTier] !== undefined),
-  );
+  // Flat-role teams have no tier upgrade chain.
+  return false;
 }
 
 /**
@@ -905,16 +896,7 @@ export function buildMemberGroups(
   if (!run) return { active: [], retired: [] };
   const resolvedTopology =
     run.teamTopology ?? findTopologyByName(rawTopologies, run.teamName);
-
-  const fallbackByRole = new Map<string, string>();
-  for (const evt of events) {
-    if (evt.type === "route.fallback") {
-      fallbackByRole.set(
-        evt.role,
-        `${evt.fromModel} -> ${evt.toModel} [${evt.trigger}]`,
-      );
-    }
-  }
+  void events;
 
   const allTasks = Object.values(run.tasks);
   const active: MemberCardItem[] = [];
@@ -962,19 +944,22 @@ export function buildMemberGroups(
     );
     const hasOpenTasks = activeTasks.length > 0 || pendingTasks.length > 0;
     const isRetired = member.state === "retired";
+    const roleEntry = findFlatRoleEntry(resolvedTopology, member.role);
     const item: MemberCardItem = {
       role: member.role,
-      tier: member.tier,
-      tierSummary: resolvedTopology?.tiers?.[member.tier]?.summary ?? "",
       roleInstructionsHeadline: matchTopologyInstructions(
         member.role,
         resolvedTopology,
       ),
       state: member.state,
-      ...(member.provider ? { provider: member.provider } : {}),
-      ...(member.model ? { model: member.model } : {}),
-      ...(member.reasoningEffort
-        ? { reasoningEffort: member.reasoningEffort }
+      ...(roleEntry?.provider ?? member.provider
+        ? { provider: roleEntry?.provider ?? member.provider }
+        : {}),
+      ...(roleEntry?.model ?? member.model
+        ? { model: roleEntry?.model ?? member.model }
+        : {}),
+      ...(roleEntry?.thinking ?? member.reasoningEffort
+        ? { reasoningEffort: roleEntry?.thinking ?? member.reasoningEffort }
         : {}),
       hostId,
       hostLabel: hostEntry?.label || hostId,
@@ -984,16 +969,12 @@ export function buildMemberGroups(
       transportMode: member.transportMode,
       agentId: member.agentRef.agentId,
       degradedCapabilities: member.degradedCapabilities,
-      ...(fallbackByRole.has(member.role)
-        ? { lastFallbackNote: fallbackByRole.get(member.role) }
-        : {}),
       activeTasks,
       pendingTasks,
       completedTaskCount,
       lastSeenAt: member.lastSeenAt,
       hasOpenTasks,
       isRetired,
-      canUpgrade: canUpgradeMemberTier(member.role, member.tier, resolvedTopology),
     };
 
     if (!isRetired || hasOpenTasks) {
@@ -1051,7 +1032,6 @@ export function formatOrchEvent(evt: OrchEvent): FormattedOrchEvent {
   } else if (
     evt.type === "lease.stalled" ||
     evt.type === "member.attention" ||
-    evt.type === "route.fallback" ||
     evt.type === "captain.wake_paused" ||
     evt.type === "approval.requested" ||
     (evt.type === "review.verdict" && evt.verdict === "needs_revision")
@@ -1147,16 +1127,10 @@ export function formatOrchEvent(evt: OrchEvent): FormattedOrchEvent {
       body = `${evt.key}: ${evt.title} (rev ${evt.revision})`;
       break;
     case "role.spawned":
-      body = `${evt.role} (${evt.tier})`;
-      break;
-    case "role.upgraded":
-      body = `${evt.role}: ${evt.fromTier} -> ${evt.toTier}`;
+      body = evt.role;
       break;
     case "role.retired":
       body = `${evt.role}${evt.reason ? `: ${evt.reason}` : ""}`;
-      break;
-    case "route.fallback":
-      body = `${evt.role} (${evt.tier}): ${evt.fromModel} -> ${evt.toModel} [${evt.trigger}]`;
       break;
     case "approval.requested":
       body = `[${evt.kind}] ${evt.summary}`;
@@ -1204,7 +1178,6 @@ export interface UseOrchestratorStateResult {
     teamId: string;
     mode: SelectableEscalatorMode;
   }) => Promise<string | null>;
-  readonly rebindRoleProfile: (roleId: string, profileId: string) => Promise<void>;
   readonly executeNextAction: (command: NextActionCommand) => Promise<void>;
   readonly pauseRun: (reason?: string) => Promise<void>;
   readonly resumeRun: (reason?: string) => Promise<void>;
@@ -1220,11 +1193,12 @@ export interface UseOrchestratorStateResult {
     approved: boolean,
     feedback?: string,
   ) => Promise<void>;
-  readonly retryOrUpgradeTask: (
+  readonly retryTask: (
     taskId: string,
-    upgradeTier?: boolean,
     errorScope?: "tasks" | "members",
   ) => Promise<void>;
+  readonly reassignTask: (taskId: string, targetRole: string) => Promise<void>;
+  readonly roleOptions: ReadonlyArray<FlatRoleOption>;
   readonly cancelTask: (taskId: string) => Promise<void>;
   readonly retryMergeItem: (itemId: string) => Promise<void>;
   readonly resolveConflictWithIntegrator: (itemId: string) => Promise<void>;
@@ -1271,7 +1245,6 @@ export function useOrchestratorState({
   const readLogs = useRpc(orchLogsListRpc);
   const createCaptain = useRpc(orchCaptainCreateRpc);
   const controlRun = useRpc(orchRunControlRpc);
-  const roleAction = useRpc(orchRoleActionRpc);
   const taskAction = useRpc(orchTaskActionRpc);
   const mergeAction = useRpc(orchMergeActionRpc);
   const resolveApproval = useRpc(orchApprovalResolveRpc);
@@ -1472,6 +1445,10 @@ export function useOrchestratorState({
   const runState = detailQuery.data?.run ?? null;
   const activeRun = useMemo(
     () => (runState ? buildRunSnapshot(runState) : null),
+    [runState],
+  );
+  const roleOptions = useMemo<ReadonlyArray<FlatRoleOption>>(
+    () => (runState ? resolveFlatRoleOptions(runState) : []),
     [runState],
   );
 
@@ -1690,16 +1667,19 @@ export function useOrchestratorState({
     const hostEntry = (catalogQuery.data?.hosts ?? []).find(
       (entry) => entry.hostId === hostId,
     );
-    const captainBindingId = workspaceTeam?.roleBindings.captain;
+    const captainBindingId = resolvedTopology?.defaultCaptainProfileId;
     const captainProfile = availableProfiles.find((p) => p.id === captainBindingId);
-    const tier = resolvedTopology?.orchestratorTier || "captain";
+    const captainRole = findFlatRoleEntry(resolvedTopology, "captain");
     return {
       agentId: activeRun.captainAgentId,
       hostId,
       hostLabel: hostEntry?.label || hostId,
-      tier,
-      ...(captainProfile?.provider ? { provider: captainProfile.provider } : {}),
-      ...(captainProfile?.model ? { model: captainProfile.model } : {}),
+      ...(captainRole?.provider ?? captainProfile?.provider
+        ? { provider: captainRole?.provider ?? captainProfile?.provider }
+        : {}),
+      ...(captainRole?.model ?? captainProfile?.model
+        ? { model: captainRole?.model ?? captainProfile?.model }
+        : {}),
       wakePaused: activeRun.captainWakePaused,
     };
   }, [
@@ -1707,7 +1687,7 @@ export function useOrchestratorState({
     runState,
     rawTopologies,
     catalogQuery.data?.hosts,
-    workspaceTeam?.roleBindings.captain,
+    runState?.teamTopology?.defaultCaptainProfileId,
     availableProfiles,
   ]);
 
@@ -1792,7 +1772,7 @@ export function useOrchestratorState({
   );
 
   const launchMutation = useMutation({
-    mutationFn: async (input: { teamId: string; mode: SelectableEscalatorMode }) => {
+    mutationFn: async (input: { teamId: string; mode: SelectableEscalatorMode; captainProfileId?: string }) => {
       const selectedTeam = availableTeams.find((t) => t.id === input.teamId);
       const gate =
         input.mode === "delegation"
@@ -1803,6 +1783,7 @@ export function useOrchestratorState({
         teamName: input.teamId || undefined,
         mode: input.mode,
         gate,
+        ...(input.captainProfileId ? { profileId: input.captainProfileId } : {}),
       });
       const cachedStandby: StandbyCaptainInfo = {
         agentId: created.agentId,
@@ -1823,46 +1804,8 @@ export function useOrchestratorState({
     },
   });
 
-  const saveBindingMutation = useMutation({
-    mutationFn: async ({ profileId }: { roleId: string; profileId: string }) => {
-      const existing = workspaceTeamQuery.data?.config ?? null;
-      const revisionToSend = workspaceTeamQuery.data?.revision ?? null;
-      const preferredTeamName =
-        existing?.baseTemplate ?? workspaceTeam?.logicalTeamId ?? activeRun?.teamName;
-      const baseTopology =
-        findTopologyByName(rawTopologies, preferredTeamName) ?? rawTopologies[0];
-      if (!baseTopology) {
-        throw new Error("No team topology available to bind.");
-      }
-      const profile = rawProfiles.find((p) => p.id === profileId);
-      const nextConfig = buildConfigFromSelection(
-        baseTopology,
-        profile,
-        existing,
-        workspaceTeam?.defaultMode,
-      );
-      const saved = await saveWorkspaceTeam({
-        workspaceId,
-        config: nextConfig,
-        revision: revisionToSend,
-      });
-      return saved;
-    },
-    onSuccess: async () => {
-      setOccConflictDetected(false);
-      await queryClient.invalidateQueries({ queryKey: workspaceTeamKey(workspaceId) });
-    },
-    onError: (error) => {
-      if (isOccConflictError(error)) {
-        setOccConflictDetected(true);
-      }
-      const info = extractErrorInfo(error);
-      setActionError({ scope: "header", code: info.code, message: info.message, hint: info.hint });
-    },
-  });
-
   const startCaptain = useCallback(
-    async (input: { teamId: string; mode: SelectableEscalatorMode }): Promise<string | null> => {
+    async (input: { teamId: string; mode: SelectableEscalatorMode; captainProfileId?: string }): Promise<string | null> => {
       setActionError(null);
       try {
         return await launchMutation.mutateAsync(input);
@@ -1871,18 +1814,6 @@ export function useOrchestratorState({
       }
     },
     [launchMutation],
-  );
-
-  const rebindRoleProfile = useCallback(
-    async (roleId: string, profileId: string) => {
-      setActionError(null);
-      try {
-        await saveBindingMutation.mutateAsync({ roleId, profileId });
-      } catch {
-        // Error surfaced via actionError / occConflictDetected
-      }
-    },
-    [saveBindingMutation],
   );
 
   const resolvePendingApproval = useCallback(
@@ -1922,64 +1853,21 @@ export function useOrchestratorState({
     [activeRunId, runState, resolvePendingApproval],
   );
 
-  const retryOrUpgradeTask = useCallback(
-    async (taskId: string, upgradeTier?: boolean, errorScope: "tasks" | "members" = "tasks") => {
+  const retryTask = useCallback(
+    async (taskId: string, errorScope: "tasks" | "members" = "tasks") => {
       if (!activeRunId || !runState) return;
       const task = runState.tasks[taskId];
       if (!task) return;
       setPendingTaskId(taskId);
       setActionError(null);
       try {
-        if (upgradeTier) {
-          const topology =
-            runState.teamTopology ??
-            findTopologyByName(rawTopologies, runState.teamName);
-          const currentTier = runState.members[task.role]?.tier;
-          const dyn = topology?.dynamicRoles.find((d) =>
-            d.pattern.endsWith("*")
-              ? task.role.startsWith(d.pattern.slice(0, -1))
-              : task.role === d.pattern,
-          );
-          const candidateTiers = dyn?.upgradeTiers ?? [];
-          const currentIndex = currentTier ? candidateTiers.indexOf(currentTier) : -1;
-          const nextTier =
-            currentIndex >= 0
-              ? candidateTiers[currentIndex + 1]
-              : candidateTiers[0];
-          const validTier =
-            nextTier &&
-            (!topology?.tiers || topology.tiers[nextTier] !== undefined)
-              ? nextTier
-              : undefined;
-          if (!validTier) {
-            setActionError({
-              scope: errorScope,
-              code: "ERR_NO_UPGRADE_TIER",
-              message: currentTier
-                ? tKey(locale, "errors.noUpgradeTierWithCurrent", {
-                    role: task.role,
-                    tier: currentTier,
-                  })
-                : tKey(locale, "errors.noUpgradeTier", { role: task.role }),
-            });
-            return;
-          }
-          await roleAction({
-            action: "upgrade",
-            runId: activeRunId,
-            role: task.role,
-            targetTier: validTier,
-            reason: "User requested tier upgrade from OrchestratorPanel",
-          });
-        } else {
-          await taskAction({
-            action: "reassign",
-            runId: activeRunId,
-            taskId,
-            targetRole: task.role,
-            reason: "User requested retry from OrchestratorPanel",
-          });
-        }
+        await taskAction({
+          action: "reassign",
+          runId: activeRunId,
+          taskId,
+          targetRole: task.role,
+          reason: "User requested retry from OrchestratorPanel",
+        });
         await invalidateRunQueries();
       } catch (error) {
         const info = extractErrorInfo(error);
@@ -1988,7 +1876,40 @@ export function useOrchestratorState({
         setPendingTaskId(null);
       }
     },
-    [activeRunId, runState, rawTopologies, locale, roleAction, taskAction, invalidateRunQueries],
+    [activeRunId, runState, locale, taskAction, invalidateRunQueries],
+  );
+
+  const reassignTask = useCallback(
+    async (taskId: string, targetRole: string) => {
+      if (!activeRunId || !runState) return;
+      const task = runState.tasks[taskId];
+      if (!task || !targetRole) return;
+      setPendingTaskId(taskId);
+      setActionError(null);
+      try {
+        // Reassign keeps the same task/worktree; it never mutates route models or
+        // creates a profile/upgrade path.
+        await taskAction({
+          action: "reassign",
+          runId: activeRunId,
+          taskId,
+          targetRole,
+          reason: "User requested role reassignment from OrchestratorPanel",
+        });
+        await invalidateRunQueries();
+      } catch (error) {
+        const info = extractErrorInfo(error);
+        setActionError({
+          scope: "tasks",
+          code: info.code,
+          message: info.message,
+          hint: info.hint,
+        });
+      } finally {
+        setPendingTaskId(null);
+      }
+    },
+    [activeRunId, runState, taskAction, invalidateRunQueries],
   );
 
   const cancelTask = useCallback(
@@ -2226,7 +2147,7 @@ export function useOrchestratorState({
     pendingTaskId,
     pendingMergeItemId,
     launching: launchMutation.isPending,
-    savingBinding: saveBindingMutation.isPending,
+    savingBinding: false,
     delivering,
     controlBusy,
     actionError,
@@ -2239,7 +2160,6 @@ export function useOrchestratorState({
     reloadWorkspaceTeam,
     readNote,
     startCaptain,
-    rebindRoleProfile,
     executeNextAction,
     pauseRun,
     resumeRun,
@@ -2247,7 +2167,9 @@ export function useOrchestratorState({
     resumeCaptainWake,
     approveTaskPlan,
     resolvePendingApproval,
-    retryOrUpgradeTask,
+    retryTask,
+    reassignTask,
+    roleOptions,
     cancelTask,
     retryMergeItem,
     resolveConflictWithIntegrator,

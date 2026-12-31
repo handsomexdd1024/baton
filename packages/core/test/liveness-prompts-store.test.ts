@@ -16,18 +16,16 @@ import {
   evaluateTurnFinished,
   FsStore,
   issueLease,
-  loadHostRouteProfile,
   loadTeamTopologies,
+  loadTeamsConfig,
   markLeaseHostOffline,
   MAX_DEP_SUMMARY_CHARS,
   MAX_TOTAL_DEP_SUMMARY_CHARS,
-  mergeRouteOverlay,
   reconcileColdBoot,
   resolveConfigDir,
   resolveTeamsDir,
   resumePausedRun,
   t,
-  validateTopologyAgainstRoutes,
 } from "@baton/core";
 import type {
   CommLogEntry,
@@ -39,9 +37,9 @@ import { SHARED_NOTE_MAX_BYTES } from "@baton/protocol";
 import {
   DEV_A_REF,
   makeMember,
-  makeRouteProfile,
   makeRunState,
   makeTaskInput,
+  makeTeamRole,
   makeTopology,
   NOW,
   REMOTE_WIN_REF,
@@ -93,7 +91,7 @@ describe("core/machine/liveness", () => {
 
     const r3 = evaluateTurnFinished(r2.state, "engineer-1", policy, NOW + 30);
     expect(r3.decisions[0]?.action).toBe("escalate_l2_stalled");
-    expect(r3.decisions[0]?.suggestions).toEqual(["amend/split", "upgrade", "reassign"]);
+    expect(r3.decisions[0]?.suggestions).toEqual(["amend/split", "reassign"]);
     expect(r3.state.leases[leased.value.lease.attemptId]?.status).toBe("stalled");
     expect(r3.state.members["engineer-1"]?.state).toBe("stalled");
     expect(r3.events[0]?.type).toBe("lease.stalled");
@@ -248,8 +246,9 @@ describe("core/prompts prefix cache & truncation", () => {
       expect(prompt).toContain("hint");
       expect(prompt).toContain("nextSteps");
       expect(prompt).toContain("orch_run(close)");
-      expect(prompt).toContain("orch_role(retire)");
       expect(prompt).toContain("confirmDisband");
+      expect(prompt).not.toContain("orch_role");
+      expect(prompt).toContain("Run close");
     }
     expect(pZhA).toContain("禁止原样重复同一失败调用");
     expect(pEn).toContain("never repeat the identical failing call");
@@ -273,19 +272,19 @@ describe("core/prompts prefix cache & truncation", () => {
     expect(t("en", "captain.static.teamLine", { name: "x", description: "y" })).toBe("- x: y");
   });
 
-  it("keeps static prefix fingerprint constant across all modes and injects bilingual L0-L3 tier rules", () => {
+  it("keeps static prefix fingerprint constant across all modes and injects bilingual flat-role mode rules", () => {
     const catalog = [
       { name: "alpha", description: "A team" },
       { name: "beta", description: "B team" },
     ];
     const topology = makeTopology();
     const modes = ["none", "delegation", "team", "contract"] as const;
-    // Pinned v1.2.1 golden FNV-1a 64-bit fingerprints (includes static tool quick reference with id?)
+    // Pinned standard-team golden FNV-1a 64-bit fingerprints (includes static tool quick reference with id?)
     // to prevent accidental prefix cache drift.
-    const goldenZhFp = "a4392f0fb087f443";
-    const goldenEnFp = "a87bf5bd89eef481";
-    expect(computePromptFingerprint(buildStaticCaptainSystemPrompt([], "zh"))).toBe("ae9def1e6ec9c38c");
-    expect(computePromptFingerprint(buildStaticCaptainSystemPrompt([], "en"))).toBe("db46a76a394ce2a2");
+    const goldenZhFp = "d6518d65f9c0bf10";
+    const goldenEnFp = "36fb0b4197f40a90";
+    expect(computePromptFingerprint(buildStaticCaptainSystemPrompt([], "zh"))).toBe("649e7f1174d51a3b");
+    expect(computePromptFingerprint(buildStaticCaptainSystemPrompt([], "en"))).toBe("ab7af40404b6612f");
 
     for (const mode of modes) {
       // Static prefix never varies with mode or run state
@@ -339,7 +338,8 @@ describe("core/prompts prefix cache & truncation", () => {
       expect(tailL0).not.toContain("orch/run-l0/main");
       expect(tailL0).not.toContain("pnpm smoke");
       expect(tailL0).toContain("orch_run(close)");
-      expect(tailL0).toContain("orch_role(retire)");
+      expect(tailL0).not.toContain("orch_role");
+      expect(tailL0).toContain("Run close");
       expect(tailL0).toContain("confirmDisband");
       expect(tailL0).toContain(lang === "zh" ? "默认保持 Run 活跃" : "keep the Run active");
       expect(tailL0).toContain(lang === "zh" ? "用户明确要求解散或重建" : "explicitly requests disbanding or rebuilding");
@@ -371,7 +371,9 @@ describe("core/prompts prefix cache & truncation", () => {
       expect(tailL1).toContain("SharedNotes");
       expect(tailL1).toContain("CaptainOutbox");
       expect(tailL1).toContain("ERR_TIER_LIMIT");
-      expect(tailL1).toContain('orch_run(action="set_mode", runId, mode="team")');
+      expect(tailL1).toContain(lang === "zh" ? "新建 Run" : "new Run");
+      expect(tailL1).not.toContain("set_mode");
+      expect(tailL1).not.toContain("orch_role");
       expect(tailL1).not.toContain('orch_run(mode="team")');
       expect(tailL1).toContain(lang === "zh" ? "门控：auto" : "gate: auto");
       expect(tailL1).not.toContain("门控：brief-confirm");
@@ -385,7 +387,8 @@ describe("core/prompts prefix cache & truncation", () => {
       expect(tailL1).not.toContain("等待用户真实回复确认 brief");
       expect(tailL1).not.toContain("requires a real user reply after the brief");
       expect(tailL1).toContain("orch_run(close)");
-      expect(tailL1).toContain("orch_role(retire)");
+      expect(tailL1).not.toContain("orch_role");
+      expect(tailL1).toContain("Run close");
       expect(tailL1).toContain("confirmDisband");
       expect(tailL1).toContain(lang === "zh" ? "默认保持 Run 活跃" : "keep the Run active");
       expect(tailL1).toContain(lang === "zh" ? "用户明确要求解散或重建" : "explicitly requests disbanding or rebuilding");
@@ -393,24 +396,16 @@ describe("core/prompts prefix cache & truncation", () => {
     expect(buildTierPolicyBrief("delegation", "zh")).toContain("禁止写 RunBrief");
     expect(buildTierPolicyBrief("delegation", "en")).toContain("never write a RunBrief");
 
-    // W1-H4 core & W1-L1: L1 enables SharedNotes (member_note) while omitting review,
-    // and L1/L2 template isolation displays effective "shared-soft" instead of "worktree".
+    // L1 enables SharedNotes member_note while omitting review/verdict on flat roles.
     for (const lang of ["zh", "en"] as const) {
-      const wtTopology = {
-        ...topology,
-        anchors: topology.anchors.map((a) => ({ ...a, isolation: "worktree" as const })),
-        dynamicRoles: topology.dynamicRoles.map((d) => ({ ...d, isolation: "worktree" as const })),
-      };
-      const l1Tail = buildRunTailInjection(makeRunState({ runId: "run-l1-notes", language: lang, mode: "delegation" }), wtTopology);
+      const l1Tail = buildRunTailInjection(
+        makeRunState({ runId: "run-l1-notes", language: lang, mode: "delegation" }),
+        topology,
+      );
       expect(l1Tail).toContain("member_note");
       expect(l1Tail).toContain("note:<key>");
       expect(l1Tail).not.toContain("member_verdict");
-      expect(l1Tail).not.toContain(lang === "zh" ? "隔离=worktree" : "isolation=worktree");
-      expect(l1Tail).toContain(lang === "zh" ? "隔离=shared-soft" : "isolation=shared-soft");
-
-      const l2Tail = buildRunTailInjection(makeRunState({ runId: "run-l2-clamp", language: lang, mode: "team" }), wtTopology);
-      expect(l2Tail).not.toContain(lang === "zh" ? "隔离=worktree" : "isolation=worktree");
-      expect(l2Tail).toContain(lang === "zh" ? "隔离=shared-soft" : "isolation=shared-soft");
+      expect(l1Tail).toContain(lang === "zh" ? "- 角色 engineer" : "- Role engineer:");
     }
 
     // L2 (team) — zh & en
@@ -438,7 +433,8 @@ describe("core/prompts prefix cache & truncation", () => {
       expect(tailL2).not.toContain("orch/run-l2/main");
       expect(tailL2).not.toContain("pnpm smoke");
       expect(tailL2).toContain("orch_run(close)");
-      expect(tailL2).toContain("orch_role(retire)");
+      expect(tailL2).not.toContain("orch_role");
+      expect(tailL2).toContain("Run close");
       expect(tailL2).toContain("confirmDisband");
       expect(tailL2).toContain(lang === "zh" ? "默认保持 Run 活跃" : "keep the Run active");
       expect(tailL2).toContain(lang === "zh" ? "用户明确要求解散或重建" : "explicitly requests disbanding or rebuilding");
@@ -478,7 +474,8 @@ describe("core/prompts prefix cache & truncation", () => {
       expect(tailL3).toContain("orch/run-l3/main");
       expect(tailL3).toContain("pnpm smoke");
       expect(tailL3).toContain("orch_run(close)");
-      expect(tailL3).toContain("orch_role(retire)");
+      expect(tailL3).not.toContain("orch_role");
+      expect(tailL3).toContain("Run close");
       expect(tailL3).toContain("confirmDisband");
       expect(tailL3).toContain(lang === "zh" ? "默认保持 Run 活跃" : "keep the Run active");
       expect(tailL3).toContain(lang === "zh" ? "用户明确要求解散或重建" : "explicitly requests disbanding or rebuilding");
@@ -489,7 +486,7 @@ describe("core/prompts prefix cache & truncation", () => {
 
   it("truncates dependency summaries at 2,000 chars per dep and 12,000 chars total", () => {
     const topology = makeTopology();
-    const sysPrompt = buildMemberSystemPrompt("engineer-1", { id: "dev", ...topology.tiers["dev"]! }, "Keep edits small", "en");
+    const sysPrompt = buildMemberSystemPrompt("engineer-1", makeTeamRole(), "Keep edits small", "en");
     expect(sysPrompt).toContain("engineer-1");
     expect(sysPrompt).toContain("Keep edits small");
     expect(sysPrompt).toContain("member_report");
@@ -503,7 +500,7 @@ describe("core/prompts prefix cache & truncation", () => {
     expect(sysPrompt).toContain("hint");
     expect(sysPrompt).toContain("nextSteps");
     expect(sysPrompt).toContain("never repeat the identical failing call");
-    const sysPromptZh = buildMemberSystemPrompt("engineer-1", { id: "dev", ...topology.tiers["dev"]! }, "保持小步修改", "zh");
+    const sysPromptZh = buildMemberSystemPrompt("engineer-1", makeTeamRole(), "保持小步修改", "zh");
     expect(sysPromptZh).toContain("ok:false");
     expect(sysPromptZh).toContain("isError");
     expect(sysPromptZh).toContain("hint");
@@ -526,6 +523,7 @@ describe("core/prompts prefix cache & truncation", () => {
         expect(reporting).toContain(token);
       }
       const prefix = buildStaticCaptainSystemPrompt([], lang);
+      expect(prefix).not.toContain("orch_role");
       for (const token of [
         "orch_run",
         "orch_tasks",
@@ -533,7 +531,6 @@ describe("core/prompts prefix cache & truncation", () => {
         "orch_message",
         "orch_merge",
         "orch_approve",
-        "orch_role",
         "orch_status",
         "teamName",
         "id?,kind,title",
@@ -855,28 +852,19 @@ describe("core/store/fs-store", () => {
 });
 
 describe("core/store/config-loader", () => {
-  it("resolves configDir with BATON_CONFIG_DIR > ORCH_CONFIG_DIR > ~/.config/baton > ~/.config/orchestrator fallback", async () => {
+  it("resolves configDir with BATON_CONFIG_DIR override and ~/.config/baton default", async () => {
     const fakeHome = await makeTempDir("baton-home-");
     const batonCfg = path.join(fakeHome, ".config", "baton");
     const legacyCfg = path.join(fakeHome, ".config", "orchestrator");
 
-    // Neither exists -> defaults to ~/.config/baton
+    // Neither exists -> defaults to ~/.config/baton.
     expect(resolveConfigDir({ env: {}, homeDir: fakeHome })).toBe(path.resolve(batonCfg));
 
-    // Only legacy ~/.config/orchestrator exists -> falls back to it
+    // Legacy ~/.config/orchestrator existing does not override the new default.
     await mkdir(legacyCfg, { recursive: true });
-    expect(resolveConfigDir({ env: {}, homeDir: fakeHome })).toBe(path.resolve(legacyCfg));
-
-    // Both exist -> prefers ~/.config/baton
-    await mkdir(batonCfg, { recursive: true });
     expect(resolveConfigDir({ env: {}, homeDir: fakeHome })).toBe(path.resolve(batonCfg));
 
-    // ORCH_CONFIG_DIR overrides filesystem fallback (supports ~)
-    expect(resolveConfigDir({ env: { ORCH_CONFIG_DIR: "~/custom-orch" }, homeDir: fakeHome })).toBe(
-      path.resolve(path.join(fakeHome, "custom-orch")),
-    );
-
-    // BATON_CONFIG_DIR has highest precedence
+    // BATON_CONFIG_DIR wins and expands ~.
     expect(
       resolveConfigDir({
         env: { BATON_CONFIG_DIR: "~/custom-baton", ORCH_CONFIG_DIR: "~/custom-orch" },
@@ -898,13 +886,23 @@ describe("core/store/config-loader", () => {
     await writeFile(
       path.join(legacyTeams, "legacy.yaml"),
       `
-version: 1
+id: legacy-team
 name: legacy-team
 description: Legacy team
-orchestratorTier: lead
-tiers:
-  lead:
-    summary: Lead
+defaultMode: team
+defaultGate: brief-confirm
+mergeStrategy: rebase
+language: zh
+maxActiveMembers: 4
+roles:
+  - id: engineer
+    permissions: write
+    allowBash: true
+    maxConcurrency: 1
+    enabledInModes: [delegation, team, contract]
+    provider: openai
+    model: gpt-5
+    whenToUse: Implementation
 `,
     );
     expect(resolveTeamsDir(repo)).toBe(legacyTeams);
@@ -917,13 +915,23 @@ tiers:
     await writeFile(
       path.join(batonTeams, "new.yaml"),
       `
-version: 1
+id: baton-team
 name: baton-team
 description: Baton team
-orchestratorTier: lead
-tiers:
-  lead:
-    summary: Lead
+defaultMode: team
+defaultGate: brief-confirm
+mergeStrategy: rebase
+language: zh
+maxActiveMembers: 4
+roles:
+  - id: reviewer
+    permissions: read-only
+    allowBash: false
+    maxConcurrency: 1
+    enabledInModes: [team, contract]
+    provider: openai
+    model: gpt-5
+    whenToUse: Review
 `,
     );
     expect(resolveTeamsDir(repo)).toBe(batonTeams);
@@ -941,19 +949,29 @@ tiers:
     await writeFile(
       path.join(teamsDir, "good.yaml"),
       `
-version: 1
+id: alpha
 name: alpha
 description: Alpha team
-orchestratorTier: lead
-tiers:
-  lead:
-    summary: Lead
+defaultMode: team
+defaultGate: brief-confirm
+mergeStrategy: rebase
+language: zh
+maxActiveMembers: 4
+roles:
+  - id: engineer
+    permissions: write
+    allowBash: true
+    maxConcurrency: 1
+    enabledInModes: [delegation, team, contract]
+    provider: openai
+    model: gpt-5
+    whenToUse: Implementation
 `,
     );
     await writeFile(
       path.join(teamsDir, "broken.yml"),
       `
-version: 99
+id: broken
 name: broken
 `,
     );
@@ -964,69 +982,27 @@ name: broken
     expect(loaded.errors[0]).toContain("broken.yml");
   });
 
-  it("loads HostRouteProfile defaults, merges overlays safely, and validates missing topology tiers", async () => {
-    const dir = await makeTempDir("dp-cfg-routes-");
-
-    // Missing file -> valid default with 5 toolPolicies
-    const missing = await loadHostRouteProfile(path.join(dir, "missing.yaml"));
-    expect(missing.errors).toEqual([]);
-    expect(Object.keys(missing.profile.toolPolicies).sort()).toEqual([
-      "doc-writer",
-      "merge-integrator",
-      "read-only",
-      "scoped-writer",
-      "test-runner",
-    ]);
-
-    // Invalid file -> error reported + safe default returned
-    const badPath = path.join(dir, "bad.yaml");
-    await writeFile(badPath, "version: 1\nmcpPort: 99999\n");
-    const bad = await loadHostRouteProfile(badPath);
-    expect(bad.errors).toHaveLength(1);
-    expect(bad.profile.version).toBe(1);
-
-    // Valid YAML file
-    const goodPath = path.join(dir, "routes.yaml");
+  it("loads flat teams.json via loadTeamsConfig and preserves revision/source", async () => {
+    const cfgDir = await makeTempDir("dp-cfg-teamsjson-");
+    const topo = makeTopology();
     await writeFile(
-      goodPath,
-      `
-version: 1
-mcpPort: 4321
-tiers:
-  lead:
-    host: local
-    os: linux
-    capabilities: [code]
-    transportMode: direct-mcp
-    primary:
-      provider: openai
-      model: gpt-5
-`,
+      path.join(cfgDir, "teams.json"),
+      JSON.stringify({ teams: [topo] }, null, 2),
     );
-    const good = await loadHostRouteProfile(goodPath);
-    expect(good.errors).toEqual([]);
-    expect(good.profile.mcpPort).toBe(4321);
+    const loaded = await loadTeamsConfig({ configDir: cfgDir });
+    expect(loaded.source).toBe("teams");
+    expect(loaded.errors).toEqual([]);
+    expect(loaded.teams.map((team) => team.id)).toEqual([topo.id]);
+    expect(loaded.revision.length).toBeGreaterThan(0);
 
-    // Deep merge overlay: arrays replace, undefined ignored, prototype pollution blocked
-    const base = makeRouteProfile();
-    const merged = mergeRouteOverlay(base, {
-      mcpPort: 5000,
-      tiers: {
-        lead: {
-          ...base.tiers["lead"]!,
-          capabilities: ["replaced"],
-        },
-      },
-      ...JSON.parse('{"__proto__":{"polluted":true}}'),
+    const missingDir = await makeTempDir("dp-cfg-teamsjson-missing-");
+    const fresh = await loadTeamsConfig({
+      configDir: missingDir,
+      autoMigrate: false,
     });
-    expect(merged.mcpPort).toBe(5000);
-    expect(merged.tiers["lead"]?.capabilities).toEqual(["replaced"]);
-    expect(({} as { polluted?: boolean }).polluted).toBeUndefined();
-    expect(base.mcpPort).toBe(4310);
-
-    // validateTopologyAgainstRoutes reports every missing binding
-    const warnings = validateTopologyAgainstRoutes(makeTopology(), good.profile);
-    expect(warnings.some((w) => w.includes('anchor "architect"'))).toBe(false); // lead is bound
-    expect(warnings.some((w) => w.includes('dynamic role "engineer-*"') && w.includes('tier "dev"'))).toBe(true);
+    expect(fresh.source).toBe("defaults");
+    expect(fresh.teams.length).toBeGreaterThan(0);
+    expect(fresh.teams[0]?.roles.length).toBeGreaterThan(0);
   });
+
 });

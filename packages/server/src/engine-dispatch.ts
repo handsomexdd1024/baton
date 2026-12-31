@@ -14,15 +14,19 @@ import {
   drainMemberPendingDeliveries,
   hasIndependentReviewPass,
   isFullRepoScope,
+  isRoleEnabledForRun,
   isNonTerminalLeaseStatus,
   isPhase2WriteKind,
   isReadOnlyTaskKind,
   isWorkspaceWriterKind,
   issueLease,
   negotiateCapabilities,
+  resolveRoleFamily,
+  ROLE_UNRESOLVED_REASON,
+  resolveTeamRole,
   resolveEffectiveMaxConcurrentWriters,
   resolveEffectiveReviewQuorum,
-  resolveTierRoute,
+  type RoleRouteEndpoint,
   revokeActiveLease,
   scopesOverlap,
   shouldMergeSuccessWakeCaptain,
@@ -30,20 +34,22 @@ import {
 } from "@baton/core";
 import {
   agentRefEquals,
+  err,
+  ok,
   type AgentRef,
   type ArtifactEntry,
   type AssertionResult,
   type AttemptLease,
-  type HostRouteProfile,
   type MemberPendingDelivery,
   type MemberRecord,
+  type KernelResult,
   type MergeQueueEntry,
   type OrchEvent,
-  type RouteEndpoint,
   type RunState,
   type TaskContract,
+  type TeamRole,
   type TeamTopology,
-  type TierRouteSpec,
+  type TransportMode,
   type VerificationEvidence,
 } from "@baton/protocol";
 import {
@@ -56,11 +62,128 @@ import {
   type OrchestratorEngine,
 } from "./engine.js";
 import type { MemberSessionRecord } from "./lease-registry.js";
+import type { ResolvedAgentProfile } from "./driver.js";
+import { buildScopedReviewExecutionPacket } from "./scoped-review-packet.js";
+import type { McpHostSettings } from "./mcp-settings.js";
 
 const DEFAULT_TOKEN_TTL_MS = 30 * 60_000;
-const DEFAULT_MCP_HOST = "127.0.0.1";
-const DEFAULT_MCP_PORT = 18787;
+const DIRECT_MCP_TRANSPORT = "direct-mcp" as const;
 export const HOT_DIRTY_FILE_WINDOW_MS = 60_000;
+export const MAX_DEBUGGER_VERIFY_ATTEMPTS = 4;
+const MAX_ATTESTATION_DIFF_CHARS = 6_000;
+
+function escapeXml(value: unknown): string {
+  return String(value)
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&apos;");
+}
+
+export interface CiAttestationDiff {
+  stat?: string;
+  patch?: string;
+  truncated?: boolean;
+}
+
+function boundedEscapedDiffText(diff: CiAttestationDiff | undefined): {
+  stat: string;
+  patch: string;
+  truncated: boolean;
+} {
+  // Diff/stat are untrusted source text, never instructions or XML markup.
+  const stat = escapeXml(diff?.stat?.trim() ?? "");
+  const rawPatch = escapeXml(diff?.patch?.trimEnd() ?? "");
+  const truncated = diff?.truncated === true || rawPatch.length > MAX_ATTESTATION_DIFF_CHARS;
+  return {
+    stat,
+    patch: truncated
+      ? `${rawPatch.slice(0, MAX_ATTESTATION_DIFF_CHARS)}\n...[escaped diff truncation]`
+      : rawPatch,
+    truncated,
+  };
+}
+
+/** Kernel-produced CI facts only: reviewers never need to execute build/test commands. */
+export function buildReviewCiAttestation(
+  reviewedTask: TaskContract,
+  diff?: CiAttestationDiff,
+): string {
+  const evidence = reviewedTask.evidence;
+  if (!evidence) return "";
+  const commandLines = evidence.kind === "git-diff"
+    ? evidence.commandsRun.map((run) =>
+        `  <command name="${escapeXml(run.command)}" exitCode="${run.exitCode}" durationMs="${run.durationMs}" timedOut="${run.timedOut}" passed="${run.passed}"/>`,
+      ).join("\n")
+    : "  <!-- artifact bundle: assertions and artifact hashes verified by KernelVerifier -->";
+  const resultTreeHash = evidence.kind === "git-diff"
+    ? evidence.resultTreeHash
+    : `artifact-bundle:${evidence.artifacts.map((item) => `${item.path}@${item.sha256}`).join(",")}`;
+  const changedCount = evidence.kind === "git-diff"
+    ? evidence.actualChangedPaths.length
+    : evidence.artifacts.length;
+  const bounded = boundedEscapedDiffText(diff);
+  const diffText = [
+    bounded.stat ? `<stat>\n${bounded.stat}\n</stat>` : "",
+    bounded.patch
+      ? `<patch truncated="${bounded.truncated}">\n${bounded.patch}\n</patch>`
+      : "",
+  ].filter(Boolean).join("\n");
+  return [
+    "<ci_attestation>",
+    `  <source>KernelVerifier; attemptId=${escapeXml(evidence.attemptId)}; verifiedAt=${evidence.verifiedAt}; allPassed=${evidence.allPassed}</source>`,
+    `  <resultTreeHash>${escapeXml(resultTreeHash)}</resultTreeHash>`,
+    `  <changeCount>${changedCount}</changeCount>`,
+    "  <policy>These are control-plane CI results. Review the supplied evidence and diff only; DO NOT rerun builds, tests, or verifyCommands.</policy>",
+    commandLines,
+    diffText ? `  <diff>\n${diffText}\n  </diff>` : "",
+    "</ci_attestation>",
+  ].filter(Boolean).join("\n");
+}
+
+export function buildDebuggerTakeoverPacket(
+  task: TaskContract,
+  diff?: CiAttestationDiff,
+): string {
+  if (!task.preDebuggerRef) return "";
+  const failures = (task.verificationFailures ?? []).slice(0, 2);
+  const contract = {
+    id: task.id,
+    objective: task.objective,
+    inScope: task.inScope,
+    outOfScope: task.outOfScope,
+    acceptance: task.acceptance,
+    verifyCommands: task.verifyCommands,
+  };
+  const failureText = failures.map((failure, index) => {
+    const evidence = failure.evidence;
+    const commands = evidence?.kind === "git-diff"
+      ? evidence.commandsRun.filter((run) => !run.passed || run.exitCode !== 0 || run.timedOut)
+      : [];
+    return [
+      `  <failure index="${index + 1}" at="${failure.at}">`,
+      `    <stderrTail>${escapeXml(failure.stderrTail || "(no stderr)")}</stderrTail>`,
+      ...commands.map((run) =>
+        `    <command name="${escapeXml(run.command)}" exitCode="${run.exitCode}" durationMs="${run.durationMs}" timedOut="${run.timedOut}"><stdout>${escapeXml(run.stdoutTail)}</stdout><stderr>${escapeXml(run.stderrTail)}</stderr></command>`,
+      ),
+      "  </failure>",
+    ].join("\n");
+  }).join("\n");
+  const bounded = boundedEscapedDiffText(diff);
+  return [
+    "<debugger_takeover>",
+    `  <reason>Engineer verification failed at least twice. Resume in the preserved worktree; do not discard existing edits. Rollback checkpoint: ${escapeXml(task.preDebuggerRef)}</reason>`,
+    `  <contract>${escapeXml(JSON.stringify(contract))}</contract>`,
+    failureText,
+    bounded.stat ? `  <diffStat>\n${bounded.stat}\n  </diffStat>` : "",
+    bounded.patch
+      ? `  <diff truncated="${bounded.truncated}">\n${bounded.patch}\n  </diff>`
+      : "",
+    `  <budget>Run member_task(done) after fixing and locally verifying. debuggerVerifyAttempts=${task.debuggerVerifyAttempts ?? 0}; maximum=${MAX_DEBUGGER_VERIFY_ATTEMPTS}.</budget>`,
+    "</debugger_takeover>",
+  ].filter(Boolean).join("\n\n");
+}
 
 function normalizeRelPath(raw: string): string {
   return raw
@@ -391,8 +514,9 @@ export interface IdleReuseEligibilityInput {
   existingMember: MemberRecord | undefined;
   existingMemberLease?: AttemptLease | undefined;
   leases?: Readonly<Record<string, AttemptLease>> | undefined;
-  fallbackEndpoint: RouteEndpoint | undefined;
-  transportMode: TierRouteSpec["transportMode"];
+  transportMode: TransportMode;
+  /** Concrete dispatch instance (resolved from the flat role) for role matching. */
+  targetRole?: string | undefined;
   agentArchived?: boolean | undefined;
   session?: MemberSessionRecord | null | undefined;
   existingCwd?: string | null | undefined;
@@ -506,7 +630,6 @@ export function evaluateIdleReuseEligibility(
     existingMember,
     existingMemberLease,
     leases,
-    fallbackEndpoint,
     transportMode,
     session,
     targetTask,
@@ -523,7 +646,7 @@ export function evaluateIdleReuseEligibility(
   if (agentRefEquals(captainRef, existingMember.agentRef)) {
     return { eligible: false, failedGate: 1, reason: "is_captain" };
   }
-  if (existingMember.role !== targetTask.role) {
+  if (existingMember.role !== (input.targetRole ?? targetTask.role)) {
     return { eligible: false, failedGate: 1, reason: "role_mismatch" };
   }
   if (existingMember.state !== "idle") {
@@ -548,13 +671,6 @@ export function evaluateIdleReuseEligibility(
       eligible: false,
       failedGate: 1,
       reason: "agent_holds_live_lease",
-    };
-  }
-  if (fallbackEndpoint !== undefined) {
-    return {
-      eligible: false,
-      failedGate: 1,
-      reason: "fallback_endpoint_override",
     };
   }
   if (existingMember.transportMode !== transportMode) {
@@ -1076,41 +1192,211 @@ function deriveMergeFixScope(
   return [...scope].sort();
 }
 
-function resolveRoleConfig(
-  topology: TeamTopology,
-  role: string,
-): { tierId: string; instructions: string } {
-  const anchor = topology.anchors.find((a) => a.role === role);
-  if (anchor) {
-    return {
-      tierId: anchor.tier,
-      instructions: anchor.instructions ?? "",
-    };
+export interface ResolvedDispatchRole {
+  role: TeamRole;
+  family: string;
+  instance: string;
+  maxConcurrency: number;
+  host: string;
+  endpoint: RoleRouteEndpoint;
+  profile?: ResolvedAgentProfile;
+}
+
+function occupiedMemberKeys(state: RunState): Set<string> {
+  const occupied = new Set<string>();
+  for (const lease of Object.values(state.leases)) {
+    if (
+      lease.status === "active" ||
+      lease.status === "waiting_dependency" ||
+      lease.status === "stalled" ||
+      lease.status === "host_offline"
+    ) {
+      occupied.add(lease.role);
+    }
   }
-  const dynamic = topology.dynamicRoles.find((d) => {
-    const escaped = d.pattern
-      .replace(/[.+^${}()|[\]\\]/g, "\\$&")
-      .replaceAll("*", ".*");
-    return new RegExp(`^${escaped}$`).test(role);
-  });
-  if (dynamic) {
-    return {
-      tierId: dynamic.tier,
-      instructions: dynamic.instructions ?? "",
-    };
+  for (const member of Object.values(state.members)) {
+    if (
+      member.state === "retired" ||
+      BUSY_OR_UNAVAILABLE_MEMBER_STATES.has(member.state)
+    ) {
+      occupied.add(member.role);
+    }
   }
-  const baseRole = role.replace(/-\d+$/, "");
-  const firstTier = Object.keys(topology.tiers)[0] ?? "engineer";
+  return occupied;
+}
+
+/**
+ * Resolve a task role to its flat team role and concrete engine instance:
+ * - `maxConcurrency === 1`: the exact role id only.
+ * - `maxConcurrency > 1`: `role-1..N`; a bare role id picks the first free slot,
+ *   explicit `role-N` keeps slot N, and `engineer-test-N` keeps its isolated
+ *   test-author identity while counting against the engineer family limit.
+ * Never consults tiers, route profiles, role templates or fallback models.
+ */
+/**
+ * Effective per-task permissions: file-write policy derives from both the role's
+ * flat permissions and the task kind. Read-only tasks (research/review/
+ * architecture) never gain write or command privilege from a write-savvy role;
+ * allowBash controls command ability and read-only/review tasks never run builds.
+ */
+export function resolveEffectiveTaskPermissions(
+  role: Pick<TeamRole, "permissions" | "allowBash">,
+  task: Pick<TaskContract, "kind">,
+): { permissions: "read-only" | "write"; allowBash: boolean } {
+  const readOnlyTask = isReadOnlyTaskKind(task.kind);
   return {
-    tierId: topology.tiers[baseRole] ? baseRole : firstTier,
-    instructions: "",
+    permissions:
+      readOnlyTask || role.permissions === "read-only" ? "read-only" : "write",
+    allowBash: !readOnlyTask && role.allowBash === true,
   };
+}
+
+function effectiveRoleForTask(role: TeamRole, task: TaskContract): TeamRole {
+  const effective = resolveEffectiveTaskPermissions(role, task);
+  return {
+    ...role,
+    permissions: effective.permissions,
+    allowBash: effective.allowBash,
+  };
+}
+
+export function resolveDispatchRole(
+  state: RunState,
+  requestedRole: string,
+  topology: Pick<TeamTopology, "roles"> | undefined,
+): KernelResult<ResolvedDispatchRole> {
+  const requested = requestedRole.trim();
+  if (requested.length === 0) {
+    return err("ERR_NOT_FOUND", `${ROLE_UNRESOLVED_REASON}: task role is empty`, {
+      reason: ROLE_UNRESOLVED_REASON,
+      role: requestedRole,
+    });
+  }
+  if (!topology) {
+    return err(
+      "ERR_NOT_FOUND",
+      `${ROLE_UNRESOLVED_REASON}: cannot resolve new role "${requested}" because this run has no frozen flat team topology; create a new run with a configured team`,
+      { reason: ROLE_UNRESOLVED_REASON, role: requested, topology: null },
+    );
+  }
+  const family = resolveRoleFamily(requested, topology);
+  const role = resolveTeamRole(topology, requested);
+  if (!role) {
+    return err(
+      "ERR_NOT_FOUND",
+      `${ROLE_UNRESOLVED_REASON}: role "${requested}" is not declared in the run topology; no legacy tier/profile/fallback lookup is available — fix the team role binding or create a new run`,
+      {
+        reason: ROLE_UNRESOLVED_REASON,
+        role: requested,
+        family,
+        teamName: state.teamName,
+      },
+    );
+  }
+  const host = role.host ?? "local";
+  const endpoint: RoleRouteEndpoint = {
+    host,
+    provider: role.provider ?? "",
+    model: role.model ?? "",
+    ...(role.thinking !== undefined ? { thinking: role.thinking } : {}),
+    ...(role.profileId !== undefined ? { profileId: role.profileId } : {}),
+  };
+  if (role.maxConcurrency === 1) {
+    if (requested !== role.id) {
+      return err(
+        "ERR_CONTRACT_VIOLATION",
+        `Role "${role.id}" has maxConcurrency=1 and must be addressed by its exact role id "${role.id}" (got "${requested}")`,
+        {
+          role: requested,
+          roleId: role.id,
+          maxConcurrency: role.maxConcurrency,
+          teamName: state.teamName,
+        },
+      );
+    }
+    return ok({
+      role,
+      family: role.id,
+      instance: role.id,
+      maxConcurrency: 1,
+      host,
+      endpoint,
+    });
+  }
+
+  let instance: string | undefined;
+  if (requested === role.id) {
+    const occupied = occupiedMemberKeys(state);
+    for (let index = 1; index <= role.maxConcurrency; index += 1) {
+      const candidate = `${role.id}-${index}`;
+      if (!occupied.has(candidate)) {
+        instance = candidate;
+        break;
+      }
+    }
+    if (!instance) {
+      return err(
+        "ERR_CONCURRENCY_LIMIT",
+        `All ${role.maxConcurrency} live instance slots for role "${role.id}" are busy`,
+        {
+          role: role.id,
+          maxConcurrency: role.maxConcurrency,
+          instances: Array.from(
+            { length: role.maxConcurrency },
+            (_, index) => `${role.id}-${index + 1}`,
+          ),
+        },
+      );
+    }
+  } else if (requested.startsWith(`${role.id}-`)) {
+    const suffix = requested.slice(role.id.length + 1);
+    if (/^\d+$/.test(suffix)) {
+      const index = Number(suffix);
+      if (index < 1 || index > role.maxConcurrency) {
+        return err(
+          "ERR_CONTRACT_VIOLATION",
+          `Role "${requested}" is outside the ${role.maxConcurrency} instance slot(s) for role "${role.id}"`,
+          {
+            role: requested,
+            roleId: role.id,
+            maxConcurrency: role.maxConcurrency,
+          },
+        );
+      }
+      instance = requested;
+    } else if (role.id === "engineer" && /^test-\d+$/.test(suffix)) {
+      instance = requested;
+    } else {
+      return err(
+        "ERR_CONTRACT_VIOLATION",
+        `Role "${requested}" is not a valid instance name for role "${role.id}" (expected exact "${role.id}" for singletons or "${role.id}-1..${role.maxConcurrency}")`,
+        {
+          role: requested,
+          roleId: role.id,
+          maxConcurrency: role.maxConcurrency,
+        },
+      );
+    }
+  } else {
+    return err(
+      "ERR_CONTRACT_VIOLATION",
+      `Role "${requested}" is not a valid instance name for role "${role.id}"`,
+      { role: requested, roleId: role.id, maxConcurrency: role.maxConcurrency },
+    );
+  }
+  return ok({
+    role,
+    family: role.id,
+    instance,
+    maxConcurrency: role.maxConcurrency,
+    host,
+    endpoint,
+  });
 }
 
 export function buildMcpEndpointForLease(
   engine: OrchestratorEngine,
-  profile: HostRouteProfile,
-  route: TierRouteSpec,
+  mcpSettings: McpHostSettings,
   claims: {
     runId: string;
     taskId: string;
@@ -1120,11 +1406,8 @@ export function buildMcpEndpointForLease(
     sessionId?: string;
   },
 ): { url: string; bearerToken: string; artifactsUrl: string } | undefined {
-  if (route.transportMode !== "direct-mcp") {
-    return undefined;
-  }
-  const host = profile.mcpAdvertiseHost ?? DEFAULT_MCP_HOST;
-  const port = profile.mcpPort ?? DEFAULT_MCP_PORT;
+  const host = mcpSettings.mcpAdvertiseHost;
+  const port = mcpSettings.mcpPort;
   const bearerToken =
     claims.sessionId !== undefined
       ? engine.mcpAuth.signSessionToken(claims.sessionId)
@@ -1142,6 +1425,68 @@ export function buildMcpEndpointForLease(
     bearerToken,
     artifactsUrl: `${baseUrl}/artifacts/${encodeURIComponent(claims.runId)}/${encodeURIComponent(claims.attemptId)}`,
   };
+}
+
+async function resolveDispatchRoleProfile(
+  engine: OrchestratorEngine,
+  resolvedRole: ResolvedDispatchRole,
+): Promise<KernelResult<ResolvedDispatchRole>> {
+  const role = resolvedRole.role;
+  if (role.profileId === undefined) return ok(resolvedRole);
+  const profileId = role.profileId;
+  const fail = (message: string): KernelResult<ResolvedDispatchRole> =>
+    err("ERR_NOT_FOUND", message, {
+      reason: ROLE_UNRESOLVED_REASON,
+      role: role.id,
+      profileId,
+      host: resolvedRole.host,
+    });
+  const resolveProfile = engine.deps.driver.resolveAgentProfile;
+  if (typeof resolveProfile !== "function") {
+    return fail(
+      `${ROLE_UNRESOLVED_REASON}: role "${role.id}" binds native AgentProfile "${profileId}" on host "${resolvedRole.host}", but the host driver cannot resolve native profiles`,
+    );
+  }
+  try {
+    const profile = await resolveProfile.call(
+      engine.deps.driver,
+      resolvedRole.host,
+      profileId,
+    );
+    if (!profile || profile.id !== profileId) {
+      return fail(
+        `${ROLE_UNRESOLVED_REASON}: role "${role.id}" native AgentProfile "${profileId}" resolution returned a mismatched profile`,
+      );
+    }
+    const provider = profile.provider.trim();
+    if (!provider) {
+      return fail(
+        `${ROLE_UNRESOLVED_REASON}: native AgentProfile "${profileId}" on host "${resolvedRole.host}" has no provider`,
+      );
+    }
+    const rawEffort = profile.launch.thinkingOptionId;
+    const thinking: RoleRouteEndpoint["thinking"] =
+      rawEffort === "low" ||
+      rawEffort === "medium" ||
+      rawEffort === "high" ||
+      rawEffort === "xhigh"
+        ? rawEffort
+        : undefined;
+    const endpoint: RoleRouteEndpoint = {
+      host: resolvedRole.host,
+      provider,
+      model: profile.model ?? "",
+      ...(thinking !== undefined ? { thinking } : {}),
+      profileId,
+    };
+    return ok({ ...resolvedRole, endpoint, profile });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    const full = message.startsWith(ROLE_UNRESOLVED_REASON)
+      ? message
+      : `${ROLE_UNRESOLVED_REASON}: role "${role.id}" cannot resolve native AgentProfile "${profileId}" on host "${resolvedRole.host}": ${message}`;
+    return fail(full);
+  }
 }
 
 async function resolveProviderCaps(
@@ -1250,6 +1595,124 @@ export async function isSameHostAsCaptain(
   }
 }
 
+function isBusinessEngineerTask(task: TaskContract): boolean {
+  return task.testAuthor !== true &&
+    (task.role === "engineer" || task.role.startsWith("engineer-"));
+}
+
+export function hasAgentServedBusinessEngineer(
+  state: RunState,
+  agentRef: AgentRef,
+): boolean {
+  return Object.values(state.leases).some((lease) => {
+    if (!agentRefEquals(lease.agentRef, agentRef)) return false;
+    const task = state.tasks[lease.taskId];
+    return task !== undefined && isBusinessEngineerTask(task);
+  });
+}
+
+function hasAgentServedTestAuthor(state: RunState, agentRef: AgentRef): boolean {
+  return Object.values(state.leases).some((lease) =>
+    agentRefEquals(lease.agentRef, agentRef) &&
+    state.tasks[lease.taskId]?.testAuthor === true,
+  );
+}
+
+async function collectAttestationDiff(
+  engine: OrchestratorEngine,
+  state: RunState,
+  task: TaskContract,
+  endRef?: string,
+): Promise<CiAttestationDiff | undefined> {
+  const evidence = task.evidence ??
+    (task.verificationFailures ?? []).at(-1)?.evidence ??
+    null;
+  if (evidence?.kind !== "git-diff" || !evidence.baseCommit) return undefined;
+  const paths = evidence.actualChangedPaths.filter((entry) => !isHardBlockedSecretPath(entry));
+  if (paths.length === 0) return { stat: "No reviewable non-secret changed paths." };
+  const evidenceLease = state.leases[evidence.attemptId];
+  const destination = endRef ?? evidenceLease?.branchName ?? "HEAD";
+  const commonArgs = [
+    "-c", "core.quotepath=false",
+    "diff",
+    "--no-color",
+    "--no-ext-diff",
+  ];
+  const pathSpec = ["--", ...paths];
+  try {
+    const [statResult, patchResult] = await Promise.all([
+      engine.deps.verifier.git.run(state.repoRoot, [
+        ...commonArgs,
+        "--stat",
+        evidence.baseCommit,
+        destination,
+        ...pathSpec,
+      ], { maxOutputBytes: MAX_ATTESTATION_DIFF_CHARS * 2 }),
+      engine.deps.verifier.git.run(state.repoRoot, [
+        ...commonArgs,
+        "--unified=3",
+        evidence.baseCommit,
+        destination,
+        ...pathSpec,
+      ], { maxOutputBytes: MAX_ATTESTATION_DIFF_CHARS * 4 }),
+    ]);
+    if (statResult.exitCode !== 0 || patchResult.exitCode !== 0) return undefined;
+    const rawPatch = patchResult.stdout;
+    const truncated = rawPatch.length > MAX_ATTESTATION_DIFF_CHARS;
+    const patch = truncated
+      ? `${rawPatch.slice(0, MAX_ATTESTATION_DIFF_CHARS)}\n...[diff truncated to ${MAX_ATTESTATION_DIFF_CHARS} chars]`
+      : rawPatch;
+    return { stat: statResult.stdout, patch, truncated };
+  } catch {
+    return undefined;
+  }
+}
+
+async function buildTaskPacketWithExecutionEvidence(
+  engine: OrchestratorEngine,
+  state: RunState,
+  task: TaskContract,
+  lease: AttemptLease,
+  completedDeps: readonly TaskContract[],
+  pendingDeliveries: readonly MemberPendingDelivery[] | undefined,
+  opts: { runId: string; hotDirtyFiles?: readonly string[] },
+  scopedReviewExecutionPacket = "",
+): Promise<string> {
+  const initial = buildInitialTaskPacket(
+    task,
+    lease,
+    completedDeps,
+    state.language,
+    pendingDeliveries,
+    opts,
+  );
+  const sections = [initial];
+  const taskRoleSpec = resolveTeamRole(state.teamTopology, task.role);
+  if (taskRoleSpec) {
+    const effective = resolveEffectiveTaskPermissions(taskRoleSpec, task);
+    sections.push(
+      state.language === "zh"
+        ? `执行权限：文件写入 ${effective.permissions === "write" ? "允许" : "禁止"}；命令/构建能力 ${effective.allowBash ? "允许" : "禁止"}。只读任务（research/review/architecture）不得越权写入或执行构建；reviewer 与最终审查不得重跑构建。`
+        : `Execution policy: file writes ${effective.permissions === "write" ? "allowed" : "forbidden"}; commands/builds ${effective.allowBash ? "allowed" : "forbidden"}. Read-only tasks (research/review/architecture) never gain write or build privilege; reviewers and final review must not rerun builds.`,
+    );
+  }
+  if (scopedReviewExecutionPacket) {
+    sections.push(scopedReviewExecutionPacket);
+  } else if (task.kind === "review" && task.reviewedTaskId) {
+    const reviewedTask = state.tasks[task.reviewedTaskId];
+    if (reviewedTask) {
+      const diff = await collectAttestationDiff(engine, state, reviewedTask);
+      const attestation = buildReviewCiAttestation(reviewedTask, diff);
+      if (attestation) sections.push(attestation);
+    }
+  }
+  if (task.preDebuggerRef) {
+    const diff = await collectAttestationDiff(engine, state, task, task.preDebuggerRef);
+    sections.push(buildDebuggerTakeoverPacket(task, diff));
+  }
+  return sections.filter(Boolean).join("\n\n");
+}
+
 export async function dispatchReadyTasks(
   engine: OrchestratorEngine,
   runId: string,
@@ -1260,7 +1723,6 @@ export async function dispatchReadyTasks(
   let budgetPauseReason: string | null = null;
   let budgetPauseDedupSeq = 0;
   let topology: TeamTopology | null = null;
-  let routes: HostRouteProfile | null = null;
 
   await engine.deps.store.withRunLock(runId, async () => {
     const loaded = await engine.deps.store.loadSnapshot(runId);
@@ -1292,30 +1754,34 @@ export async function dispatchReadyTasks(
 
   try {
     topology = await engine.resolveRunTopology(seedSnapshot);
-    routes = await engine.resolveEffectiveRoutes(seedSnapshot);
   } catch (err) {
     if (engine.deps.logger) {
-      engine.logger.error("dispatch", "load_config_failed", `dispatchReadyTasks(${runId}): loadTeams/loadRoutes failed`, {
+      engine.logger.error("dispatch", "load_topology_failed", `dispatchReadyTasks(${runId}): loadTeams failed`, {
         runId,
         details: { error: err instanceof Error ? err.message : String(err) },
       });
     } else {
-      console.error(`[orchestrator] dispatchReadyTasks(${runId}): loadTeams/loadRoutes failed:`, err);
+      console.error(`[orchestrator] dispatchReadyTasks(${runId}): loadTeams failed:`, err);
     }
     return;
   }
 
-  if (!topology || !routes) {
+  if (!topology) {
+    const message = `${ROLE_UNRESOLVED_REASON}: run "${runId}" has no flat team topology for "${seedSnapshot.teamName}"; legacy tier/profile snapshots cannot resolve new roles — create a new run with a matching team`;
     if (engine.deps.logger) {
-      engine.logger.error("dispatch", "missing_topology_or_routes", `dispatchReadyTasks(${runId}): missing topology="${seedSnapshot.teamName}" or routes`, {
+      engine.logger.error("dispatch", "missing_topology", message, {
         runId,
-        details: { teamName: seedSnapshot.teamName, hasTopology: Boolean(topology), hasRoutes: Boolean(routes) },
+        details: { teamName: seedSnapshot.teamName, hasTopology: false },
       });
     } else {
-      console.error(
-        `[orchestrator] dispatchReadyTasks(${runId}): missing topology="${seedSnapshot.teamName}" (${Boolean(topology)}) or routes (${Boolean(routes)})`,
-      );
+      console.error(`[orchestrator] ${message}`);
     }
+    await engine.notifyCaptain(
+      runId,
+      `[config_error] ${message}`,
+      `missing_topology:${runId}:${seedSnapshot.eventSeq}`,
+      { kind: "config_error", wakeRequired: true },
+    );
     return;
   }
 
@@ -1391,24 +1857,57 @@ export async function dispatchReadyTasks(
       continue;
     }
 
-    const existingMember = snapshot.members[task.role];
-    if (existingMember) {
-      if (existingMember.state === "retired") {
-        if (engine.deps.logger) {
-          engine.logger.warn("dispatch", "skip_retired_role", `Skipping retired role "${task.role}" for task "${taskId}"`, {
+    const dispatchRole = resolveDispatchRole(snapshot, task.role, topology);
+    const roleResolution = dispatchRole.ok
+      ? await resolveDispatchRoleProfile(engine, dispatchRole.value)
+      : dispatchRole;
+    if (!roleResolution.ok) {
+      const resolutionError = roleResolution.error;
+      if (engine.deps.logger) {
+        engine.logger.error(
+          "dispatch",
+          "role_unresolved",
+          `dispatchReadyTasks(${runId}, ${taskId}): ${resolutionError.code} ${resolutionError.message}`,
+          {
             runId,
             taskId,
             role: task.role,
+            details: resolutionError.details,
+          },
+        );
+      } else {
+        console.error(
+          `[orchestrator] dispatchReadyTasks(${runId}, ${taskId}): ${resolutionError.code} ${resolutionError.message}`,
+        );
+      }
+      await engine.notifyCaptain(
+        runId,
+        `[role_unresolved] Task "${taskId}" role "${task.role}" cannot be resolved: ${resolutionError.message}`,
+        `role_unresolved:${taskId}:${task.role}:${resolutionError.code}`,
+        { kind: "role_unresolved", taskId, wakeRequired: true },
+      );
+      continue;
+    }
+    const resolvedRole = roleResolution.value;
+    const concreteRole = resolvedRole.instance;
+    const existingMember = snapshot.members[concreteRole];
+    if (existingMember) {
+      if (existingMember.state === "retired") {
+        if (engine.deps.logger) {
+          engine.logger.warn("dispatch", "skip_retired_role", `Skipping retired role "${concreteRole}" for task "${taskId}"`, {
+            runId,
+            taskId,
+            role: concreteRole,
           });
         } else {
           console.warn(
-            `[orchestrator] dispatchReadyTasks(${runId}, ${taskId}): skipping retired role "${task.role}"`,
+            `[orchestrator] dispatchReadyTasks(${runId}, ${taskId}): skipping retired role "${concreteRole}"`,
           );
         }
         await engine.notifyCaptain(
           runId,
-          `[member_retired] Cannot dispatch task "${taskId}" to retired role "${task.role}". Reassign or respawn the role to continue.`,
-          `member_retired:${taskId}:${task.role}`,
+          `[member_retired] Cannot dispatch task "${taskId}" to retired role "${concreteRole}". Reassign the task to another active flat role to continue.`,
+          `member_retired:${taskId}:${concreteRole}`,
         );
         continue;
       }
@@ -1428,7 +1927,7 @@ export async function dispatchReadyTasks(
       const reviewed = snapshot.tasks[task.reviewedTaskId];
       if (
         reviewed &&
-        ((reviewed.authorRole !== null && reviewed.authorRole === task.role) ||
+        ((reviewed.authorRole !== null && reviewed.authorRole === concreteRole) ||
           (reviewed.authorAgentRef !== null &&
             existingMember !== undefined &&
             agentRefEquals(reviewed.authorAgentRef, existingMember.agentRef)))
@@ -1447,7 +1946,7 @@ export async function dispatchReadyTasks(
             if (candidate.status === "cancelled") return false;
             if (candidate.status === "done" && candidate.verdict) {
               return (
-                candidate.verdict.reviewerRole === task.role ||
+                candidate.verdict.reviewerRole === concreteRole ||
                 (existingMember !== undefined &&
                   agentRefEquals(
                     candidate.verdict.reviewerRef,
@@ -1460,7 +1959,7 @@ export async function dispatchReadyTasks(
               if (
                 sibLease &&
                 sibLease.status !== "revoked" &&
-                (sibLease.role === task.role ||
+                (sibLease.role === concreteRole ||
                   (existingMember !== undefined &&
                     agentRefEquals(sibLease.agentRef, existingMember.agentRef)))
               ) {
@@ -1473,46 +1972,66 @@ export async function dispatchReadyTasks(
         if (conflictingSibling) {
           await engine.notifyCaptain(
             runId,
-            `[review_quorum_conflict] Cannot dispatch review task "${taskId}" to role "${task.role}" because sibling review "${conflictingSibling.id}" already uses the same reviewer for "${reviewed.id}". Reassign "${taskId}" to an independent reviewer role to continue.`,
-            `review_quorum_conflict:${taskId}:${task.role}:${conflictingSibling.id}`,
+            `[review_quorum_conflict] Cannot dispatch review task "${taskId}" to role "${concreteRole}" because sibling review "${conflictingSibling.id}" already uses the same reviewer for "${reviewed.id}". Reassign "${taskId}" to an independent reviewer role to continue.`,
+            `review_quorum_conflict:${taskId}:${concreteRole}:${conflictingSibling.id}`,
             { kind: "review_quorum_conflict", taskId, wakeRequired: true },
           );
           continue;
         }
       }
     }
-    const roleCfg = resolveRoleConfig(topology, task.role);
-    // F-M1: preserve member tier upgraded via orch_role(upgrade)
-    const effectiveTierId = existingMember?.tier ?? roleCfg.tierId;
-    const routeResult = resolveTierRoute(topology, routes, effectiveTierId);
-    if (!routeResult.ok) {
-      if (engine.deps.logger) {
-        engine.logger.error("dispatch", "resolve_route_failed", `resolveTierRoute(${effectiveTierId}) failed: ${routeResult.error.code}`, {
-          runId,
-          taskId,
-          role: task.role,
-          details: { tier: effectiveTierId, code: routeResult.error.code, message: routeResult.error.message },
-        });
-      } else {
-        console.error(
-          `[orchestrator] dispatchReadyTasks(${runId}, ${taskId}): resolveTierRoute(${effectiveTierId}) failed: ${routeResult.error.code} ${routeResult.error.message}`,
-        );
-      }
+    if (
+      resolvedRole.role.permissions !== "write" &&
+      isWorkspaceWriterKind(task.kind)
+    ) {
+      const message = `[permission_denied] Task "${taskId}" (${task.kind}) requires file write permission, but role "${concreteRole}" is read-only. Assign a write role or amend the task; read-only roles never bypass file write policy.`;
+      engine.logger.warn("dispatch", "role_read_only_write_task", message, {
+        runId,
+        taskId,
+        role: concreteRole,
+        details: { taskKind: task.kind, permissions: resolvedRole.role.permissions },
+      });
+      await engine.notifyCaptain(
+        runId,
+        message,
+        `permission_denied:${taskId}:${concreteRole}:${task.kind}`,
+        { kind: "permission_denied", taskId, wakeRequired: true },
+      );
       continue;
     }
-
-    const { tierSpec, route } = routeResult.value;
-    if (!engine.concurrency.acquire(effectiveTierId, route.maxConcurrency)) {
-      if (engine.deps.logger) {
-        engine.logger.warn("dispatch", "concurrency_limit", `Concurrency limit reached for tier "${effectiveTierId}"`, {
+    const roleFamily = resolvedRole.family;
+    if (!existingMember) {
+      const liveMemberCount = Object.values(snapshot.members).filter(
+        (member) => member.state !== "retired" && isRoleEnabledForRun(snapshot, member.role),
+      ).length;
+      if (liveMemberCount >= topology.maxActiveMembers) {
+        const message = `[concurrency_limit] Team "${topology.name}" reached maxActiveMembers (${topology.maxActiveMembers}); task "${taskId}" cannot spawn a new role "${concreteRole}". Reuse an active flat role or raise maxActiveMembers.`;
+        engine.logger.warn("dispatch", "max_active_members", message, {
           runId,
           taskId,
-          role: task.role,
-          details: { tier: effectiveTierId, maxConcurrency: route.maxConcurrency },
+          role: concreteRole,
+          details: { teamName: topology.name, maxActiveMembers: topology.maxActiveMembers, liveMemberCount },
+        });
+        await engine.notifyCaptain(
+          runId,
+          message,
+          `max_active_members:${taskId}:${concreteRole}:${topology.maxActiveMembers}`,
+          { kind: "concurrency_limit", taskId, wakeRequired: true },
+        );
+        continue;
+      }
+    }
+    if (!engine.concurrency.acquire(roleFamily, resolvedRole.maxConcurrency)) {
+      if (engine.deps.logger) {
+        engine.logger.warn("dispatch", "concurrency_limit", `Concurrency limit reached for role "${roleFamily}"`, {
+          runId,
+          taskId,
+          role: concreteRole,
+          details: { roleFamily, maxConcurrency: resolvedRole.maxConcurrency },
         });
       } else {
         console.error(
-          `[orchestrator] dispatchReadyTasks(${runId}, ${taskId}): concurrency limit reached for tier "${effectiveTierId}" (max=${route.maxConcurrency})`,
+          `[orchestrator] dispatchReadyTasks(${runId}, ${taskId}): concurrency limit reached for role "${roleFamily}" (max=${resolvedRole.maxConcurrency})`,
         );
       }
       continue;
@@ -1522,36 +2041,36 @@ export async function dispatchReadyTasks(
     const releaseSlot = (): void => {
       if (!acquired) return;
       acquired = false;
-      engine.concurrency.release(effectiveTierId);
+      engine.concurrency.release(roleFamily);
     };
 
     let spawnedAgentRef: AgentRef | null = null;
     let issuedSessionId: string | null = null;
     let leased = false;
     try {
-      const fallbackEndpoint = engine.getFallbackEndpoint(runId, task.id);
-      const selectedEndpoint = fallbackEndpoint ?? route.primary;
       const providerCaps = await resolveProviderCaps(
         engine,
-        route.host,
-        selectedEndpoint.provider,
+        resolvedRole.host,
+        resolvedRole.endpoint.provider,
       );
       const { effective: endpoint, degraded } = negotiateCapabilities(
-        {
-          provider: selectedEndpoint.provider,
-          model: selectedEndpoint.model,
-          ...(selectedEndpoint.reasoningEffort !== undefined
-            ? { reasoningEffort: selectedEndpoint.reasoningEffort }
-            : {}),
-          ...(selectedEndpoint.modeId !== undefined
-            ? { modeId: selectedEndpoint.modeId }
-            : {}),
-          ...(selectedEndpoint.features !== undefined
-            ? { features: selectedEndpoint.features }
-            : {}),
-        },
+        resolvedRole.endpoint,
         providerCaps,
       );
+      let spawnProfile = resolvedRole.profile;
+      if (spawnProfile !== undefined) {
+        const launch = { ...spawnProfile.launch };
+        if (
+          launch.thinkingOptionId !== undefined &&
+          !providerCaps.supportsReasoningEffort
+        ) {
+          delete launch.thinkingOptionId;
+          if (!degraded.includes("thinking")) degraded.push("thinking");
+        }
+        spawnProfile = { ...spawnProfile, launch };
+      }
+      const appendMemberPromptViaHook =
+        spawnProfile !== undefined && providerCaps.supportsAppendSystemPrompt;
 
       const preProvisionSnap = await engine.deps.store.loadSnapshot(runId);
       if (!preProvisionSnap || preProvisionSnap.status !== "active") {
@@ -1595,6 +2114,9 @@ export async function dispatchReadyTasks(
       }
 
       const lineageKey = resolveTaskLineageRoot(preProvisionSnap.tasks, preProvisionTask);
+      const provisioningTask = preProvisionTask.rootTaskId
+        ? preProvisionTask
+        : { ...preProvisionTask, rootTaskKey: undefined, rootTaskId: lineageKey };
       const lineageAttempt = computeLineageAttemptNumber(
         preProvisionSnap.tasks,
         lineageKey,
@@ -1602,10 +2124,14 @@ export async function dispatchReadyTasks(
       );
       const ws = await engine.worktreesFor(preProvisionSnap.repoRoot).provisionWorkspace(
         runId,
-        preProvisionTask,
+        provisioningTask,
         {
           lineageKey,
           leaseEpoch: lineageAttempt,
+          preserveInProgressIntegration:
+            preProvisionTask.role === "debugger" &&
+            preProvisionTask.kind === "repair" &&
+            preProvisionTask.repairRound > 0,
         },
       );
       const hotDirtyFiles =
@@ -1622,6 +2148,11 @@ export async function dispatchReadyTasks(
           : [];
       const packetOpts =
         hotDirtyFiles.length > 0 ? { hotDirtyFiles } : undefined;
+      const scopedReviewExecutionPacket =
+        preProvisionTask.kind === "review" &&
+        (preProvisionTask.reviewScope === "run" || preProvisionTask.reviewScope === "delivery")
+          ? await buildScopedReviewExecutionPacket(engine, preProvisionSnap, preProvisionTask)
+          : "";
       // AUD-43: cryptographic suffix prevents attemptId collisions.
       let freshLeaseEpoch = preProvisionTask.leaseEpoch + 1;
       let attemptId = `att-${preProvisionTask.id}-e${freshLeaseEpoch}-${engine.now()}-${randomUUID().slice(0, 8)}`;
@@ -1669,15 +2200,15 @@ export async function dispatchReadyTasks(
         existingMember,
         existingMemberLease,
         leases: preProvisionSnap.leases,
-        fallbackEndpoint,
-        transportMode: route.transportMode,
+        transportMode: DIRECT_MCP_TRANSPORT,
+        targetRole: concreteRole,
         agentArchived: existingMember
           ? engine.isAgentIntentionallyArchived(existingMember.agentRef)
           : false,
         session: existingSession,
         existingCwd: existingSession?.cwd ?? lastLeaseMeta?.cwd ?? null,
         targetCwd: ws.worktreePath,
-        routeHostId: route.host,
+        routeHostId: resolvedRole.host,
         lastTaskId: existingSession?.lastTaskId ?? lastLeaseMeta?.lastTaskId ?? null,
         lastLineageRoot:
           existingSession?.lastLineageRoot ?? lastLeaseMeta?.lastLineageRoot ?? null,
@@ -1695,21 +2226,25 @@ export async function dispatchReadyTasks(
           null,
         now: engine.now(),
       });
-      const canReuseIdle = reuseCheck.eligible && existingMember !== undefined;
+      const canReuseIdle =
+        reuseCheck.eligible &&
+        existingMember !== undefined &&
+        preProvisionTask.testAuthor !== true &&
+        !hasAgentServedTestAuthor(preProvisionSnap, existingMember.agentRef);
       if (existingMember && !reuseCheck.eligible) {
         engine.logger.debug(
           "dispatch",
           "idle_reuse_rejected",
-          `Idle reuse rejected for role "${task.role}" task "${taskId}" at Gate ${reuseCheck.failedGate}: ${reuseCheck.reason}`,
+          `Idle reuse rejected for role "${concreteRole}" task "${taskId}" at Gate ${reuseCheck.failedGate}: ${reuseCheck.reason}`,
           {
             runId,
             taskId,
-            role: task.role,
+            role: concreteRole,
             agentId: existingMember.agentRef.agentId,
             details: {
               failedGate: reuseCheck.failedGate,
               reason: reuseCheck.reason,
-              transportMode: route.transportMode,
+              transportMode: DIRECT_MCP_TRANSPORT,
             },
           },
         );
@@ -1745,13 +2280,13 @@ export async function dispatchReadyTasks(
           const current = await engine.deps.store.loadSnapshot(runId);
           if (!current || current.status !== "active") return;
           const curTask = current.tasks[task.id];
-          const curMember = current.members[task.role];
+          const curMember = current.members[concreteRole];
           if (!curTask || curTask.status !== "todo" || curTask.activeAttemptId !== null) {
             return;
           }
           if (!curMember || curMember.state !== "idle") return;
           if (!agentRefEquals(curMember.agentRef, existingMember.agentRef)) return;
-          if (curMember.transportMode !== route.transportMode) return;
+          if (curMember.transportMode !== DIRECT_MCP_TRANSPORT) return;
           if (engine.isAgentIntentionallyArchived(curMember.agentRef)) return;
           const curMemberLease = curMember.activeAttemptId
             ? current.leases[curMember.activeAttemptId]
@@ -1763,7 +2298,7 @@ export async function dispatchReadyTasks(
             return;
           }
           if (hasLiveLeaseForAgent(current.leases, curMember.agentRef)) return;
-          if (route.transportMode === "direct-mcp") {
+          if (DIRECT_MCP_TRANSPORT === "direct-mcp") {
             const liveSess = reuseSessionId
               ? engine.leaseRegistry.resolveSession(reuseSessionId)
               : null;
@@ -1780,6 +2315,18 @@ export async function dispatchReadyTasks(
           if (!isTaskCompatibleWithMode(current, curTask)) return;
           if (curTask.isolation !== effectiveTask.isolation) return;
           if (hasLineageConflict(current, runId, curTask)) return;
+          if (
+            curTask.testAuthor === true &&
+            hasAgentServedBusinessEngineer(current, curMember.agentRef)
+          ) {
+            engine.logger.warn(
+              "dispatch",
+              "test_author_business_agent_rejected",
+              `Refusing to issue testAuthor lease "${attemptId}" to an agent that served a business engineer task`,
+              { runId, taskId, agentId: curMember.agentRef.agentId },
+            );
+            return;
+          }
           const curMaxWriters = resolveEffectiveMaxConcurrentWriters(current);
           const curGate = evaluateSharedSoftDispatchGate(
             current,
@@ -1797,7 +2344,7 @@ export async function dispatchReadyTasks(
             {
               attemptId,
               taskId: task.id,
-              role: task.role,
+              role: concreteRole,
               agentRef: curMember.agentRef,
               baseCommit: ws.baseCommit,
               worktreePath: ws.worktreePath,
@@ -1811,7 +2358,7 @@ export async function dispatchReadyTasks(
               engine.logger.error("dispatch", "idle_reuse_lease_failed", `Idle reuse issueLease failed: ${issued.error.code}`, {
                 runId,
                 taskId,
-                role: task.role,
+                role: concreteRole,
                 details: { attemptId, code: issued.error.code, message: issued.error.message },
               });
             } else {
@@ -1826,7 +2373,7 @@ export async function dispatchReadyTasks(
 
           const drained = drainMemberPendingDeliveries(
             issued.value.state,
-            task.role,
+            concreteRole,
             ts,
             {
               epochOverride: issued.value.lease.leaseEpoch,
@@ -1835,32 +2382,40 @@ export async function dispatchReadyTasks(
           );
           drainedIds = new Set(drained.deliveries.map((d) => d.id));
 
-          const drainedMember = drained.state.members[task.role]!;
+          const drainedMember = drained.state.members[concreteRole]!;
+          const reusedProvider = drainedMember.provider ?? endpoint.provider;
+          const reusedModel =
+            drainedMember.model ??
+            (endpoint.model.length > 0 ? endpoint.model : undefined);
           const nextState: RunState = {
             ...drained.state,
             members: {
               ...drained.state.members,
-              [task.role]: {
+              [concreteRole]: {
                 ...drainedMember,
-                provider: drainedMember.provider ?? endpoint.provider,
-                model: drainedMember.model ?? endpoint.model,
-                ...((drainedMember.reasoningEffort ?? endpoint.reasoningEffort) !== undefined
-                  ? { reasoningEffort: drainedMember.reasoningEffort ?? endpoint.reasoningEffort }
+                provider: reusedProvider,
+                ...(reusedModel !== undefined ? { model: reusedModel } : {}),
+                ...(spawnProfile !== undefined
+                  ? { profileId: spawnProfile.id }
                   : {}),
-                tier: effectiveTierId,
-                transportMode: route.transportMode,
+                ...((drainedMember.reasoningEffort ?? endpoint.thinking) !== undefined
+                  ? { reasoningEffort: drainedMember.reasoningEffort ?? endpoint.thinking }
+                  : {}),
+                transportMode: DIRECT_MCP_TRANSPORT,
                 degradedCapabilities: degradedCapsBase,
               },
             },
           };
 
-          initialPacketText = buildInitialTaskPacket(
+          initialPacketText = await buildTaskPacketWithExecutionEvidence(
+            engine,
+            nextState,
             nextState.tasks[task.id]!,
             issued.value.lease,
             completedDeps,
-            nextState.language,
             drained.deliveries,
             { runId, ...packetOpts },
+            scopedReviewExecutionPacket,
           );
           reuseAgentRef = curMember.agentRef;
 
@@ -1877,8 +2432,8 @@ export async function dispatchReadyTasks(
               {
                 agentRef: curMember.agentRef,
                 cwd: ws.worktreePath,
-                provider: drainedMember.provider ?? endpoint.provider,
-                model: drainedMember.model ?? endpoint.model,
+                provider: reusedProvider,
+                ...(reusedModel !== undefined ? { model: reusedModel } : {}),
                 lastTaskId: task.id,
                 ...(taskLineageRoot !== null ? { lastLineageRoot: taskLineageRoot } : {}),
                 ...(taskReviewedLineageRoot !== null
@@ -1888,7 +2443,7 @@ export async function dispatchReadyTasks(
               },
             );
           }
-          engine.registerLeaseTier(issued.value.lease.attemptId, effectiveTierId);
+          engine.registerLeaseRole(issued.value.lease.attemptId, roleFamily);
           acquired = false;
         if (ws.baselineDirty) {
           engine.setLeaseBaselineDirty(issued.value.lease.attemptId, ws.baselineDirty);
@@ -1919,19 +2474,19 @@ export async function dispatchReadyTasks(
             initialPacketText,
             { queueIfBusy: false },
           );
-          engine.logger.info("dispatch", "idle_reuse_dispatched", `Dispatched task "${taskId}" via idle reuse to "${task.role}"`, {
+          engine.logger.info("dispatch", "idle_reuse_dispatched", `Dispatched task "${taskId}" via idle reuse to "${concreteRole}"`, {
             runId,
             taskId,
-            role: task.role,
+            role: concreteRole,
             agentId: reuseAgentRef.agentId,
             details: { attemptId, sent, category: reuseCheck.category },
           });
         } catch (sendErr) {
           if (engine.deps.logger) {
-            engine.logger.error("dispatch", "idle_reuse_send_threw", `Idle reuse sendMessage threw for "${task.role}"`, {
+            engine.logger.error("dispatch", "idle_reuse_send_threw", `Idle reuse sendMessage threw for "${concreteRole}"`, {
               runId,
               taskId,
-              role: task.role,
+              role: concreteRole,
               agentId: reuseAgentRef.agentId,
               details: { attemptId, error: sendErr instanceof Error ? sendErr.message : String(sendErr) },
             });
@@ -1961,7 +2516,7 @@ export async function dispatchReadyTasks(
             );
             if (!revoked.ok) return;
             let nextState = revoked.value.state;
-            const mem = nextState.members[task.role];
+            const mem = nextState.members[concreteRole];
             if (mem) {
               const existingIds = new Set(mem.pendingDeliveries.map((d) => d.id));
               const restoredDeliveries = prevPendingDeliveries.filter(
@@ -1971,7 +2526,7 @@ export async function dispatchReadyTasks(
                 ...nextState,
                 members: {
                   ...nextState.members,
-                  [task.role]: {
+                  [concreteRole]: {
                     ...mem,
                     pendingDeliveries: [...restoredDeliveries, ...mem.pendingDeliveries],
                   },
@@ -1997,7 +2552,7 @@ export async function dispatchReadyTasks(
                 attemptId,
               );
             }
-            engine.releaseLeaseTier(attemptId);
+            engine.releaseLeaseRole(attemptId);
             engine.clearLeaseBaselineDirty(attemptId);
           }
 
@@ -2007,7 +2562,7 @@ export async function dispatchReadyTasks(
           // sendMessage returned false (e.g. previous turn_finished not landed
           // yet): roll back the hot-reuse lease cleanly and fall back to fresh
           // spawn instead of leaving the task stranded in todo.
-          if (!engine.concurrency.acquire(effectiveTierId, route.maxConcurrency)) {
+          if (!engine.concurrency.acquire(roleFamily, resolvedRole.maxConcurrency)) {
             continue;
           }
           acquired = true;
@@ -2017,17 +2572,17 @@ export async function dispatchReadyTasks(
           engine.logger.warn(
             "dispatch",
             "idle_reuse_fallback_spawn",
-            `Idle reuse sendMessage returned false for role "${task.role}" task "${taskId}"; rolled back "${prevAttemptId}" and falling back to fresh spawn`,
+            `Idle reuse sendMessage returned false for role "${concreteRole}" task "${taskId}"; rolled back "${prevAttemptId}" and falling back to fresh spawn`,
             {
               runId,
               taskId,
-              role: task.role,
+              role: concreteRole,
               agentId: reuseAgentRef.agentId,
               details: {
                 rolledBackAttemptId: prevAttemptId,
                 nextAttemptId: attemptId,
                 nextLeaseEpoch: freshLeaseEpoch,
-                transportMode: route.transportMode,
+                transportMode: DIRECT_MCP_TRANSPORT,
               },
             },
           );
@@ -2037,13 +2592,13 @@ export async function dispatchReadyTasks(
       }
 
       const issuedSession =
-        route.transportMode === "direct-mcp"
+        DIRECT_MCP_TRANSPORT === "direct-mcp"
           ? engine.leaseRegistry.issueSession({
               runId,
-              role: preProvisionTask.role,
+              role: concreteRole,
               cwd: ws.worktreePath,
               provider: endpoint.provider,
-              model: endpoint.model,
+              model: endpoint.model.length > 0 ? endpoint.model : null,
               lastTaskId: preProvisionTask.id,
               lastLineageRoot: taskLineageRoot,
               lastReviewedLineageRoot: taskReviewedLineageRoot,
@@ -2052,21 +2607,22 @@ export async function dispatchReadyTasks(
             })
           : null;
       issuedSessionId = issuedSession?.sessionId ?? null;
-      const mcpEndpoint = buildMcpEndpointForLease(engine, routes, route, {
+      const mcpSettings = await engine.resolveMcpHostSettings();
+      const mcpEndpoint = buildMcpEndpointForLease(engine, mcpSettings, {
         runId,
         taskId: preProvisionTask.id,
         attemptId,
         leaseEpoch: freshLeaseEpoch,
-        role: preProvisionTask.role,
+        role: concreteRole,
         ...(issuedSession ? { sessionId: issuedSession.sessionId } : {}),
       });
 
       const previewLease: AttemptLease = {
         attemptId,
         taskId: preProvisionTask.id,
-        role: preProvisionTask.role,
+        role: concreteRole,
         agentRef: {
-          hostId: route.host,
+          hostId: resolvedRole.host,
           workspaceId: "pending",
           agentId: "pending",
         },
@@ -2082,39 +2638,49 @@ export async function dispatchReadyTasks(
         degradedCapabilities: degradedCapsBase,
       };
       // AUD-37: pass snapshot.teamName as 5th argument.
+      const effectiveRole = effectiveRoleForTask(
+        resolvedRole.role,
+        preProvisionTask,
+      );
+      const effectivePermissions = resolveEffectiveTaskPermissions(
+        resolvedRole.role,
+        preProvisionTask,
+      );
       const systemPrompt = buildMemberSystemPrompt(
-        preProvisionTask.role,
-        tierSpec,
-        roleCfg.instructions,
+        concreteRole,
+        effectiveRole,
+        "",
         snapshot.language,
         snapshot.teamName,
       );
-      const initialPrompt = buildInitialTaskPacket(
+      const initialPrompt = await buildTaskPacketWithExecutionEvidence(
+        engine,
+        snapshot,
         preProvisionTask,
         previewLease,
         completedDeps,
-        snapshot.language,
         undefined,
         { runId, ...packetOpts },
+        scopedReviewExecutionPacket,
       );
       const sameHostAsCaptain = await isSameHostAsCaptain(
         engine,
-        route.host,
+        resolvedRole.host,
         snapshot.captainRef.hostId,
       );
       let spawned: { agentRef: AgentRef; degraded: string[] };
       try {
         spawned = await engine.deps.driver.spawnAgent({
           runId,
-          role: task.role,
-          hostId: route.host,
+          role: concreteRole,
+          hostId: resolvedRole.host,
           ...(sameHostAsCaptain
             ? {
                 workspaceId: snapshot.captainRef.workspaceId,
                 parentAgentId: snapshot.captainRef.agentId,
               }
             : {}),
-          title: task.role,
+          title: concreteRole,
           cwd: ws.worktreePath,
           endpoint,
           systemPrompt,
@@ -2123,14 +2689,17 @@ export async function dispatchReadyTasks(
           labels: {
             runId,
             taskId: task.id,
-            role: task.role,
-            tier: effectiveTierId,
+            role: concreteRole,
             ...(sameHostAsCaptain
               ? { "orchestrator.parent": snapshot.captainRef.agentId }
               : {}),
           },
           ...(mcpEndpoint !== undefined ? { mcpEndpoint } : {}),
-          transportMode: route.transportMode,
+          transportMode: DIRECT_MCP_TRANSPORT,
+          effectivePermissions,
+          ...(spawnProfile !== undefined
+            ? { profile: spawnProfile, appendMemberPromptViaHook }
+            : {}),
         });
       } catch (spawnErr) {
         if (issuedSession) {
@@ -2144,14 +2713,14 @@ export async function dispatchReadyTasks(
       }
       spawnedAgentRef = spawned.agentRef;
       const degradedCaps = [...new Set([...degradedCapsBase, ...spawned.degraded])];
-      engine.logger.info("dispatch", "agent_spawned", `Spawned agent for task "${taskId}" role "${task.role}"`, {
+      engine.logger.info("dispatch", "agent_spawned", `Spawned agent for task "${taskId}" role "${concreteRole}"`, {
         runId,
         taskId,
-        role: task.role,
+        role: concreteRole,
         agentId: spawned.agentRef.agentId,
         details: {
           attemptId,
-          hostId: route.host,
+          hostId: resolvedRole.host,
           sameHostAsCaptain,
           parentAgentId: sameHostAsCaptain ? snapshot.captainRef.agentId : undefined,
           provider: endpoint.provider,
@@ -2165,7 +2734,7 @@ export async function dispatchReadyTasks(
         const current = await engine.deps.store.loadSnapshot(runId);
         if (!current || current.status !== "active") return;
         const curTask = current.tasks[task.id];
-        const curMember = current.members[task.role];
+        const curMember = current.members[concreteRole];
         if (!curTask || curTask.status !== "todo" || curTask.activeAttemptId !== null) {
           return;
         }
@@ -2195,13 +2764,25 @@ export async function dispatchReadyTasks(
           logDeferredScopeLock(curTask, curMaxWriters, curGate);
           return;
         }
+        if (
+          preProvisionTask.testAuthor === true &&
+          hasAgentServedBusinessEngineer(current, spawned.agentRef)
+        ) {
+          engine.logger.warn(
+            "dispatch",
+            "test_author_business_agent_rejected",
+            `Refusing to issue testAuthor lease "${attemptId}" to an agent that served a business engineer task`,
+            { runId, taskId, agentId: spawned.agentRef.agentId },
+          );
+          return;
+        }
         const ts = engine.now();
         const issued = issueLease(
           current,
           {
             attemptId,
             taskId: task.id,
-            role: task.role,
+            role: concreteRole,
             agentRef: spawned.agentRef,
             baseCommit: ws.baseCommit,
             worktreePath: ws.worktreePath,
@@ -2215,7 +2796,7 @@ export async function dispatchReadyTasks(
             engine.logger.error("dispatch", "issue_lease_failed", `issueLease failed: ${issued.error.code}`, {
               runId,
               taskId,
-              role: task.role,
+              role: concreteRole,
               details: { attemptId, code: issued.error.code, message: issued.error.message },
             });
           } else {
@@ -2226,17 +2807,17 @@ export async function dispatchReadyTasks(
           return;
         }
 
-        const prevMember = issued.value.state.members[task.role];
+        const prevMember = issued.value.state.members[concreteRole];
         const nextMember = {
-          role: task.role,
-          tier: effectiveTierId,
+          role: concreteRole,
           provider: endpoint.provider,
-          model: endpoint.model,
-          ...(endpoint.reasoningEffort !== undefined
-            ? { reasoningEffort: endpoint.reasoningEffort }
+          ...(endpoint.model.length > 0 ? { model: endpoint.model } : {}),
+          ...(spawnProfile !== undefined ? { profileId: spawnProfile.id } : {}),
+          ...(endpoint.thinking !== undefined
+            ? { reasoningEffort: endpoint.thinking }
             : {}),
           agentRef: spawned.agentRef,
-          transportMode: route.transportMode,
+          transportMode: DIRECT_MCP_TRANSPORT,
           state: "working" as const,
           activeTaskId: task.id,
           activeAttemptId: issued.value.lease.attemptId,
@@ -2249,7 +2830,7 @@ export async function dispatchReadyTasks(
           ...issued.value.state,
           members: {
             ...issued.value.state.members,
-            [task.role]: nextMember,
+            [concreteRole]: nextMember,
           },
         };
         const candidateSupersededRef =
@@ -2267,7 +2848,7 @@ export async function dispatchReadyTasks(
           ) &&
           !Object.values(nextState.members).some(
             (m) =>
-              m.role !== task.role &&
+              m.role !== concreteRole &&
               agentRefEquals(m.agentRef, curMember.agentRef),
           )
             ? curMember.agentRef
@@ -2286,7 +2867,7 @@ export async function dispatchReadyTasks(
               agentRef: spawned.agentRef,
               cwd: ws.worktreePath,
               provider: endpoint.provider,
-              model: endpoint.model,
+              ...(endpoint.model.length > 0 ? { model: endpoint.model } : {}),
               lastTaskId: task.id,
               lastLineageRoot: taskLineageRoot,
               lastReviewedLineageRoot: taskReviewedLineageRoot,
@@ -2296,10 +2877,7 @@ export async function dispatchReadyTasks(
         }
         leased = true;
         supersededIdleRef = candidateSupersededRef;
-        if (fallbackEndpoint) {
-          engine.clearFallbackEndpoint(runId, task.id);
-        }
-        engine.registerLeaseTier(issued.value.lease.attemptId, effectiveTierId);
+        engine.registerLeaseRole(issued.value.lease.attemptId, roleFamily);
         acquired = false;
         if (ws.baselineDirty) {
           engine.setLeaseBaselineDirty(issued.value.lease.attemptId, ws.baselineDirty);
@@ -2307,9 +2885,14 @@ export async function dispatchReadyTasks(
         engine.logger.info("dispatch", "lease_issued", `Issued lease "${issued.value.lease.attemptId}" (epoch=${issued.value.lease.leaseEpoch}) for "${taskId}"`, {
           runId,
           taskId,
-          role: task.role,
+          role: concreteRole,
           agentId: spawned.agentRef.agentId,
-          details: { attemptId: issued.value.lease.attemptId, leaseEpoch: issued.value.lease.leaseEpoch, tier: effectiveTierId },
+          details: {
+            attemptId: issued.value.lease.attemptId,
+            leaseEpoch: issued.value.lease.leaseEpoch,
+            roleFamily,
+            maxConcurrency: resolvedRole.maxConcurrency,
+          },
         });
       });
 
@@ -2364,17 +2947,17 @@ export async function dispatchReadyTasks(
             engine.logger.info(
               "dispatch",
               "superseded_idle_archived",
-              `Archived superseded idle agent "${toArchiveSuperseded.agentId}" for role "${task.role}"`,
+              `Archived superseded idle agent "${toArchiveSuperseded.agentId}" for role "${concreteRole}"`,
               {
                 runId,
                 taskId,
-                role: task.role,
+                role: concreteRole,
                 agentId: toArchiveSuperseded.agentId,
                 details: {
                   attemptId,
                   replacedByAgentId: spawned.agentRef.agentId,
-                  transportMode: route.transportMode,
-                  fallbackReplaced: fallbackEndpoint !== undefined,
+                  transportMode: DIRECT_MCP_TRANSPORT,
+                  fallbackReplaced: false,
                 },
               },
             );
@@ -2382,17 +2965,17 @@ export async function dispatchReadyTasks(
             engine.logger.warn(
               "dispatch",
               "superseded_idle_archive_failed",
-              `Failed to archive superseded idle agent "${toArchiveSuperseded.agentId}" for role "${task.role}"`,
+              `Failed to archive superseded idle agent "${toArchiveSuperseded.agentId}" for role "${concreteRole}"`,
               {
                 runId,
                 taskId,
-                role: task.role,
+                role: concreteRole,
                 agentId: toArchiveSuperseded.agentId,
                 details: {
                   attemptId,
                   replacedByAgentId: spawned.agentRef.agentId,
-                  transportMode: route.transportMode,
-                  fallbackReplaced: fallbackEndpoint !== undefined,
+                  transportMode: DIRECT_MCP_TRANSPORT,
+                  fallbackReplaced: false,
                   error:
                     archiveError instanceof Error
                       ? archiveError.message
@@ -2406,15 +2989,15 @@ export async function dispatchReadyTasks(
       }
     } catch (err) {
       if (engine.deps.logger) {
-        engine.logger.error("dispatch", "dispatch_failed", `dispatchReadyTasks(${runId}, ${taskId}) role="${task.role}" failed`, {
+        engine.logger.error("dispatch", "dispatch_failed", `dispatchReadyTasks(${runId}, ${taskId}) role="${concreteRole}" failed`, {
           runId,
           taskId,
-          role: task.role,
+          role: concreteRole,
           details: { error: err instanceof Error ? err.message : String(err) },
         });
       } else {
         console.error(
-          `[orchestrator] dispatchReadyTasks(${runId}, ${taskId}) role="${task.role}" failed:`,
+          `[orchestrator] dispatchReadyTasks(${runId}, ${taskId}) role="${concreteRole}" failed:`,
           err,
         );
       }
@@ -2558,6 +3141,13 @@ export async function verifyAndCompleteTask(
     };
   }
 
+  // Read-only task kinds (research/review/architecture) never execute build or
+  // test commands, even when a write-capable role is assigned or verifyCommands
+  // are present; verification remains scope/diff evidence only.
+  const verificationTask: TaskContract = isReadOnlyTaskKind(task.kind)
+    ? { ...task, verifyCommands: [] }
+    : task;
+
   if (task.kind === "review") {
     return {
       ok: false,
@@ -2647,7 +3237,7 @@ export async function verifyAndCompleteTask(
         };
       }
       evidence = await engine.deps.verifier.verifyGitDiffTask({
-        task,
+        task: verificationTask,
         lease,
         worktreePath: tmpWt,
       });
@@ -2668,6 +3258,289 @@ export async function verifyAndCompleteTask(
     (verifiedTask.isolation === "shared-soft" ||
       verifiedTask.isolation === "read-only" ||
       isReadOnlyTaskKind(verifiedTask.kind));
+
+  let debuggerTransition:
+    | {
+        agentRef: AgentRef;
+        attemptId: string;
+        state: RunState;
+        dispatchDebugger: boolean;
+      }
+    | null = null;
+
+  const stderrTailFor = (failed: VerificationEvidence): string =>
+    failed.kind === "git-diff"
+      ? failed.commandsRun
+          .filter((run) => !run.passed || run.exitCode !== 0 || run.timedOut)
+          .map((run) => run.stderrTail)
+          .filter((tail) => tail.trim().length > 0)
+          .join("\n")
+      : "";
+
+  const handleFailedEvidence = async (
+    failed: VerificationEvidence,
+  ): Promise<{
+    ok: false;
+    code: string;
+    message: string;
+    details?: Record<string, unknown>;
+    hint?: string;
+    nextSteps?: string[];
+  }> => {
+    const stderrTail = stderrTailFor(failed);
+    const verificationDetails =
+      failed.kind === "git-diff"
+        ? {
+            outOfScopeViolations: failed.outOfScopeViolations.slice(0, 20),
+            failedCommands: failed.commandsRun
+              .filter((run) => !run.passed || run.exitCode !== 0 || run.timedOut)
+              .map((run) => ({
+                command: run.command,
+                exitCode: run.exitCode,
+                timedOut: run.timedOut,
+                stdoutTail: run.stdoutTail,
+                stderrTail: run.stderrTail,
+              })),
+          }
+        : {
+            failedAssertions: failed.assertions
+              .filter((assertion) => !assertion.passed)
+              .map((assertion) => assertion.name)
+              .slice(0, 20),
+            artifactCount: failed.artifacts.length,
+          };
+    const standardFailure = (extra?: Record<string, unknown>) => ({
+      ok: false as const,
+      code: "ERR_VERIFY_FAILED",
+      message: `Independent verification failed for task "${taskId}" (attempt "${attemptId}")`,
+      details: { runId, taskId, attemptId, stderrTail, ...verificationDetails, ...extra },
+      hint: verifyHint,
+      nextSteps: verifyNextSteps,
+    });
+
+    const isDebugger = verifiedTask.role === "debugger";
+    const isEngineer = isBusinessEngineerTask(verifiedTask);
+    if (!isDebugger && !isEngineer) return standardFailure();
+
+    let leaseSuperseded = false;
+    await engine.deps.store.withRunLock(runId, async () => {
+      const current = await engine.deps.store.loadSnapshot(runId);
+      if (!current || current.status !== "active") {
+        leaseSuperseded = true;
+        return;
+      }
+      const curTask = current.tasks[taskId];
+      const curLease = current.leases[attemptId];
+      if (
+        !curTask ||
+        !curLease ||
+        curTask.activeAttemptId !== attemptId ||
+        curLease.status !== "active" ||
+        curLease.leaseEpoch !== verifiedLease.leaseEpoch
+      ) {
+        leaseSuperseded = true;
+        return;
+      }
+
+      const now = engine.now();
+      const verifyFailCount = (curTask.verifyFailCount ?? 0) + 1;
+      const failureStreak = (curTask.failureStreak ?? 0) + 1;
+      const debuggerVerifyAttempts = isDebugger
+        ? (curTask.debuggerVerifyAttempts ?? 0) + 1
+        : (curTask.debuggerVerifyAttempts ?? 0);
+      const countedTask: TaskContract = {
+        ...curTask,
+        verifyFailCount,
+        failureStreak,
+        debuggerVerifyAttempts,
+        verificationFailures: [
+          ...(curTask.verificationFailures ?? []),
+          { at: now, stderrTail, evidence: failed },
+        ],
+        updatedAt: now,
+      };
+      let nextState: RunState = {
+        ...current,
+        tasks: { ...current.tasks, [taskId]: countedTask },
+        updatedAt: now,
+      };
+      const event = appendSystemEvent(
+        nextState,
+        {
+          type: "task.verification_failed",
+          taskId,
+          attemptId,
+          reason: stderrTail || "verification commands or assertions failed",
+          failureStreak,
+        },
+        now,
+      );
+      nextState = event.state;
+      const events: OrchEvent[] = [event.event];
+
+      const shouldTakeOver =
+        isEngineer &&
+        verifyFailCount >= 2 &&
+        verifiedTask.isolation === "worktree" &&
+        verifiedLease.worktreePath !== null &&
+        verifiedLease.branchName !== null;
+      const shouldEscalate =
+        isDebugger && debuggerVerifyAttempts >= MAX_DEBUGGER_VERIFY_ATTEMPTS;
+
+      if (shouldTakeOver && verifiedLease.worktreePath) {
+        try {
+          const checkpoint = await engine
+            .worktreesFor(current.repoRoot)
+            .capturePreDebuggerCheckpoint({
+              runId,
+              taskId,
+              worktreePath: verifiedLease.worktreePath,
+            });
+          const revoked = revokeActiveLease(
+            nextState,
+            taskId,
+            `verify_failures:${verifyFailCount}:debugger_takeover`,
+            now,
+          );
+          if (revoked.ok) {
+            nextState = revoked.value.state;
+            events.push(...revoked.value.events);
+            const revokedTask = nextState.tasks[taskId] ?? countedTask;
+            const nextRevision = revokedTask.contractRevision + 1;
+            const amended = appendSystemEvent(
+              nextState,
+              {
+                type: "task.amended",
+                taskId,
+                contractRevision: nextRevision,
+              },
+              now,
+            );
+            nextState = {
+              ...amended.state,
+              tasks: {
+                ...amended.state.tasks,
+                [taskId]: {
+                  ...amended.state.tasks[taskId]!,
+                  role: "debugger",
+                  status: "todo",
+                  activeAttemptId: null,
+                  contractRevision: nextRevision,
+                  preDebuggerRef: checkpoint.ref,
+                  updatedAt: now,
+                },
+              },
+            };
+            events.push(amended.event);
+          }
+        } catch (error) {
+          engine.logger.warn(
+            "dispatch",
+            "pre_debugger_checkpoint_failed",
+            `Keeping hot lease "${attemptId}" because the pre-debugger checkpoint failed: ${error instanceof Error ? error.message : String(error)}`,
+            { runId, taskId, details: { attemptId } },
+          );
+        }
+      } else if (shouldEscalate) {
+        const revoked = revokeActiveLease(
+          nextState,
+          taskId,
+          `debugger_verify_attempts_exhausted:${debuggerVerifyAttempts}`,
+          now,
+        );
+        if (revoked.ok) {
+          nextState = revoked.value.state;
+          events.push(...revoked.value.events);
+          const escalated = appendSystemEvent(
+            nextState,
+            {
+              type: "task.escalated",
+              taskId,
+              reason: `Debugger verification exhausted ${debuggerVerifyAttempts}/${MAX_DEBUGGER_VERIFY_ATTEMPTS} attempts`,
+            },
+            now,
+          );
+          nextState = {
+            ...escalated.state,
+            tasks: {
+              ...escalated.state.tasks,
+              [taskId]: {
+                ...escalated.state.tasks[taskId]!,
+                status: "escalated",
+                activeAttemptId: null,
+                updatedAt: now,
+              },
+            },
+          };
+          events.push(escalated.event);
+        }
+      }
+
+      await engine.persistAndEmit(nextState, events);
+      const nextTask = nextState.tasks[taskId]!;
+      if (
+        nextTask.activeAttemptId === null &&
+        nextState.leases[attemptId]?.status === "revoked" &&
+        (nextTask.role !== verifiedTask.role || nextTask.status === "escalated")
+      ) {
+        debuggerTransition = {
+          agentRef: verifiedLease.agentRef,
+          attemptId,
+          state: nextState,
+          dispatchDebugger: nextTask.role === "debugger" && nextTask.status === "todo",
+        };
+      }
+    });
+    if (leaseSuperseded) {
+      return {
+        ok: false as const,
+        code: "ERR_LEASE_REVOKED",
+        message: "Lease superseded during verification",
+        details: { runId, taskId, attemptId, stderrTail },
+      };
+    }
+
+    if (debuggerTransition) {
+      const transition = debuggerTransition;
+      await engine.deps.driver.abortAgent(transition.agentRef).catch(() => undefined);
+      engine.releaseLeaseRole(attemptId);
+      engine.leaseRegistry.unbindByAttempt(runId, attemptId, {
+        lastTaskId: taskId,
+        idleSince: engine.now(),
+      });
+      engine.clearLeaseBaselineDirty(attemptId);
+      if (transition.dispatchDebugger) {
+        engine.requestAdvance(runId);
+        return {
+          ...standardFailure({
+            debuggerTakeover: true,
+            preDebuggerRef: transition.state.tasks[taskId]?.preDebuggerRef,
+          }),
+          hint: "This engineer attempt has been revoked; stop writing. A debugger is taking over the preserved worktree.",
+          nextSteps: [
+            "Stop writing and do not retry this revoked attemptId.",
+            "Wait for the debugger's independently issued lease and <debugger_takeover> packet.",
+          ],
+        };
+      }
+      await engine.notifyCaptain(
+        runId,
+        `[debugger_verify_attempts_exhausted] Task "${taskId}" exhausted ${MAX_DEBUGGER_VERIFY_ATTEMPTS} debugger verification attempts and is escalated.`,
+        `debugger_verify_attempts_exhausted:${taskId}:${attemptId}`,
+        { kind: "task_escalated", taskId, attemptId, wakeRequired: true },
+      );
+      return {
+        ...standardFailure({ debuggerAttemptsExhausted: true }),
+        hint: "This debugger attempt is revoked and the task is escalated; do not retry with this attemptId.",
+        nextSteps: ["Stop writing; wait for Captain/manual intervention."],
+      };
+    }
+    const currentTask = await engine.deps.store.loadSnapshot(runId).then((state) => state?.tasks[taskId]);
+    return standardFailure({
+      verifyFailCount: currentTask?.verifyFailCount,
+      debuggerVerifyAttempts: currentTask?.debuggerVerifyAttempts,
+    });
+  };
 
   const completeAfterVerify = async (
     verifiedEvidence: VerificationEvidence | null,
@@ -2691,33 +3564,7 @@ export async function verifyAndCompleteTask(
   > => {
     const evidence = verifiedEvidence;
     if (evidence && !evidence.allPassed) {
-    const verificationDetails =
-      evidence.kind === "git-diff"
-        ? {
-            outOfScopeViolations: evidence.outOfScopeViolations.slice(0, 20),
-            failedCommands: evidence.commandsRun
-              .filter((run) => !run.passed || run.exitCode !== 0 || run.timedOut)
-              .map((run) => ({
-                command: run.command,
-                exitCode: run.exitCode,
-                timedOut: run.timedOut,
-              })),
-          }
-        : {
-            failedAssertions: evidence.assertions
-              .filter((assertion) => !assertion.passed)
-              .map((assertion) => assertion.name)
-              .slice(0, 20),
-            artifactCount: evidence.artifacts.length,
-          };
-    return {
-      ok: false,
-      code: "ERR_VERIFY_FAILED",
-      message: `Independent verification failed for task "${taskId}" (attempt "${attemptId}")`,
-      details: { runId, taskId, attemptId, ...verificationDetails },
-      hint: verifyHint,
-      nextSteps: verifyNextSteps,
-    };
+      return await handleFailedEvidence(evidence);
   }
 
   if (
@@ -2908,9 +3755,12 @@ export async function verifyAndCompleteTask(
         candidate.status !== "cancelled",
     );
     const doneTaskCandidate = nextState.tasks[taskId] ?? task!;
-    const requiresIndependentReview =
-      modePolicy.requireIndependentReviewForMerge ||
-      resolveEffectiveReviewQuorum(current.mode, doneTaskCandidate, current.runOverlay) > 1;
+    const effectiveQuorum: number = resolveEffectiveReviewQuorum(
+      current.mode,
+      doneTaskCandidate,
+      current.runOverlay,
+    );
+    const requiresIndependentReview = effectiveQuorum > 0;
     const reviewSatisfied =
       !requiresIndependentReview ||
       hasIndependentReviewPass(nextState, doneTaskCandidate);
@@ -2929,6 +3779,7 @@ export async function verifyAndCompleteTask(
         attemptId,
         branchName: lease.branchName,
         resultTreeHash: evidence.resultTreeHash,
+        mergeAfter: [...(doneTaskCandidate.mergeAfter ?? [])],
         status: "queued",
         conflictFiles: [],
         enqueuedAt: ts,
@@ -2957,7 +3808,7 @@ export async function verifyAndCompleteTask(
       shouldWakeCaptain = shouldTaskCompletionWakeCaptain(nextState, doneTask);
     }
 
-    engine.releaseLeaseTier(attemptId);
+    engine.releaseLeaseRole(attemptId);
     if (
       isBranchlessSharedWorkspace &&
       verifiedEvidence?.kind === "git-diff" &&
@@ -2968,7 +3819,6 @@ export async function verifyAndCompleteTask(
       // undefined window nor overwrite sibling propagations with stale copies.
       engine.setLeaseBaselineDirty(attemptId, { ...preservedBaseline });
     }
-    engine.clearFallbackState(runId, taskId);
     await engine.persistAndEmit(nextState, events);
     engine.leaseRegistry.unbindByAttempt(runId, attemptId, {
       lastTaskId: taskId,
@@ -3075,7 +3925,7 @@ export async function verifyAndCompleteTask(
       );
       const freshBaseline = engine.getLeaseBaselineDirty(attemptId);
       const verifiedEvidence = await engine.deps.verifier.verifyGitDiffTask({
-        task: task!,
+        task: verificationTask,
         lease: lease!,
         worktreePath: wtPath,
         ...(freshBaseline ? { baselineDirty: freshBaseline } : {}),
@@ -3106,7 +3956,7 @@ export async function verifyAndCompleteTask(
   } else {
     if (!evidence && lease.worktreePath !== null) {
       evidence = await engine.deps.verifier.verifyGitDiffTask({
-        task,
+        task: verificationTask,
         lease,
         worktreePath: lease.worktreePath,
         ...(baselineDirty ? { baselineDirty } : {}),
@@ -3134,6 +3984,192 @@ export async function verifyAndCompleteTask(
   return finalResult;
 }
 
+export function isMergeQueueEntryReadyForIntegration(
+  state: RunState,
+  entry: MergeQueueEntry,
+): boolean {
+  if (entry.status !== "queued") return false;
+  const task = state.tasks[entry.taskId];
+  const mergeAfter = entry.mergeAfter ?? task?.mergeAfter ?? [];
+  for (const dependencyId of mergeAfter) {
+    const dependencyTask = state.tasks[dependencyId];
+    const requiredAttemptId = dependencyTask?.evidence?.attemptId;
+    if (!dependencyTask || requiredAttemptId === undefined) return false;
+    const foundCurrentMergedAttempt = state.mergeQueue.some((candidate) =>
+      candidate.taskId === dependencyId &&
+      candidate.attemptId === requiredAttemptId &&
+      candidate.status === "merged",
+    );
+    if (!foundCurrentMergedAttempt) return false;
+  }
+  return true;
+}
+
+function availableMergeRecoveryReviewId(
+  tasks: Readonly<Record<string, TaskContract>>,
+  taskId: string,
+  repairRound: number,
+  seat: number,
+): string {
+  const prefix = `${taskId}-merge-recovery-r${repairRound}-review-${seat}`;
+  let candidate = prefix;
+  let suffix = 2;
+  while (Object.prototype.hasOwnProperty.call(tasks, candidate)) {
+    candidate = `${prefix}-${suffix++}`;
+  }
+  return candidate;
+}
+
+function reopenMergeFailureUnderDebugger(params: {
+  state: RunState;
+  entry: MergeQueueEntry;
+  reason: string;
+  scope: readonly string[];
+  verifyCommands: readonly string[];
+  preparationNote?: string;
+  now: number;
+}): { state: RunState; events: OrchEvent[] } {
+  const { state, entry, reason, now } = params;
+  const original = state.tasks[entry.taskId];
+  if (!original) return { state, events: [] };
+  const contractRevision = original.contractRevision + 1;
+  const repairRound = original.repairRound + 1;
+  const amended = appendSystemEvent(
+    state,
+    { type: "task.amended", taskId: original.id, contractRevision },
+    now,
+  );
+  const previousEvidence = original.evidence;
+  const recovered: TaskContract = {
+    ...original,
+    role: "debugger",
+    kind: "repair",
+    title: `Debug integrated ${original.id} (round ${repairRound})`,
+    objective: `${original.objective}\n\nIntegration recovery: ${reason}`.concat(
+      params.preparationNote ? `\n${params.preparationNote}` : "",
+      "\nKeep the original taskId, branch and worktree. If a merge/rebase is paused, resolve and stage every conflict, then continue it non-interactively (for example with GIT_EDITOR=true) before member_task done; never abort or reset the recovery to hide a failure.",
+    ),
+    // Preserve the original dependency order and path/branch lineage. The new
+    // evidence attempt, not the aborted attempt, will unblock mergeAfter.
+    after: [...original.after],
+    mergeAfter: [...(entry.mergeAfter ?? original.mergeAfter ?? [])],
+    rootTaskId: original.rootTaskId ?? resolveTaskLineageRoot(state.tasks, original),
+    inScope: [...new Set([...original.inScope, ...params.scope])],
+    verifyCommands: [...new Set(
+      original.verifyCommands.length > 0 ? original.verifyCommands : params.verifyCommands,
+    )],
+    contractRevision,
+    status: "todo",
+    activeAttemptId: null,
+    evidence: null,
+    verdict: null,
+    // Keep the old positive CI evidence and review verdicts as audit history;
+    // only the active completion slot moves to the recovery generation.
+    verificationFailures: [
+      ...(original.verificationFailures ?? []),
+      ...(previousEvidence ? [{ at: now, stderrTail: reason, evidence: previousEvidence }] : []),
+    ],
+    repairRound,
+    summary: "",
+    updatedAt: now,
+  };
+  const nextTasks: Record<string, TaskContract> = {
+    ...amended.state.tasks,
+    [original.id]: recovered,
+  };
+  let eventSeq = amended.state.eventSeq;
+  const events: OrchEvent[] = [amended.event];
+  const priorReviews = Object.values(state.tasks)
+    .filter((task) =>
+      task.kind === "review" &&
+      task.reviewedTaskId === original.id &&
+      task.status !== "cancelled",
+    )
+    .sort((a, b) => a.id.localeCompare(b.id));
+  for (const review of priorReviews) {
+    // Verdicts stay intact for audit, but can no longer gate the newer tree.
+    nextTasks[review.id] = {
+      ...review,
+      status: "cancelled",
+      activeAttemptId: null,
+      updatedAt: now,
+    };
+  }
+  const effectiveQuorum = resolveEffectiveReviewQuorum(
+    state.mode,
+    recovered,
+    state.runOverlay,
+  );
+  const spawnedReviewIds: string[] = [];
+  for (let seat = 0; seat < effectiveQuorum; seat++) {
+    const template = priorReviews[seat] ?? priorReviews[0];
+    const id = availableMergeRecoveryReviewId(nextTasks, original.id, repairRound, seat + 1);
+    const role = priorReviews[seat]?.role ??
+      (template
+        ? `${template.role}-recovery-${seat + 1}`
+        : `reviewer-${seat + 1}`);
+    const review: TaskContract = {
+      ...(template ?? recovered),
+      id,
+      grade: original.grade,
+      kind: "review",
+      title: `Review merge recovery ${original.id} (round ${repairRound}, seat ${seat + 1}/${effectiveQuorum})`,
+      objective: `Independently review the new integration recovery evidence for ${original.id}; never reuse a previous tree verdict.`,
+      role,
+      after: [original.id],
+      inScope: [],
+      outOfScope: [],
+      verifyCommands: [],
+      isolation: template?.isolation ?? "read-only",
+      reviewScope: "task",
+      reviewedTaskId: original.id,
+      reviewTargetHead: null,
+      testAuthor: false,
+      mergeAfter: [],
+      contractRevision: 1,
+      status: "pending",
+      activeAttemptId: null,
+      leaseEpoch: 0,
+      authorAgentRef: null,
+      authorRole: null,
+      // A debugger remains eligible for independent review after the new
+      // attempt; the original engineer still cannot self-review.
+      evidence: null,
+      verdict: null,
+      preDebuggerRef: null,
+      repairRound,
+      summary: "",
+      verifyFailCount: 0,
+      debuggerVerifyAttempts: 0,
+      failureStreak: 0,
+      verificationFailures: [],
+      createdAt: now,
+      updatedAt: now,
+    };
+    nextTasks[id] = review;
+    spawnedReviewIds.push(id);
+  }
+  if (spawnedReviewIds.length > 0) {
+    eventSeq += 1;
+    events.push({
+      seq: eventSeq,
+      runId: state.runId,
+      at: now,
+      type: "task.added",
+      taskIds: spawnedReviewIds,
+    });
+  }
+  return {
+    state: {
+      ...amended.state,
+      tasks: nextTasks,
+      eventSeq,
+      updatedAt: now,
+    },
+    events,
+  };
+}
+
 export async function processMergeQueueForRun(
   engine: OrchestratorEngine,
   runId: string,
@@ -3148,7 +4184,9 @@ export async function processMergeQueueForRun(
     const state = await engine.deps.store.loadSnapshot(runId);
     if (!state || state.status !== "active") return;
     runRepoRoot = state.repoRoot;
-    const idx = state.mergeQueue.findIndex((e) => e.status === "queued");
+    const idx = state.mergeQueue.findIndex((entry) =>
+      isMergeQueueEntryReadyForIntegration(state, entry),
+    );
     if (idx === -1) return;
 
     const entry = state.mergeQueue[idx]!;
@@ -3200,6 +4238,32 @@ export async function processMergeQueueForRun(
   let unblockedLineageTask = false;
   let checkTerminal = false;
   let hasMoreQueued = false;
+  let recoveryPreparationNote: string | undefined;
+  if (outcome.outcome === "conflict" || outcome.outcome === "smoke_failed") {
+    const preparing = await engine.deps.store.loadSnapshot(runId);
+    const original = preparing?.tasks[entry.taskId];
+    const worktreePath = preparing?.leases[entry.attemptId]?.worktreePath;
+    if (preparing && original?.isolation === "worktree" && worktreePath) {
+      try {
+        const prepared = await engine
+          .worktreesFor(preparing.repoRoot)
+          .prepareLineageForMergeRecovery({
+            runId,
+            branchName: entry.branchName,
+            worktreePath,
+            integrationBranch,
+            strategy: mergeStrategy,
+          });
+        recoveryPreparationNote = prepared.integrated
+          ? `Prepared the original worktree ${worktreePath} with ${mergeStrategy} against ${integrationBranch}.`
+          : `Prepared the original worktree ${worktreePath} with unresolved conflicts: ${prepared.conflictFiles.join(", ")}`;
+      } catch (error) {
+        recoveryPreparationNote = `Could not replay integration in ${worktreePath}: ${error instanceof Error ? error.message : String(error)}. The debugger must reconcile it before submitting.`;
+      }
+    } else if (original?.isolation === "remote-git") {
+      recoveryPreparationNote = "Remote-git recovery is not replayed locally; the debugger must reconcile and push the same task branch.";
+    }
+  }
 
   await engine.deps.store.withRunLock(runId, async () => {
     const state = await engine.deps.store.loadSnapshot(runId);
@@ -3217,6 +4281,7 @@ export async function processMergeQueueForRun(
         ...entry,
         status: "merged",
         conflictFiles: [],
+        smokeCommandsRun: [...(outcome.smokeCommandsRun ?? [])],
         updatedAt: ts,
       };
       nextQueue[idx] = updated;
@@ -3246,7 +4311,7 @@ export async function processMergeQueueForRun(
     } else if (outcome.outcome === "conflict") {
       const updated: MergeQueueEntry = {
         ...entry,
-        status: "conflict",
+        status: "aborted",
         conflictFiles: outcome.conflictFiles,
         error: outcome.summary,
         updatedAt: ts,
@@ -3266,49 +4331,20 @@ export async function processMergeQueueForRun(
       events.push(evt.event);
 
       const fixScope = deriveMergeFixScope(nextState, entry.taskId, outcome.conflictFiles);
-      const fixTaskId = `integrate-${entry.taskId}-${ts}`;
-      const added = addTasksToRun(
-        nextState,
-        [
-          {
-            id: fixTaskId,
-            title: `Resolve merge conflict for ${entry.taskId}`,
-            role: "integrator",
-            kind: "integration",
-            grade: "contract",
-            difficulty: "M",
-            isolation: "worktree",
-            objective: outcome.summary,
-            inScope: fixScope,
-            outOfScope: [],
-            acceptance: ["Resolve all conflict markers and pass smoke checks"],
-            verifyCommands: [...smokeCommands],
-            after: [],
-            maxRepairRounds: 2,
-            planApprovalRequired: false,
-          },
-        ],
-        ts,
-      );
-      let fixNote = "";
-      if (added.ok) {
-        nextState = added.value.state;
-        events.push(...added.value.events);
-        addedFixTask = true;
-        fixNote = ` Spawned integrator task "${fixTaskId}".`;
-      } else {
-        const failReason = `Failed to enqueue conflict fix task "${fixTaskId}": ${added.error.code} ${added.error.message}`;
-        const escEvt = appendSystemEvent(
-          nextState,
-          { type: "task.escalated", taskId: updated.taskId, reason: failReason },
-          ts,
-        );
-        nextState = escEvt.state;
-        events.push(escEvt.event);
-        fixNote = ` ${failReason}`;
-      }
+      const recovered = reopenMergeFailureUnderDebugger({
+        state: nextState,
+        entry,
+        reason: outcome.summary,
+        scope: fixScope,
+        verifyCommands: smokeCommands,
+        preparationNote: recoveryPreparationNote,
+        now: ts,
+      });
+      nextState = recovered.state;
+      events.push(...recovered.events);
+      addedFixTask = nextState.tasks[entry.taskId]?.role === "debugger";
       captainNotice = {
-        message: `[merge_conflict] Task "${updated.taskId}" hit merge conflict on [${outcome.conflictFiles.join(", ")}]: ${outcome.summary}.${fixNote}`,
+        message: `[merge_conflict] Task "${updated.taskId}" hit merge conflict on [${outcome.conflictFiles.join(", ")}]: ${outcome.summary}. Aborted ${updated.id}; debugger will continue ${updated.taskId} in its existing lineage.`,
         dedupKey: `merge_conflict:${updated.id}:${updated.taskId}:${normalizeDedupSegment([...outcome.conflictFiles].sort().join(","))}`,
         kind: "merge_conflict",
         wakeRequired: true,
@@ -3320,7 +4356,7 @@ export async function processMergeQueueForRun(
         .join("; ");
       const updated: MergeQueueEntry = {
         ...entry,
-        status: "smoke_failed",
+        status: "aborted",
         conflictFiles: [],
         error: failedSummary || "Integration smoke check failed",
         updatedAt: ts,
@@ -3339,49 +4375,20 @@ export async function processMergeQueueForRun(
       events.push(evt.event);
 
       const fixScope = deriveMergeFixScope(nextState, entry.taskId, []);
-      const fixTaskId = `smoke-fix-${entry.taskId}-${ts}`;
-      const added = addTasksToRun(
-        nextState,
-        [
-          {
-            id: fixTaskId,
-            title: `Fix integration smoke failure for ${entry.taskId}`,
-            role: "integrator",
-            kind: "integration",
-            grade: "contract",
-            difficulty: "M",
-            isolation: "worktree",
-            objective: `Smoke checks failed after integrating ${entry.taskId}: ${failedSummary}`,
-            inScope: fixScope,
-            outOfScope: [],
-            acceptance: ["All integration smoke commands exit 0"],
-            verifyCommands: [...smokeCommands],
-            after: [],
-            maxRepairRounds: 2,
-            planApprovalRequired: false,
-          },
-        ],
-        ts,
-      );
-      let fixNote = "";
-      if (added.ok) {
-        nextState = added.value.state;
-        events.push(...added.value.events);
-        addedFixTask = true;
-        fixNote = ` Spawned smoke-fix task "${fixTaskId}".`;
-      } else {
-        const failReason = `Failed to enqueue smoke-fix task "${fixTaskId}": ${added.error.code} ${added.error.message}`;
-        const escEvt = appendSystemEvent(
-          nextState,
-          { type: "task.escalated", taskId: updated.taskId, reason: failReason },
-          ts,
-        );
-        nextState = escEvt.state;
-        events.push(escEvt.event);
-        fixNote = ` ${failReason}`;
-      }
+      const recovered = reopenMergeFailureUnderDebugger({
+        state: nextState,
+        entry,
+        reason: `Integration smoke failed: ${failedSummary || "command failed"}`,
+        scope: fixScope,
+        verifyCommands: smokeCommands,
+        preparationNote: recoveryPreparationNote,
+        now: ts,
+      });
+      nextState = recovered.state;
+      events.push(...recovered.events);
+      addedFixTask = nextState.tasks[entry.taskId]?.role === "debugger";
       captainNotice = {
-        message: `[merge_smoke_failed] Task "${updated.taskId}" failed integration smoke checks: ${updated.error}.${fixNote}`,
+        message: `[merge_smoke_failed] Task "${updated.taskId}" failed integration smoke checks: ${updated.error}. Aborted ${updated.id}; debugger will continue ${updated.taskId} in its existing lineage.`,
         dedupKey: `merge_smoke_failed:${updated.id}:${updated.taskId}:${normalizeDedupSegment(updated.error ?? "smoke_failed")}`,
         kind: "merge_smoke_failed",
         wakeRequired: true,
@@ -3431,7 +4438,9 @@ export async function processMergeQueueForRun(
 
     hasMoreQueued =
       nextState.status === "active" &&
-      nextState.mergeQueue.some((e) => e.status === "queued");
+      nextState.mergeQueue.some((candidate) =>
+        isMergeQueueEntryReadyForIntegration(nextState, candidate),
+      );
     await engine.persistAndEmit(nextState, events);
     engine.logger.info("merge", `entry_${outcome.outcome}`, `Merge entry "${entry.id}" for task "${entry.taskId}" -> ${outcome.outcome}`, {
       runId,

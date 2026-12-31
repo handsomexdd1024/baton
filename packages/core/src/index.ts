@@ -8,6 +8,7 @@ export * from "./machine/liveness.js";
 export * from "./machine/stall-triage.js";
 export * from "./machine/naming.js";
 export * from "./machine/config-patch.js";
+export * from "./config/team-topologies.js";
 export * from "./prompts/i18n.js";
 export * from "./prompts/captain.js";
 export * from "./prompts/member.js";

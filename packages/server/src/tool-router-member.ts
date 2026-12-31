@@ -34,6 +34,7 @@ import {
   assertActiveLease,
   assertReleasableLease,
   checkBudgetGuard,
+  completeLease,
   drainMemberPendingDeliveries,
   enqueueCaptainOutbox,
   hasIndependentReviewPass,
@@ -47,7 +48,9 @@ import {
   requestApproval,
   resolveEffectiveMaxConcurrentWriters,
   resolveEffectiveReviewQuorum,
-  resolveTierRoute,
+  resolveRoleFamily,
+  resolveTeamRole,
+  ROLE_UNRESOLVED_REASON,
 } from "@baton/core";
 import {
   computeArtifactBundleDigest,
@@ -65,6 +68,7 @@ import {
   remediateMemberError,
   type RemediationCaller,
 } from "./error-remediation.js";
+import { computeFinalReviewTarget } from "./run-review.js";
 
 type Caller = { role: string; member: MemberRecord };
 type ErrorResult = { ok: false; error: { code: string; message: string; details?: unknown } };
@@ -142,9 +146,9 @@ function canMemberInspectTask(
 async function resolveMemberMaxConcurrency(
   engine: OrchestratorEngine,
   state: RunState,
-  tierId: string,
+  roleId: string,
 ): Promise<
-  | { ok: true; maxConcurrency: number }
+  | { ok: true; maxConcurrency: number; roleFamily: string }
   | { ok: false; result: ToolCallResult }
 > {
   try {
@@ -154,26 +158,36 @@ async function resolveMemberMaxConcurrency(
         ok: false,
         result: fail(
           "ERR_NOT_FOUND",
-          `Team topology "${state.teamName}" not found`,
-          { teamName: state.teamName },
+          `${ROLE_UNRESOLVED_REASON}: cannot resolve role "${roleId}" because run "${state.runId}" has no frozen flat team topology; create a new run`,
+          { teamName: state.teamName, role: roleId },
         ),
       };
     }
-    const routes = await engine.resolveEffectiveRoutes(state);
-    const resolved = resolveTierRoute(topology, routes, tierId);
-    if (!resolved.ok) {
-      return { ok: false, result: failKernel(resolved) };
+    const memberRole = resolveTeamRole(topology, roleId);
+    if (!memberRole) {
+      return {
+        ok: false,
+        result: fail(
+          "ERR_NOT_FOUND",
+          `${ROLE_UNRESOLVED_REASON}: role "${roleId}" is not declared in the run topology; no legacy tier/profile fallback is available`,
+          { teamName: state.teamName, role: roleId },
+        ),
+      };
     }
-    return { ok: true, maxConcurrency: resolved.value.route.maxConcurrency };
+    return {
+      ok: true,
+      maxConcurrency: memberRole.maxConcurrency,
+      roleFamily: resolveRoleFamily(roleId, topology),
+    };
   } catch (error) {
     return {
       ok: false,
       result: fail(
         "ERR_INVALID_STATE",
-        `Failed to resolve tier concurrency for "${tierId}": ${
+        `Failed to resolve role concurrency for "${roleId}": ${
           error instanceof Error ? error.message : String(error)
         }`,
-        { tierId },
+        { roleId },
       ),
     };
   }
@@ -603,30 +617,30 @@ function checkClaimTierPolicy(state: RunState, task: TaskContract): ToolCallResu
   if (state.mode === "none") {
     return fail(
       "ERR_TIER_LIMIT",
-      `L0 (none) does not allow claiming task "${task.id}"; escalate to L1 (delegation) or L2 (team)`,
-      { mode: state.mode, tier: policy.tier, taskId: task.id, recommendedMode: "delegation" },
+      `L0 (none) does not allow claiming task "${task.id}"; run mode is launch-locked`,
+      { mode: state.mode, tier: policy.tier, taskId: task.id },
     );
   }
   if (state.mode === "delegation") {
     if (task.kind === "review") {
       return fail(
         "ERR_TIER_LIMIT",
-        `L1 (delegation) forbids claiming review task "${task.id}"; escalate to L2 (team)`,
-        { mode: state.mode, tier: policy.tier, taskId: task.id, kind: task.kind, recommendedMode: "team" },
+        `L1 (delegation) forbids claiming review task "${task.id}"; this run cannot switch modes`,
+        { mode: state.mode, tier: policy.tier, taskId: task.id, kind: task.kind },
       );
     }
     if (task.grade !== "light") {
       return fail(
         "ERR_TIER_LIMIT",
-        `L1 (delegation) only allows light tasks ("${task.id}" has grade="${task.grade}"); escalate to L2 (team)`,
-        { mode: state.mode, tier: policy.tier, taskId: task.id, grade: task.grade, recommendedMode: "team" },
+        `L1 (delegation) only allows light tasks ("${task.id}" has grade="${task.grade}"); this run cannot switch modes`,
+        { mode: state.mode, tier: policy.tier, taskId: task.id, grade: task.grade },
       );
     }
     if (task.isolation === "worktree") {
       return fail(
         "ERR_TIER_LIMIT",
-        `L1 (delegation) forbids worktree isolation for task "${task.id}"; escalate to L3 (contract)`,
-        { mode: state.mode, tier: policy.tier, taskId: task.id, isolation: task.isolation, recommendedMode: "contract" },
+        `L1 (delegation) forbids worktree isolation for task "${task.id}"; this run cannot switch modes`,
+        { mode: state.mode, tier: policy.tier, taskId: task.id, isolation: task.isolation },
       );
     }
     const effectiveL1Max = resolveEffectiveMaxConcurrentWriters(state);
@@ -637,13 +651,12 @@ function checkClaimTierPolicy(state: RunState, task: TaskContract): ToolCallResu
     ) {
       return fail(
         "ERR_TIER_LIMIT",
-        `L1 (delegation) allows at most ${effectiveL1Max} concurrent writer(s); cannot claim "${task.id}" while another writer lease is active. Escalate to L2 (team)`,
+        `L1 (delegation) allows at most ${effectiveL1Max} concurrent writer(s); wait for the current writer instead of retrying or switching modes`,
         {
           mode: state.mode,
           tier: policy.tier,
           taskId: task.id,
           limit: effectiveL1Max,
-          recommendedMode: "team",
         },
       );
     }
@@ -651,8 +664,8 @@ function checkClaimTierPolicy(state: RunState, task: TaskContract): ToolCallResu
   if (state.mode === "team" && !policy.allowWorktree && task.isolation === "worktree") {
     return fail(
       "ERR_TIER_LIMIT",
-      `L2 (team) forbids worktree isolation for task "${task.id}"; escalate to L3 (contract)`,
-      { mode: state.mode, tier: policy.tier, taskId: task.id, isolation: task.isolation, recommendedMode: "contract" },
+      `L2 (team) forbids worktree isolation for task "${task.id}"; use shared-soft in this launch-locked run`,
+      { mode: state.mode, tier: policy.tier, taskId: task.id, isolation: task.isolation },
     );
   }
   if (state.mode === "contract" && isPhase2WriteKind(task.kind)) {
@@ -710,8 +723,8 @@ async function handleClaim(
   const pending: {
     existing: { lease: AttemptLease; state: RunState } | null;
     snapshot: RunState | null;
-    tierId: string | null;
-  } = { existing: null, snapshot: null, tierId: null };
+    roleId: string | null;
+  } = { existing: null, snapshot: null, roleId: null };
 
   await engine.deps.store.withRunLock(runId, async () => {
     const state = await engine.deps.store.loadSnapshot(runId);
@@ -898,6 +911,24 @@ async function handleClaim(
       gateResult = tierError;
       return;
     }
+    const roleSpec = resolveTeamRole(state.teamTopology, role);
+    if (
+      roleSpec?.permissions === "read-only" &&
+      isWorkspaceWriterKind(task.kind)
+    ) {
+      gateResult = fail(
+        "ERR_PERMISSION_DENIED",
+        `Role "${role}" is read-only and cannot claim write task "${taskId}" (${task.kind}); read-only roles never bypass file write policy.`,
+        {
+          runId,
+          taskId,
+          role,
+          taskKind: task.kind,
+          permissions: roleSpec.permissions,
+        },
+      );
+      return;
+    }
     const claimPolicy = MODE_POLICY_TABLE[state.mode];
     const claimMaxWriters = resolveEffectiveMaxConcurrentWriters(state);
     const scopeGate = evaluateSharedSoftDispatchGate(
@@ -926,7 +957,7 @@ async function handleClaim(
       return;
     }
     pending.snapshot = state;
-    pending.tierId = member.tier;
+    pending.roleId = role;
   });
 
   if (budgetPauseReason) {
@@ -940,21 +971,22 @@ async function handleClaim(
     });
   }
 
-  if (!pending.snapshot || !pending.tierId) {
+  if (!pending.snapshot || !pending.roleId) {
     return fail("ERR_INVALID_STATE", `Unable to claim task "${taskId}"`);
   }
-  const tierId = pending.tierId;
+  const roleId = pending.roleId;
   const maxConc = await resolveMemberMaxConcurrency(
     engine,
     pending.snapshot,
-    tierId,
+    roleId,
   );
   if (!maxConc.ok) return maxConc.result;
-  if (!engine.concurrency.acquire(tierId, maxConc.maxConcurrency)) {
+  const roleFamily = maxConc.roleFamily;
+  if (!engine.concurrency.acquire(roleFamily, maxConc.maxConcurrency)) {
     return fail(
       "ERR_CONCURRENCY_LIMIT",
-      `Concurrency limit reached for tier "${tierId}" (max=${maxConc.maxConcurrency})`,
-      { taskId, tier: tierId, maxConcurrency: maxConc.maxConcurrency },
+      `Concurrency limit reached for role "${roleId}" (max=${maxConc.maxConcurrency})`,
+      { taskId, role: roleId, roleFamily, maxConcurrency: maxConc.maxConcurrency },
     );
   }
 
@@ -974,7 +1006,7 @@ async function handleClaim(
       taskForProvisioning,
     );
   } catch (error) {
-    engine.concurrency.release(tierId);
+    engine.concurrency.release(roleFamily);
     return fail(
       "ERR_INVALID_STATE",
       `Failed to provision workspace for task "${taskId}": ${
@@ -1144,7 +1176,7 @@ async function handleClaim(
         result = failKernel(issued);
         return;
       }
-      engine.registerLeaseTier(issued.value.lease.attemptId, tierId);
+      engine.registerLeaseRole(issued.value.lease.attemptId, roleFamily);
       if (workspace.baselineDirty) {
         engine.setLeaseBaselineDirty(
           issued.value.lease.attemptId,
@@ -1193,7 +1225,7 @@ async function handleClaim(
     });
   } finally {
     if (!leaseRegistered) {
-      engine.concurrency.release(tierId);
+      engine.concurrency.release(roleFamily);
     }
   }
   if (secondLockBudgetReason) {
@@ -1421,7 +1453,7 @@ async function handleRelease(
       result = failKernel(revoked);
       return;
     }
-    engine.releaseLeaseTier(attemptId);
+    engine.releaseLeaseRole(attemptId);
     await engine.persistAndEmit(revoked.value.state, revoked.value.events);
     engine.leaseRegistry.unbindByAttempt(runId, attemptId, { now });
     const nextTask = revoked.value.state.tasks[taskId];
@@ -1825,8 +1857,8 @@ async function handleNote(
       if (!policy.allowSharedNotes) {
         result = fail(
           "ERR_TIER_LIMIT",
-          `${policy.tier} (${state.mode}) does not enable SharedNotes; escalate to L1 (delegation) or L2 (team)`,
-          { mode: state.mode, tier: policy.tier, feature: "sharedNotes", recommendedMode: "delegation" },
+          `${policy.tier} (${state.mode}) does not enable SharedNotes; use an inline report/member briefing because run mode is launch-locked`,
+          { mode: state.mode, tier: policy.tier, feature: "sharedNotes" },
         );
         return;
       }
@@ -1920,8 +1952,8 @@ async function handleNote(
     if (!policy.allowSharedNotes) {
       result = fail(
         "ERR_TIER_LIMIT",
-        `${policy.tier} (${state.mode}) does not enable SharedNotes; escalate to L1 (delegation) or L2 (team)`,
-        { mode: state.mode, tier: policy.tier, feature: "sharedNotes", recommendedMode: "delegation" },
+        `${policy.tier} (${state.mode}) does not enable SharedNotes; use an inline report/member briefing because run mode is launch-locked`,
+        { mode: state.mode, tier: policy.tier, feature: "sharedNotes" },
       );
       return;
     }
@@ -2420,6 +2452,120 @@ async function handleVerdict(
       result = failKernel(checked);
       return;
     }
+    const reviewScope = task.reviewScope ?? "task";
+    if (reviewScope !== "task") {
+      if (task.kind !== "review" || task.role !== "reviewer") {
+        result = fail("ERR_INVALID_STATE", `Task "${input.taskId}" is not a scoped reviewer task`);
+        return;
+      }
+      if (
+        (reviewScope === "run" && state.mode !== "team") ||
+        (reviewScope === "delivery" && state.mode !== "contract") ||
+        !task.reviewTargetHead
+      ) {
+        result = fail("ERR_CONTRACT_VIOLATION", `Scoped review "${task.id}" has an invalid mode or missing reviewTargetHead`, {
+          reviewScope,
+          mode: state.mode,
+          reviewTargetHead: task.reviewTargetHead ?? null,
+        });
+        return;
+      }
+      const unfinished = Object.values(state.tasks).filter(
+        (candidate) => candidate.kind !== "review" && candidate.kind !== "research" && candidate.kind !== "architecture" &&
+          candidate.status !== "done" && candidate.status !== "cancelled",
+      );
+      if (unfinished.length > 0) {
+        result = fail("ERR_INVALID_STATE", "Final review requires all implementation/debugging work to settle first", {
+          taskIds: unfinished.map((candidate) => candidate.id),
+        });
+        return;
+      }
+      const selfReview = Object.values(state.tasks).some(
+        (candidate) => candidate.kind !== "review" && candidate.authorAgentRef &&
+          agentRefEquals(candidate.authorAgentRef, member.agentRef),
+      );
+      if (selfReview) {
+        result = fail("ERR_SELF_REVIEW_FORBIDDEN", "A final reviewer must not be an author of any covered task", {
+          reviewScope,
+        });
+        return;
+      }
+      let target;
+      try {
+        target = await computeFinalReviewTarget(engine.deps.verifier, state, reviewScope);
+      } catch (error) {
+        result = fail("ERR_INVALID_STATE", error instanceof Error ? error.message : String(error));
+        return;
+      }
+      if (target.head !== task.reviewTargetHead) {
+        result = fail("ERR_TREE_HASH_DRIFT", "The full review target changed after the review task was issued; create a fresh scoped review", {
+          reviewScope,
+          expectedTargetHead: task.reviewTargetHead,
+          actualTargetHead: target.head,
+        });
+        return;
+      }
+      const now = engine.now();
+      const verdict: ReviewVerdict = {
+        verdict: input.verdict,
+        verdictStartTreeHash: target.treeHash,
+        reviewerRef: member.agentRef,
+        reviewerRole: role,
+        findings: input.findings ?? [],
+        summary: input.summary,
+        submittedAt: now,
+      };
+      const completed = completeLease(
+        state,
+        task.id,
+        input.attemptId,
+        null,
+        input.summary,
+        now,
+        { viaVerdict: true },
+      );
+      if (!completed.ok) {
+        result = failKernel(completed);
+        return;
+      }
+      const reviewed = completed.value.state.tasks[task.id]!;
+      const nextState = {
+        ...completed.value.state,
+        eventSeq: completed.value.state.eventSeq + 1,
+        tasks: {
+          ...completed.value.state.tasks,
+          [task.id]: { ...reviewed, verdict, reviewTargetHead: target.head, updatedAt: now },
+        },
+      };
+      const event: OrchEvent = {
+        seq: nextState.eventSeq,
+        runId: input.runId,
+        at: now,
+        type: "review.verdict",
+        taskId: task.id,
+        verdict: input.verdict,
+        reviewScope,
+        reviewTargetHead: target.head,
+      };
+      await engine.persistAndEmit(nextState, [...completed.value.events, event], {
+        onSnapshotSaved: () => engine.releaseLeaseRole(input.attemptId),
+      });
+      engine.leaseRegistry.unbindByAttempt(input.runId, input.attemptId, {
+        lastTaskId: task.id,
+        idleSince: now,
+      });
+      emittedVerdictEvents = [];
+      result = success({
+        runId: input.runId,
+        taskId: task.id,
+        verdict: input.verdict,
+        reviewScope,
+        reviewTargetHead: target.head,
+        verdictStartTreeHash: target.treeHash,
+        mergeEnqueued: false,
+      });
+      return;
+    }
     if (task.kind !== "review" || task.reviewedTaskId === undefined) {
       result = fail(
         "ERR_INVALID_STATE",
@@ -2511,6 +2657,7 @@ async function handleVerdict(
           attemptId: branchLease.attemptId,
           branchName: branchLease.branchName,
           resultTreeHash: reviewedTask.evidence.resultTreeHash,
+          mergeAfter: reviewedTask.mergeAfter ?? [],
           status: "queued",
           conflictFiles: [],
           enqueuedAt: now,
@@ -2549,7 +2696,7 @@ async function handleVerdict(
           if (prevSibLease) cancelledSiblingAgents.push(prevSibLease.agentRef);
         }
       }
-      engine.releaseLeaseTier(input.attemptId);
+      engine.releaseLeaseRole(input.attemptId);
     };
     // Suppress all event notices here and dispatch verdictNotice followed by
     // remaining event notices after releasing the run lock so [review_verdict]
@@ -2793,7 +2940,7 @@ async function handleVerdict(
         }
       } finally {
         for (const attemptId of cancelledSiblingAttemptIds) {
-          engine.releaseLeaseTier(attemptId);
+          engine.releaseLeaseRole(attemptId);
         }
         for (const ref of terminalArchiveCandidates) {
           try {

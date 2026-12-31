@@ -27,7 +27,6 @@ export interface LivenessDecision {
 // Structural actions offered to the captain on an L2 stall escalation.
 export const L2_STALL_SUGGESTIONS: readonly string[] = [
   "amend/split",
-  "upgrade",
   "reassign",
 ];
 
@@ -104,7 +103,7 @@ function buildL2Message(
   remindersSent: number,
   maxReminders: number,
 ): string {
-  return `[L2 停滞升级] 任务 ${taskId}（attempt ${attemptId}，角色 ${role}）在 ${remindersSent}/${maxReminders} 次 L1 提醒后仍无进展，租约已标记为 stalled。请队长立即从建议动作中选择：amend/split、upgrade 或 reassign。`;
+  return `[L2 停滞升级] 任务 ${taskId}（attempt ${attemptId}，角色 ${role}）在 ${remindersSent}/${maxReminders} 次 L1 提醒后仍无进展，租约已标记为 stalled。请队长立即从建议动作中选择：amend/split 或 reassign（通过扁平角色执行目标 reassign，保留原任务 worktree，不做原位模型升级）。`;
 }
 
 interface PressureOutcome { state: RunState; decision: LivenessDecision; event: OrchEvent | null }

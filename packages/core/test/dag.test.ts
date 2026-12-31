@@ -565,7 +565,7 @@ describe("core/machine/dag", () => {
     expect(l1Wt.ok).toBe(false);
     if (!l1Wt.ok) {
       expect(l1Wt.error.code).toBe("ERR_TIER_LIMIT");
-      expect(l1Wt.error.details).toMatchObject({ recommendedMode: "contract" });
+      expect(l1Wt.error.message).not.toContain("escalate");
     }
     for (const bad of [
       makeTaskInput({ id: "BR", grade: "light", kind: "review", title: "Review", inScope: [] }),
@@ -576,16 +576,16 @@ describe("core/machine/dag", () => {
       if (!res.ok) expect(res.error.code).toBe("ERR_TIER_LIMIT");
     }
 
-    // L2 (team): explicit isolation:"worktree" rejected with ERR_TIER_LIMIT + recommendedMode:"contract"
+    // L2 (team): every requested worktree is clamped to shared-soft.
     const l2ExplicitWt = addTasksToRun(
       makeRunState({ mode: "team" }),
       [makeTaskInput({ id: "L2WT", grade: "contract", kind: "implementation", title: "L2 WT", isolation: "worktree", inScope: ["src/wt.ts"] })],
       NOW,
     );
-    expect(l2ExplicitWt.ok).toBe(false);
-    if (!l2ExplicitWt.ok) {
-      expect(l2ExplicitWt.error.code).toBe("ERR_TIER_LIMIT");
-      expect(l2ExplicitWt.error.details).toMatchObject({ recommendedMode: "contract" });
+    expect(l2ExplicitWt.ok).toBe(true);
+    if (l2ExplicitWt.ok) {
+      expect(l2ExplicitWt.value.state.tasks.L2WT?.isolation).toBe("shared-soft");
+      expect(l2ExplicitWt.value.warnings.some((warning) => warning.includes("Clamped"))).toBe(true);
     }
 
     // Dual-channel clamp: role template worktree defaults silently clamp to shared-soft in L1/L2

@@ -1,5 +1,6 @@
 export * from "./captain-outbox.js";
 export * from "./driver.js";
+export * from "./mcp-settings.js";
 export * from "./engine.js";
 export * from "./engine-dispatch.js";
 export * from "./stall-triage-runner.js";

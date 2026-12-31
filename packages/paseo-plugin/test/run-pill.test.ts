@@ -191,6 +191,8 @@ import {
   clearStandbyCaptainCache,
   extractStandbyCaptainFromEntries,
   getStandbyCaptainCache,
+  resolveFlatRoleOptions,
+  resolveRoleModelFromRun,
   setOrchestratorPaseoApi,
   setStandbyCaptainCache,
 } from "../client/hooks/useOrchestratorState.js";
@@ -524,6 +526,7 @@ describe("RunPill & CaptainToggle a11y, i18n, and navigation (M2-Slice-A)", () =
           runId: "run-ready-1",
           teamName: "core",
           mode: "contract",
+          modeLocked: true,
           gate: "risk-gate",
           mergeStrategy: "rebase",
           status: "active",
@@ -553,6 +556,12 @@ describe("RunPill & CaptainToggle a11y, i18n, and navigation (M2-Slice-A)", () =
 
     const pill = collectElements(wrapper, (el) => el.type === "ComposerPill")[0]!;
     expect(String(pill.props.label)).toContain("Agents 1");
+    expect(String(pill.props.label)).toContain(
+      tKey("en", "mode.locked", { mode: tKey("en", "mode.contract") }),
+    );
+    expect(String(pill.props.title)).toContain(
+      tKey("en", "mode.locked", { mode: tKey("en", "mode.contract") }),
+    );
     expect(String(pill.props.label)).not.toContain("1/1");
     expect(String(pill.props.label)).not.toMatch(/[\u4e00-\u9fff]/);
     expect(String(pill.props.title)).not.toMatch(/[\u4e00-\u9fff]/);
@@ -1070,7 +1079,7 @@ describe("RunPill & CaptainToggle a11y, i18n, and navigation (M2-Slice-A)", () =
         setMetadata: vi.fn(),
       };
       const original = makeTopology();
-      const other = { ...makeTopology(), name: "other-team" };
+      const other = { ...makeTopology(), id: "other-team", name: "other-team" };
       mockTeamsData = {
         teams: [original, other],
         revision: "rev-1",
@@ -1282,14 +1291,18 @@ describe("RunPill regressions extracted from contracts.test.ts", () => {
 
     const runCompact = renderPopover(true);
     expect(runCompact.style.maxWidth).toBeLessThanOrEqual(320);
-    expect(runCompact.style.maxHeight).toBeLessThanOrEqual(220);
-    expect(runCompact.style.overflow).toBe("hidden");
+    expect(runCompact.style.maxHeight).toBeLessThanOrEqual(320);
+    expect(findByTestId(runCompact.tree, "run-pill-row-1")).toHaveLength(1);
+    expect(findByTestId(runCompact.tree, "run-pill-body")).toHaveLength(1);
 
     const runDesktop = renderPopover(false);
     expect(Number(runDesktop.style.width)).toBeGreaterThanOrEqual(280);
     expect(Number(runDesktop.style.width)).toBeLessThanOrEqual(320);
-    expect(Number(runDesktop.style.maxHeight)).toBeLessThanOrEqual(220);
-    expect(runDesktop.style.overflow).toBe("hidden");
+    expect(Number(runDesktop.style.maxHeight)).toBeLessThanOrEqual(320);
+    // No legacy 4-row layout / giant pause banner / full-width footer rows
+    for (const legacy of ["run-pill-row-2", "run-pill-row-3", "run-pill-row-4"]) {
+      expect(findByTestId(runDesktop.tree, legacy)).toHaveLength(0);
+    }
   });
 
   it("RunPill and RunPillPopover keep closed runs visible, open Quick Peek first, and hide mutating controls", async () => {
@@ -1388,9 +1401,10 @@ describe("RunPill regressions extracted from contracts.test.ts", () => {
       }),
     );
     expect(findByTestId(popTree.tree, "run-pill-row-1")).toHaveLength(1);
-    expect(findByTestId(popTree.tree, "run-pill-row-2")).toHaveLength(1);
+    expect(findByTestId(popTree.tree, "run-pill-body")).toHaveLength(1);
+    expect(findByTestId(popTree.tree, "run-pill-row-2")).toHaveLength(0);
     expect(findByTestId(popTree.tree, "run-pill-row-3")).toHaveLength(0);
-    expect(findByTestId(popTree.tree, "run-pill-row-4")).toHaveLength(1);
+    expect(findByTestId(popTree.tree, "run-pill-row-4")).toHaveLength(0);
     expect(findByTestId(popTree.tree, "run-pill-open-command-center")).toHaveLength(1);
 
     for (const forbidden of [
@@ -1640,20 +1654,25 @@ describe("RunPill regressions extracted from contracts.test.ts", () => {
     ).tree;
 
     expect(findByTestId(healthyPop, "run-pill-row-1")).toHaveLength(1);
-    expect(findByTestId(healthyPop, "run-pill-row-2")).toHaveLength(1);
+    expect(findByTestId(healthyPop, "run-pill-body")).toHaveLength(1);
+    expect(findByTestId(healthyPop, "run-pill-row-2")).toHaveLength(0);
     expect(findByTestId(healthyPop, "run-pill-row-3")).toHaveLength(0);
-    expect(findByTestId(healthyPop, "run-pill-row-4")).toHaveLength(1);
+    expect(findByTestId(healthyPop, "run-pill-row-4")).toHaveLength(0);
     expect(findByTestId(healthyPop, "run-pill-go-captain")).toHaveLength(0);
+    expect(findByTestId(healthyPop, "run-pill-pause")).toHaveLength(1);
     expect(collectText(healthyPop)).toContain("L3");
-    expect(collectText(healthyPop)).toContain("2/4");
-    const capsules = collectElements(healthyPop, (el) => String(el.props.testID ?? "").startsWith("run-pill-role-capsule-"));
-    expect(capsules).toHaveLength(2);
+    // Every active member has a full row (no truncated role capsules)
+    for (const role of ["eng-1", "eng-2", "qa-1"]) {
+      expect(findByTestId(healthyPop, `run-pill-member-row-${role}`)).toHaveLength(1);
+      expect(collectText(findByTestId(healthyPop, `run-pill-member-row-${role}`)[0]!)).toContain(role);
+    }
+    expect(findByTestId(healthyPop, "run-pill-progress-count")).toHaveLength(0);
 
     // Contrast check on light theme text inside popover
-    const progressEl = findByTestId(healthyPop, "run-pill-progress-count")[0]!;
+    const memberText = findByTestId(healthyPop, "run-pill-member-row-eng-2")[0]!;
     expect(
       contrastRatio(
-        String((progressEl.props.style as Record<string, unknown>).color ?? ""),
+        String((memberText.props.style as Record<string, unknown>).color ?? ""),
         lightTheme.colors.surface0,
       ),
     ).toBeGreaterThanOrEqual(4.5);
@@ -1689,9 +1708,9 @@ describe("RunPill regressions extracted from contracts.test.ts", () => {
       } as never),
     ).tree;
 
-    expect(findByTestId(conflictPop, "run-pill-row-3")).toHaveLength(1);
+    expect(findByTestId(conflictPop, "run-pill-row-3")).toHaveLength(0);
     expect(findByTestId(conflictPop, "run-pill-go-captain")).toHaveLength(1);
-    expect(collectElements(findByTestId(conflictPop, "run-pill-row-3")[0]!, (el) => el.props.accessibilityRole === "button")).toHaveLength(1);
+    expect(findByTestId(conflictPop, "run-pill-pause")).toHaveLength(1);
     (findByTestId(conflictPop, "run-pill-open-command-center")[0]!.props.onPress as () => void)();
     expect(openPanel).toHaveBeenCalledWith("ws-4r", { tab: "deliver", runId: "run-healthy" });
     expect(close).toHaveBeenCalledTimes(1);
@@ -1728,15 +1747,9 @@ describe("RunPill regressions extracted from contracts.test.ts", () => {
         openScreen: () => undefined,
       } as never),
     ).tree;
-    expect(collectText(aprPop)).toContain("高危操作");
+    expect(findByTestId(aprPop, "run-pill-row-3")).toHaveLength(0);
+    expect(findByTestId(aprPop, "run-pill-body")).toHaveLength(1);
     expect(collectText(aprPop)).not.toContain("risk_action");
-    const row3Text = collectElements(findByTestId(aprPop, "run-pill-row-3")[0]!, (el) => el.type === "Text")[0]!;
-    expect(
-      contrastRatio(
-        String((row3Text.props.style as Record<string, unknown>).color ?? ""),
-        lightTheme.colors.surface1,
-      ),
-    ).toBeGreaterThanOrEqual(4.5);
 
     // D) CaptainToggle error title and Check icon contrast >= 4.5:1
     mockTranslateRaw = false;
@@ -1956,10 +1969,164 @@ describe("RunPill regressions extracted from contracts.test.ts", () => {
           actions: { openOrchestratorPanel: openPanel },
         } as never),
       ).tree;
-      expect(findByTestId(tree, "run-pill-row-3")).toHaveLength(1);
-      expect(collectText(findByTestId(tree, "run-pill-row-3")[0]!)).toContain("runPill.awaitingBriefBadge");
+      expect(findByTestId(tree, "run-pill-row-3")).toHaveLength(0);
+      expect(findByTestId(tree, "run-pill-body")).toHaveLength(1);
     } finally {
       mockTranslateRaw = false;
     }
+  });
+
+  it("RunPill popover keeps a compact single top bar and compact active-member rows (no giant paused footer, full labels wrap)", async () => {
+    mockTranslateRaw = false;
+    mockLocale = "en";
+    const mutateCalls: unknown[] = [];
+    mockUseMutation.mockImplementation(() => ({
+      mutate: (input: unknown) => {
+        mutateCalls.push(input);
+      },
+      mutateAsync: async () => undefined,
+      isPending: false,
+    }));
+    mockUseWorkspace.mockImplementation((wsId, selector) =>
+      wsId === "ws-compact-pop"
+        ? selector({ projectRootPath: "/repo", directory: "/repo" })
+        : null,
+    );
+    const now = Date.now();
+    const longRole = "research-very-long-role-instance-1";
+    const objective = "Research the long-running cache invalidation root cause";
+    const pausedSummary = makeSummary({
+      runId: "run-compact-paused",
+      mode: "contract",
+      status: "paused",
+      repoRoot: "/repo",
+      taskCount: 1,
+      activeTaskCount: 1,
+      stalledTaskCount: 0,
+      pendingApprovalCount: 0,
+      activeMemberCount: 1,
+    });
+    const pausedDetail = {
+      ...makeRunState({
+        runId: "run-compact-paused",
+        mode: "contract",
+        status: "paused",
+        captainRef: { hostId: "local", workspaceId: "ws-compact-pop", agentId: "captain-1" },
+        approvals: {},
+        captainWakePaused: false,
+      }),
+      members: {
+        [longRole]: {
+          role: longRole,
+          state: "working",
+          activeTaskId: "task-1",
+          activeAttemptId: "att-1",
+          spawnedAt: now - 3 * 60 * 60 * 1000 - 5_000,
+          agentRef: { hostId: "local", workspaceId: "ws-compact-pop", agentId: "a1" },
+          transportMode: "direct-mcp",
+          degradedCapabilities: [],
+          lastSeenAt: now,
+        },
+      },
+      tasks: {
+        "task-1": {
+          id: "task-1",
+          role: longRole,
+          title: "Investigate cache",
+          objective,
+          status: "doing",
+          activeAttemptId: "att-1",
+          updatedAt: now,
+        },
+      },
+      leases: {
+        "att-1": { attemptId: "att-1", taskId: "task-1", role: longRole, startedAt: now - 3 * 60 * 60 * 1000 - 5_000 },
+      },
+      mergeQueue: [],
+    } as never;
+    mockUseQuery.mockImplementation((opts) => {
+      const key = opts.queryKey as readonly unknown[];
+      if (key[0] === "orchestrator" && key[1] === "runs") {
+        return { data: { runs: [pausedSummary] }, isPending: false, isError: false, refetch: async () => undefined };
+      }
+      if (key[0] === "orchestrator" && key[1] === "run") {
+        return { data: { run: pausedDetail, sharedNotes: [] }, isPending: false, isError: false, refetch: async () => undefined };
+      }
+      return { data: undefined, isPending: false, isError: false, refetch: async () => undefined };
+    });
+
+    const tree = renderWithState(() =>
+      RunPillPopover({
+        theme: {
+          colors: {
+            surface0: "#ffffff",
+            surface1: "#f4f6f5",
+            surface2: "#e8ecea",
+            border: "#cdd4d1",
+            foreground: "#171c1a",
+            foregroundMuted: "#6c757d",
+            accent: "#20b2aa",
+            accentForeground: "#ffffff",
+            statusSuccess: "#4caf50",
+            statusWarning: "#ffc107",
+            statusDanger: "#f44336",
+          },
+          fontSize: { sm: 12, base: 14, lg: 16 },
+        } as never,
+        layout: { compact: false } as never,
+        workspaceId: "ws-compact-pop",
+        agentId: "worker-a1",
+        close: () => undefined,
+        openScreen: () => undefined,
+      } as never),
+    ).tree;
+
+    // Compact top bar icons: resume/pause/cockpit (no giant paused banner or footer)
+    expect(findByTestId(tree, "run-pill-row-1")).toHaveLength(1);
+    expect(findByTestId(tree, "run-pill-resume")).toHaveLength(1);
+    expect(findByTestId(tree, "run-pill-pause")).toHaveLength(0);
+    expect(findByTestId(tree, "run-pill-open-command-center")).toHaveLength(1);
+    for (const legacy of ["run-pill-row-2", "run-pill-row-3", "run-pill-row-4", "run-pill-progress-count"]) {
+      expect(findByTestId(tree, legacy)).toHaveLength(0);
+    }
+    const resumeBtn = findByTestId(tree, "run-pill-resume")[0]!;
+    expect(collectElements(resumeBtn, (el) => el.type === "Icon")).toHaveLength(1);
+    expect(collectElements(resumeBtn, (el) => el.type === "Text")).toHaveLength(0);
+    (resumeBtn.props.onPress as () => void)();
+    expect(mutateCalls[0]).toEqual({ action: "resume", runId: "run-compact-paused", reason: "resumed from RunPill" });
+    const cockpitBtn = findByTestId(tree, "run-pill-open-command-center")[0]!;
+    expect(collectElements(cockpitBtn, (el) => el.type === "Icon")).toHaveLength(1);
+    expect(collectElements(cockpitBtn, (el) => el.type === "Text")).toHaveLength(0);
+
+    // Full active member label: role-instance · objective · elapsed, normal wrap (no numberOfLines)
+    const row = findByTestId(tree, `run-pill-member-row-${longRole}`)[0]!;
+    expect(row.props.numberOfLines).toBeUndefined();
+    const rowText = collectText(row);
+    expect(rowText).toContain(longRole);
+    expect(rowText).toContain(objective);
+    expect(rowText).toContain(tKey("en", "runPill.elapsedHours", { hours: 3 }));
+    expect(collectText(tree)).not.toContain("runPill.pausedBadge");
+  });
+
+  it("resolveRoleModelFromRun resolves flat role.id exact/prefix models and resolveFlatRoleOptions stays in flat role domain", () => {
+    const run = {
+      teamTopology: {
+        roles: [
+          { id: "engineer", provider: "openai", model: "gpt-5.4", thinking: "high", permissions: "write", maxConcurrency: 2, enabledInModes: ["team"], whenToUse: "" },
+          { id: "engineer-2", provider: "openai", model: "gpt-5.4-mini", thinking: "low", permissions: "write", maxConcurrency: 1, enabledInModes: ["team"], whenToUse: "" },
+          { id: "reviewer", provider: "anthropic", model: "claude", permissions: "read-only", maxConcurrency: 1, enabledInModes: ["team"], whenToUse: "" },
+        ],
+      },
+      enabledRoles: [],
+      mode: "team",
+    } as never;
+
+    expect(resolveRoleModelFromRun(run, "engineer")).toEqual({ model: "gpt-5.4", thinking: "high" });
+    expect(resolveRoleModelFromRun(run, "engineer-2")).toEqual({ model: "gpt-5.4-mini", thinking: "low" });
+    expect(resolveRoleModelFromRun(run, "engineer-3")).toEqual({ model: "gpt-5.4", thinking: "high" });
+    expect(resolveRoleModelFromRun(run, "reviewer-1")).toEqual({ model: "claude", thinking: null });
+    expect(resolveRoleModelFromRun(run, "unknown")).toEqual({ model: null, thinking: null });
+    expect(resolveFlatRoleOptions(run)).toEqual([{ id: "engineer" }, { id: "engineer-2" }, { id: "reviewer" }]);
+    expect(resolveFlatRoleOptions(null)).toEqual([]);
   });
 });

@@ -33,11 +33,7 @@ vi.mock("@tanstack/react-query", () => ({
 import {
   FsStore,
   addTasksToRun,
-  loadHostRouteProfile,
-  loadTeamTopologies,
-  resolveTierRoute,
   submitRunBrief,
-  validateTopologyAgainstRoutes,
 } from "@baton/core";
 import { GitExec, KernelVerifier, MergeQueue, WorktreeManager } from "@baton/isolation";
 import {
@@ -95,11 +91,10 @@ import { createWorkspaceTeamStore } from "../server/workspace-teams.js";
 import {
   ORCH_RPCS,
   ORCH_SUBSCRIPTIONS,
+  OrchRunControlInputSchema,
   orchCaptainCreateRpc,
   orchCatalogRpc,
   orchNoteReadRpc,
-  orchRoutesReadRpc,
-  orchRoutesSaveRpc,
   orchRunControlRpc,
   orchRunDetailRpc,
   orchRunEventsSubscription,
@@ -115,15 +110,11 @@ import {
   orchWorkspaceTeamSaveRpc,
 } from "../shared/rpc.js";
 import {
-  DEFAULT_AGY_TEAM,
-  DEFAULT_HOST_ROUTE_PROFILE,
   DEFAULT_LOGICAL_TEAMS,
-  DEFAULT_MIXED_TEAM,
+  TeamsSettingsSchema,
   WORKSPACE_TEAM_METADATA_KEY,
-  adaptDefaultRouteProfileToHosts,
-  mergeCatalogHostsWithProviders,
 } from "../shared/settings.js";
-import { makeRouteProfile, makeTaskInput, makeTopology } from "../../core/test/fixtures.js";
+import { makeTaskInput, makeTopology } from "../../core/test/fixtures.js";
 
 const execFile = promisify(execFileCb);
 
@@ -358,14 +349,14 @@ function createMockClientContext(
 describe("Paseo plugin bridge, hooks, RPCs, manifest & boundary audits", () => {
   const tempDirs: string[] = [];
   const origEnv = process.env.ORCH_REPO_ROOT;
-  const origConfigEnv = process.env.ORCH_CONFIG_DIR;
+  const origConfigEnv = process.env.BATON_CONFIG_DIR;
   const origLogDirEnv = process.env.ORCH_LOG_DIR;
 
   afterEach(async () => {
     if (origEnv === undefined) delete process.env.ORCH_REPO_ROOT;
     else process.env.ORCH_REPO_ROOT = origEnv;
-    if (origConfigEnv === undefined) delete process.env.ORCH_CONFIG_DIR;
-    else process.env.ORCH_CONFIG_DIR = origConfigEnv;
+    if (origConfigEnv === undefined) delete process.env.BATON_CONFIG_DIR;
+    else process.env.BATON_CONFIG_DIR = origConfigEnv;
     if (origLogDirEnv === undefined) delete process.env.ORCH_LOG_DIR;
     else process.env.ORCH_LOG_DIR = origLogDirEnv;
     clearInboxNavigator();
@@ -380,21 +371,21 @@ describe("Paseo plugin bridge, hooks, RPCs, manifest & boundary audits", () => {
     const repoRoot = await createTempRepo("dpo-v3-plugin-");
     tempDirs.push(repoRoot);
     process.env.ORCH_REPO_ROOT = repoRoot;
-    process.env.ORCH_CONFIG_DIR = path.join(repoRoot, ".dpo-test-config");
+    process.env.BATON_CONFIG_DIR = path.join(repoRoot, ".dpo-test-config");
     process.env.ORCH_LOG_DIR = path.join(repoRoot, ".dpo-test-logs");
 
     const mock = createMockServerContext();
     const cleanup = contributeServer(mock.server as never);
 
     // 2 settings documents
-    expect([...mock.settings.keys()].sort()).toEqual(["host-routes", "logical-teams"]);
+    expect([...mock.settings.keys()].sort()).toEqual(["mcp", "teams"]);
 
-    // Actual registry in shared/rpc.ts has 23 RPCs (incl. orch.teams.rename, workspace-team.read/save, orch.note.read, orch.captain.create, orch.teams.assist.status, orch.teams.assist.apply, orch.logs.list & orch.logs.clear) + 1 subscription
+    // Flat registry: 20 RPCs (flat teams + workspace-team + global logs; no routes/profile RPCs) + 1 subscription
     const expectedHandlers = [
       ...Object.keys(ORCH_RPCS),
       ...Object.keys(ORCH_SUBSCRIPTIONS),
     ].sort();
-    expect(Object.keys(ORCH_RPCS)).toHaveLength(23);
+    expect(Object.keys(ORCH_RPCS)).toHaveLength(20);
     expect(Object.keys(ORCH_SUBSCRIPTIONS)).toHaveLength(1);
     expect([...mock.handlers.keys()].sort()).toEqual(expectedHandlers);
     for (const name of [...Object.keys(ORCH_RPCS), ...Object.keys(ORCH_SUBSCRIPTIONS)]) {
@@ -430,7 +421,7 @@ describe("Paseo plugin bridge, hooks, RPCs, manifest & boundary audits", () => {
     const repoRoot = await createTempRepo("dpo-v3-team-rename-");
     tempDirs.push(repoRoot);
     process.env.ORCH_REPO_ROOT = repoRoot;
-    process.env.ORCH_CONFIG_DIR = path.join(repoRoot, ".dpo-test-config");
+    process.env.BATON_CONFIG_DIR = path.join(repoRoot, ".dpo-test-config");
     process.env.ORCH_LOG_DIR = path.join(repoRoot, ".dpo-test-logs");
     const mock = createMockServerContext();
     const cleanup = contributeServer(mock.server as never);
@@ -446,12 +437,16 @@ describe("Paseo plugin bridge, hooks, RPCs, manifest & boundary audits", () => {
       };
       expect(read.source).toBe("defaults");
       const originalKey = read.teams[0]!.name;
-      const otherName = read.teams[1]!.name;
+      const otherName = "team-2";
       await expect(
         call(orchTeamsRenameRpc.name, { teamId: originalKey, name: "Renamed Team" }),
       ).rejects.toMatchObject({ code: "ERR_PERMISSION_DENIED" });
 
-      const saved = (await call(orchTeamsSaveRpc.name, { teams: read.teams })) as {
+      const clonedTeam = { ...read.teams[0]!, name: otherName };
+      delete clonedTeam.id;
+      const saved = (await call(orchTeamsSaveRpc.name, {
+        teams: [...read.teams, clonedTeam],
+      })) as {
         revision: string;
       };
       for (const invalidName of ["   ", "a".repeat(65), "bad/name", "__proto__"]) {
@@ -505,12 +500,153 @@ describe("Paseo plugin bridge, hooks, RPCs, manifest & boundary audits", () => {
       expect(reread.teams[0]!.id).toBe(originalKey);
       const persisted = JSON.parse(
         await fs.readFile(
-          path.join(repoRoot, ".dpo-test-config", "logical-teams.json"),
+          path.join(repoRoot, ".dpo-test-config", "teams.json"),
           "utf8",
         ),
-      ) as Array<{ name: string; id?: string }>;
-      expect(persisted[0]!.name).toBe("Renamed Team");
-      expect(persisted[0]!.id).toBe(originalKey);
+      ) as { teams: Array<{ name: string; id?: string }> };
+      expect(Object.keys(persisted)).toEqual(["teams"]);
+      expect(persisted.teams[0]!.name).toBe("Renamed Team");
+      expect(persisted.teams[0]!.id).toBe(originalKey);
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("roundtrips saved flat teams through { teams } teams.json without falling back to defaults", async () => {
+    const repoRoot = await createTempRepo("dpo-teams-roundtrip-");
+    tempDirs.push(repoRoot);
+    const configDir = path.join(repoRoot, ".dpo-test-config");
+    process.env.BATON_CONFIG_DIR = configDir;
+    const baseTeam = structuredClone(DEFAULT_LOGICAL_TEAMS[0]!);
+    const engineerRole = baseTeam.roles.find((role) => role.id === "engineer")!;
+    const customTeam = {
+      ...baseTeam,
+      id: "custom-flat-team",
+      name: "Custom Flat Team",
+      description: "Checkout template with a custom flat role",
+      roles: [
+        ...baseTeam.roles,
+        {
+          ...engineerRole,
+          id: "checkout-validator",
+          permissions: "write" as const,
+          allowBash: true,
+          maxConcurrency: 2,
+          enabledInModes: ["contract" as const],
+          provider: "openai",
+          model: "gpt-5",
+          thinking: "high" as const,
+          whenToUse: "Validates checkout changes after the clone is saved.",
+        },
+      ],
+    };
+    const saveMock = createMockServerContext();
+    const cleanupSave = contributeServer(saveMock.server as never);
+    try {
+      const call = (name: string, input: unknown) =>
+        Promise.resolve().then(() =>
+          saveMock.handlers.get(name)!({ ...(input as object) }, { paseo: saveMock.paseo }),
+        );
+      const initial = (await call(orchTeamsReadRpc.name, {})) as {
+        source: string;
+        teams: Array<{ id?: string; name: string }>;
+      };
+      expect(initial.source).toBe("defaults");
+      const saved = (await call(orchTeamsSaveRpc.name, {
+        teams: [customTeam],
+      })) as { saved: boolean; teams: Array<{ id?: string }> };
+      expect(saved.saved).toBe(true);
+      expect(saved.teams.map((team) => team.id)).toEqual(["custom-flat-team"]);
+    } finally {
+      cleanupSave();
+    }
+
+    // Verify the exact `{ teams }` file shape used by TeamsFileSchema.
+    const persistedRaw = JSON.parse(
+      await fs.readFile(path.join(configDir, "teams.json"), "utf8"),
+    ) as Record<string, unknown>;
+    expect(Array.isArray(persistedRaw)).toBe(false);
+    expect(Object.keys(persistedRaw)).toEqual(["teams"]);
+    expect(persistedRaw.teams).toEqual([customTeam]);
+
+    // A fresh plugin instance (restart) must load the saved custom template, not defaults.
+    const rereadMock = createMockServerContext();
+    const cleanupReread = contributeServer(rereadMock.server as never);
+    try {
+      const reread = (await Promise.resolve().then(() =>
+        rereadMock.handlers.get(orchTeamsReadRpc.name)!({}, { paseo: rereadMock.paseo }),
+      )) as {
+        source: string;
+        teams: Array<{ id?: string; name: string; roles: Array<{ id: string; model: string }> }>;
+      };
+      expect(reread.source).toBe("settings");
+      expect(reread.teams).toHaveLength(1);
+      expect(reread.teams[0]).toMatchObject({
+        id: "custom-flat-team",
+        name: "Custom Flat Team",
+      });
+      const customRole = reread.teams[0]!.roles.find((role) => role.id === "checkout-validator");
+      expect(customRole).toMatchObject({
+        id: "checkout-validator",
+        provider: "openai",
+        model: "gpt-5",
+        maxConcurrency: 2,
+      });
+      expect(reread.teams).not.toEqual(DEFAULT_LOGICAL_TEAMS);
+    } finally {
+      cleanupReread();
+    }
+  });
+
+  it("host-scoped teams settings ready values use exact { teams } shape without legacy array fallback", async () => {
+    const repoRoot = await createTempRepo("dpo-host-settings-shape-");
+    tempDirs.push(repoRoot);
+    process.env.BATON_CONFIG_DIR = path.join(repoRoot, ".dpo-test-config");
+    const customTeam = {
+      ...structuredClone(DEFAULT_LOGICAL_TEAMS[0]!),
+      id: "host-settings-team",
+      name: "Host Settings Team",
+    };
+    const hostValues = { teams: [customTeam] };
+    expect(TeamsSettingsSchema.safeParse(hostValues).success).toBe(true);
+    expect(TeamsSettingsSchema.safeParse([customTeam]).success).toBe(false);
+    expect(Object.keys(hostValues)).toEqual(["teams"]);
+
+    const mock = createMockServerContext();
+    const wrappedServer = {
+      ...mock.server,
+      registerSettings(def: { id: string; scope: string; version: number }) {
+        if (def.id === "teams") {
+          const handle = {
+            def,
+            read: async () => ({
+              status: "ready" as const,
+              revision: "host-settings-rev-1",
+              values: hostValues,
+            }),
+          };
+          mock.settings.set(def.id, handle);
+          return handle;
+        }
+        return mock.server.registerSettings(def);
+      },
+    };
+    const cleanup = contributeServer(wrappedServer as never);
+    try {
+      const read = (await Promise.resolve().then(() =>
+        mock.handlers.get(orchTeamsReadRpc.name)!({}, { paseo: mock.paseo }),
+      )) as {
+        source: string;
+        revision: string;
+        teams: Array<{ id?: string; name: string }>;
+      };
+      expect(read.source).toBe("settings");
+      expect(read.teams).toEqual(hostValues.teams);
+      expect(read.teams[0]).toMatchObject({
+        id: "host-settings-team",
+        name: "Host Settings Team",
+      });
+      expect(read.revision).toBeTruthy();
     } finally {
       cleanup();
     }
@@ -534,7 +670,6 @@ describe("Paseo plugin bridge, hooks, RPCs, manifest & boundary audits", () => {
       sweepIntervalMs: 0,
       livenessPolicy: { maxL1Reminders: 2, zeroByteStallMs: 1000, idleGraceMs: 100 },
       loadTeams: async () => ({ "default-dev": makeTopology() }),
-      loadRoutes: async () => makeRouteProfile(),
     });
     const router = new ToolRouter(engine);
     await engine.start();
@@ -547,6 +682,8 @@ describe("Paseo plugin bridge, hooks, RPCs, manifest & boundary audits", () => {
       mode: "contract",
       gate: "risk-gate",
       captainRef,
+      // This lifecycle fixture seeds one business task directly rather than exercising an L3 wave.
+      testAuthorExempt: true,
     });
 
     // Seed active task + member + active lease + pending merge entry
@@ -819,7 +956,6 @@ describe("Paseo plugin bridge, hooks, RPCs, manifest & boundary audits", () => {
       mergeQueue,
       sweepIntervalMs: 0,
       loadTeams: async () => ({ "default-dev": makeTopology() }),
-      loadRoutes: async () => makeRouteProfile(),
     });
     await engine.start();
 
@@ -827,12 +963,7 @@ describe("Paseo plugin bridge, hooks, RPCs, manifest & boundary audits", () => {
     registerOrchestratorRpcHandlers(mock.server as never, {
       engine,
       teamsSettings: mock.server.registerSettings({
-        id: "logical-teams",
-        scope: "host",
-        version: 1,
-      }) as never,
-      routesSettings: mock.server.registerSettings({
-        id: "host-routes",
+        id: "teams",
         scope: "host",
         version: 1,
       }) as never,
@@ -997,30 +1128,14 @@ describe("Paseo plugin bridge, hooks, RPCs, manifest & boundary audits", () => {
       ),
     ).rejects.toMatchObject({ code: "ERR_CONFLICT" });
 
-    const routesRead = (await mock.handlers.get(orchRoutesReadRpc.name)!({}, { paseo: mock.paseo })) as {
-      source: string;
-    };
-    expect(routesRead.source).toBe("defaults");
-
-    const routesSave = (await mock.handlers.get(orchRoutesSaveRpc.name)!(
-      { profile: DEFAULT_HOST_ROUTE_PROFILE },
-      { paseo: mock.paseo },
-    )) as { saved: boolean };
-    expect(routesSave.saved).toBe(true);
+    const legacyModeInput = { action: "set_mode", runId: run.runId, mode: "delegation" };
+    expect(OrchRunControlInputSchema.safeParse(legacyModeInput).success).toBe(false);
     await expect(
       Promise.resolve().then(() =>
-        mock.handlers.get(orchRoutesSaveRpc.name)!(
-          { profile: DEFAULT_HOST_ROUTE_PROFILE, revision: null },
-          { paseo: mock.paseo },
-        ),
+        mock.handlers.get(orchRunControlRpc.name)!(legacyModeInput, { paseo: mock.paseo }),
       ),
-    ).rejects.toMatchObject({ code: "ERR_CONFLICT" });
-
-    const modeRes = (await mock.handlers.get(orchRunControlRpc.name)!(
-      { action: "set_mode", runId: run.runId, mode: "delegation" },
-      { paseo: mock.paseo },
-    )) as { action: string; run: { mode: string } };
-    expect(modeRes.run.mode).toBe("delegation");
+    ).rejects.toMatchObject({ code: "ERR_CONTRACT_VIOLATION" });
+    expect((await engine.getRun(run.runId))!.mode).toBe("contract");
 
     const strategyRes = (await mock.handlers.get(orchRunControlRpc.name)!(
       { action: "set_merge_strategy", runId: run.runId, mergeStrategy: "merge" },
@@ -1416,7 +1531,6 @@ describe("Paseo plugin bridge, hooks, RPCs, manifest & boundary audits", () => {
       mergeQueue,
       sweepIntervalMs: 0,
       loadTeams: async () => ({ "default-dev": makeTopology() }),
-      loadRoutes: async () => makeRouteProfile(),
     });
     const router = new ToolRouter(engine);
     await engine.start();
@@ -1599,7 +1713,6 @@ describe("Paseo plugin bridge, hooks, RPCs, manifest & boundary audits", () => {
       mergeQueue,
       sweepIntervalMs: 0,
       loadTeams: async () => ({ "default-dev": makeTopology() }),
-      loadRoutes: async () => makeRouteProfile(),
     });
     const router = new ToolRouter(engine);
     await engine.start();
@@ -1608,6 +1721,25 @@ describe("Paseo plugin bridge, hooks, RPCs, manifest & boundary audits", () => {
     const createdCalls: Array<{ workspaceId: string; options: Record<string, unknown> }> = [];
     const paseoWithWorkspaces = {
       ...mock.paseo,
+      providers: {
+        snapshot: async () => ({
+          entries: [
+            {
+              provider: "antigravity",
+              enabled: true,
+              status: "ready",
+              models: [
+                {
+                  id: "gemini-4-neon",
+                  label: "Gemini 4 Neon",
+                  isSelectable: true,
+                  thinkingOptions: [{ id: "high" }],
+                },
+              ],
+            },
+          ],
+        }),
+      },
       workspaces: {
         list: async () => ({
           entries: [
@@ -1683,7 +1815,6 @@ describe("Paseo plugin bridge, hooks, RPCs, manifest & boundary audits", () => {
       "orch_merge",
       "orch_message",
       "orch_note",
-      "orch_role",
       "orch_run",
       "orch_status",
       "orch_tasks",
@@ -1879,8 +2010,9 @@ describe("Paseo plugin bridge, hooks, RPCs, manifest & boundary audits", () => {
         worktrees: wt,
         verifier: new KernelVerifier(git),
         mergeQueue: new MergeQueue(git, wt, tmp),
-        loadTeams: async () => ({}),
-        loadRoutes: async () => ({ hosts: { local: { role: "coordinator" } }, tiers: {} } as never),
+        loadTeams: async () => ({
+          "mixed-team": makeTopology({ id: "mixed-team", name: "mixed-team" }),
+        }),
         sweepIntervalMs: 0,
       });
       const run = await engine.createRun({
@@ -1899,7 +2031,6 @@ describe("Paseo plugin bridge, hooks, RPCs, manifest & boundary audits", () => {
             members: {
               "engineer-1": {
                 role: "engineer-1",
-                tier: "dev",
                 agentRef: mem.agentRef,
                 transportMode: "proxy-relay",
                 state: "working",
@@ -2051,7 +2182,7 @@ describe("Paseo plugin bridge, hooks, RPCs, manifest & boundary audits", () => {
     }
   });
 
-  it("shares tool metadata with @baton/protocol and wraps 8 captain + 5 member tools", () => {
+  it("shares tool metadata with @baton/protocol and wraps 7 captain + 5 member tools", () => {
     const fakeRouter = {} as ToolRouter;
     const captainTools = createCaptainAgentTools(fakeRouter);
     const memberTools = createMemberAgentTools(fakeRouter);
@@ -2059,7 +2190,7 @@ describe("Paseo plugin bridge, hooks, RPCs, manifest & boundary audits", () => {
     expect(CAPTAIN_TOOL_METADATA).toBe(PROTOCOL_CAPTAIN_TOOL_METADATA);
     expect(MEMBER_TOOL_METADATA).toBe(PROTOCOL_MEMBER_TOOL_METADATA);
 
-    expect(captainTools).toHaveLength(8);
+    expect(captainTools).toHaveLength(7);
     expect(captainTools.map((t) => t.name)).toEqual([...CAPTAIN_TOOL_NAMES]);
     expect(captainTools.map((t) => t.name)).toContain("orch_note");
     expect(captainTools.map((t) => t.name)).not.toContain("orch_board");
@@ -2148,7 +2279,6 @@ describe("Paseo plugin bridge, hooks, RPCs, manifest & boundary audits", () => {
         verifier: new KernelVerifier(git),
         mergeQueue: new MergeQueue(git, wt, tmp),
         loadTeams: async () => ({}),
-        loadRoutes: async () => ({ hosts: { local: { role: "coordinator" } }, tiers: {} } as never),
         sweepIntervalMs: 0,
       });
       const spy = vi.spyOn(engine, "handleHostEvent").mockResolvedValue(undefined);
@@ -2265,7 +2395,6 @@ describe("Paseo plugin bridge, hooks, RPCs, manifest & boundary audits", () => {
       mergeQueue,
       sweepIntervalMs: 0,
       loadTeams: async () => ({ "default-dev": makeTopology() }),
-      loadRoutes: async () => makeRouteProfile(),
     });
     await engine.start();
 
@@ -2315,18 +2444,6 @@ describe("Paseo plugin bridge, hooks, RPCs, manifest & boundary audits", () => {
       version: 1,
       id: "wst-rpc-1",
       baseTemplate: "default-dev",
-      profile: {
-        agentProfileId: "prof-neon",
-        agentProfileName: "Captain Neon",
-        provider: "antigravity",
-        model: "gemini-4-neon",
-        modeId: "agent",
-        thinkingOptionId: "high",
-        featureValues: { fast: true },
-        options: { temperature: 0.1 },
-        systemPrompt: "Be concise.",
-        notes: "Workspace profile note",
-      },
       topology: makeTopology({
         name: "ws-custom-team",
         description: "Workspace tailored topology",
@@ -2524,7 +2641,7 @@ describe("Paseo plugin bridge, hooks, RPCs, manifest & boundary audits", () => {
     await engine.stop();
   });
 
-  it("maps orch.catalog profiles safely and creates Captains from workspace profile with global fallback", async () => {
+  it("maps orch.catalog native profiles safely and resolves Captain launch from flat ready providers or native profileId", async () => {
     const repoRoot = await createTempRepo("dpo-ws-catalog-cap-");
     tempDirs.push(repoRoot);
     const store = new FsStore(path.join(repoRoot, ".orchestrator", "runs"));
@@ -2541,26 +2658,26 @@ describe("Paseo plugin bridge, hooks, RPCs, manifest & boundary audits", () => {
       mergeQueue,
       sweepIntervalMs: 0,
       loadTeams: async () => ({ "default-dev": makeTopology() }),
-      loadRoutes: async () => makeRouteProfile(),
     });
     await engine.start();
+    const antCaps = {
+      supportsReasoningEffort: true,
+      supportsToolPolicies: true,
+      supportsMcpServers: true,
+      supportsAppendSystemPrompt: true,
+    };
+    driver.addProvider({
+      hostId: "local",
+      provider: "antigravity",
+      ready: true,
+      models: [{ id: "gemini-4-neon", label: "Gemini 4 Neon" }],
+      capabilities: antCaps,
+    });
 
     const wsConfig: WorkspaceTeamConfig = {
       version: 1,
       id: "wst-cap-42",
       baseTemplate: "default-dev",
-      profile: {
-        agentProfileId: "prof-cap-1",
-        agentProfileName: "Workspace Captain",
-        provider: "antigravity",
-        model: "gemini-4-neon",
-        modeId: "agent",
-        thinkingOptionId: "xhigh",
-        featureValues: { streaming: true },
-        options: { maxTokens: 8192 },
-        systemPrompt: "Workspace captain extra prompt",
-        notes: "Bound to ws-cap",
-      },
       topology: makeTopology({
         name: "ws-team-alpha",
         description: "Alpha workspace team",
@@ -2568,10 +2685,40 @@ describe("Paseo plugin bridge, hooks, RPCs, manifest & boundary audits", () => {
         defaultGate: "auto",
         mergeStrategy: "merge",
         language: "en",
-        orchestratorTier: "lead",
       }),
       createdAt: 1_735_300_000_000,
       updatedAt: 1_735_300_000_000,
+    };
+    const profileConfig: WorkspaceTeamConfig = {
+      ...wsConfig,
+      id: "wst-cap-profile",
+      topology: {
+        ...wsConfig.topology,
+        defaultCaptainProfileId: "prof-cap-1",
+      },
+    };
+    const missingProfileConfig: WorkspaceTeamConfig = {
+      ...profileConfig,
+      id: "wst-cap-missing-profile",
+      topology: {
+        ...wsConfig.topology,
+        defaultCaptainProfileId: "prof-missing",
+      },
+    };
+    const nativeCaptainProfile = {
+      id: "prof-cap-1",
+      name: "Workspace Captain",
+      icon: "rocket",
+      color: "#0088ff",
+      provider: "antigravity",
+      model: "gemini-4-neon",
+      modeId: "agent",
+      thinkingOptionId: "xhigh",
+      featureValues: { streaming: true },
+      options: { maxTokens: 8192 },
+      systemPrompt: "Workspace captain extra prompt",
+      notes: "Bound to ws-cap",
+      mcpServers: { windows: { type: "http", url: "http://windows.test/mcp" } },
     };
 
     const mock = createMockServerContext();
@@ -2589,20 +2736,7 @@ describe("Paseo plugin bridge, hooks, RPCs, manifest & boundary audits", () => {
           return {
             config: {
               agentProfiles: [
-                {
-                  id: "prof-cap-1",
-                  name: "Workspace Captain",
-                  icon: "rocket",
-                  color: "#0088ff",
-                  provider: "antigravity",
-                  model: "gemini-4-neon",
-                  modeId: "agent",
-                  thinkingOptionId: "xhigh",
-                  featureValues: { streaming: true },
-                  options: { maxTokens: 8192 },
-                  systemPrompt: "Workspace captain extra prompt",
-                  notes: "Bound to ws-cap",
-                },
+                nativeCaptainProfile,
                 {
                   // Invalid entry (missing provider) should be skipped
                   id: "bad-prof",
@@ -2648,10 +2782,17 @@ describe("Paseo plugin bridge, hooks, RPCs, manifest & boundary audits", () => {
 
     registerOrchestratorRpcHandlers(mock.server as never, { engine });
 
-    // 1. orch.catalog maps valid agentProfiles and safely skips invalid / failing reads
+    // 1. orch.catalog maps valid native agentProfiles and safely skips invalid / failing reads
     const catalogHandler = mock.handlers.get(orchCatalogRpc.name)!;
     const cat = (await catalogHandler({}, { paseo: buildPaseo("ws-cap", true) })) as {
-      profiles: Array<{ id: string; provider: string; model?: string; thinkingOptionId?: string }>;
+      profiles: Array<{
+        id: string;
+        provider: string;
+        model?: string;
+        thinkingOptionId?: string;
+        systemPrompt?: string;
+        mcpServers?: unknown;
+      }>;
     };
     expect(cat.profiles).toHaveLength(1);
     expect(cat.profiles[0]).toMatchObject({
@@ -2667,6 +2808,7 @@ describe("Paseo plugin bridge, hooks, RPCs, manifest & boundary audits", () => {
       options: { maxTokens: 8192 },
       systemPrompt: "Workspace captain extra prompt",
       notes: "Bound to ws-cap",
+      mcpServers: nativeCaptainProfile.mcpServers,
     });
 
     configShouldThrow = true;
@@ -2676,17 +2818,20 @@ describe("Paseo plugin bridge, hooks, RPCs, manifest & boundary audits", () => {
     expect(catFallback.profiles).toEqual([]);
     configShouldThrow = false;
 
-    // 2. orch.captain.create uses workspace profile + sets orchestrator.teamConfigId
+    // 2. Captain without profileId selects the ready flat provider/model and sets orchestrator.teamConfigId
     const createHandler = mock.handlers.get(orchCaptainCreateRpc.name)!;
-    await createHandler({ workspaceId: "ws-cap" }, { paseo: buildPaseo("ws-cap", true) });
+    const flatResult = (await createHandler(
+      { workspaceId: "ws-cap" },
+      { paseo: buildPaseo("ws-cap", true) },
+    )) as { ok: boolean; provider: string; model: string };
+    expect(flatResult).toMatchObject({
+      ok: true,
+      provider: "antigravity",
+      model: "gemini-4-neon",
+    });
     expect(createdCalls[0]?.options).toMatchObject({
       config: {
         provider: "antigravity/gemini-4-neon",
-        modeId: "agent",
-        thinkingOptionId: "xhigh",
-        featureValues: { streaming: true },
-        options: { maxTokens: 8192 },
-        systemPrompt: "Workspace captain extra prompt",
       },
       labels: {
         orchestrator: "captain",
@@ -2703,6 +2848,17 @@ describe("Paseo plugin bridge, hooks, RPCs, manifest & boundary audits", () => {
         "orchestrator.teamConfigId": "wst-cap-42",
       },
     });
+    const flatLabels = createdCalls[0]?.options.labels as Record<string, unknown>;
+    const flatMetadata = createdCalls[0]?.options.metadata as Record<string, unknown>;
+    expect(flatLabels["orchestrator.captainProfileId"]).toBeUndefined();
+    expect(flatMetadata["orchestrator.captainProfileId"]).toBeUndefined();
+    const cfg0 = createdCalls[0]?.options.config as Record<string, unknown>;
+    expect(cfg0.modeId).toBeUndefined();
+    expect(cfg0.thinkingOptionId).toBeUndefined();
+    expect(cfg0.featureValues).toBeUndefined();
+    expect(cfg0.options).toBeUndefined();
+    expect(cfg0.systemPrompt).toBeUndefined();
+    expect(cfg0.mcpServers).toBeUndefined();
 
     // 3. No workspace config -> falls back to global defaults without teamConfigId
     await createHandler({ workspaceId: "ws-global" }, { paseo: buildPaseo("ws-global", false) });
@@ -2725,7 +2881,7 @@ describe("Paseo plugin bridge, hooks, RPCs, manifest & boundary audits", () => {
     expect(mismatchMeta["orchestrator.team"]).toBe("mixed-team");
     expect(mismatchMeta["orchestrator.teamConfigId"]).toBeUndefined();
 
-    // 5. With live providers.snapshot matching workspace profile, thinking option is validated and kept
+    // 5. Without profileId, thinking is validated against the live ready provider snapshot and kept
     const paseoWithSnapshot = {
       ...buildPaseo("ws-cap", true),
       providers: {
@@ -2748,23 +2904,28 @@ describe("Paseo plugin bridge, hooks, RPCs, manifest & boundary audits", () => {
         }),
       },
     };
-    await createHandler({ workspaceId: "ws-cap" }, { paseo: paseoWithSnapshot });
+    await createHandler(
+      { workspaceId: "ws-cap", thinking: "xhigh" },
+      { paseo: paseoWithSnapshot },
+    );
     expect(createdCalls[3]?.options).toMatchObject({
       config: {
         provider: "antigravity/gemini-4-neon",
-        modeId: "agent",
         thinkingOptionId: "xhigh",
-        featureValues: { streaming: true },
-        options: { maxTokens: 8192 },
-        systemPrompt: "Workspace captain extra prompt",
       },
       metadata: {
         "orchestrator.teamConfigId": "wst-cap-42",
       },
     });
+    const snapCfg = createdCalls[3]?.options.config as Record<string, unknown>;
+    expect(snapCfg.modeId).toBeUndefined();
+    expect(snapCfg.thinkingOptionId).toBe("xhigh");
+    expect(snapCfg.featureValues).toBeUndefined();
+    expect(snapCfg.options).toBeUndefined();
+    expect(snapCfg.systemPrompt).toBeUndefined();
 
-    // 6. Workspace profile without model uses its own provider model and never
-    // mixes the global planner route model/reasoningEffort across providers.
+    // 6. Workspace topology defaultCaptainProfileId copies every native AgentProfile
+    // field without replacing its systemPrompt, and binds the selected profileId.
     const capabilities = {
       supportsReasoningEffort: true,
       supportsToolPolicies: true,
@@ -2778,31 +2939,75 @@ describe("Paseo plugin bridge, hooks, RPCs, manifest & boundary audits", () => {
       models: [{ id: "gemini-4-neon", label: "Gemini 4 Neon" }],
       capabilities,
     });
-    const noModelConfig: WorkspaceTeamConfig = {
-      ...wsConfig,
-      id: "wst-cap-nomodel",
-      profile: {
-        ...wsConfig.profile,
-        model: undefined,
-        thinkingOptionId: undefined,
-      },
-    };
-    await createHandler(
+    const beforeProfileCaptain = createdCalls.length;
+    const profileResult = (await createHandler(
       { workspaceId: "ws-cap" },
-      { paseo: buildPaseo("ws-cap", true, noModelConfig) },
-    );
-    const noModelConfigOut = createdCalls[4]?.options.config as Record<string, unknown>;
-    expect(noModelConfigOut).toMatchObject({
+      { paseo: buildPaseo("ws-cap", true, profileConfig) },
+    )) as { ok: boolean; provider: string; model: string };
+    expect(profileResult).toMatchObject({
+      ok: true,
+      provider: "antigravity",
+      model: "gemini-4-neon",
+    });
+    const profileOptions = createdCalls[beforeProfileCaptain]?.options as Record<string, unknown>;
+    expect(profileOptions.labels).toMatchObject({
+      orchestrator: "captain",
+      "orchestrator.team": "ws-team-alpha",
+      "orchestrator.teamConfigId": "wst-cap-profile",
+      "orchestrator.captainProfileId": "prof-cap-1",
+    });
+    expect(profileOptions.metadata).toMatchObject({
+      "orchestrator.captain": true,
+      "orchestrator.teamConfigId": "wst-cap-profile",
+      "orchestrator.captainProfileId": "prof-cap-1",
+      "hostId": "local",
+    });
+    expect(profileOptions.config).toEqual({
       provider: "antigravity/gemini-4-neon",
+      thinkingOptionId: "xhigh",
       modeId: "agent",
       featureValues: { streaming: true },
       options: { maxTokens: 8192 },
       systemPrompt: "Workspace captain extra prompt",
+      mcpServers: nativeCaptainProfile.mcpServers,
     });
-    expect(noModelConfigOut.thinkingOptionId).toBeUndefined();
+    expect((profileOptions.config as Record<string, unknown>).systemPrompt).toBe(
+      nativeCaptainProfile.systemPrompt,
+    );
 
-    // 7. Cross-provider fallback drops provider-specific profile fields and
-    // falls back to the global planner primary route semantics.
+    // 7. Missing native profileId (or unreadable config) rejects ERR_ROLE_UNRESOLVED
+    // and never falls back to a ready provider/model or first-provider default.
+    const beforeMissingProfile = createdCalls.length;
+    await expect(
+      Promise.resolve().then(() =>
+        createHandler(
+          { workspaceId: "ws-cap" },
+          { paseo: buildPaseo("ws-cap", true, missingProfileConfig) },
+        ),
+      ),
+    ).rejects.toMatchObject({ code: "ERR_ROLE_UNRESOLVED" });
+    await expect(
+      Promise.resolve().then(() =>
+        createHandler(
+          { workspaceId: "ws-cap", profileId: "prof-missing" },
+          { paseo: buildPaseo("ws-cap", true) },
+        ),
+      ),
+    ).rejects.toMatchObject({ code: "ERR_ROLE_UNRESOLVED" });
+    configShouldThrow = true;
+    await expect(
+      Promise.resolve().then(() =>
+        createHandler(
+          { workspaceId: "ws-cap" },
+          { paseo: buildPaseo("ws-cap", true, profileConfig) },
+        ),
+      ),
+    ).rejects.toMatchObject({ code: "ERR_ROLE_UNRESOLVED" });
+    configShouldThrow = false;
+    expect(createdCalls).toHaveLength(beforeMissingProfile);
+
+    // 8. With only openai ready, flat ready provider selection uses the first ready
+    // catalog entry with no profile-derived fields or route fallback.
     driver.addProvider({
       hostId: "local",
       provider: "openai",
@@ -2823,8 +3028,8 @@ describe("Paseo plugin bridge, hooks, RPCs, manifest & boundary audits", () => {
     const crossProviderConfig = crossProviderOptions.config as Record<string, unknown>;
     expect(crossProviderConfig).toMatchObject({
       provider: "openai/gpt-5",
-      thinkingOptionId: "high",
     });
+    expect(crossProviderConfig.thinkingOptionId).toBeUndefined();
     expect(crossProviderConfig.modeId).toBeUndefined();
     expect(crossProviderConfig.featureValues).toBeUndefined();
     expect(crossProviderConfig.options).toBeUndefined();
@@ -2852,7 +3057,6 @@ describe("Paseo plugin bridge, hooks, RPCs, manifest & boundary audits", () => {
       mergeQueue,
       sweepIntervalMs: 0,
       loadTeams: async () => globalTeams,
-      loadRoutes: async () => makeRouteProfile(),
     });
     const router = new ToolRouter(engine);
     await engine.start();
@@ -2861,22 +3065,11 @@ describe("Paseo plugin bridge, hooks, RPCs, manifest & boundary audits", () => {
       version: 1,
       id: "wst-hook-1",
       baseTemplate: "default-dev",
-      profile: { provider: "antigravity", model: "gemini-4-neon" },
       topology: makeTopology({
         name: "ws-special-team",
         description: "WORKSPACE_CATALOG_DESC_TOKEN",
         defaultMode: "contract",
         defaultGate: "auto",
-        anchors: [
-          {
-            role: "architect",
-            tier: "lead",
-            singleton: true,
-            isolation: "read-only",
-            toolPolicy: "read-only",
-            instructions: "MEMBER_SNAPSHOT_PROMPT_TOKEN",
-          },
-        ],
       }),
       createdAt: 1_735_300_000_000,
       updatedAt: 1_735_300_000_000,
@@ -2948,7 +3141,7 @@ describe("Paseo plugin bridge, hooks, RPCs, manifest & boundary audits", () => {
           labels: {
             orchestrator: "member",
             "orchestrator.run": run.runId,
-            "orchestrator.role": "architect",
+            "orchestrator.role": "engineer",
           },
           metadata: {},
           capabilities: {
@@ -2964,7 +3157,9 @@ describe("Paseo plugin bridge, hooks, RPCs, manifest & boundary audits", () => {
       },
       { paseo: mock.paseo },
     )) as { appendSystemPrompt: string[] };
-    expect(memRes.appendSystemPrompt.join("\n")).toContain("MEMBER_SNAPSHOT_PROMPT_TOKEN");
+    const memPrompt = memRes.appendSystemPrompt.join("\n");
+    expect(memPrompt).toContain("engineer");
+    expect(memPrompt).toContain("Implements task slices and flushes work incrementally.");
 
     // 3. Binding note does not mix workspace defaults when metadata names another team
     const mismatchRes = (await openHook(
@@ -3023,7 +3218,6 @@ describe("Paseo plugin bridge, hooks, RPCs, manifest & boundary audits", () => {
       mergeQueue,
       sweepIntervalMs: 0,
       loadTeams: async () => ({ "default-dev": makeTopology() }),
-      loadRoutes: async () => makeRouteProfile(),
     });
     await engine.start();
 
@@ -3095,6 +3289,25 @@ describe("Paseo plugin bridge, hooks, RPCs, manifest & boundary audits", () => {
         list: async () => [],
       },
       hosts: { list: async () => ({ self: { id: "local", label: "Local" }, hosts: [] }) },
+      providers: {
+        snapshot: async () => ({
+          entries: [
+            {
+              provider: "openai",
+              enabled: true,
+              status: "ready",
+              models: [
+                {
+                  id: "gpt-5",
+                  label: "GPT-5",
+                  isSelectable: true,
+                  thinkingOptions: [{ id: "high" }],
+                },
+              ],
+            },
+          ],
+        }),
+      },
     };
 
     const mock = createMockServerContext();
@@ -3118,7 +3331,6 @@ describe("Paseo plugin bridge, hooks, RPCs, manifest & boundary audits", () => {
         workspaceId: string;
         reply?: string;
         teams?: unknown[];
-        profile?: unknown;
         updated?: boolean;
         turnStatus?: string;
         error?: string;
@@ -3134,7 +3346,6 @@ describe("Paseo plugin bridge, hooks, RPCs, manifest & boundary audits", () => {
         workspaceId: string;
         reply?: string;
         teams?: unknown[];
-        profile?: unknown;
         updated?: boolean;
         turnStatus?: string;
         error?: string;
@@ -3215,7 +3426,6 @@ describe("Paseo plugin bridge, hooks, RPCs, manifest & boundary audits", () => {
       updated: true,
     });
     expect(Array.isArray(job1Done.teams)).toBe(true);
-    expect(job1Done.profile).toBeDefined();
 
     // Now job2 should have acquired the lock and sent its message
     await waitForTurns(1);
@@ -3419,7 +3629,6 @@ describe("Paseo plugin bridge, hooks, RPCs, manifest & boundary audits", () => {
       mergeQueue,
       sweepIntervalMs: 0,
       loadTeams: async () => ({ "default-dev": makeTopology() }),
-      loadRoutes: async () => makeRouteProfile(),
     });
     const router = new ToolRouter(engine);
     await engine.start();
@@ -3440,6 +3649,8 @@ describe("Paseo plugin bridge, hooks, RPCs, manifest & boundary audits", () => {
         gate: "brief-confirm",
         language: "zh",
         repoRoot,
+        // This projection fixture manually seeds one waiting business task below.
+        testAuthorExempt: true,
       },
       captainRef,
     );
@@ -3629,7 +3840,6 @@ describe("Paseo plugin bridge, hooks, RPCs, manifest & boundary audits", () => {
       mergeQueue,
       sweepIntervalMs: 0,
       loadTeams: async () => ({ "default-dev": makeTopology() }),
-      loadRoutes: async () => makeRouteProfile(),
     });
     const router = new ToolRouter(engine);
     await engine.start();
@@ -3881,258 +4091,51 @@ describe("Paseo plugin bridge, hooks, RPCs, manifest & boundary audits", () => {
     expect(mock.disposed).toContain("chat-footer:captain-standby");
   });
 
-  it("F-01 / F-03: orch.routes.read and index.server.ts loadRoutes adapt defaults only when no custom config or routes.yaml exists", async () => {
-    const repoRoot = await createTempRepo("dpo-cua-r1-routes-");
-    const fakeHome = await fs.mkdtemp(path.join(os.tmpdir(), "dpo-cua-r1-home-"));
-    tempDirs.push(repoRoot, fakeHome);
-    const origHome = process.env.HOME;
-    const origUserProfile = process.env.USERPROFILE;
-    const origXdgConfig = process.env.XDG_CONFIG_HOME;
-
-    try {
-      process.env.HOME = fakeHome;
-      process.env.USERPROFILE = fakeHome;
-      process.env.XDG_CONFIG_HOME = path.join(fakeHome, ".config");
-      process.env.ORCH_REPO_ROOT = repoRoot;
-      process.env.ORCH_CONFIG_DIR = path.join(repoRoot, ".dpo-test-config");
-      process.env.ORCH_LOG_DIR = path.join(repoRoot, ".dpo-test-logs");
-
-      // 1) orch.routes.read RPC: default adapts to single-provider host, saved custom settings pass through verbatim
-      const store = new FsStore(path.join(repoRoot, ".orchestrator", "runs"));
-      const git = new GitExec();
-      const worktrees = new WorktreeManager(git, repoRoot);
-      const verifier = new KernelVerifier(git);
-      const mergeQueue = new MergeQueue(git, worktrees, repoRoot);
-      const driver = new MockHostDriver();
-      vi.spyOn(driver, "listHosts").mockResolvedValue([
-        {
-          hostId: "local",
-          label: "venti-test",
-          online: true,
-          os: "windows",
-          capabilities: ["windows"],
-        },
-      ]);
-      vi.spyOn(driver, "listProviders").mockResolvedValue([
-        {
-          hostId: "local",
-          provider: "antigravity",
-          ready: true,
-          models: [
-            { id: "gemini-4-neon" },
-            { id: "gemini-helium" },
-            { id: "gemini-4-carbon" },
-          ],
-        },
-      ]);
-      const rpcEngine = new OrchestratorEngine({
-        store,
-        driver,
-        worktrees,
-        verifier,
-        mergeQueue,
-        sweepIntervalMs: 0,
-        loadTeams: async () => ({ "default-dev": makeTopology() }),
-        loadRoutes: async () => makeRouteProfile(),
-      });
-      await rpcEngine.start();
-
-      const rpcMock = createMockServerContext();
-      const defaultRoutesSettings = {
-        def: { id: "host-routes", scope: "host", version: 1 },
-        read: async () => ({ status: "missing" as const, revision: null, values: undefined }),
-      };
-      registerOrchestratorRpcHandlers(rpcMock.server as never, {
-        engine: rpcEngine,
-        routesSettings: defaultRoutesSettings as never,
-      });
-      const defaultRead = (await rpcMock.handlers.get(orchRoutesReadRpc.name)!(
-        {},
-        { paseo: rpcMock.paseo },
-      )) as {
-        source: string;
-        profile: typeof DEFAULT_HOST_ROUTE_PROFILE;
-      };
-      expect(defaultRead.source).toBe("defaults");
-      expect(defaultRead.profile.hosts?.local?.capabilities).toEqual(["windows"]);
-      expect(defaultRead.profile.tiers["planner-fast"]?.primary.provider).toBe("antigravity");
-      expect(defaultRead.profile.tiers["planner-fast"]?.os).toBe("windows");
-      expect(defaultRead.profile.tiers["planner-fast"]?.fallback).toEqual([]);
-      expect(defaultRead.profile.tiers["fast-coder"]?.primary.provider).toBe("antigravity");
-
-      // Custom saved routesSettings containing unavailable provider must NOT be rewritten
-      const customMock = createMockServerContext();
-      const customSettings = {
-        def: { id: "host-routes", scope: "host", version: 1 },
-        read: async () => ({
-          status: "ready" as const,
-          revision: "rev-custom-1",
-          values: DEFAULT_HOST_ROUTE_PROFILE,
-        }),
-      };
-      registerOrchestratorRpcHandlers(customMock.server as never, {
-        engine: rpcEngine,
-        routesSettings: customSettings as never,
-      });
-      const customRead = (await customMock.handlers.get(orchRoutesReadRpc.name)!(
-        {},
-        { paseo: customMock.paseo },
-      )) as {
-        source: string;
-        profile: typeof DEFAULT_HOST_ROUTE_PROFILE;
-      };
-      expect(customRead.source).toBe("settings");
-      expect(customRead.profile.tiers["planner-fast"]?.primary.provider).toBe(
-        "deepseek-harness-native",
-      );
-      expect(customRead.profile.hosts?.local?.capabilities).toEqual(["linux"]);
-      await rpcEngine.stop();
-
-      // 2) index.server.ts loadRoutes() integration:
-      //    capture the real engine instance while avoiding opening a real MCP HTTP port
-      const capturedEngines: OrchestratorEngine[] = [];
-      vi.spyOn(OrchestratorEngine.prototype, "start").mockImplementation(async function (
-        this: OrchestratorEngine,
-      ) {
-        capturedEngines.push(this);
-      });
-      vi.spyOn(OrchestratorEngine.prototype, "stop").mockResolvedValue(undefined);
-      vi.spyOn(PaseoHostDriver.prototype, "listHosts").mockResolvedValue([
-        {
-          hostId: "local",
-          label: "venti-test",
-          online: true,
-          os: "windows",
-          capabilities: ["windows"],
-        },
-      ]);
-      vi.spyOn(PaseoHostDriver.prototype, "listProviders").mockResolvedValue([
-        {
-          hostId: "local",
-          provider: "antigravity",
-          ready: true,
-          models: [
-            { id: "gemini-4-neon" },
-            { id: "gemini-helium" },
-            { id: "gemini-4-carbon" },
-          ],
-        },
-      ]);
-
-      const srvMock = createMockServerContext();
-      // Replace loadRoutes invocation safely by letting cleanup run with no stray MCP port
-      const routesYamlPath = path.join(process.env.ORCH_CONFIG_DIR, "routes.yaml");
-      await fs.mkdir(path.dirname(routesYamlPath), { recursive: true });
-      const srvCleanup = contributeServer(srvMock.server as never);
-      await new Promise((r) => setTimeout(r, 10));
-      const realEngine = capturedEngines[0]!;
-      expect(realEngine).toBeDefined();
-
-      // 2a) No routes.yaml -> adapts DEFAULT_HOST_ROUTE_PROFILE (non-empty tiers, single provider)
-      const adaptedLoaded = await realEngine.deps.loadRoutes();
-      expect(Object.keys(adaptedLoaded.tiers).length).toBe(
-        Object.keys(DEFAULT_HOST_ROUTE_PROFILE.tiers).length,
-      );
-      expect(adaptedLoaded.tiers["planner-fast"]?.primary.provider).toBe("antigravity");
-      expect(adaptedLoaded.tiers["planner-fast"]?.os).toBe("windows");
-      expect(adaptedLoaded.tiers["planner-fast"]?.fallback).toEqual([]);
-      expect(adaptedLoaded.hosts?.local?.capabilities).toEqual(["windows"]);
-
-      // 2b) Valid custom routes.yaml with unavailable provider -> returned verbatim, NOT adapted
-      await fs.writeFile(
-        routesYamlPath,
-        [
-          "version: 1",
-          "tiers:",
-          "  planner-fast:",
-          "    primary:",
-          "      provider: deepseek-harness-native",
-          "      model: byr/deepseek-v4.1-flash-fast",
-          "    host: local",
-          "    os: linux",
-          "",
-        ].join("\n"),
-        "utf8",
-      );
-      const customYamlLoaded = await realEngine.deps.loadRoutes();
-      expect(Object.keys(customYamlLoaded.tiers)).toEqual(["planner-fast"]);
-      expect(customYamlLoaded.tiers["planner-fast"]?.primary.provider).toBe(
-        "deepseek-harness-native",
-      );
-      expect(customYamlLoaded.tiers["planner-fast"]?.os).toBe("linux");
-
-      // 2c) Broken/invalid custom routes.yaml -> returns loaded.profile (tiers: {}), NEVER silently replaced by defaults
-      await fs.writeFile(routesYamlPath, "version: 999\ntiers: not-an-object\n", "utf8");
-      const brokenYamlLoaded = await realEngine.deps.loadRoutes();
-      expect(brokenYamlLoaded.tiers).toEqual({});
-
-      srvCleanup();
-      await new Promise((r) => setTimeout(r, 20));
-
-      // 2d) Startup-captured configDir consistency: if startup resolved ~/.config/orchestrator
-      //     and ~/.config/baton is created later at runtime, loadRoutes() must still read
-      //     routes.yaml from the startup-resolved configDir rather than drifting.
-      const origBatonCfg = process.env.BATON_CONFIG_DIR;
-      const origOrchCfg = process.env.ORCH_CONFIG_DIR;
-      const driftHome = await fs.mkdtemp(path.join(os.tmpdir(), "dpo-routes-drift-"));
-      tempDirs.push(driftHome);
-      const legacyCfgDir = path.join(driftHome, ".config", "orchestrator");
-      const batonCfgDir = path.join(driftHome, ".config", "baton");
-      await fs.mkdir(legacyCfgDir, { recursive: true });
-      await fs.writeFile(
-        path.join(legacyCfgDir, "routes.yaml"),
-        [
-          "version: 1",
-          "tiers:",
-          "  planner-fast:",
-          "    primary:",
-          "      provider: deepseek-harness-native",
-          "      model: byr/deepseek-v4.1-flash-fast",
-          "    host: local",
-          "    os: linux",
-          "",
-        ].join("\n"),
-        "utf8",
-      );
-      try {
-        process.env.HOME = driftHome;
-        process.env.USERPROFILE = driftHome;
-        process.env.XDG_CONFIG_HOME = path.join(driftHome, ".config");
-        delete process.env.BATON_CONFIG_DIR;
-        delete process.env.ORCH_CONFIG_DIR;
-
-        capturedEngines.length = 0;
-        const driftSrvMock = createMockServerContext();
-        const driftCleanup = contributeServer(driftSrvMock.server as never);
-        await new Promise((r) => setTimeout(r, 10));
-        const driftEngine = capturedEngines[0]!;
-        expect(driftEngine).toBeDefined();
-
-        // Create ~/.config/baton AFTER startup without routes.yaml
-        await fs.mkdir(batonCfgDir, { recursive: true });
-
-        const driftLoaded = await driftEngine.deps.loadRoutes();
-        expect(Object.keys(driftLoaded.tiers)).toEqual(["planner-fast"]);
-        expect(driftLoaded.tiers["planner-fast"]?.primary.provider).toBe(
-          "deepseek-harness-native",
-        );
-
-        driftCleanup();
-        await new Promise((r) => setTimeout(r, 20));
-      } finally {
-        if (origBatonCfg === undefined) delete process.env.BATON_CONFIG_DIR;
-        else process.env.BATON_CONFIG_DIR = origBatonCfg;
-        if (origOrchCfg === undefined) delete process.env.ORCH_CONFIG_DIR;
-        else process.env.ORCH_CONFIG_DIR = origOrchCfg;
-      }
-    } finally {
-      if (origHome === undefined) delete process.env.HOME;
-      else process.env.HOME = origHome;
-      if (origUserProfile === undefined) delete process.env.USERPROFILE;
-      else process.env.USERPROFILE = origUserProfile;
-      if (origXdgConfig === undefined) delete process.env.XDG_CONFIG_HOME;
-      else process.env.XDG_CONFIG_HOME = origXdgConfig;
-    }
+  it("F-01 / F-03: flat teams settings replace legacy routes RPCs and global MCP settings use host-scoped definitions", async () => {
+    expect(Object.keys(ORCH_RPCS).sort()).toEqual([
+      "orch.approval.resolve",
+      "orch.captain.create",
+      "orch.catalog",
+      "orch.logs.clear",
+      "orch.logs.list",
+      "orch.merge.action",
+      "orch.note.read",
+      "orch.run.control",
+      "orch.run.detail",
+      "orch.runs.list",
+      "orch.task.action",
+      "orch.teams.assist",
+      "orch.teams.assist.apply",
+      "orch.teams.assist.status",
+      "orch.teams.read",
+      "orch.teams.rename",
+      "orch.teams.save",
+      "orch.wake",
+      "orch.workspace-team.read",
+      "orch.workspace-team.save",
+    ]);
+    expect(ORCH_RPCS).not.toHaveProperty("orch.routes.read");
+    expect(ORCH_RPCS).not.toHaveProperty("orch.routes.save");
+    expect(Object.keys(ORCH_SUBSCRIPTIONS)).toEqual(["orch.run.events"]);
+    const repoRoot = await createTempRepo("dpo-flat-settings-");
+    tempDirs.push(repoRoot);
+    process.env.BATON_CONFIG_DIR = path.join(repoRoot, ".dpo-test-config");
+    const mock = createMockServerContext();
+    const cleanup = contributeServer(mock.server as never);
+    expect([...mock.settings.keys()].sort()).toEqual(["mcp", "teams"]);
+    expect(mock.settings.get("teams")!.def).toMatchObject({
+      id: "teams",
+      scope: "host",
+      version: 1,
+    });
+    expect(mock.settings.get("mcp")!.def).toMatchObject({
+      id: "mcp",
+      scope: "host",
+      version: 1,
+    });
+    expect(mock.handlers.has("orch.routes.read")).toBe(false);
+    expect(mock.handlers.has("orch.routes.save")).toBe(false);
+    cleanup();
   });
 
   it("F-02 / F-03: orch.captain.create formats title and ignores cross-workspace captains when list ignores filter", async () => {
@@ -4160,7 +4163,6 @@ describe("Paseo plugin bridge, hooks, RPCs, manifest & boundary audits", () => {
       mergeQueue,
       sweepIntervalMs: 0,
       loadTeams: async () => ({ "default-dev": makeTopology() }),
-      loadRoutes: async () => makeRouteProfile(),
     });
     await engine.start();
 
@@ -4285,7 +4287,7 @@ describe("Paseo plugin bridge, hooks, RPCs, manifest & boundary audits", () => {
     const repoRoot = await createTempRepo("dpo-paseo-023-contrib-");
     tempDirs.push(repoRoot);
     process.env.ORCH_REPO_ROOT = repoRoot;
-    process.env.ORCH_CONFIG_DIR = path.join(repoRoot, ".dpo-test-config");
+    process.env.BATON_CONFIG_DIR = path.join(repoRoot, ".dpo-test-config");
     process.env.ORCH_LOG_DIR = path.join(repoRoot, ".dpo-test-logs");
 
     // 1. Paseo 0.23.0: server.paseo is captured immediately before any hook/RPC runs
@@ -4341,7 +4343,6 @@ describe("Paseo plugin bridge, hooks, RPCs, manifest & boundary audits", () => {
       mergeQueue,
       sweepIntervalMs: 0,
       loadTeams: async () => ({ "default-dev": makeTopology() }),
-      loadRoutes: async () => makeRouteProfile(),
     });
     await engine.start();
 
@@ -4503,174 +4504,24 @@ describe("Paseo plugin bridge, hooks, RPCs, manifest & boundary audits", () => {
     await engine.stop();
   });
 
-  it("1.0.0 mixed-team tiers, upgradeTiers, YAML presets and default routes stay aligned and single-provider adaptive", async () => {
-    const repoRoot = path.resolve(import.meta.dirname, "../../..");
-
-    const expectedRequiredTiers = [
-      "planner-fast",
-      "architect-brain",
-      "core-builder",
-      "fast-coder",
-      "security-principal",
-      "hetero-reviewer",
-      "fast-verifier",
-      "fast-researcher",
-      "merge-integrator",
-      "agy-verifier",
-      "lead-escalated",
-    ];
-    const expectedOptionalTiers = [
-      "windows-ui-tester",
-      "fast-mechanical",
-      "re-mapper",
-      "stall-inspector",
-    ];
-    const expectedAllTiers = [...expectedRequiredTiers, ...expectedOptionalTiers].sort();
-
-    const expectedAnchors = [
-      { role: "architect", tier: "architect-brain", singleton: true, isolation: "shared-soft", toolPolicy: "doc-writer" },
-      { role: "core-reviewer", tier: "architect-brain", singleton: false, isolation: "read-only", toolPolicy: "read-only" },
-      { role: "lead-engineer", tier: "core-builder", singleton: true, isolation: "worktree", toolPolicy: "scoped-writer" },
-      { role: "verifier", tier: "fast-verifier", singleton: false, isolation: "worktree", toolPolicy: "test-runner" },
-      { role: "reviewer", tier: "hetero-reviewer", singleton: false, isolation: "read-only", toolPolicy: "read-only" },
-      { role: "integrator", tier: "merge-integrator", singleton: true, isolation: "worktree", toolPolicy: "merge-integrator" },
-    ];
-
-    const expectedDynamicRoles = [
-      { pattern: "engineer-*", tier: "fast-coder", upgradeTiers: ["core-builder", "lead-escalated"], isolation: "worktree", toolPolicy: "scoped-writer", maxInstances: 4 },
-      { pattern: "mechanical-*", tier: "fast-mechanical", upgradeTiers: ["fast-coder"], isolation: "worktree", toolPolicy: "scoped-writer", maxInstances: 2 },
-      { pattern: "verifier-*", tier: "fast-verifier", upgradeTiers: ["agy-verifier", "architect-brain"], isolation: "worktree", toolPolicy: "test-runner", maxInstances: 2 },
-      { pattern: "debugger", tier: "fast-verifier", upgradeTiers: ["agy-verifier", "architect-brain"], isolation: "worktree", toolPolicy: "scoped-writer", maxInstances: 1 },
-      { pattern: "researcher-*", tier: "fast-researcher", upgradeTiers: ["hetero-reviewer", "architect-brain"], isolation: "read-only", toolPolicy: "read-only", maxInstances: 3 },
-      { pattern: "principal", tier: "security-principal", upgradeTiers: [], isolation: "read-only", toolPolicy: "read-only", maxInstances: 1 },
-      { pattern: "windows-ui-tester-*", tier: "windows-ui-tester", upgradeTiers: [], isolation: "remote-env", toolPolicy: "test-runner", maxInstances: 1 },
-      { pattern: "re-mapper-*", tier: "re-mapper", upgradeTiers: ["architect-brain", "security-principal"], isolation: "read-only", toolPolicy: "read-only", maxInstances: 2 },
-    ];
-
-    const assertTopologyShape = (topology: typeof DEFAULT_MIXED_TEAM) => {
-      expect(topology.orchestratorTier).toBe("follow-session");
-      expect(Object.keys(topology.tiers).sort()).toEqual(expectedAllTiers);
-      for (const tier of expectedRequiredTiers) {
-        expect(topology.tiers[tier]?.optional).toBe(false);
-      }
-      for (const tier of expectedOptionalTiers) {
-        expect(topology.tiers[tier]?.optional).toBe(true);
-      }
-      expect(
-        topology.anchors.map(({ role, tier, singleton, isolation, toolPolicy }) => ({
-          role,
-          tier,
-          singleton,
-          isolation,
-          toolPolicy,
-        })),
-      ).toEqual(expectedAnchors);
-      expect(
-        topology.dynamicRoles.map(({ pattern, tier, upgradeTiers, isolation, toolPolicy, maxInstances }) => ({
-          pattern,
-          tier,
-          upgradeTiers,
-          isolation,
-          toolPolicy,
-          maxInstances,
-        })),
-      ).toEqual(expectedDynamicRoles);
-    };
-
-    assertTopologyShape(DEFAULT_MIXED_TEAM);
-    assertTopologyShape(DEFAULT_AGY_TEAM);
-
-    // YAML preset parses cleanly and equals the built-in mixed-team schema
-    const loadedTeams = await loadTeamTopologies(repoRoot);
-    expect(loadedTeams.errors).toEqual([]);
-    const yamlMixedTeam = loadedTeams.teams["mixed-team"];
-    expect(yamlMixedTeam).toBeDefined();
-    assertTopologyShape(yamlMixedTeam!);
-    expect(yamlMixedTeam).toEqual(DEFAULT_MIXED_TEAM);
-
-    // docs/routes.example.yaml parses cleanly and matches DEFAULT_HOST_ROUTE_PROFILE
-    // across all non-optional tiers
-    const exampleRoutes = await loadHostRouteProfile(
-      path.join(repoRoot, "docs", "routes.example.yaml"),
-    );
-    expect(exampleRoutes.errors).toEqual([]);
-    for (const tier of expectedRequiredTiers) {
-      expect(DEFAULT_HOST_ROUTE_PROFILE.tiers[tier]).toBeDefined();
-      expect(exampleRoutes.profile.tiers[tier]).toEqual(
-        DEFAULT_HOST_ROUTE_PROFILE.tiers[tier],
-      );
+  it("1.0.0 flat standard team keeps direct role provider/model bindings without tiers, presets or route profiles", async () => {
+    const standard = DEFAULT_LOGICAL_TEAMS[0]!;
+    expect((standard as Record<string, unknown>).tiers).toBeUndefined();
+    expect((standard as Record<string, unknown>).anchors).toBeUndefined();
+    expect((standard as Record<string, unknown>).rolePresets).toBeUndefined();
+    expect((standard as Record<string, unknown>).upgradeTiers).toBeUndefined();
+    expect(standard.roles.length).toBeGreaterThan(0);
+    for (const role of standard.roles) {
+      expect(role.provider.length).toBeGreaterThan(0);
+      expect(role.model.length).toBeGreaterThan(0);
+      expect(role.maxConcurrency).toBeGreaterThan(0);
+      expect(Array.isArray(role.enabledInModes)).toBe(true);
     }
-    for (const tier of expectedOptionalTiers) {
-      expect(DEFAULT_HOST_ROUTE_PROFILE.tiers[tier]).toBeUndefined();
-    }
-
-    // hetero-reviewer must remain cross-vendor/distinct from fast-coder and fast-researcher
-    // and use a distinct model family from core-builder / architect-brain
-    const heteroPrimary = DEFAULT_HOST_ROUTE_PROFILE.tiers["hetero-reviewer"]!.primary;
-    const fastCoderPrimary = DEFAULT_HOST_ROUTE_PROFILE.tiers["fast-coder"]!.primary;
-    const fastResearcherPrimary = DEFAULT_HOST_ROUTE_PROFILE.tiers["fast-researcher"]!.primary;
-    expect(heteroPrimary.provider).not.toBe(fastCoderPrimary.provider);
-    expect(heteroPrimary.provider).not.toBe(fastResearcherPrimary.provider);
-    expect(heteroPrimary.model).not.toBe(fastCoderPrimary.model);
-    expect(heteroPrimary.model).not.toBe(fastResearcherPrimary.model);
-    expect(heteroPrimary.model).not.toBe(DEFAULT_HOST_ROUTE_PROFILE.tiers["core-builder"]!.primary.model);
-    expect(heteroPrimary.model).not.toBe(DEFAULT_HOST_ROUTE_PROFILE.tiers["architect-brain"]!.primary.model);
-
-    // Zero validation errors/warnings across built-in teams, YAML preset, and route profiles
-    for (const topology of [DEFAULT_MIXED_TEAM, DEFAULT_AGY_TEAM, yamlMixedTeam!]) {
-      expect(validateTopologyAgainstRoutes(topology, DEFAULT_HOST_ROUTE_PROFILE)).toEqual([]);
-      expect(validateTopologyAgainstRoutes(topology, exampleRoutes.profile)).toEqual([]);
-    }
-
-    // Single-provider antigravity host (venti-test) adapts cleanly with 0 warnings;
-    // keep gemini-4-neon out of index 0 to verify same-provider fallback promotion
-    const ventiHosts = mergeCatalogHostsWithProviders(
-      [{ hostId: "local", online: true, os: "windows", capabilities: ["windows"] }],
-      [
-        {
-          hostId: "local",
-          provider: "antigravity",
-          ready: true,
-          models: [
-            { id: "gemini-helium" },
-            { id: "gemini-4-carbon" },
-            { id: "gemini-4-neon" },
-          ],
-        },
-      ],
-    );
-    const adapted = adaptDefaultRouteProfileToHosts(DEFAULT_HOST_ROUTE_PROFILE, ventiHosts);
-    const readyVentiModels = new Set(["gemini-4-neon", "gemini-helium", "gemini-4-carbon"]);
-    expect(Object.keys(adapted.tiers).sort()).toEqual([...expectedRequiredTiers].sort());
-    expect(adapted.tiers["hetero-reviewer"]?.primary).toEqual({
-      provider: "antigravity",
-      model: "gemini-4-neon",
-      reasoningEffort: "high",
-    });
-    expect(adapted.tiers["hetero-reviewer"]?.fallback).toEqual([]);
-    for (const tier of expectedRequiredTiers) {
-      const route = adapted.tiers[tier]!;
-      expect(route.primary.provider).toBe("antigravity");
-      expect(readyVentiModels.has(route.primary.model)).toBe(true);
-      expect(route.os).toBe("windows");
-      for (const fb of route.fallback) {
-        expect(fb.provider).toBe("antigravity");
-        expect(readyVentiModels.has(fb.model)).toBe(true);
-        expect(fb.model).not.toBe(route.primary.model);
-      }
-    }
-    expect(adapted.hosts?.local?.capabilities).toEqual(["windows"]);
-    for (const topology of [DEFAULT_MIXED_TEAM, DEFAULT_AGY_TEAM, yamlMixedTeam!]) {
-      expect(validateTopologyAgainstRoutes(topology, adapted)).toEqual([]);
-    }
-
-    // resolveTierRoute() succeeds for all 11 non-optional tiers across default, example and adapted profiles
-    for (const profile of [DEFAULT_HOST_ROUTE_PROFILE, exampleRoutes.profile, adapted]) {
-      for (const tier of expectedRequiredTiers) {
-        const resolved = resolveTierRoute(DEFAULT_MIXED_TEAM, profile, tier);
-        expect(resolved.ok).toBe(true);
-      }
-    }
+    const reviewer = standard.roles.find((role) => role.id === "reviewer")!;
+    expect(reviewer.permissions).toBe("read-only");
+    expect(reviewer.allowBash).not.toBe(true);
+    const specialist = standard.roles.find((role) => role.id === "specialist")!;
+    expect(specialist.enabledInModes).toEqual([]);
   });
 
   it("buildSessionBindingNote uses real teamName field and exact orch_run(create) example (zh & en)", () => {
@@ -4724,8 +4575,9 @@ describe("Paseo plugin bridge, hooks, RPCs, manifest & boundary audits", () => {
         worktrees: wt,
         verifier: new KernelVerifier(git),
         mergeQueue: new MergeQueue(git, wt, tmp),
-        loadTeams: async () => ({ "agy-team": DEFAULT_AGY_TEAM }),
-        loadRoutes: async () => DEFAULT_HOST_ROUTE_PROFILE,
+        loadTeams: async () => ({
+          "agy-team": makeTopology({ id: "agy-team", name: "agy-team" }),
+        }),
         sweepIntervalMs: 0,
       });
       await engine.start();
@@ -4895,7 +4747,7 @@ describe("Paseo plugin bridge, hooks, RPCs, manifest & boundary audits", () => {
         expect(String(badTaskPayload.hint)).toContain("tasks.0.title");
         expect(String(badTaskPayload.hint)).toContain("orch_tasks(add)");
 
-        // Legacy `team` alias penetrates flat schema and creates a run successfully.
+        // Legacy `team` alias is rejected with a clear error; flat `teamName` creates the run.
         const parsedAlias = orchRunTool.input.parse({
           action: "create",
           team: "agy-team",
@@ -4903,21 +4755,33 @@ describe("Paseo plugin bridge, hooks, RPCs, manifest & boundary audits", () => {
           gate: "auto",
         });
         const aliasRes = await orchRunTool.execute(parsedAlias, ctx);
-        expect(aliasRes.isError).toBeUndefined();
-        expect((aliasRes.structuredContent as { teamName: string }).teamName).toBe(
+        expect(aliasRes.isError).toBe(true);
+        const aliasPayload = aliasRes.structuredContent as Record<string, unknown>;
+        expect(aliasPayload.code).toBe("ERR_CONTRACT_VIOLATION");
+        expect(String(aliasPayload.message)).toContain("Legacy field \"team\" is no longer accepted on orch_run(create)");
+        const parsedCreate = orchRunTool.input.parse({
+          action: "create",
+          teamName: "agy-team",
+          mode: "team",
+          gate: "auto",
+        });
+        const createRes = await orchRunTool.execute(parsedCreate, ctx);
+        expect(createRes.isError).toBeUndefined();
+        expect((createRes.structuredContent as { teamName: string }).teamName).toBe(
           "agy-team",
         );
 
-        // Forbidden toolPolicy override is NOT stripped by flat schema.
+        // Legacy runOverlay tier fields are not silently stripped; ToolRouter rejects
+        // them instead of applying a hidden model/tool-policy override.
         const parsedPolicy = orchRunTool.input.parse(rawOverlayInput);
         const policyRes = await orchRunTool.execute(parsedPolicy, ctx);
         expect(policyRes.isError).toBe(true);
-        expect((policyRes.structuredContent as Record<string, unknown>).code).toBe(
-          "ERR_CONTRACT_VIOLATION",
-        );
-        expect(String((policyRes.structuredContent as Record<string, unknown>).message)).toContain(
-          "toolPolicy",
-        );
+        const policyPayload = policyRes.structuredContent as Record<string, unknown>;
+        expect(policyPayload.code).toBe("ERR_CONTRACT_VIOLATION");
+        const policyMessage = String(policyPayload.message);
+        expect(policyMessage).toContain("Legacy runOverlay field(s) tiers");
+        expect(policyMessage).toContain("not run overlays");
+        expect(policyMessage).toContain("flat team role");
       } finally {
         await engine.stop().catch(() => undefined);
       }

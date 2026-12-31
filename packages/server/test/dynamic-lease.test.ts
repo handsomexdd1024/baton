@@ -16,7 +16,6 @@ import {
 import type {
   AgentRef,
   AttemptLease,
-  HostRouteProfile,
   MemberRecord,
   TaskContract,
   TeamTopology,
@@ -39,8 +38,8 @@ import {
 } from "@baton/server";
 import {
   makeMember,
-  makeRouteProfile,
   makeTaskInput,
+  makeTeamRole,
   makeTopology,
 } from "../../core/test/fixtures.js";
 
@@ -105,76 +104,55 @@ async function createTempRepo(prefix: string): Promise<string> {
 }
 
 function makeB2Topology(): TeamTopology {
-  const base = makeTopology();
-  return {
-    ...base,
+  return makeTopology({
     maxActiveMembers: 10,
-    dynamicRoles: [
-      ...base.dynamicRoles,
-      {
-        pattern: "reviewer-*",
-        tier: "reviewer",
-        upgradeTiers: [],
-        maxInstances: 3,
-        isolation: "read-only",
-        toolPolicy: "read-only",
-        instructions: "Independent review.",
-      },
-      {
-        pattern: "researcher-*",
-        tier: "dev",
-        upgradeTiers: [],
-        maxInstances: 2,
-        isolation: "read-only",
-        toolPolicy: "read-only",
-        instructions: "Research tasks.",
-      },
-      {
-        pattern: "windows-ui-tester-*",
-        tier: "dev",
-        upgradeTiers: [],
-        maxInstances: 2,
-        isolation: "read-only",
-        toolPolicy: "read-only",
-        instructions: "Continuous Windows UI verification.",
-      },
-    ],
-  };
-}
-
-function makeB2Routes(opts?: {
-  devProvider?: string;
-  devModel?: string;
-  reviewerProvider?: string;
-  reviewerModel?: string;
-}): HostRouteProfile {
-  const base = makeRouteProfile();
-  return {
-    ...base,
-    tiers: {
-      ...base.tiers,
-      dev: {
-        ...base.tiers.dev!,
-        transportMode: "direct-mcp",
+    roles: [
+      makeTeamRole({
+        id: "engineer",
+        permissions: "write",
+        allowBash: true,
         maxConcurrency: 4,
-        primary: {
-          provider: opts?.devProvider ?? "antigravity",
-          model: opts?.devModel ?? "gemini-helium",
-          reasoningEffort: "high",
-        },
-      },
-      reviewer: {
-        ...base.tiers.reviewer!,
-        transportMode: "direct-mcp",
+        enabledInModes: ["delegation", "team", "contract"],
+        provider: "antigravity",
+        model: "gemini-helium",
+        thinking: "high",
+        whenToUse: "Implementation via direct-mcp.",
+      }),
+      makeTeamRole({
+        id: "researcher",
+        permissions: "read-only",
+        allowBash: false,
+        maxConcurrency: 2,
+        enabledInModes: ["delegation", "team", "contract"],
+        provider: "antigravity",
+        model: "gemini-helium",
+        thinking: "high",
+        whenToUse: "Research tasks.",
+      }),
+      makeTeamRole({
+        id: "reviewer",
+        permissions: "read-only",
+        allowBash: false,
         maxConcurrency: 3,
-        primary: {
-          provider: opts?.reviewerProvider ?? "deepseek-harness-native",
-          model: opts?.reviewerModel ?? "byr/deepseek-v4.1-flash",
-          reasoningEffort: "high",
-        },
-      },
-    },
-  };
+        enabledInModes: ["delegation", "team", "contract"],
+        provider: "deepseek-harness-native",
+        model: "byr/deepseek-v4.1-flash",
+        thinking: "high",
+        whenToUse: "Independent review.",
+      }),
+      makeTeamRole({
+        id: "windows-ui-tester",
+        permissions: "read-only",
+        allowBash: false,
+        maxConcurrency: 2,
+        enabledInModes: ["delegation", "team", "contract"],
+        provider: "antigravity",
+        model: "gemini-helium",
+        thinking: "high",
+        whenToUse: "Continuous Windows UI verification.",
+      }),
+    ],
+  });
 }
 
 function archiveCallsFor(driver: MockHostDriver, ref?: AgentRef): AgentRef[] {
@@ -214,7 +192,6 @@ describe("1.1.0 B2: ActiveLeaseRegistry, direct-mcp dynamic sessions, 5-gate hot
   });
 
   async function createRig(opts?: {
-    routes?: HostRouteProfile;
     now?: () => number;
     withHttp?: boolean;
   }) {
@@ -244,7 +221,7 @@ describe("1.1.0 B2: ActiveLeaseRegistry, direct-mcp dynamic sessions, 5-gate hot
       workspaceId: "ws-b2",
       title: "captain",
       cwd: null,
-      endpoint: { provider: "openai", model: "gpt-5" },
+      endpoint: { host: "local", provider: "openai", model: "gpt-5" },
       systemPrompt: "captain",
       initialPrompt: "",
       env: {},
@@ -264,7 +241,6 @@ describe("1.1.0 B2: ActiveLeaseRegistry, direct-mcp dynamic sessions, 5-gate hot
       captainDebounceMs: 0,
       ...(opts?.now ? { now: opts.now } : {}),
       loadTeams: async () => ({ "default-dev": makeB2Topology() }),
-      loadRoutes: async () => opts?.routes ?? makeB2Routes(),
     });
     await engine.start();
     closers.push(async () => {
@@ -304,6 +280,7 @@ describe("1.1.0 B2: ActiveLeaseRegistry, direct-mcp dynamic sessions, 5-gate hot
       mode: "contract",
       gate: "auto",
       captainRef: rig.captainRef,
+      testAuthorExempt: true,
       integrationSmokeCommands: ['node -e "process.exit(0)"'],
     });
     await rig.router.callCaptainTool(
@@ -607,11 +584,12 @@ describe("1.1.0 B2: ActiveLeaseRegistry, direct-mcp dynamic sessions, 5-gate hot
       }),
     ).toMatchObject({ eligible: false, failedGate: 1 });
 
+    // Legacy fallback endpoint is not a hot-reuse gate anymore: flat role binding is direct and
+    // extra fallbackEndpoint input is ignored without affecting eligibility.
     expect(
       evaluateIdleReuseEligibility({
         captainRef,
         existingMember: engMember,
-        fallbackEndpoint: { provider: "openai", model: "gpt-5" },
         transportMode: "direct-mcp",
         session: makeSession(),
         targetCwd: "/repo/wt/t1",
@@ -619,7 +597,7 @@ describe("1.1.0 B2: ActiveLeaseRegistry, direct-mcp dynamic sessions, 5-gate hot
         tasks,
         now,
       }),
-    ).toMatchObject({ eligible: false, failedGate: 1 });
+    ).toMatchObject({ eligible: true });
 
     expect(
       evaluateIdleReuseEligibility({
@@ -1046,6 +1024,7 @@ describe("1.1.0 B2: ActiveLeaseRegistry, direct-mcp dynamic sessions, 5-gate hot
           makeTaskInput({
             id: "t-slice-rev",
             kind: "review",
+            reviewQuorum: 1,
             title: "Review Slice 1",
             role: "reviewer-1",
             reviewedTaskId: "t-slice",
@@ -1521,40 +1500,7 @@ describe("1.1.0 B2: ActiveLeaseRegistry, direct-mcp dynamic sessions, 5-gate hot
     expect(archiveCallsFor(rig.driver, rev1Ref)).toHaveLength(1);
     expect(archiveCallsFor(rig.driver, rev2Ref)).toHaveLength(1);
 
-    // Also verify retire & close revoke sessions synchronously
-    await rig.router.callCaptainTool(
-      "orch_tasks",
-      {
-        action: "add",
-        runId: run.runId,
-        tasks: [
-          makeTaskInput({
-            id: "t-retire-probe",
-            kind: "research",
-            title: "Probe",
-            role: "researcher-1",
-            isolation: "read-only",
-            inScope: [],
-            verifyCommands: [],
-          }),
-        ],
-      },
-      rig.captainRef,
-    );
-    const s3 = (await rig.engine.getRun(run.runId))!;
-    const resRef = s3.members["researcher-1"]!.agentRef;
-    expect(rig.engine.leaseRegistry.isSessionRevoked(resRef)).toBe(false);
-
-    const retired = await routeCaptainTool(
-      rig.engine,
-      "orch_role",
-      { action: "retire", runId: run.runId, role: "researcher-1", reason: "done" },
-      rig.captainRef,
-    );
-    expect(retired.isError).toBeFalsy();
-    expect(rig.engine.leaseRegistry.isSessionRevoked(resRef)).toBe(true);
-
-    // Spawn another task then close run -> revokes its session too
+    // Run close lifecycle revokes all active member sessions synchronously and retires members.
     await rig.router.callCaptainTool(
       "orch_tasks",
       {
@@ -1565,6 +1511,15 @@ describe("1.1.0 B2: ActiveLeaseRegistry, direct-mcp dynamic sessions, 5-gate hot
             id: "t-close-probe",
             kind: "research",
             title: "Close probe",
+            role: "researcher-1",
+            isolation: "read-only",
+            inScope: [],
+            verifyCommands: [],
+          }),
+          makeTaskInput({
+            id: "t-close-probe-2",
+            kind: "research",
+            title: "Close probe 2",
             role: "researcher-2",
             isolation: "read-only",
             inScope: [],
@@ -1575,7 +1530,9 @@ describe("1.1.0 B2: ActiveLeaseRegistry, direct-mcp dynamic sessions, 5-gate hot
       rig.captainRef,
     );
     const s4 = (await rig.engine.getRun(run.runId))!;
+    const resRef = s4.members["researcher-1"]!.agentRef;
     const res2Ref = s4.members["researcher-2"]!.agentRef;
+    expect(rig.engine.leaseRegistry.isSessionRevoked(resRef)).toBe(false);
     expect(rig.engine.leaseRegistry.isSessionRevoked(res2Ref)).toBe(false);
     const closed = await routeCaptainTool(
       rig.engine,
@@ -1584,7 +1541,11 @@ describe("1.1.0 B2: ActiveLeaseRegistry, direct-mcp dynamic sessions, 5-gate hot
       rig.captainRef,
     );
     expect(closed.isError).toBeFalsy();
+    expect(rig.engine.leaseRegistry.isSessionRevoked(resRef)).toBe(true);
     expect(rig.engine.leaseRegistry.isSessionRevoked(res2Ref)).toBe(true);
+    const s5 = (await rig.engine.getRun(run.runId))!;
+    expect(s5.status).toBe("closed");
+    expect(Object.values(s5.members).every((member) => member.state === "retired")).toBe(true);
   });
 
   it("does not revoke or archive a participant that still holds another active lease on terminal merge enqueue", async () => {
@@ -1607,6 +1568,7 @@ describe("1.1.0 B2: ActiveLeaseRegistry, direct-mcp dynamic sessions, 5-gate hot
           makeTaskInput({
             id: "t-prot-rev",
             kind: "review",
+            reviewQuorum: 1,
             title: "Review protected slice",
             role: "reviewer-1",
             reviewedTaskId: "t-prot",
@@ -1889,7 +1851,7 @@ describe("1.1.0 B2: ActiveLeaseRegistry, direct-mcp dynamic sessions, 5-gate hot
         (ev) => ev.type === "lease.revoked" && ev.reason === "idle_reuse_send_failed",
       ),
     ).toBe(true);
-    expect(rig.engine.concurrency.activeCount("dev")).toBe(1);
+    expect(rig.engine.concurrency.activeCount("researcher")).toBe(1);
   });
 
   // ── B2 repair-r1 regression tests ──────────────────────────────────────────
@@ -1926,6 +1888,7 @@ describe("1.1.0 B2: ActiveLeaseRegistry, direct-mcp dynamic sessions, 5-gate hot
           makeTaskInput({
             id: "t-slice-1-rev",
             kind: "review",
+            reviewQuorum: 1,
             title: "Review Slice 1",
             role: "reviewer-1",
             reviewedTaskId: "t-slice-1",
@@ -1947,6 +1910,7 @@ describe("1.1.0 B2: ActiveLeaseRegistry, direct-mcp dynamic sessions, 5-gate hot
           makeTaskInput({
             id: "t-slice-2-rev",
             kind: "review",
+            reviewQuorum: 1,
             title: "Review Slice 2",
             role: "reviewer-1",
             reviewedTaskId: "t-slice-2",
@@ -2006,7 +1970,7 @@ describe("1.1.0 B2: ActiveLeaseRegistry, direct-mcp dynamic sessions, 5-gate hot
     const postPass = (await rig.engine.getRun(run.runId))!;
     expect(postPass.members["engineer-1"]!.state).not.toBe("retired");
     expect(postPass.members["reviewer-1"]!.state).not.toBe("retired");
-    expect(postPass.members["engineer-1"]!.tier).toBe("dev");
+    expect(postPass.members["engineer-1"]!.role).toBe("engineer-1");
     expect(rig.engine.isAgentIntentionallyArchived(engRef1)).toBe(true);
     expect(rig.engine.isAgentIntentionallyArchived(revRef1)).toBe(true);
 
@@ -2095,6 +2059,7 @@ describe("1.1.0 B2: ActiveLeaseRegistry, direct-mcp dynamic sessions, 5-gate hot
           makeTaskInput({
             id: "t-slice-1-rev",
             kind: "review",
+            reviewQuorum: 1,
             title: "Review Slice 1",
             role: "reviewer-1",
             reviewedTaskId: "t-slice-1",
@@ -2223,6 +2188,7 @@ describe("1.1.0 B2: ActiveLeaseRegistry, direct-mcp dynamic sessions, 5-gate hot
           makeTaskInput({
             id: "t-h2-rev",
             kind: "review",
+            reviewQuorum: 1,
             title: "Review H2",
             role: "reviewer-1",
             reviewedTaskId: "t-h2",
@@ -2428,55 +2394,65 @@ describe("1.1.0 B2: ActiveLeaseRegistry, direct-mcp dynamic sessions, 5-gate hot
     expect(revText).not.toContain(publicId);
   });
 
-  it("B2-M2: orch_role(spawn/upgrade) on direct-mcp tier issues msess_* session with mcpEndpoint and avoids double-spawn", async () => {
+  it("B2-M2: task dispatch on a direct-mcp flat role issues msess_* session with global MCP endpoint and avoids double-spawn", async () => {
     const rig = await createRig();
     const run = await startActiveRun(rig, "run-b2-m2-role-spawn");
 
-    const spawned = await routeCaptainTool(
+    const added = await routeCaptainTool(
       rig.engine,
-      "orch_role",
+      "orch_tasks",
       {
-        action: "spawn",
+        action: "add",
         runId: run.runId,
-        role: "researcher-1",
-        tier: "dev",
+        tasks: [
+          makeTaskInput({
+            id: "t-m2-a",
+            kind: "research",
+            title: "Direct MCP research",
+            role: "researcher-1",
+            isolation: "read-only",
+            inScope: ["."],
+            verifyCommands: [],
+          }),
+        ],
       },
       rig.captainRef,
     );
-    expect(spawned.isError, spawned.text).toBeFalsy();
+    expect(added.isError, added.text).toBeFalsy();
     const spawnCalls = spawnCallsForRole(rig.driver, "researcher-1");
     expect(spawnCalls).toHaveLength(1);
     expect(spawnCalls[0]!.spec.mcpEndpoint?.bearerToken).toMatch(/^msess_.+\..+$/);
     const s1 = (await rig.engine.getRun(run.runId))!;
     const ref1 = s1.members["researcher-1"]!.agentRef;
     const sess1 = rig.engine.leaseRegistry.getSessionByAgent(ref1)!;
-    expect(sess1.activeLease).toBeNull();
+    expect(sess1.activeLease?.taskId).toBe("t-m2-a");
     expect(sess1.revoked).toBe(false);
     expect(archiveCallsFor(rig.driver, ref1)).toHaveLength(0);
 
-    // Upgrade researcher-1 to reviewer tier (also direct-mcp): issues new session & revokes old
-    const upgraded = await routeCaptainTool(
+    // A second ready task for the busy same role must not double-spawn or replace the session.
+    const again = await routeCaptainTool(
       rig.engine,
-      "orch_role",
+      "orch_tasks",
       {
-        action: "upgrade",
+        action: "add",
         runId: run.runId,
-        role: "researcher-1",
-        targetTier: "reviewer",
-        reason: "need reviewer tier",
+        tasks: [
+          makeTaskInput({
+            id: "t-m2-b",
+            kind: "research",
+            title: "Busy role probe",
+            role: "researcher-1",
+            isolation: "read-only",
+            inScope: ["."],
+            verifyCommands: [],
+          }),
+        ],
       },
       rig.captainRef,
     );
-    expect(upgraded.isError, upgraded.text).toBeFalsy();
-    const afterUpgradeSpawns = spawnCallsForRole(rig.driver, "researcher-1");
-    expect(afterUpgradeSpawns).toHaveLength(2);
-    expect(afterUpgradeSpawns[1]!.spec.mcpEndpoint?.bearerToken).toMatch(/^msess_.+\..+$/);
-    const s2 = (await rig.engine.getRun(run.runId))!;
-    const ref2 = s2.members["researcher-1"]!.agentRef;
-    expect(rig.engine.leaseRegistry.resolveSession(sess1.sessionId)?.revoked).toBe(true);
-    expect(rig.engine.leaseRegistry.getSessionByAgent(ref2)?.activeLease).toBeNull();
-    expect(rig.engine.leaseRegistry.getSessionByAgent(ref2)?.revoked).toBe(false);
-    expect(archiveCallsFor(rig.driver, ref2)).toHaveLength(0);
+    expect(again.isError, again.text).toBeFalsy();
+    expect(spawnCallsForRole(rig.driver, "researcher-1")).toHaveLength(1);
+    expect(rig.engine.leaseRegistry.getSessionByAgent(ref1)?.revoked).toBe(false);
   });
 
   it("B2-M3: leaseRegistry is not mutated when persistAndEmit fails on park/unpark/cancel/pauseRun", async () => {
@@ -2591,10 +2567,8 @@ describe("1.1.0 B2: ActiveLeaseRegistry, direct-mcp dynamic sessions, 5-gate hot
     });
   });
 
-  it("B2-R2-H1(a): reassign on maxConcurrency:1 tier releases slot and aborts before advanceRun so task dispatches immediately", async () => {
-    const routes = makeB2Routes();
-    routes.tiers.dev!.maxConcurrency = 1;
-    const rig = await createRig({ routes });
+  it("B2-R2-H1(a): reassign on a flat maxConcurrency pool releases slot and aborts before advanceRun so task dispatches immediately", async () => {
+    const rig = await createRig();
     const run = await startActiveRun(rig, "run-b2-r2-h1-reassign");
 
     await rig.router.callCaptainTool(
@@ -2630,9 +2604,9 @@ describe("1.1.0 B2: ActiveLeaseRegistry, direct-mcp dynamic sessions, 5-gate hot
       order.push("abortAgent");
       return origAbort(ref);
     });
-    const origRelease = rig.engine.releaseLeaseTier.bind(rig.engine);
-    vi.spyOn(rig.engine, "releaseLeaseTier").mockImplementation((attemptId) => {
-      order.push(`releaseLeaseTier:${attemptId}`);
+    const origRelease = rig.engine.releaseLeaseRole.bind(rig.engine);
+    vi.spyOn(rig.engine, "releaseLeaseRole").mockImplementation((attemptId) => {
+      order.push(`releaseLeaseRole:${attemptId}`);
       return origRelease(attemptId);
     });
     const origUnbind = rig.engine.leaseRegistry.unbindByAttempt.bind(rig.engine.leaseRegistry);
@@ -2661,9 +2635,9 @@ describe("1.1.0 B2: ActiveLeaseRegistry, direct-mcp dynamic sessions, 5-gate hot
     expect(res.isError, res.text).toBeFalsy();
 
     expect(order.indexOf("abortAgent")).toBeGreaterThanOrEqual(0);
-    expect(order.indexOf(`releaseLeaseTier:${oldAttemptId}`)).toBeGreaterThan(order.indexOf("abortAgent"));
+    expect(order.indexOf(`releaseLeaseRole:${oldAttemptId}`)).toBeGreaterThan(order.indexOf("abortAgent"));
     expect(order.indexOf(`unbindByAttempt:${oldAttemptId}`)).toBeGreaterThan(order.indexOf("abortAgent"));
-    expect(order.indexOf("advanceRun")).toBeGreaterThan(order.indexOf(`releaseLeaseTier:${oldAttemptId}`));
+    expect(order.indexOf("advanceRun")).toBeGreaterThan(order.indexOf(`releaseLeaseRole:${oldAttemptId}`));
     expect(order.indexOf("advanceRun")).toBeGreaterThan(order.indexOf(`unbindByAttempt:${oldAttemptId}`));
 
     const after = (await rig.engine.getRun(run.runId))!;
@@ -2676,9 +2650,7 @@ describe("1.1.0 B2: ActiveLeaseRegistry, direct-mcp dynamic sessions, 5-gate hot
   });
 
   it("B2-R2-H1(b): cancelling active direct-mcp researcher-* task unbinds session before advanceRun so queued task hot-reuses same agent/msess_*", async () => {
-    const routes = makeB2Routes();
-    routes.tiers.dev!.maxConcurrency = 1;
-    const rig = await createRig({ routes });
+    const rig = await createRig();
     const run = await startActiveRun(rig, "run-b2-r2-h1-cancel-reuse");
 
     await rig.router.callCaptainTool(
@@ -2745,10 +2717,8 @@ describe("1.1.0 B2: ActiveLeaseRegistry, direct-mcp dynamic sessions, 5-gate hot
     expect(sessAfter.activeLease?.attemptId).toBe(after.tasks["t-r2"]!.activeAttemptId);
   });
 
-  it("B2-R2-M1: persist failure on upgrade/retire/close keeps concurrency slots; upgrade archives oldAgent before advanceRun; retire suppresses agent_closed alert", async () => {
-    const routes = makeB2Routes();
-    routes.tiers.dev!.maxConcurrency = 1;
-    const rig = await createRig({ routes });
+  it("B2-R2-M1: persist failure on run close keeps concurrency slots; close lifecycle releases and archives members before suppressing agent_closed alert", async () => {
+    const rig = await createRig();
     const run = await startActiveRun(rig, "run-b2-r2-m1");
 
     await rig.router.callCaptainTool(
@@ -2771,48 +2741,9 @@ describe("1.1.0 B2: ActiveLeaseRegistry, direct-mcp dynamic sessions, 5-gate hot
       rig.captainRef,
     );
 
-    const releaseSpy = vi.spyOn(rig.engine, "releaseLeaseTier");
+    const releaseSpy = vi.spyOn(rig.engine, "releaseLeaseRole");
 
-    // 1a. persistAndEmit failure on upgrade does NOT release concurrency slot
-    const failUpgradePersist = vi
-      .spyOn(rig.engine, "persistAndEmit")
-      .mockRejectedValueOnce(new Error("disk full"));
-    const badUpgrade = await routeCaptainTool(
-      rig.engine,
-      "orch_role",
-      {
-        action: "upgrade",
-        runId: run.runId,
-        role: "researcher-1",
-        targetTier: "reviewer",
-        reason: "try upgrade",
-      },
-      rig.captainRef,
-    );
-    failUpgradePersist.mockRestore();
-    expect(badUpgrade.isError).toBe(true);
-    expect(releaseSpy).not.toHaveBeenCalled();
-
-    // 1b. persistAndEmit failure on retire does NOT release concurrency slot
-    const failRetirePersist = vi
-      .spyOn(rig.engine, "persistAndEmit")
-      .mockRejectedValueOnce(new Error("disk full"));
-    const badRetire = await routeCaptainTool(
-      rig.engine,
-      "orch_role",
-      {
-        action: "retire",
-        runId: run.runId,
-        role: "researcher-1",
-        reason: "try retire",
-      },
-      rig.captainRef,
-    );
-    failRetirePersist.mockRestore();
-    expect(badRetire.isError).toBe(true);
-    expect(releaseSpy).not.toHaveBeenCalled();
-
-    // 1c. persistAndEmit failure on run close does NOT release concurrency slot
+    // Persist failure on run close does NOT release concurrency slot.
     const failClosePersist = vi
       .spyOn(rig.engine, "persistAndEmit")
       .mockRejectedValueOnce(new Error("disk full"));
@@ -2830,28 +2761,23 @@ describe("1.1.0 B2: ActiveLeaseRegistry, direct-mcp dynamic sessions, 5-gate hot
     failClosePersist.mockRestore();
     expect(badClose.isError).toBe(true);
     expect(releaseSpy).not.toHaveBeenCalled();
+    expect(rig.engine.concurrency.activeCount("researcher")).toBe(1);
 
-    // 2. Successful upgrade releases tier, revokes & archives oldAgent BEFORE advanceRun
-    const beforeUpgrade = (await rig.engine.getRun(run.runId))!;
-    const oldRef = beforeUpgrade.members["researcher-1"]!.agentRef;
-    const oldAttemptId = beforeUpgrade.tasks["t-m1"]!.activeAttemptId!;
-    const upgradeOrder: string[] = [];
-    const origRelease = releaseSpy.getMockImplementation();
-    releaseSpy.mockImplementation((attemptId) => {
-      upgradeOrder.push(`releaseLeaseTier:${attemptId}`);
-      return origRelease ? origRelease(attemptId) : OrchestratorEngine.prototype.releaseLeaseTier.call(rig.engine, attemptId);
-    });
-    const origRevokeByAgent = rig.engine.leaseRegistry.revokeByAgent.bind(rig.engine.leaseRegistry);
-    vi.spyOn(rig.engine.leaseRegistry, "revokeByAgent").mockImplementation((ref, reason, now) => {
-      if (ref.agentId === oldRef.agentId) upgradeOrder.push("revokeByAgent:old");
-      return origRevokeByAgent(ref, reason, now);
+    // Successful close releases the role slot and revokes/archives the agent via Run lifecycle.
+    releaseSpy.mockRestore();
+    const beforeClose = (await rig.engine.getRun(run.runId))!;
+    const ref2 = beforeClose.members["researcher-1"]!.agentRef;
+    const closeOrder: string[] = [];
+    let emitClosedOnArchive = true;
+    const origRelease = rig.engine.releaseLeaseRole.bind(rig.engine);
+    vi.spyOn(rig.engine, "releaseLeaseRole").mockImplementation((attemptId) => {
+      closeOrder.push(`releaseLeaseRole:${attemptId}`);
+      return origRelease(attemptId);
     });
     const origArchive = rig.driver.archiveAgent.bind(rig.driver);
-    let emitClosedOnArchive = false;
     vi.spyOn(rig.driver, "archiveAgent").mockImplementation(async (ref) => {
-      if (ref.agentId === oldRef.agentId) upgradeOrder.push("archiveAgent:old");
+      closeOrder.push(`archiveAgent:${ref.agentId}`);
       if (emitClosedOnArchive) {
-        upgradeOrder.push(`archiveAgent:${ref.agentId}`);
         await rig.engine.handleHostEvent({
           type: "agent_closed",
           agentRef: ref,
@@ -2860,54 +2786,24 @@ describe("1.1.0 B2: ActiveLeaseRegistry, direct-mcp dynamic sessions, 5-gate hot
       }
       return origArchive(ref);
     });
-    const origAdvance = rig.engine.advanceRun.bind(rig.engine);
-    vi.spyOn(rig.engine, "advanceRun").mockImplementation(async (runId) => {
-      upgradeOrder.push("advanceRun");
-      return origAdvance(runId);
-    });
 
-    const okUpgrade = await routeCaptainTool(
+    const okClose = await routeCaptainTool(
       rig.engine,
-      "orch_role",
+      "orch_run",
       {
-        action: "upgrade",
+        action: "close",
         runId: run.runId,
-        role: "researcher-1",
-        targetTier: "reviewer",
-        reason: "need reviewer",
-      },
-      rig.captainRef,
-    );
-    expect(okUpgrade.isError, okUpgrade.text).toBeFalsy();
-    expect(upgradeOrder.indexOf(`releaseLeaseTier:${oldAttemptId}`)).toBeGreaterThanOrEqual(0);
-    expect(upgradeOrder.indexOf("revokeByAgent:old")).toBeGreaterThanOrEqual(0);
-    expect(upgradeOrder.indexOf("archiveAgent:old")).toBeGreaterThanOrEqual(0);
-    expect(upgradeOrder.indexOf("advanceRun")).toBeGreaterThan(upgradeOrder.indexOf("revokeByAgent:old"));
-    expect(upgradeOrder.indexOf("advanceRun")).toBeGreaterThan(upgradeOrder.indexOf("archiveAgent:old"));
-    expect(rig.engine.isAgentIntentionallyArchived(oldRef)).toBe(true);
-
-    // 3. Retire marks agent intentionally archived AND suppresses agent_closed emitted by archiveAgent
-    const beforeRetire = (await rig.engine.getRun(run.runId))!;
-    const ref2 = beforeRetire.members["researcher-1"]!.agentRef;
-    upgradeOrder.length = 0;
-    emitClosedOnArchive = true;
-    const okRetire = await routeCaptainTool(
-      rig.engine,
-      "orch_role",
-      {
-        action: "retire",
-        runId: run.runId,
-        role: "researcher-1",
+        confirmDisband: true,
         reason: "done",
       },
       rig.captainRef,
     );
-    expect(okRetire.isError, okRetire.text).toBeFalsy();
-    expect(rig.engine.isAgentIntentionallyArchived(ref2)).toBe(true);
-    expect(upgradeOrder.indexOf(`archiveAgent:${ref2.agentId}`)).toBeGreaterThanOrEqual(0);
-    expect(upgradeOrder.indexOf("advanceRun")).toBeGreaterThan(upgradeOrder.indexOf(`archiveAgent:${ref2.agentId}`));
+    expect(okClose.isError, okClose.text).toBeFalsy();
+    expect(rig.engine.concurrency.activeCount("researcher")).toBe(0);
+    expect(closeOrder.indexOf(`archiveAgent:${ref2.agentId}`)).toBeGreaterThanOrEqual(0);
+    expect(closeOrder.some((entry) => entry.startsWith("releaseLeaseRole:"))).toBe(true);
 
-    // Also verify handleHostEvent(agent_closed) ignores retired member even if archived flag is cleared (e.g. post-restart)
+    // handleHostEvent(agent_closed) ignores retired member even if archived flag is cleared (e.g. post-restart).
     rig.engine.clearAgentIntentionallyArchived(ref2);
     await rig.engine.handleHostEvent({
       type: "agent_closed",
@@ -2915,9 +2811,10 @@ describe("1.1.0 B2: ActiveLeaseRegistry, direct-mcp dynamic sessions, 5-gate hot
       at: rig.engine.now(),
     });
 
-    const afterRetire = (await rig.engine.getRun(run.runId))!;
-    expect(afterRetire.members["researcher-1"]?.state).toBe("retired");
-    expect(afterRetire.captainOutbox.some((n) => n.text.includes("[agent_closed]"))).toBe(false);
+    const afterClose = (await rig.engine.getRun(run.runId))!;
+    expect(afterClose.status).toBe("closed");
+    expect(afterClose.members["researcher-1"]?.state).toBe("retired");
+    expect(afterClose.captainOutbox.some((n) => n.text.includes("[agent_closed]"))).toBe(false);
   });
 
   it("B2-R2-M2: hot-reuse withRunLock rejects concurrent member replacement (direct-mcp) and intentional archival (proxy-relay)", async () => {
@@ -3023,9 +2920,7 @@ describe("1.1.0 B2: ActiveLeaseRegistry, direct-mcp dynamic sessions, 5-gate hot
     expect(snapAfterDirect.tasks["t-new"]?.status).toBe("todo");
 
     // (b) proxy-relay concurrent intentional archival between pre-lock check and withRunLock
-    const proxyRoutes = makeB2Routes();
-    proxyRoutes.tiers.dev!.transportMode = "proxy-relay";
-    const rig2 = await createRig({ routes: proxyRoutes });
+        const rig2 = await createRig();
     const run2 = await startActiveRun(rig2, "run-b2-r2-m2-proxy");
     await rig2.router.callCaptainTool(
       "orch_tasks",
