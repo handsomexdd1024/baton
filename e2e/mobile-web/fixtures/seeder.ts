@@ -525,8 +525,10 @@ export function buildSeededActiveRun(options: {
         id: "task-active",
         grade: "contract",
         kind: "implementation",
-        title: "Add compact badge layout",
-        objective: "Ensure tab badges wrap cleanly at 390px width.",
+        title:
+          "Add compact badge layout across narrow mobile command center task cards without overflowing or wrapping identity controls onto extra lines",
+        objective:
+          "Ensure tab badges wrap cleanly at 390px width.\nVerify full prompt text stays hidden while collapsed and renders cleanly after expanding.",
         role: "engineer-2",
         after: [],
         difficulty: "S",

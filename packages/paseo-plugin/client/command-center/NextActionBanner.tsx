@@ -53,7 +53,12 @@ export function NextActionBanner({
     : null;
   const accent = toneBorder(theme, descriptor.tone);
 
-  // Collapsed narrow progress strip when running smoothly, or calm L1/L2 local completion summary.
+  // Hide the redundant smooth-progress strip (progress is already shown in CompactTeamHeader).
+  if (descriptor.kind === "none" && descriptor.titleKey === "banner.runningTitle") {
+    return null;
+  }
+
+  // Calm completion/closed summary strip.
   if (descriptor.kind === "none" || descriptor.kind === "local_done") {
     const isLocalDone = descriptor.kind === "local_done";
     const statusTextColor = isLocalDone

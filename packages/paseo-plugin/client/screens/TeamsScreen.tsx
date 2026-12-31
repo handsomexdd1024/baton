@@ -35,6 +35,7 @@ import {
   orchTeamsSaveRpc,
 } from "../../shared/rpc.js";
 import {
+  REASONING_EFFORTS,
   ReviewPolicySchema,
   TEAM_NAME_MAX_LENGTH,
   resolveEffectiveReviewPolicy,
@@ -60,17 +61,64 @@ const RIGHT_MAX_WIDTH = 680;
 export const WORKBENCH_MODES = ["delegation", "team", "contract"] as const;
 export type WorkbenchMode = (typeof WORKBENCH_MODES)[number];
 
-export const WORKBENCH_THINKING = ["low", "medium", "high", "xhigh"] as const;
+export const WORKBENCH_THINKING = REASONING_EFFORTS;
 export type WorkbenchThinking = (typeof WORKBENCH_THINKING)[number];
 
 export type ThinkingChoice = "none" | WorkbenchThinking;
 export const THINKING_CHOICES: readonly ThinkingChoice[] = [
+  "none",
+  ...WORKBENCH_THINKING,
+];
+
+export const FALLBACK_THINKING_CHOICES: readonly ThinkingChoice[] = [
+  "none",
+  "low",
+  "medium",
+  "high",
+];
+
+export const FALLBACK_XHIGH_THINKING_CHOICES: readonly ThinkingChoice[] = [
   "none",
   "low",
   "medium",
   "high",
   "xhigh",
 ];
+
+const THINKING_ORDER = new Map<string, number>(
+  WORKBENCH_THINKING.map((effort, index) => [effort, index]),
+);
+
+function modelSupportsXHighFallback(modelId: string | undefined): boolean {
+  if (!modelId) return false;
+  const normalized = modelId.trim().toLowerCase();
+  if (!normalized) return false;
+  if (/gemini.*neon|\bneon\b/.test(normalized)) return true;
+  if (/(?:^|[/:-])o[134](?:$|[-._\s])/.test(normalized)) return true;
+  return false;
+}
+
+export function resolveSupportedThinkingChoices(params: {
+  readonly modelId?: string;
+  readonly modelThinkingOptions?: readonly string[];
+  readonly supportsReasoningEffort?: boolean;
+}): readonly ThinkingChoice[] {
+  if (params.supportsReasoningEffort === false) {
+    return ["none"];
+  }
+  const reported = (params.modelThinkingOptions ?? []).filter(
+    (option): option is WorkbenchThinking => VALID_THINKING.has(option),
+  );
+  if (reported.length > 0) {
+    const deduped = [...new Set(reported)].sort(
+      (a, b) => (THINKING_ORDER.get(a) ?? 99) - (THINKING_ORDER.get(b) ?? 99),
+    );
+    return ["none", ...deduped];
+  }
+  return modelSupportsXHighFallback(params.modelId)
+    ? FALLBACK_XHIGH_THINKING_CHOICES
+    : FALLBACK_THINKING_CHOICES;
+}
 
 const MODE_LABEL_KEYS = {
   delegation: "teamWorkbench.modeLabelDelegation",
@@ -82,14 +130,6 @@ const MODE_SHORT_KEYS = {
   team: "teamWorkbench.modeShortTeam",
   contract: "teamWorkbench.modeShortContract",
 } as const;
-const THINKING_LABEL_KEYS = {
-  none: "teamWorkbench.thinkingDefault",
-  low: "teamWorkbench.thinkingLow",
-  medium: "teamWorkbench.thinkingMedium",
-  high: "teamWorkbench.thinkingHigh",
-  xhigh: "teamWorkbench.thinkingXHigh",
-} as const;
-
 const VALID_MODES = new Set<string>(WORKBENCH_MODES);
 const VALID_THINKING = new Set<string>(WORKBENCH_THINKING);
 const VALID_MERGE = new Set<string>(["rebase", "merge"]);
@@ -106,6 +146,8 @@ export interface CatalogHostView {
 export interface CatalogModelView {
   readonly id: string;
   readonly label: string;
+  /** Live provider options; undefined means the catalog cannot supply them. */
+  readonly thinkingOptions?: readonly string[];
 }
 
 export interface CatalogProviderView {
@@ -113,6 +155,7 @@ export interface CatalogProviderView {
   readonly provider: string;
   readonly ready: boolean;
   readonly models: readonly CatalogModelView[];
+  readonly supportsReasoningEffort?: boolean;
 }
 
 export interface CatalogProfileView {
@@ -301,14 +344,36 @@ export function normalizeCatalog(raw: unknown): CatalogView {
         .map((model) => asObject(model))
         .map((model) => {
           const id = asString(model.id) || asString(model.name);
-          return { id, label: asString(model.label) || id };
+          const rawThinkingOptions = model.thinkingOptions;
+          const thinkingOptions =
+            rawThinkingOptions === undefined
+              ? undefined
+              : asArray(rawThinkingOptions)
+                  .map((option) => asString(asObject(option).id).trim())
+                  .filter(
+                    (option, index, options) =>
+                      option.length > 0 && options.indexOf(option) === index,
+                  );
+          return {
+            id,
+            label: asString(model.label) || id,
+            ...(thinkingOptions !== undefined ? { thinkingOptions } : {}),
+          };
         })
         .filter((model) => model.id.length > 0);
+      const capabilities = asObject(entry.capabilities);
+      const supportsReasoningEffort =
+        typeof capabilities.supportsReasoningEffort === "boolean"
+          ? capabilities.supportsReasoningEffort
+          : undefined;
       return {
         hostId: asString(entry.hostId) || "local",
         provider: asString(entry.provider) || asString(entry.id),
         ready: entry.ready === true,
         models,
+        ...(supportsReasoningEffort !== undefined
+          ? { supportsReasoningEffort }
+          : {}),
       };
     })
     .filter((entry) => entry.provider.length > 0);
@@ -1750,6 +1815,22 @@ export function TeamsScreen({ theme, layout }: PluginScreenProps) {
       ) ?? null
     : null;
   const availableModels = selectedProvider?.models ?? [];
+  const selectedModel = selectedRole
+    ? availableModels.find((entry) => entry.id === selectedRole.model)
+    : undefined;
+  const supportedThinkingChoices: readonly ThinkingChoice[] =
+    resolveSupportedThinkingChoices({
+      modelId: selectedRole?.model,
+      modelThinkingOptions: selectedModel?.thinkingOptions,
+      supportsReasoningEffort: selectedProvider?.supportsReasoningEffort,
+    });
+  // Preserve an explicitly saved, now-unsupported value for manual correction;
+  // new selections always come from the live supported list.
+  const currentThinking: ThinkingChoice =
+    selectedRole?.thinking === undefined ? "none" : selectedRole.thinking;
+  const thinkingChoices = supportedThinkingChoices.includes(currentThinking)
+    ? supportedThinkingChoices
+    : [currentThinking, ...supportedThinkingChoices];
   const isProfileRole = selectedRole?.profileId !== undefined;
   const profileOptions = catalog.profiles.filter(
     (entry) => effectiveProfileHost(entry) === effectiveHost,
@@ -3114,10 +3195,56 @@ export function TeamsScreen({ theme, layout }: PluginScreenProps) {
                 </View>
 
                 <View style={fieldBlockStyle}>
-                  <Text style={fieldLabelStyle}>
-                    {t("teamWorkbench.modelLabel")}
-                  </Text>
-                  {availableModels.length > 0 ? (
+                  <View
+                    style={{
+                      flexDirection: "row",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 8,
+                    }}
+                  >
+                    <Text style={fieldLabelStyle}>
+                      {t("teamWorkbench.modelLabel")}
+                    </Text>
+                    <Pressable
+                      testID="teams-custom-model-toggle"
+                      accessibilityRole="switch"
+                      accessibilityLabel={
+                        customModelOpen
+                          ? t("teamWorkbench.customModelCloseAction")
+                          : t("teamWorkbench.customModelOpenAction")
+                      }
+                      accessibilityState={{ checked: customModelOpen }}
+                      onPress={() =>
+                        setCustomModelOpen((previous) => !previous)
+                      }
+                      style={{
+                        minHeight: compact ? 36 : 26,
+                        paddingHorizontal: 6,
+                        paddingVertical: 2,
+                        borderRadius: 6,
+                        backgroundColor: "transparent",
+                        alignItems: "center",
+                        justifyContent: "center",
+                      }}
+                    >
+                      <Text
+                        style={{
+                          color: resolveReadableTextOnSurface(
+                            theme.colors.accent,
+                            theme.colors.surface1,
+                          ),
+                          fontSize: smallFont,
+                          fontWeight: "600",
+                        }}
+                      >
+                        {customModelOpen
+                          ? t("teamWorkbench.customModelCloseAction")
+                          : t("teamWorkbench.customModelOpenAction")}
+                      </Text>
+                    </Pressable>
+                  </View>
+                  {!customModelOpen && availableModels.length > 0 ? (
                     <View style={chipRowStyle}>
                       {availableModels.map((model) => (
                         <TierChip
@@ -3133,53 +3260,6 @@ export function TeamsScreen({ theme, layout }: PluginScreenProps) {
                       ))}
                     </View>
                   ) : null}
-                  <Pressable
-                    testID="teams-custom-model-toggle"
-                    accessibilityRole="switch"
-                    accessibilityState={{ checked: customModelOpen }}
-                    onPress={() =>
-                      setCustomModelOpen((previous) => !previous)
-                    }
-                    style={{
-                      flexDirection: "row",
-                      alignItems: "center",
-                      justifyContent: "space-between",
-                      flexWrap: "wrap",
-                      gap: 6,
-                      minHeight: compact ? 44 : 34,
-                      paddingHorizontal: compact ? 8 : 10,
-                      paddingVertical: 4,
-                      borderRadius: 8,
-                      borderWidth: 1,
-                      borderColor: theme.colors.border,
-                      backgroundColor: theme.colors.surface2,
-                      minWidth: 0,
-                    }}
-                  >
-                    <Text
-                      style={{
-                        color: theme.colors.foreground,
-                        fontSize: smallFont,
-                        fontWeight: "600",
-                        flexShrink: 1,
-                      }}
-                    >
-                      {t("teamWorkbench.customModelToggle")}
-                    </Text>
-                    <Text
-                      style={{
-                        color: customModelOpen
-                          ? theme.colors.statusSuccess
-                          : mutedText,
-                        fontSize: smallFont,
-                        fontWeight: "600",
-                      }}
-                    >
-                      {customModelOpen
-                        ? t("teamWorkbench.customModelOn")
-                        : t("teamWorkbench.customModelOff")}
-                    </Text>
-                  </Pressable>
                   {customModelOpen ? (
                     <TextInput
                       testID="teams-custom-model-input"
@@ -3206,7 +3286,7 @@ export function TeamsScreen({ theme, layout }: PluginScreenProps) {
                     {t("teamWorkbench.thinkingLabel")}
                   </Text>
                   <View style={chipRowStyle}>
-                    {THINKING_CHOICES.map((choice) => {
+                    {thinkingChoices.map((choice) => {
                       const value =
                         choice === "none"
                           ? undefined
@@ -3221,7 +3301,11 @@ export function TeamsScreen({ theme, layout }: PluginScreenProps) {
                           theme={theme}
                           layout={layout}
                           testID={`teams-thinking-choice-${choice}`}
-                          label={t(THINKING_LABEL_KEYS[choice])}
+                          label={
+                            choice === "none"
+                              ? t("teamWorkbench.thinkingDefault")
+                              : choice
+                          }
                           selected={selected}
                           onPress={() => updateRole({ thinking: value })}
                           style={chipStyle}
@@ -3245,111 +3329,201 @@ export function TeamsScreen({ theme, layout }: PluginScreenProps) {
                   </>
                 ) : null}
 
-                <View style={fieldBlockStyle}>
-                  <DraftNumericInput
-                    theme={theme}
-                    layout={layout}
-                    label={t("teamWorkbench.maxConcurrencyLabel")}
-                    inputTestID="teams-max-concurrency"
-                    value={selectedRole.maxConcurrency}
-                    onChange={(next) => {
-                      if (next !== undefined) {
-                        updateRole({ maxConcurrency: next });
-                      }
-                    }}
-                    min={1}
-                    integer
-                    allowEmpty={false}
-                  />
-                  {renderFieldErrors("maxConcurrency")}
-                </View>
-
-                <View style={fieldBlockStyle}>
-                  <Text style={fieldLabelStyle}>
-                    {t("teamWorkbench.permissionsLabel")}
-                  </Text>
-                  <View style={chipRowStyle}>
-                    <TierChip
-                      theme={theme}
-                      layout={layout}
-                      testID="teams-role-permission-read-only"
-                      label={t("teamWorkbench.permissionReadOnly")}
-                      selected={selectedRole.permissions === "read-only"}
-                      onPress={() =>
-                        updateRole({ permissions: "read-only" })
-                      }
-                      style={chipStyle}
-                    />
-                    <TierChip
-                      theme={theme}
-                      layout={layout}
-                      testID="teams-role-permission-write"
-                      label={t("teamWorkbench.permissionWrite")}
-                      selected={selectedRole.permissions === "write"}
-                      onPress={() => updateRole({ permissions: "write" })}
-                      style={chipStyle}
-                    />
+                <View
+                  testID="teams-role-compact-attrs"
+                  style={{
+                    flexDirection: "row",
+                    flexWrap: "wrap",
+                    alignItems: "flex-end",
+                    gap: compact ? 10 : 16,
+                  }}
+                >
+                  <View style={{ gap: 4, flexShrink: 1, minWidth: 0 }}>
+                    <Text style={fieldLabelStyle}>
+                      {t("teamWorkbench.permissionsLabel")}
+                    </Text>
+                    <View
+                      style={{
+                        flexDirection: "row",
+                        flexWrap: "wrap",
+                        alignItems: "center",
+                        gap: 6,
+                      }}
+                    >
+                      <TierChip
+                        theme={theme}
+                        layout={layout}
+                        testID="teams-role-permission-read-only"
+                        label={t("teamWorkbench.permissionReadOnly")}
+                        selected={selectedRole.permissions === "read-only"}
+                        onPress={() =>
+                          updateRole({ permissions: "read-only" })
+                        }
+                        style={chipStyle}
+                      />
+                      <TierChip
+                        theme={theme}
+                        layout={layout}
+                        testID="teams-role-permission-write"
+                        label={t("teamWorkbench.permissionWrite")}
+                        selected={selectedRole.permissions === "write"}
+                        onPress={() => updateRole({ permissions: "write" })}
+                        style={chipStyle}
+                      />
+                      <Pressable
+                        testID="teams-role-allow-bash"
+                        accessibilityRole="switch"
+                        accessibilityLabel={t("teamWorkbench.allowBashLabel")}
+                        accessibilityState={{
+                          checked: selectedRole.allowBash === true,
+                        }}
+                        onPress={() =>
+                          updateRole({
+                            allowBash: selectedRole.allowBash !== true,
+                          })
+                        }
+                        style={{
+                          flexDirection: "row",
+                          alignItems: "center",
+                          gap: 5,
+                          minHeight: compact ? 44 : 34,
+                          paddingHorizontal: compact ? 10 : 12,
+                          paddingVertical: 4,
+                          borderRadius: 999,
+                          borderWidth: 1,
+                          borderColor:
+                            selectedRole.allowBash === true
+                              ? theme.colors.accent
+                              : theme.colors.border,
+                          backgroundColor:
+                            selectedRole.allowBash === true
+                              ? theme.colors.surface2
+                              : theme.colors.surface0,
+                        }}
+                      >
+                        <Text
+                          style={{
+                            color:
+                              selectedRole.allowBash === true
+                                ? resolveReadableTextOnSurface(
+                                    theme.colors.accent,
+                                    theme.colors.surface2,
+                                  )
+                                : resolveReadableTextOnSurface(
+                                    theme.colors.foregroundMuted,
+                                    theme.colors.surface0,
+                                    { fallback: theme.colors.foreground },
+                                  ),
+                            fontSize: smallFont,
+                            fontWeight: "600",
+                          }}
+                        >
+                          {selectedRole.allowBash === true
+                            ? `✓ ${t("teamWorkbench.allowBashLabel")}`
+                            : t("teamWorkbench.allowBashLabel")}
+                        </Text>
+                      </Pressable>
+                    </View>
                   </View>
-                </View>
 
-                <View style={fieldBlockStyle}>
-                  <Text style={fieldLabelStyle}>
-                    {t("teamWorkbench.allowBashLabel")}
-                  </Text>
-                  <Pressable
-                    testID="teams-role-allow-bash"
-                    accessibilityRole="switch"
-                    accessibilityLabel={t("teamWorkbench.allowBashLabel")}
-                    accessibilityState={{
-                      checked: selectedRole.allowBash === true,
-                    }}
-                    onPress={() =>
-                      updateRole({
-                        allowBash: selectedRole.allowBash !== true,
-                      })
-                    }
-                    style={{
-                      flexDirection: "row",
-                      alignItems: "center",
-                      justifyContent: "space-between",
-                      minHeight: compact ? 44 : 34,
-                      paddingHorizontal: compact ? 8 : 10,
-                      paddingVertical: 4,
-                      borderRadius: 8,
-                      borderWidth: 1,
-                      borderColor:
-                        selectedRole.allowBash === true
-                          ? theme.colors.accent
-                          : theme.colors.border,
-                      backgroundColor: theme.colors.surface2,
-                      minWidth: 0,
-                    }}
-                  >
-                    <Text
+                  <View style={{ gap: 4 }}>
+                    <Text style={fieldLabelStyle}>
+                      {t("teamWorkbench.maxConcurrencyLabel")}
+                    </Text>
+                    <View
+                      testID="teams-max-concurrency-stepper"
                       style={{
-                        color: theme.colors.foreground,
-                        fontSize: smallFont,
-                        fontWeight: "600",
-                        flexShrink: 1,
+                        flexDirection: "row",
+                        alignItems: "center",
+                        width: 96,
+                        minHeight: compact ? 44 : 34,
+                        borderRadius: 8,
+                        borderWidth: 1,
+                        borderColor: theme.colors.border,
+                        backgroundColor: theme.colors.surface0,
+                        overflow: "hidden",
                       }}
                     >
-                      {t("teamWorkbench.allowBashLabel")}
-                    </Text>
-                    <Text
-                      style={{
-                        color:
-                          selectedRole.allowBash === true
-                            ? theme.colors.accent
-                            : mutedText,
-                        fontSize: smallFont,
-                        fontWeight: "600",
-                      }}
-                    >
-                      {selectedRole.allowBash === true
-                        ? t("teamWorkbench.allowBashOn")
-                        : t("teamWorkbench.allowBashOff")}
-                    </Text>
-                  </Pressable>
+                      <Pressable
+                        testID="teams-max-concurrency-dec"
+                        accessibilityRole="button"
+                        accessibilityLabel={t("teamWorkbench.maxConcurrencyDecrease")}
+                        accessibilityState={{
+                          disabled: selectedRole.maxConcurrency <= 1,
+                        }}
+                        disabled={selectedRole.maxConcurrency <= 1}
+                        onPress={() => {
+                          if (selectedRole.maxConcurrency > 1) {
+                            updateRole({
+                              maxConcurrency: selectedRole.maxConcurrency - 1,
+                            });
+                          }
+                        }}
+                        style={{
+                          width: 28,
+                          minHeight: compact ? 42 : 32,
+                          alignItems: "center",
+                          justifyContent: "center",
+                          opacity: selectedRole.maxConcurrency <= 1 ? 0.4 : 1,
+                        }}
+                      >
+                        <Text
+                          style={{
+                            color: theme.colors.foreground,
+                            fontSize: baseFont,
+                            fontWeight: "600",
+                          }}
+                        >
+                          −
+                        </Text>
+                      </Pressable>
+                      <DraftNumericInput
+                        theme={theme}
+                        layout={layout}
+                        label={t("teamWorkbench.maxConcurrencyLabel")}
+                        inputTestID="teams-max-concurrency"
+                        value={selectedRole.maxConcurrency}
+                        onChange={(next) => {
+                          if (next !== undefined) {
+                            updateRole({ maxConcurrency: next });
+                          }
+                        }}
+                        min={1}
+                        integer
+                        allowEmpty={false}
+                        hideLabel
+                        borderless
+                        inputWidth={38}
+                      />
+                      <Pressable
+                        testID="teams-max-concurrency-inc"
+                        accessibilityRole="button"
+                        accessibilityLabel={t("teamWorkbench.maxConcurrencyIncrease")}
+                        onPress={() =>
+                          updateRole({
+                            maxConcurrency: selectedRole.maxConcurrency + 1,
+                          })
+                        }
+                        style={{
+                          width: 28,
+                          minHeight: compact ? 42 : 32,
+                          alignItems: "center",
+                          justifyContent: "center",
+                        }}
+                      >
+                        <Text
+                          style={{
+                            color: theme.colors.foreground,
+                            fontSize: baseFont,
+                            fontWeight: "600",
+                          }}
+                        >
+                          +
+                        </Text>
+                      </Pressable>
+                    </View>
+                    {renderFieldErrors("maxConcurrency")}
+                  </View>
                 </View>
 
                 <View style={fieldBlockStyle}>

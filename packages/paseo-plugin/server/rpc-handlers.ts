@@ -440,7 +440,11 @@ async function saveWorkspaceTeamDirect(
 type LaunchCandidate = {
   provider: string;
   ready: boolean;
-  models: Array<{ id: string; label?: string }>;
+  models: Array<{
+    id: string;
+    label?: string;
+    thinkingOptions?: Array<{ id: string }>;
+  }>;
   capabilities?: { supportsReasoningEffort?: boolean };
 };
 
@@ -470,6 +474,13 @@ async function readProviderSnapshot(
         models: models.map((model) => ({
           id: model.id,
           label: model.label?.trim() ? model.label : model.id,
+          ...(model.thinkingOptions !== undefined
+            ? {
+                thinkingOptions: model.thinkingOptions.map((option) => ({
+                  id: option.id,
+                })),
+              }
+            : {}),
         })),
         capabilities: {
           supportsReasoningEffort:
@@ -1029,8 +1040,10 @@ export function registerOrchestratorRpcHandlers(
       provider: entry.provider,
       ready: entry.ready,
       models: entry.models.map((model) => ({
-        id: model.id,
-        label: model.label,
+        ...model,
+        ...(model.thinkingOptions !== undefined
+          ? { thinkingOptions: model.thinkingOptions.map((option) => ({ ...option })) }
+          : {}),
       })),
       capabilities: entry.capabilities,
     }));
@@ -1972,6 +1985,13 @@ export function registerOrchestratorRpcHandlers(
         models: candidate.models.map((m) => ({
           id: m.id,
           label: m.label ?? m.id,
+          ...(m.thinkingOptions !== undefined
+            ? {
+                thinkingOptions: m.thinkingOptions.map((option) => ({
+                  ...option,
+                })),
+              }
+            : {}),
         })),
         capabilities: {
           supportsReasoningEffort:

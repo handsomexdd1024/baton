@@ -2385,7 +2385,7 @@ describe("M2 command-center skeleton component contracts", () => {
     );
     expect(closedTexts.join(" ")).not.toContain("contract");
 
-    // NextActionBanner calm strip uses accessibilityRole="summary"
+    // NextActionBanner hides redundant running progress strip when active and no intervention is needed
     clearHooks();
     const calmDescriptor = deriveNextAction(makeBaseInput({ activeRun: makeRun({ status: "active" }) }));
     const calmBanner = renderStateful(() =>
@@ -2396,7 +2396,20 @@ describe("M2 command-center skeleton component contracts", () => {
         locale: "zh",
       }),
     );
-    expect(findByTestId(calmBanner, "orch-next-action-banner")[0]!.props.accessibilityRole).toBe(
+    expect(findByTestId(calmBanner, "orch-next-action-banner")).toHaveLength(0);
+
+    // Closed / local_done summaries still render with accessibilityRole="summary"
+    clearHooks();
+    const closedDescriptor = deriveNextAction(makeBaseInput({ activeRun: makeRun({ status: "closed" }) }));
+    const closedBanner = renderStateful(() =>
+      NextActionBanner({
+        theme,
+        layout: compactLayout,
+        descriptor: closedDescriptor,
+        locale: "zh",
+      }),
+    );
+    expect(findByTestId(closedBanner, "orch-next-action-banner")[0]!.props.accessibilityRole).toBe(
       "summary",
     );
   });

@@ -934,6 +934,71 @@ function unlockPendingDependents(
   return nextTasks ?? tasks;
 }
 
+export const TASK_TITLE_MAX_LENGTH = 72;
+export const TASK_TITLE_EXTRACT_MAX_LENGTH = 60;
+
+/**
+ * Guardrail against Captains stuffing long prompts or multi-line instructions
+ * into `title`: when `title` exceeds 72 characters or contains a newline,
+ * extract the first sentence / up to 60 characters as a concise short title
+ * and preserve/prepend the full original text inside `objective`.
+ */
+export function normalizeTaskTitleAndObjective(
+  rawTitle: string,
+  rawObjective: string,
+): { title: string; objective: string } {
+  const trimmedTitle = rawTitle.trim();
+  const hasNewline = /[\r\n]/.test(rawTitle);
+  if (!hasNewline && trimmedTitle.length <= TASK_TITLE_MAX_LENGTH) {
+    return {
+      title: trimmedTitle.length > 0 ? trimmedTitle : rawTitle,
+      objective: rawObjective,
+    };
+  }
+
+  const firstLine =
+    trimmedTitle
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .find((line) => line.length > 0) ?? trimmedTitle;
+
+  let shortTitle: string | null = null;
+  const cjkOrBangMatch = firstLine.match(/^(.{1,60}?[。！？!?])/u);
+  if (cjkOrBangMatch?.[1]) {
+    shortTitle = cjkOrBangMatch[1].trim();
+  } else {
+    const dotMatch = firstLine.match(/^(.{1,59}?\.)(?:\s|$)/);
+    if (dotMatch?.[1]) {
+      shortTitle = dotMatch[1].trim();
+    }
+  }
+
+  if (!shortTitle) {
+    if (firstLine.length <= TASK_TITLE_EXTRACT_MAX_LENGTH) {
+      shortTitle = firstLine;
+    } else {
+      const slice = firstLine.slice(0, TASK_TITLE_EXTRACT_MAX_LENGTH - 1);
+      const lastSpace = slice.lastIndexOf(" ");
+      const base =
+        lastSpace >= 36 ? slice.slice(0, lastSpace).trimEnd() : slice.trimEnd();
+      shortTitle = `${base}…`;
+    }
+  }
+
+  const trimmedObjective = rawObjective.trim();
+  const nextObjective =
+    trimmedObjective.length === 0
+      ? trimmedTitle
+      : trimmedObjective.includes(trimmedTitle)
+        ? rawObjective
+        : `${trimmedTitle}\n\n${trimmedObjective}`;
+
+  return {
+    title: shortTitle,
+    objective: nextObjective,
+  };
+}
+
 export function addTasksToRun(
   state: RunState,
   inputs: NewTaskInput[],
@@ -1181,13 +1246,17 @@ export function addTasksToRun(
       normalizedRootTaskId = trimmedRoot;
     }
 
+    const normalizedText = normalizeTaskTitleAndObjective(
+      input.title,
+      input.objective,
+    );
     const dedupedAfter = [...new Set(input.after)];
     const contract: TaskContract = {
       id,
       grade: input.grade,
       kind: input.kind,
-      title: input.title,
-      objective: input.objective,
+      title: normalizedText.title,
+      objective: normalizedText.objective,
       role: input.role,
       after: dedupedAfter,
       difficulty: input.difficulty,

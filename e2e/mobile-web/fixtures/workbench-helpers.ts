@@ -5,7 +5,7 @@ import {
   expectThemeReadable,
 } from "./app";
 
-export const THINKING_CHOICES = ["none", "low", "medium", "high", "xhigh"] as const;
+export const THINKING_CHOICES = ["none", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
 
 export type ScrollHostMetrics = {
   clientHeight: number;
@@ -349,7 +349,7 @@ export async function assertWorkbenchGeometryAndIndependentScroll(
 
 /**
  * Asserts direct binding controls and flat thinking selector on a role:
- * custom model input appears only after toggling the switch, and all five
+ * custom model input appears only after toggling the switch, and all six
  * thinking levels are explicit controls.
  */
 export async function assertRoleEditorFlatControls(page: Page, roleId = "researcher") {
@@ -366,12 +366,22 @@ export async function assertRoleEditorFlatControls(page: Page, roleId = "researc
   const customModelToggle = page.getByTestId("teams-custom-model-toggle");
   await expect(customModelToggle).toBeVisible();
   await expect(customModelToggle).toHaveAttribute("role", "switch");
+  await expect(customModelToggle).not.toContainText(/Off|关闭/);
   await customModelToggle.click();
   const customInput = page.getByTestId("teams-custom-model-input");
   await expect(customInput).toBeVisible();
   await expect(customInput).toHaveValue("e2e-quality");
   await customModelToggle.click();
   await expect(customInput).toHaveCount(0);
+
+  // Compact role attribute row: inline allowBash pill without redundant "Off"/"关闭" and <=96px stepper.
+  const allowBashToggle = page.getByTestId("teams-role-allow-bash");
+  await expect(allowBashToggle).toBeVisible();
+  await expect(allowBashToggle).not.toContainText(/Off|关闭/);
+  const concurrencyStepper = page.getByTestId("teams-max-concurrency-stepper");
+  await expect(concurrencyStepper).toBeVisible();
+  const stepperBox = await concurrencyStepper.boundingBox();
+  expect(stepperBox?.width ?? 999).toBeLessThanOrEqual(96.5);
 
   for (const choice of THINKING_CHOICES) {
     const chip = page.getByTestId(`teams-thinking-choice-${choice}`);

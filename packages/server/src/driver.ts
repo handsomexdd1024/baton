@@ -20,7 +20,7 @@ export interface ProviderCatalogEntry {
   hostId: string;
   provider: string;
   ready: boolean;
-  models: { id: string; label: string }[];
+  models: { id: string; label: string; thinkingOptions?: { id: string }[] }[];
   capabilities: {
     supportsReasoningEffort: boolean;
     supportsToolPolicies: boolean;

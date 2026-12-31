@@ -233,7 +233,7 @@ describe("migrateLegacyTeams", () => {
             enabledInModes: ["team", "contract"],
             provider: "deepseek-harness-native",
             model: "byrc/kimi-k3.1-pro",
-            thinking: "xhigh",
+            thinking: "max",
             whenToUse: "Freeze contracts before building.",
           },
           {

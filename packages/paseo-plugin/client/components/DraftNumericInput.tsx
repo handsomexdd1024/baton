@@ -25,6 +25,9 @@ export function DraftNumericInput({
   max,
   integer = true,
   allowEmpty = true,
+  hideLabel = false,
+  inputWidth,
+  borderless = false,
   testID,
   inputTestID,
 }: {
@@ -39,6 +42,9 @@ export function DraftNumericInput({
   max?: number;
   integer?: boolean;
   allowEmpty?: boolean;
+  hideLabel?: boolean;
+  inputWidth?: number;
+  borderless?: boolean;
   testID?: string;
   inputTestID?: string;
 }) {
@@ -80,10 +86,12 @@ export function DraftNumericInput({
   );
 
   return (
-    <View style={containerStyle}>
-      <Text style={{ color: labelColor, fontSize: theme.fontSize?.sm, fontWeight: "500" }}>
-        {label}
-      </Text>
+    <View style={hideLabel ? (inputWidth !== undefined ? { width: inputWidth } : undefined) : containerStyle}>
+      {hideLabel ? null : (
+        <Text style={{ color: labelColor, fontSize: theme.fontSize?.sm, fontWeight: "500" }}>
+          {label}
+        </Text>
+      )}
       <TextInput
         testID={inputTestID ?? testID}
         accessibilityLabel={label}
@@ -125,15 +133,17 @@ export function DraftNumericInput({
         selectionColor={theme.colors.accent}
         keyboardType="numeric"
         style={{
-          minHeight: layout.compact ? 44 : 38,
-          borderRadius: 8,
-          borderWidth: 1,
+          minHeight: layout.compact ? (borderless ? 38 : 44) : borderless ? 32 : 38,
+          ...(inputWidth !== undefined ? { width: inputWidth } : {}),
+          borderRadius: borderless ? 0 : 8,
+          borderWidth: borderless ? 0 : 1,
           borderColor: theme.colors.border,
-          backgroundColor: theme.colors.surface0,
+          backgroundColor: borderless ? "transparent" : theme.colors.surface0,
           color: theme.colors.foreground,
-          paddingHorizontal: 10,
-          paddingVertical: 6,
+          paddingHorizontal: borderless ? 2 : 10,
+          paddingVertical: borderless ? 2 : 6,
           fontSize: theme.fontSize?.base,
+          textAlign: borderless ? "center" : undefined,
           textAlignVertical: "center",
         }}
       />

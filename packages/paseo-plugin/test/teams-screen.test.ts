@@ -172,6 +172,9 @@ import {
   THINKING_CHOICES,
   WORKBENCH_MODES,
   WORKBENCH_THINKING,
+  FALLBACK_THINKING_CHOICES,
+  FALLBACK_XHIGH_THINKING_CHOICES,
+  resolveSupportedThinkingChoices,
   createCustomRole,
   localizedAssistDiff,
   localizedAssistReply,
@@ -986,11 +989,21 @@ describe("TeamsScreen direct role editor", () => {
       expect(findOne(app.tree, "teams-thinking-choice-medium").props.selected).toBe(false);
       expect(findAll(app.tree, "teams-thinking-xhigh-hint")).toHaveLength(0);
 
-      for (const choice of THINKING_CHOICES) {
+      for (const choice of FALLBACK_THINKING_CHOICES) {
         expect(findOne(app.tree, `teams-thinking-choice-${choice}`)).toBeDefined();
       }
+      expect(findAll(app.tree, "teams-thinking-choice-minimal")).toHaveLength(0);
+      expect(findAll(app.tree, "teams-thinking-choice-max")).toHaveLength(0);
+      expect(findAll(app.tree, "teams-thinking-choice-xhigh")).toHaveLength(0);
+
       findOne(app.tree, "teams-role-option-specialist").props.onPress();
       app.render();
+      // Gemini Neon fallback includes xhigh alongside default/low/medium/high (still no minimal/max)
+      for (const choice of FALLBACK_XHIGH_THINKING_CHOICES) {
+        expect(findOne(app.tree, `teams-thinking-choice-${choice}`)).toBeDefined();
+      }
+      expect(findAll(app.tree, "teams-thinking-choice-minimal")).toHaveLength(0);
+      expect(findAll(app.tree, "teams-thinking-choice-max")).toHaveLength(0);
       expect(findOne(app.tree, "teams-thinking-choice-xhigh").props.selected).toBe(true);
       expect(findAll(app.tree, "teams-thinking-xhigh-hint").length).toBeGreaterThan(0);
 
@@ -1010,6 +1023,112 @@ describe("TeamsScreen direct role editor", () => {
       findOne(app.tree, "teams-custom-model-toggle").props.onPress();
       app.render();
       expect(findAll(app.tree, "teams-custom-model-input")).toHaveLength(0);
+    } finally {
+      app.dispose();
+    }
+  });
+
+  it("shows only the selected model's live thinking options and keeps their ids untranslated", () => {
+    const catalog = createCatalog();
+    catalog.providers[0] = {
+      ...catalog.providers[0]!,
+      models: [
+        {
+          id: "claude-sonnet-4",
+          label: "Claude Sonnet 4",
+          thinkingOptions: [
+            { id: "minimal" },
+            { id: "low" },
+            { id: "high" },
+            { id: "xhigh" },
+            { id: "max" },
+          ],
+        },
+        {
+          id: "claude-opus-4",
+          label: "Claude Opus 4",
+          thinkingOptions: [{ id: "medium" }],
+        },
+      ],
+    };
+    catalog.providers[2] = {
+      ...catalog.providers[2]!,
+      models: [
+        { id: "gemini-4-carbon", label: "Gemini 4 Carbon", thinkingOptions: [] },
+        { id: "gemini-4-neon", label: "Gemini 4 Neon", thinkingOptions: [] },
+        { id: "claude-sonnet-5-5", label: "Claude Sonnet 5.5", thinkingOptions: [] },
+      ],
+    };
+    setCatalogResponse(catalog);
+    mockLocale = "zh";
+    translateImpl = (key) => tKey("zh", key as Parameters<typeof tKey>["1"]);
+    const app = mount();
+    try {
+      // The saved medium choice stays visible so it can be corrected explicitly.
+      expect(findOne(app.tree, "teams-thinking-choice-medium").props.selected).toBe(true);
+      for (const thinking of ["minimal", "max"] as const) {
+        const choice = findOne(app.tree, `teams-thinking-choice-${thinking}`);
+        expect(choice.props.label).toBe(thinking);
+        choice.props.onPress();
+        app.render();
+        expect(findOne(app.tree, `teams-thinking-choice-${thinking}`).props.selected).toBe(true);
+      }
+      expect(findOne(app.tree, "teams-thinking-choice-low").props.label).toBe("low");
+      expect(findOne(app.tree, "teams-thinking-choice-high").props.label).toBe("high");
+      expect(findOne(app.tree, "teams-thinking-choice-xhigh").props.label).toBe("xhigh");
+      expect(findOne(app.tree, "teams-thinking-choice-none").props.label).toBe(
+        tKey("zh", "teamWorkbench.thinkingDefault"),
+      );
+
+      findOne(app.tree, "teams-model-choice-claude-opus-4").props.onPress();
+      app.render();
+      expect(findAll(app.tree, "teams-thinking-choice-low")).toHaveLength(0);
+      expect(findAll(app.tree, "teams-thinking-choice-high")).toHaveLength(0);
+      expect(findOne(app.tree, "teams-thinking-choice-medium").props.label).toBe("medium");
+
+      findOne(app.tree, "teams-role-option-specialist").props.onPress();
+      app.render();
+      // Unreported/empty thinkingOptions on Gemini Neon falls back to default/low/medium/high/xhigh (no minimal/max)
+      expect(findOne(app.tree, "teams-thinking-choice-none").props.selected).toBe(false);
+      expect(findOne(app.tree, "teams-thinking-choice-xhigh").props.label).toBe("xhigh");
+      expect(findOne(app.tree, "teams-thinking-choice-low").props.label).toBe("low");
+      expect(findOne(app.tree, "teams-thinking-choice-medium").props.label).toBe("medium");
+      expect(findOne(app.tree, "teams-thinking-choice-high").props.label).toBe("high");
+      expect(findAll(app.tree, "teams-thinking-choice-minimal")).toHaveLength(0);
+      expect(findAll(app.tree, "teams-thinking-choice-max")).toHaveLength(0);
+
+      // Switching to non-xhigh Gemini Carbon omits xhigh/minimal/max in fallback
+      findOne(app.tree, "teams-model-choice-gemini-4-carbon").props.onPress();
+      app.render();
+      expect(findOne(app.tree, "teams-thinking-choice-low").props.label).toBe("low");
+      expect(findOne(app.tree, "teams-thinking-choice-medium").props.label).toBe("medium");
+      expect(findOne(app.tree, "teams-thinking-choice-high").props.label).toBe("high");
+      expect(findAll(app.tree, "teams-thinking-choice-minimal")).toHaveLength(0);
+      expect(findAll(app.tree, "teams-thinking-choice-max")).toHaveLength(0);
+
+      // Compact role editor checks: lightweight custom-model link, inline allowBash pill without duplicate "关闭", <=96px concurrency stepper
+      expect(textOf(findOne(app.tree, "teams-custom-model-toggle"))).toBe(
+        tKey("zh", "teamWorkbench.customModelOpenAction"),
+      );
+      expect(textOf(findOne(app.tree, "teams-custom-model-toggle"))).not.toContain("关闭");
+      expect(textOf(findOne(app.tree, "teams-role-allow-bash"))).toContain(
+        tKey("zh", "teamWorkbench.allowBashLabel"),
+      );
+      expect(textOf(findOne(app.tree, "teams-role-allow-bash"))).not.toContain("关闭");
+      const stepper = findOne(app.tree, "teams-max-concurrency-stepper");
+      expect((stepper.props.style as { width?: number }).width).toBeLessThanOrEqual(96);
+      expect(resolveSupportedThinkingChoices({ modelId: "o3-mini" })).toEqual(
+        FALLBACK_XHIGH_THINKING_CHOICES,
+      );
+      expect(resolveSupportedThinkingChoices({ modelId: "gpt-5" })).toEqual(
+        FALLBACK_THINKING_CHOICES,
+      );
+      expect(
+        resolveSupportedThinkingChoices({
+          modelId: "legacy-model",
+          supportsReasoningEffort: false,
+        }),
+      ).toEqual(["none"]);
     } finally {
       app.dispose();
     }
@@ -1570,6 +1689,20 @@ describe("TeamsScreen helpers and i18n", () => {
   it("normalizes flat roles and validates missing catalog/model/host/provider without switching models", () => {
     const catalog = normalizeCatalog(createCatalog());
     expect(catalog.hosts.map((host) => host.id)).toEqual(["local", "gpu-box"]);
+    const liveCatalog = normalizeCatalog({
+      providers: [{
+        hostId: "local",
+        provider: "anthropic",
+        ready: true,
+        models: [
+          { id: "known", label: "Known", thinkingOptions: [{ id: "high" }] },
+          { id: "unsupported", label: "Unsupported", thinkingOptions: [] },
+        ],
+      }],
+    });
+    expect(liveCatalog.providers[0]?.models[0]?.thinkingOptions).toEqual(["high"]);
+    expect(liveCatalog.providers[0]?.models[1]?.thinkingOptions).toEqual([]);
+    expect(createCatalog().providers[0]?.models[0]).not.toHaveProperty("thinkingOptions");
     const teams = normalizeWorkbenchTeams(createTeamsFixture()) as never as Array<{
       roles: Array<{ model: string; host?: string; provider: string; thinking?: string }>;
     }>;
@@ -1606,7 +1739,7 @@ describe("TeamsScreen helpers and i18n", () => {
       permissions: "read-only",
     });
     expect(WORKBENCH_MODES).toEqual(["delegation", "team", "contract"]);
-    expect(WORKBENCH_THINKING).toEqual(["low", "medium", "high", "xhigh"]);
+    expect(WORKBENCH_THINKING).toEqual(["minimal", "low", "medium", "high", "xhigh", "max"]);
   });
 
   it("uses en/zh teamWorkbench keys for all visible labels", () => {

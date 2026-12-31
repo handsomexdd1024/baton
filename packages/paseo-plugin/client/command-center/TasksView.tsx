@@ -24,12 +24,20 @@ export interface TasksViewExtendedProps extends TasksViewProps {
   readonly roleOptions?: ReadonlyArray<TaskRoleOption>;
 }
 
-function taskGoalLine(task: TaskCardItem): string {
-  const objective = task.objective;
-  if (typeof objective === "string" && objective.trim().length > 0) {
-    return objective;
+function taskShortTitle(task: TaskCardItem): string {
+  const title = task.title;
+  if (typeof title === "string" && title.trim().length > 0) {
+    return title.trim();
   }
-  return task.title;
+  return typeof task.objective === "string" ? task.objective.trim() : "";
+}
+
+function taskFullDescription(task: TaskCardItem, shortTitle: string): string | null {
+  const objective = typeof task.objective === "string" ? task.objective.trim() : "";
+  if (objective.length === 0 || objective === shortTitle) {
+    return null;
+  }
+  return objective;
 }
 
 function isolationLabel(
@@ -127,24 +135,68 @@ function localizedTaskStatus(
   return tKey(locale, `taskStatus.${status}`);
 }
 
-function taskStatusText(task: TaskCardItem, locale: TasksViewProps["locale"]): string {
-  const base = localizedTaskStatus(task.status, locale);
-  if (task.status === "waiting_dependency") {
-    return base;
+interface TaskSubStatusBadge {
+  readonly label: string;
+  readonly tone: "danger" | "warning" | "muted";
+}
+
+function taskSubStatusBadge(
+  task: TaskCardItem,
+  locale: TasksViewProps["locale"],
+): TaskSubStatusBadge | null {
+  if (task.group === "active") {
+    if (task.planStatus === "pending") {
+      return { label: tKey(locale, "taskStatus.awaitingApproval"), tone: "warning" };
+    }
+    if (task.stalled) {
+      return { label: tKey(locale, "taskStatus.stalled"), tone: "warning" };
+    }
+    if (task.repairRound > 0) {
+      return { label: tKey(locale, "taskStatus.retrying"), tone: "warning" };
+    }
+    return null;
   }
-  if (task.stalled) {
-    return `${base}${tKey(locale, "taskStatus.stalledSuffix")}`;
+  if (task.group === "queued") {
+    if (task.planStatus === "pending") {
+      return { label: tKey(locale, "taskStatus.awaitingApproval"), tone: "warning" };
+    }
+    return null;
+  }
+  if (task.group === "waiting") {
+    if (task.stalled) {
+      return { label: tKey(locale, "taskStatus.stalled"), tone: "warning" };
+    }
+    return null;
+  }
+  if (task.group === "completed") {
+    if (task.status === "cancelled") {
+      return { label: tKey(locale, "taskStatus.cancelled"), tone: "muted" };
+    }
+    return null;
+  }
+  // Attention group holds mixed states: surface the specific sub-state concisely.
+  if (task.planStatus === "pending") {
+    return { label: tKey(locale, "taskStatus.awaitingApproval"), tone: "warning" };
+  }
+  if (task.status === "failed") {
+    return { label: tKey(locale, "taskStatus.failed"), tone: "danger" };
+  }
+  if (task.status === "escalated") {
+    return { label: tKey(locale, "taskStatus.escalated"), tone: "danger" };
+  }
+  if (task.verdict === "needs_revision" || task.reviewVerdict?.verdict === "needs_revision") {
+    return { label: tKey(locale, "tasks.verifyNeedsRevisionBadge"), tone: "warning" };
   }
   if (task.verificationPassed === false) {
-    return `${base} (${tKey(locale, "tasks.verifyFailedBadge")})`;
+    return { label: tKey(locale, "tasks.verifyFailedBadge"), tone: "danger" };
   }
-  if (task.verdict === "needs_revision") {
-    return `${base} (${tKey(locale, "tasks.verifyNeedsRevisionBadge")})`;
+  if (task.stalled) {
+    return { label: tKey(locale, "taskStatus.stalled"), tone: "warning" };
   }
-  if (task.planStatus === "pending") {
-    return `${base} (${tKey(locale, "approvalKind.plan")})`;
+  if (task.repairRound > 0) {
+    return { label: tKey(locale, "taskStatus.retrying"), tone: "warning" };
   }
-  return base;
+  return null;
 }
 
 function needsRecoveryActions(task: TaskCardItem): boolean {
@@ -1021,7 +1073,6 @@ export function TasksView({
     const isTerminal = task.status === "done" || task.status === "cancelled";
     const showRecovery = needsRecoveryActions(task);
     const statusColor = taskStatusColor(theme, task);
-    const statusTextColor = resolveReadableTextOnSurface(statusColor, theme.colors.surface2);
     const verifyOpen = expandedVerifyIds[task.id] === true;
     const showVerifySection =
       task.verifyCommands.length > 0 ||
@@ -1043,7 +1094,19 @@ export function TasksView({
       canReassignTask(task) &&
       onReassignTask !== undefined &&
       roleOptions.length > 0;
-    const goalLine = taskGoalLine(task);
+    const shortTitle = taskShortTitle(task);
+    const fullDescription = taskFullDescription(task, shortTitle);
+    const subStatus = taskSubStatusBadge(task, locale);
+    const subStatusColor =
+      subStatus?.tone === "danger"
+        ? resolveReadableTextOnSurface(theme.colors.statusDanger, theme.colors.surface1)
+        : subStatus?.tone === "warning"
+          ? resolveReadableTextOnSurface(theme.colors.statusWarning, theme.colors.surface1)
+          : mutedOnSurface1;
+    const cancelIconColor = resolveReadableTextOnSurface(
+      theme.colors.foregroundMuted,
+      theme.colors.surface1,
+    );
     const modelLabel = taskModelLabel(task, locale);
     const isolation = isolationLabel(task.isolation, locale);
     const dependencyTitles = task.after.map((depId) => {
@@ -1070,7 +1133,7 @@ export function TasksView({
         key={task.id}
         testID={`orch-task-card-${task.id}`}
         accessibilityRole="summary"
-        accessibilityLabel={task.title}
+        accessibilityLabel={shortTitle}
         accessibilityState={{ expanded: cardExpanded }}
         onPress={() => {
           setExpandedCardIds((prev) => ({
@@ -1089,146 +1152,122 @@ export function TasksView({
           backgroundColor: theme.colors.surface1,
           borderRadius: 8,
           padding: compact ? 10 : 12,
-          gap: 8,
+          gap: 6,
           opacity: busy ? 0.72 : 1,
         }}
       >
-        {/* Header: one human goal/objective line + status + compact top-right cancel icon */}
+        {/* Row 1: Identity ([role] · model/profile · isolation + optional sub-status) & lightweight actions */}
         <View
+          testID={`orch-task-header-row-${task.id}`}
           style={{
             flexDirection: "row",
-            alignItems: "flex-start",
+            alignItems: "center",
             justifyContent: "space-between",
             gap: 6,
           }}
         >
-          <View style={{ flex: 1, minWidth: 0, gap: 4 }}>
-            <View
-              testID={`orch-task-expand-${task.id}`}
+          <View
+            style={{
+              flex: 1,
+              minWidth: 0,
+              flexDirection: "row",
+              flexWrap: "wrap",
+              alignItems: "center",
+              gap: 6,
+            }}
+          >
+            <Pressable
+              testID={`orch-task-role-${task.id}`}
+              accessibilityRole="button"
+              accessibilityLabel={`${tKey(locale, "tasks.focusMemberBtn")}: ${task.role}`}
+              onPress={(event?: { stopPropagation?: () => void }) => {
+                event?.stopPropagation?.();
+                onFocusMember?.(task.role);
+              }}
               style={{
-                flexDirection: "row",
-                alignItems: "flex-start",
-                gap: 4,
+                minHeight: 24,
+                paddingHorizontal: 7,
+                paddingVertical: 2,
+                borderRadius: 6,
+                borderWidth: 1,
+                borderColor: theme.colors.border,
+                backgroundColor: theme.colors.surface2,
+                justifyContent: "center",
               }}
             >
               <Text
-                selectable
                 style={{
-                  flex: 1,
-                  minWidth: 0,
-                  color: fgOnSurface1,
-                  fontSize: fontBase,
-                  lineHeight: Math.round(fontBase * 1.35),
+                  color: accentOnSurface2,
+                  fontSize: fontSm,
+                  lineHeight: Math.round(fontSm * 1.25),
                   fontWeight: "600",
                 }}
               >
-                {goalLine}
+                {task.role}
               </Text>
-              <Text
-                style={{
-                  color: mutedOnSurface1,
-                  fontSize: fontSm,
-                  lineHeight: Math.round(fontBase * 1.35),
-                }}
-              >
-                {cardExpanded ? "▾" : "▸"}
-              </Text>
-            </View>
-            <View
+            </Pressable>
+            <Text
+              testID={`orch-task-meta-${task.id}`}
               style={{
-                flexDirection: "row",
-                flexWrap: "wrap",
-                alignItems: "center",
-                gap: 6,
+                color: mutedOnSurface1,
+                fontSize: fontSm,
+                lineHeight: Math.round(fontSm * 1.3),
+                flexShrink: 1,
               }}
             >
-              <Pressable
-                testID={`orch-task-role-${task.id}`}
-                accessibilityRole="button"
-                accessibilityLabel={`${tKey(locale, "tasks.focusMemberBtn")}: ${task.role}`}
-                onPress={(event?: { stopPropagation?: () => void }) => {
-                  event?.stopPropagation?.();
-                  onFocusMember?.(task.role);
-                }}
+              {` · ${modelLabel} · ${isolation}`}
+            </Text>
+            {subStatus ? (
+              <View
+                testID={`orch-task-substatus-${task.id}`}
                 style={{
-                  minHeight: compact ? 44 : 28,
-                  paddingHorizontal: 8,
-                  paddingVertical: 2,
-                  borderRadius: 6,
-                  borderWidth: 1,
-                  borderColor: theme.colors.border,
-                  backgroundColor: theme.colors.surface2,
-                  justifyContent: "center",
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: 4,
                 }}
               >
+                <View
+                  style={{
+                    width: 6,
+                    height: 6,
+                    borderRadius: 3,
+                    backgroundColor: subStatusColor,
+                  }}
+                />
                 <Text
                   style={{
-                    color: accentOnSurface2,
+                    color: subStatusColor,
                     fontSize: fontSm,
-                    lineHeight: Math.round(fontSm * 1.3),
+                    lineHeight: Math.round(fontSm * 1.25),
                     fontWeight: "600",
                   }}
                 >
-                  {task.role}
+                  {subStatus.label}
                 </Text>
-              </Pressable>
-              <Text
-                testID={`orch-task-meta-${task.id}`}
-                style={{
-                  color: mutedOnSurface1,
-                  fontSize: fontSm,
-                  lineHeight: Math.round(fontSm * 1.35),
-                }}
-              >
-                {` · ${modelLabel} · ${isolation}`}
-              </Text>
-            </View>
-            {dependencyTitles.length > 0 ? (
-              <Text
-                testID={`orch-task-deps-${task.id}`}
-                style={{
-                  color: mutedOnSurface1,
-                  fontSize: fontSm,
-                  lineHeight: Math.round(fontSm * 1.35),
-                }}
-              >
-                {tKey(locale, "taskView.dependsOn", {
-                  titles: dependencyTitles.join(", "),
-                })}
-              </Text>
+              </View>
             ) : null}
           </View>
           <View
             style={{
               flexDirection: "row",
               alignItems: "center",
-              gap: 4,
+              gap: 2,
               flexShrink: 0,
             }}
           >
             {busy ? (
               <ActivityIndicator size="small" color={theme.colors.accent} />
             ) : null}
-            <View
+            <Text
+              testID={`orch-task-chevron-${task.id}`}
               style={{
-                paddingHorizontal: 8,
-                paddingVertical: 2,
-                borderRadius: 999,
-                borderWidth: 1,
-                borderColor: statusTextColor,
-                backgroundColor: theme.colors.surface2,
+                color: mutedOnSurface1,
+                fontSize: fontSm,
+                paddingHorizontal: 4,
               }}
             >
-              <Text
-                style={{
-                  color: statusTextColor,
-                  fontSize: fontSm,
-                  fontWeight: "600",
-                }}
-              >
-                {taskStatusText(task, locale)}
-              </Text>
-            </View>
+              {cardExpanded ? "▾" : "▸"}
+            </Text>
             {!isTerminal ? (
               <Pressable
                 testID={`orch-task-cancel-${task.id}`}
@@ -1241,21 +1280,41 @@ export function TasksView({
                   setCancelTargetTask(task);
                 }}
                 style={{
-                  width: 44,
-                  height: 44,
-                  borderRadius: 8,
-                  borderWidth: 1,
-                  borderColor: theme.colors.border,
-                  backgroundColor: theme.colors.surface2,
+                  width: compact ? 44 : 28,
+                  height: compact ? 44 : 28,
+                  borderRadius: 6,
+                  borderWidth: 0,
+                  backgroundColor: "transparent",
                   alignItems: "center",
                   justifyContent: "center",
                   opacity: busy ? 0.5 : 1,
                 }}
               >
-                <Icon name="X" size={14} color={dangerOnSurface2} />
+                <Icon name="X" size={14} color={cancelIconColor} />
               </Pressable>
             ) : null}
           </View>
+        </View>
+
+        {/* Row 2: Full-width short title (strictly clamped to 2 lines when collapsed) */}
+        <View
+          testID={`orch-task-expand-${task.id}`}
+          style={{ width: "100%", minWidth: 0 }}
+        >
+          <Text
+            testID={`orch-task-title-${task.id}`}
+            selectable
+            numberOfLines={cardExpanded ? undefined : 2}
+            ellipsizeMode="tail"
+            style={{
+              color: fgOnSurface1,
+              fontSize: fontBase,
+              lineHeight: Math.round(fontBase * 1.35),
+              fontWeight: "600",
+            }}
+          >
+            {shortTitle}
+          </Text>
         </View>
 
         {task.status === "waiting_dependency" ? (
@@ -1410,9 +1469,38 @@ export function TasksView({
           </View>
         ) : null}
 
-        {/* Expanded detail: summary, repair metadata, plan approval, verification, activity */}
+        {/* Expanded detail: full description, dependencies, summary, repair metadata, plan approval, verification, activity */}
         {cardExpanded ? (
           <View testID={`orch-task-detail-${task.id}`} style={{ gap: 8 }}>
+            {fullDescription ? (
+              <Text
+                testID={`orch-task-description-${task.id}`}
+                selectable
+                style={{
+                  color: fgOnSurface1,
+                  fontSize: fontSm,
+                  lineHeight: Math.round(fontSm * 1.45),
+                }}
+              >
+                {fullDescription}
+              </Text>
+            ) : null}
+
+            {dependencyTitles.length > 0 ? (
+              <Text
+                testID={`orch-task-deps-${task.id}`}
+                style={{
+                  color: mutedOnSurface1,
+                  fontSize: fontSm,
+                  lineHeight: Math.round(fontSm * 1.35),
+                }}
+              >
+                {tKey(locale, "taskView.dependsOn", {
+                  titles: dependencyTitles.join(", "),
+                })}
+              </Text>
+            ) : null}
+
             {task.summary ? (
               <Text selectable style={{ color: fgOnSurface1, fontSize: fontSm }}>
                 {task.summary}

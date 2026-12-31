@@ -405,9 +405,43 @@ test.describe("M2 unified OrchestratorPanel at 390x844 (light/dark dual theme)",
     );
 
     await expect(activeDeck.getByTestId("orch-tasks-group-active")).toBeVisible();
+    const activeCard = activeDeck.getByTestId("orch-task-card-task-active");
+    await expect(activeCard).toBeVisible();
+    // Collapsed active card hides redundant status pill, hides full description, and clamps long title to <= 2 lines.
     await expect(
-      activeDeck.getByTestId("orch-task-card-task-active"),
+      activeDeck.getByTestId("orch-task-substatus-task-active"),
+    ).toHaveCount(0);
+    await expect(
+      activeDeck.getByTestId("orch-task-description-task-active"),
+    ).toHaveCount(0);
+    const activeTitle = activeDeck.getByTestId("orch-task-title-task-active");
+    await expect(activeTitle).toBeVisible();
+    const collapsedMetrics = await activeTitle.evaluate((el) => {
+      const style = window.getComputedStyle(el);
+      const rect = el.getBoundingClientRect();
+      const lineHeight = parseFloat(style.lineHeight) || 20;
+      return {
+        height: rect.height,
+        lineHeight,
+        webkitLineClamp: style.getPropertyValue("-webkit-line-clamp"),
+      };
+    });
+    expect(collapsedMetrics.height).toBeLessThanOrEqual(
+      collapsedMetrics.lineHeight * 2 + 6,
+    );
+    await activeDeck.getByTestId("orch-task-expand-task-active").click();
+    await expect(
+      activeDeck.getByTestId("orch-task-description-task-active"),
     ).toBeVisible();
+    const expandedHeight = await activeTitle.evaluate(
+      (el) => el.getBoundingClientRect().height,
+    );
+    expect(expandedHeight).toBeGreaterThan(collapsedMetrics.height);
+    await activeDeck.getByTestId("orch-task-expand-task-active").click();
+    await expect(
+      activeDeck.getByTestId("orch-task-description-task-active"),
+    ).toHaveCount(0);
+
     await expect(activeDeck.getByTestId("orch-tasks-group-queued")).toBeVisible();
     await expect(
       activeDeck.getByTestId("orch-task-card-task-queued"),
@@ -779,15 +813,12 @@ test.describe("M2 unified OrchestratorPanel at 390x844 (light/dark dual theme)",
     await attachScreenshot(page, testInfo, "seeded-brief-banner");
 
     // Click the real "Confirm & Kickoff" button and assert the awaiting_brief banner
-    // disappears without errors as the run advances to active execution state.
+    // disappears without errors and no redundant "Run in progress" banner renders.
     await briefCta.click();
     await expect(briefDeck.getByTestId("orch-header-error-banner")).toHaveCount(0);
     await expect(briefCta).toHaveCount(0, { timeout: 15_000 });
-    await expect(briefBanner).not.toContainText("Run brief awaiting confirmation", {
-      timeout: 15_000,
-    });
-    await expect(briefBanner).toHaveAttribute("role", "region", { timeout: 15_000 });
-    await expect(briefBanner).toContainText("Run in progress", { timeout: 15_000 });
+    await expect(briefBanner).toHaveCount(0, { timeout: 15_000 });
+    await expect(briefDeck.getByTestId("orch-compact-team-header")).toBeVisible();
     await attachScreenshot(page, testInfo, "seeded-brief-confirmed");
 
     // Runtime ReviewPolicy hot-update modal & unconditional force-close unlock

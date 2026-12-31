@@ -3119,11 +3119,19 @@ describe("closed run visibility and rebuild entry regressions (Slices A, B & C)"
     )[0]!;
     (expandTask.props.onPress as () => void)();
     const tasksRender = renderWithState(() => TasksView(tasksProps as never), tasksState);
-    const doingPillText = collectElements(
+    const rolePill = collectElements(
       tasksRender.tree,
-      (el) => el.type === "Text" && el.props.children === "doing",
+      (el) => el.props.testID === "orch-task-role-t-doing",
     )[0]!;
-    expect(contrastRatio(styleColor(doingPillText), paseoDark.colors.surface2)).toBeGreaterThanOrEqual(
+    const rolePillText = collectElements(rolePill, (el) => el.type === "Text")[0]!;
+    expect(contrastRatio(styleColor(rolePillText), paseoDark.colors.surface2)).toBeGreaterThanOrEqual(
+      WCAG_AA_TEXT_RATIO,
+    );
+    const titleEl = collectElements(
+      tasksRender.tree,
+      (el) => el.props.testID === "orch-task-title-t-doing",
+    )[0]!;
+    expect(contrastRatio(styleColor(titleEl), paseoDark.colors.surface1)).toBeGreaterThanOrEqual(
       WCAG_AA_TEXT_RATIO,
     );
     const activityBtn = collectElements(

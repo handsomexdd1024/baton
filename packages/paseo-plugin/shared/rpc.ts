@@ -89,6 +89,9 @@ export const CatalogProviderSchema = z.object({
     z.object({
       id: z.string().min(1),
       label: z.string().min(1),
+      thinkingOptions: z
+        .array(z.object({ id: z.string().min(1) }))
+        .optional(),
     }),
   ),
   capabilities: z.object({
@@ -96,6 +99,7 @@ export const CatalogProviderSchema = z.object({
     supportsToolPolicies: z.boolean(),
     supportsMcpServers: z.boolean(),
     supportsAppendSystemPrompt: z.boolean(),
+    supportsReadOnlySandbox: z.boolean().optional(),
   }),
 });
 

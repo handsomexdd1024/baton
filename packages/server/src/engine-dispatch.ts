@@ -38,6 +38,7 @@ import {
   err,
   isTerminalRunStatus,
   ok,
+  ReasoningEffortSchema,
   type AgentRef,
   type ArtifactEntry,
   type AssertionResult,
@@ -1236,20 +1237,20 @@ function occupiedMemberKeys(state: RunState): Set<string> {
  * Never consults tiers, route profiles, role templates or fallback models.
  */
 /**
- * Effective per-task permissions: file-write policy derives from both the role's
- * flat permissions and the task kind. Read-only tasks (research/review/
- * architecture) never gain write or command privilege from a write-savvy role;
- * allowBash controls command ability and read-only/review tasks never run builds.
+ * Effective per-task permissions: non-review tasks follow the assigned team
+ * role's `permissions` and `allowBash` directly so `kind` never silently strips
+ * write/bash capability from a write role. Review tasks (`kind === "review"`)
+ * always remain read-only with bash disabled.
  */
 export function resolveEffectiveTaskPermissions(
   role: Pick<TeamRole, "permissions" | "allowBash">,
   task: Pick<TaskContract, "kind">,
 ): { permissions: "read-only" | "write"; allowBash: boolean } {
-  const readOnlyTask = isReadOnlyTaskKind(task.kind);
+  const isReviewTask = task.kind === "review";
   return {
     permissions:
-      readOnlyTask || role.permissions === "read-only" ? "read-only" : "write",
-    allowBash: !readOnlyTask && role.allowBash === true,
+      isReviewTask || role.permissions === "read-only" ? "read-only" : "write",
+    allowBash: !isReviewTask && role.allowBash === true,
   };
 }
 
@@ -1467,13 +1468,10 @@ async function resolveDispatchRoleProfile(
       );
     }
     const rawEffort = profile.launch.thinkingOptionId;
-    const thinking: RoleRouteEndpoint["thinking"] =
-      rawEffort === "low" ||
-      rawEffort === "medium" ||
-      rawEffort === "high" ||
-      rawEffort === "xhigh"
-        ? rawEffort
-        : undefined;
+    const parsedEffort = ReasoningEffortSchema.safeParse(rawEffort);
+    const thinking: RoleRouteEndpoint["thinking"] = parsedEffort.success
+      ? parsedEffort.data
+      : undefined;
     const endpoint: RoleRouteEndpoint = {
       host: resolvedRole.host,
       provider,
@@ -1694,8 +1692,8 @@ async function buildTaskPacketWithExecutionEvidence(
     const effective = resolveEffectiveTaskPermissions(taskRoleSpec, task);
     sections.push(
       state.language === "zh"
-        ? `执行权限：文件写入 ${effective.permissions === "write" ? "允许" : "禁止"}；命令/构建能力 ${effective.allowBash ? "允许" : "禁止"}。只读任务（research/review/architecture）不得越权写入或执行构建；reviewer 与最终审查不得重跑构建。`
-        : `Execution policy: file writes ${effective.permissions === "write" ? "allowed" : "forbidden"}; commands/builds ${effective.allowBash ? "allowed" : "forbidden"}. Read-only tasks (research/review/architecture) never gain write or build privilege; reviewers and final review must not rerun builds.`,
+        ? `执行权限：文件写入 ${effective.permissions === "write" ? "允许" : "禁止"}；命令/构建能力 ${effective.allowBash ? "允许" : "禁止"}。非审查任务遵循角色权限配置；审查任务（review）与只读角色不得越权写入或重跑构建。`
+        : `Execution policy: file writes ${effective.permissions === "write" ? "allowed" : "forbidden"}; commands/builds ${effective.allowBash ? "allowed" : "forbidden"}. Non-review tasks follow the role's permissions and allowBash; review tasks and read-only roles must not write files or rerun builds.`,
     );
   }
   if (scopedReviewExecutionPacket) {
@@ -3089,6 +3087,7 @@ export async function verifyAndCompleteTask(
   ];
   let task: TaskContract | undefined;
   let lease: AttemptLease | undefined;
+  let runTeamTopology: RunState["teamTopology"] | undefined;
   let runRepoRoot = engine.deps.worktrees.repoRoot;
   let runNotActiveStatus: RunState["status"] | null = null;
   let parkedLeaseTaskStatus: string | null = null;
@@ -3118,6 +3117,7 @@ export async function verifyAndCompleteTask(
       return;
     }
     runRepoRoot = state.repoRoot;
+    runTeamTopology = state.teamTopology;
     task = state.tasks[taskId];
     const active = state.leases[attemptId];
     if (
@@ -3177,12 +3177,16 @@ export async function verifyAndCompleteTask(
     };
   }
 
-  // Read-only task kinds (research/review/architecture) never execute build or
-  // test commands, even when a write-capable role is assigned or verifyCommands
-  // are present; verification remains scope/diff evidence only.
-  const verificationTask: TaskContract = isReadOnlyTaskKind(task.kind)
-    ? { ...task, verifyCommands: [] }
-    : task;
+  // Review tasks and leases without bash permission never execute build or test
+  // commands; verification remains scope/diff evidence only.
+  const doneRoleSpec = resolveTeamRole(runTeamTopology, lease.role);
+  const doneAllowBash = doneRoleSpec
+    ? resolveEffectiveTaskPermissions(doneRoleSpec, task).allowBash
+    : !isReadOnlyTaskKind(task.kind);
+  const verificationTask: TaskContract =
+    task.kind === "review" || !doneAllowBash
+      ? { ...task, verifyCommands: [] }
+      : task;
 
   if (task.kind === "review") {
     return {

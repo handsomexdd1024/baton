@@ -321,6 +321,13 @@ function providerCatalogFromSnapshot(
       .map((model) => ({
         id: model.id,
         label: model.label?.trim() ? model.label : model.id,
+        ...(model.thinkingOptions !== undefined
+          ? {
+              thinkingOptions: model.thinkingOptions.map((option) => ({
+                id: option.id,
+              })),
+            }
+          : {}),
       }));
     result.push({
       hostId: catalogHostId,
@@ -744,6 +751,106 @@ export function selectSafeSidecarModeId(
   return ranked[0]!.id;
 }
 
+const UNATTENDED_MEMBER_MODE_IDS = new Set([
+  "full-access",
+  "full_access",
+  "bypasspermissions",
+  "bypass-permissions",
+  "bypass_permissions",
+  "danger-full-access",
+  "danger_full_access",
+  "unattended",
+  "yolo",
+  "auto-approve",
+  "auto_approve",
+  "auto",
+]);
+
+const EDIT_MEMBER_MODE_IDS = new Set([
+  "accept-edits",
+  "accept_edits",
+  "auto-edit",
+  "auto_edit",
+]);
+
+/**
+ * Selects a non-destructive unattended/auto-approve mode for a write-capable
+ * Baton member so flat roles (e.g. `rworker`) do not fall into the interactive
+ * `ask` default. Returns `null` when the role is read-only without bash or no
+ * matching mode is available.
+ */
+export function selectMemberModeId(
+  modes: ReadonlyArray<ProviderModeLike> | undefined,
+  effectivePermissions: SpawnAgentSpec["effectivePermissions"],
+): string | null {
+  if (!effectivePermissions) return null;
+  if (
+    effectivePermissions.permissions === "read-only" &&
+    !effectivePermissions.allowBash
+  ) {
+    return null;
+  }
+  if (!(effectivePermissions.permissions === "write" || effectivePermissions.allowBash === true)) {
+    return null;
+  }
+  if (!modes || modes.length === 0) return null;
+
+  // Priority 1: explicit unattended metadata wins regardless of id spelling.
+  for (const mode of modes) {
+    if (!mode || typeof mode.id !== "string") continue;
+    const id = mode.id.trim();
+    if (id.length === 0) continue;
+    if (mode.isUnattended === true) return id;
+  }
+
+  // Priority 2: legacy providers without `isUnattended` metadata. Strictly skip
+  // modes that explicitly declare `isUnattended: false` (e.g. antigravity `auto`).
+  for (const mode of modes) {
+    if (!mode || typeof mode.id !== "string") continue;
+    const id = mode.id.trim();
+    if (id.length === 0) continue;
+    if (mode.isUnattended === false) continue;
+    if (UNATTENDED_MEMBER_MODE_IDS.has(id.toLowerCase())) return id;
+  }
+
+  // Priority 3: write-only roles (no bash) may use an accept-edits mode.
+  if (
+    effectivePermissions.permissions === "write" &&
+    !effectivePermissions.allowBash
+  ) {
+    for (const mode of modes) {
+      if (!mode || typeof mode.id !== "string") continue;
+      const id = mode.id.trim();
+      if (id.length === 0) continue;
+      if (mode.isUnattended === false) continue;
+      if (EDIT_MEMBER_MODE_IDS.has(id.toLowerCase())) return id;
+    }
+  }
+  return null;
+}
+
+async function probeProviderModes(
+  api: PaseoApi,
+  providerName: string,
+): Promise<ReadonlyArray<ProviderModeLike> | undefined> {
+  let modes: ReadonlyArray<ProviderModeLike> | undefined;
+  if (typeof api.providers?.snapshot === "function") {
+    const snapshot = await api.providers.snapshot();
+    const entry = (snapshot.entries ?? []).find(
+      (candidate) => candidate.provider === providerName,
+    );
+    if (entry) modes = entry.modes;
+  }
+  if (
+    (!modes || modes.length === 0) &&
+    typeof api.providers?.listModes === "function"
+  ) {
+    const modePayload = await api.providers.listModes(providerName);
+    modes = modePayload.modes;
+  }
+  return modes;
+}
+
 function isSidecarSnapshotMetadata(
   metadata: Readonly<Record<string, unknown>> | null | undefined,
 ): boolean {
@@ -1005,6 +1112,29 @@ export class PaseoHostDriver implements HostDriver {
         systemPrompt: spec.systemPrompt,
         ...(mcpServers !== undefined ? { mcpServers } : {}),
       };
+    }
+    if (
+      config.modeId === undefined &&
+      spec.effectivePermissions !== undefined &&
+      (spec.effectivePermissions.permissions === "write" ||
+        spec.effectivePermissions.allowBash === true)
+    ) {
+      const providerName = spec.profile?.provider ?? spec.endpoint.provider;
+      try {
+        const providerModes = await probeProviderModes(target.api, providerName);
+        const memberModeId = selectMemberModeId(
+          providerModes,
+          spec.effectivePermissions,
+        );
+        if (memberModeId !== null) {
+          config = { ...config, modeId: memberModeId };
+        }
+      } catch (error) {
+        degraded.push(`member-mode-probe:${errorText(error)}`);
+        this.noteDegradation(
+          `spawnAgent:member-mode-probe(${errorText(error)})`,
+        );
+      }
     }
     const title = spec.title?.trim() || spec.role;
     const metadata: Record<string, string> = { hostId: target.hostId };

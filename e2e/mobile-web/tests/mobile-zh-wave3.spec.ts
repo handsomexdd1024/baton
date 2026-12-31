@@ -11,6 +11,7 @@ import {
   waitForSidebarClosed,
   workspaceDeck,
 } from "../fixtures/app";
+import { THINKING_CHOICES } from "../fixtures/workbench-helpers";
 import { expect, test } from "../fixtures/test";
 
 test.describe("Wave 3 zh-CN mobile 390x844 localization, touch targets, and contrast", () => {
@@ -185,7 +186,7 @@ test.describe("Wave 3 zh-CN mobile 390x844 localization, touch targets, and cont
     await expect(zhAssistCard).toHaveCount(0);
 
     // Flat workbench: role list, direct binding editor, custom-model toggle,
-    // and five explicit thinking choices — no retired anchors/dynamic/routes tabs.
+    // and six explicit reasoning levels plus the default choice — no retired tabs.
     await expect(page.getByTestId("teams-workbench")).toBeVisible();
     await expect(page.getByTestId("teams-roles-column")).toBeVisible();
     await expect(page.getByTestId("teams-role-editor-column")).toBeVisible();
@@ -207,7 +208,7 @@ test.describe("Wave 3 zh-CN mobile 390x844 localization, touch targets, and cont
     await expect(page.getByTestId("teams-custom-model-input")).toBeVisible();
     await customModelToggle.click();
     await expect(page.getByTestId("teams-custom-model-input")).toHaveCount(0);
-    for (const choice of ["none", "low", "medium", "high", "xhigh"] as const) {
+    for (const choice of THINKING_CHOICES) {
       await expectAccessibleButton(
         page.getByTestId(`teams-thinking-choice-${choice}`),
         `zh thinking choice ${choice}`,

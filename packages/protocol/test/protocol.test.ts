@@ -6,6 +6,9 @@ import {
   AgentRefSchema,
   agentRefEquals,
   AttemptLeaseSchema,
+  REASONING_EFFORTS,
+  ReasoningEffortSchema,
+  TeamRoleSchema,
   CAPTAIN_TOOL_METADATA,
   CAPTAIN_TOOL_NAMES,
   CAPTAIN_TOOL_SCHEMAS,
@@ -93,6 +96,8 @@ describe("AgentRef, flat TeamTopology, and 5-level isolation", () => {
   });
 
   it("parses flat TeamTopology roles and rejects legacy tier/route fields", () => {
+    expect(REASONING_EFFORTS).toEqual(["minimal", "low", "medium", "high", "xhigh", "max"]);
+    expect(ReasoningEffortSchema.options).toEqual(REASONING_EFFORTS);
     const role = {
       id: "engineer",
       permissions: "write" as const,
@@ -151,11 +156,13 @@ describe("AgentRef, flat TeamTopology, and 5-level isolation", () => {
         roles: [role, role],
       }),
     ).toThrow(/Duplicate role id/);
+    expect(TeamRoleSchema.parse({ ...role, thinking: "minimal" }).thinking).toBe("minimal");
+    expect(TeamRoleSchema.parse({ ...role, thinking: "max" }).thinking).toBe("max");
     expect(() =>
       TeamTopologySchema.parse({
         id: "bad-thinking",
         name: "bad-thinking",
-        roles: [{ ...role, thinking: "max" }],
+        roles: [{ ...role, thinking: "turbo" }],
       }),
     ).toThrow();
     expect(() =>

@@ -2,7 +2,12 @@ import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { FsStore } from "@baton/core";
+import {
+  FsStore,
+  TASK_TITLE_EXTRACT_MAX_LENGTH,
+  TASK_TITLE_MAX_LENGTH,
+  normalizeTaskTitleAndObjective,
+} from "@baton/core";
 import { GitExec, KernelVerifier, MergeQueue, WorktreeManager } from "@baton/isolation";
 import type {
   AgentRef,
@@ -10,6 +15,7 @@ import type {
   TaskContract,
   TeamTopology,
 } from "@baton/protocol";
+import { TeamRoleSchema } from "@baton/protocol";
 import {
   DEFAULT_MCP_HOST_SETTINGS,
   MockHostDriver,
@@ -428,28 +434,41 @@ describe("flat role scheduling, permissions, reassign & global MCP settings", ()
     expect(still.tasks["t-impl"]?.activeAttemptId).not.toBeNull();
   });
 
-  it("effective task permissions keep read-only tasks free of write/bash privilege and block read-only roles on write tasks", async () => {
+  it("effective task permissions follow role permissions+allowBash for non-review tasks and keep review tasks read-only", async () => {
     const writer = { permissions: "write" as const, allowBash: true };
+    const writerNoBash = { permissions: "write" as const, allowBash: false };
     const reviewer = { permissions: "read-only" as const, allowBash: false };
-    for (const kind of ["research", "review", "architecture"] as const) {
+
+    // Review tasks always stay read-only with bash disabled regardless of role config.
+    expect(resolveEffectiveTaskPermissions(writer, { kind: "review" })).toEqual({
+      permissions: "read-only",
+      allowBash: false,
+    });
+    // Non-review tasks follow the role's permissions and allowBash directly (no hidden kind stripping).
+    for (const kind of [
+      "research",
+      "architecture",
+      "implementation",
+      "repair",
+      "integration",
+      "skeleton",
+      "chore",
+    ] as const) {
       expect(resolveEffectiveTaskPermissions(writer, { kind })).toEqual({
+        permissions: "write",
+        allowBash: true,
+      });
+      expect(resolveEffectiveTaskPermissions(writerNoBash, { kind })).toEqual({
+        permissions: "write",
+        allowBash: false,
+      });
+      expect(resolveEffectiveTaskPermissions(reviewer, { kind })).toEqual({
         permissions: "read-only",
         allowBash: false,
       });
     }
-    expect(resolveEffectiveTaskPermissions(writer, { kind: "implementation" })).toEqual({
-      permissions: "write",
-      allowBash: true,
-    });
-    expect(
-      resolveEffectiveTaskPermissions({ permissions: "write", allowBash: false }, { kind: "implementation" }),
-    ).toEqual({ permissions: "write", allowBash: false });
-    expect(resolveEffectiveTaskPermissions(reviewer, { kind: "implementation" })).toEqual({
-      permissions: "read-only",
-      allowBash: false,
-    });
 
-    // Write-savvy specialist assigned a read-only research task gets effective read-only/no-bash at spawn.
+    // Write-savvy specialist assigned a non-review research task retains write+bash from its role config.
     const researchRig = await createRig();
     await researchRig.router.callCaptainTool(
       "orch_tasks",
@@ -458,20 +477,53 @@ describe("flat role scheduling, permissions, reassign & global MCP settings", ()
         runId: researchRig.runId,
         tasks: [
           makeTaskInput({
-            id: "t-research",
-            title: "Research hardening",
+            id: "t-research-writer",
+            title: "Research with write role",
             role: "specialist",
             kind: "research",
-            isolation: "read-only",
+            isolation: "shared-soft",
             inScope: ["."],
           }),
         ],
       },
       researchRig.captainRef,
     );
-    const researchSpawn = researchRig.driver.calls.find(
+    const researchWriterSpawn = researchRig.driver.calls.find(
       (call): call is Extract<typeof call, { method: "spawnAgent" }> =>
         call.method === "spawnAgent" && call.spec.role === "specialist",
+    );
+    expect(researchWriterSpawn).toBeDefined();
+    expect(researchWriterSpawn!.spec.effectivePermissions).toEqual({
+      permissions: "write",
+      allowBash: true,
+    });
+    expect(researchWriterSpawn!.spec.initialPrompt).toContain(
+      "Execution policy: file writes allowed; commands/builds allowed.",
+    );
+
+    // Read-only solo-review role stays read-only/no-bash and never runs verifyCommands on completion.
+    const readOnlyRig = await createRig();
+    await readOnlyRig.router.callCaptainTool(
+      "orch_tasks",
+      {
+        action: "add",
+        runId: readOnlyRig.runId,
+        tasks: [
+          makeTaskInput({
+            id: "t-research-ro",
+            title: "Research hardening",
+            role: "solo-review",
+            kind: "research",
+            isolation: "read-only",
+            inScope: ["."],
+          }),
+        ],
+      },
+      readOnlyRig.captainRef,
+    );
+    const researchSpawn = readOnlyRig.driver.calls.find(
+      (call): call is Extract<typeof call, { method: "spawnAgent" }> =>
+        call.method === "spawnAgent" && call.spec.role === "solo-review",
     );
     expect(researchSpawn).toBeDefined();
     expect(researchSpawn!.spec.effectivePermissions).toEqual({
@@ -482,25 +534,21 @@ describe("flat role scheduling, permissions, reassign & global MCP settings", ()
       "Execution policy: file writes forbidden; commands/builds forbidden.",
     );
     expect(researchSpawn!.spec.systemPrompt).toContain(
-      "read-only tasks (research/review/architecture) never allow writes or build/test commands",
-    );
-    expect(researchSpawn!.spec.systemPrompt).toContain(
-      "reviewers and final review must not rerun builds",
+      "review tasks and read-only roles must never write files or rerun builds",
     );
     expect(researchSpawn!.spec.systemPrompt).toContain("file permission read-only");
     expect(researchSpawn!.spec.systemPrompt).toContain("command ability no");
 
-    // Completing the read-only task must not execute its (failing) verifyCommands or become a build.
-    const verifySpy = vi.spyOn(researchRig.verifier, "verifyGitDiffTask");
-    const researchRun = (await researchRig.engine.getRun(researchRig.runId))!;
-    const researchAttempt = researchRun.tasks["t-research"]!.activeAttemptId!;
-    const researchMemberRef = researchRun.members["specialist"]!.agentRef;
-    const doneRes = await researchRig.router.callMemberTool(
+    const verifySpy = vi.spyOn(readOnlyRig.verifier, "verifyGitDiffTask");
+    const researchRun = (await readOnlyRig.engine.getRun(readOnlyRig.runId))!;
+    const researchAttempt = researchRun.tasks["t-research-ro"]!.activeAttemptId!;
+    const researchMemberRef = researchRun.members["solo-review"]!.agentRef;
+    const doneRes = await readOnlyRig.router.callMemberTool(
       "member_task",
       {
         action: "done",
-        runId: researchRig.runId,
-        taskId: "t-research",
+        runId: readOnlyRig.runId,
+        taskId: "t-research-ro",
         attemptId: researchAttempt,
         summary: "research complete under read-only policy",
       },
@@ -510,9 +558,9 @@ describe("flat role scheduling, permissions, reassign & global MCP settings", ()
     expect(verifySpy).toHaveBeenCalled();
     const verifyArg = verifySpy.mock.calls[0]![0] as { task: { verifyCommands: string[] } };
     expect(verifyArg.task.verifyCommands).toEqual([]);
-    const completedResearch = (await researchRig.engine.getRun(researchRig.runId))!;
-    expect(completedResearch.tasks["t-research"]?.status).toBe("done");
-    const evidence = completedResearch.tasks["t-research"]?.evidence;
+    const completedResearch = (await readOnlyRig.engine.getRun(readOnlyRig.runId))!;
+    expect(completedResearch.tasks["t-research-ro"]?.status).toBe("done");
+    const evidence = completedResearch.tasks["t-research-ro"]?.evidence;
     if (evidence?.kind === "git-diff") {
       expect(evidence.commandsRun).toEqual([]);
     }
@@ -616,6 +664,76 @@ describe("flat role scheduling, permissions, reassign & global MCP settings", ()
     ).toBe(true);
   });
 
+  it("forwards the full six-level reasoning effort set through direct and native-profile dispatch", async () => {
+    for (const thinking of ["minimal", "low", "medium", "high", "xhigh", "max"] as const) {
+      const role = TeamRoleSchema.parse({
+        id: "profile-worker",
+        permissions: "read-only",
+        allowBash: false,
+        maxConcurrency: 1,
+        enabledInModes: ["contract"],
+        provider: "openai",
+        model: "gpt-5",
+        thinking,
+        whenToUse: "Tests every supported reasoning effort.",
+      });
+      expect(role.thinking).toBe(thinking);
+      const directTopology = makeFlatTopology();
+      const topology = makeTopology({
+        ...directTopology,
+        roles: [
+          ...directTopology.roles.map((entry) =>
+            entry.id === "specialist" ? { ...entry, thinking } : entry,
+          ),
+          {
+            ...role,
+            provider: undefined,
+            model: undefined,
+            thinking: undefined,
+            profileId: "openai-profile",
+          },
+        ],
+      });
+      const rig = await createRig({ topology });
+      rig.driver.resolveAgentProfile = async () => ({
+        id: "openai-profile",
+        hostId: "local",
+        provider: "openai",
+        model: "gpt-5",
+        launch: { provider: "openai/gpt-5", thinkingOptionId: thinking },
+      });
+
+      await rig.router.callCaptainTool(
+        "orch_tasks",
+        {
+          action: "add",
+          runId: rig.runId,
+          tasks: [
+            makeTaskInput({ id: "t-direct", title: "Direct dispatch", role: "specialist", kind: "research", isolation: "read-only", inScope: ["."] }),
+            makeTaskInput({ id: "t-profile", title: "Profile dispatch", role: "profile-worker", kind: "research", isolation: "read-only", inScope: ["."] }),
+          ],
+        },
+        rig.captainRef,
+      );
+      const specialistSpawn = rig.driver.calls.find(
+        (call) => call.method === "spawnAgent" && call.spec.role === "specialist",
+      );
+      const profileSpawn = rig.driver.calls.find(
+        (call) => call.method === "spawnAgent" && call.spec.role === "profile-worker",
+      );
+      if (!specialistSpawn || specialistSpawn.method !== "spawnAgent" || !profileSpawn || profileSpawn.method !== "spawnAgent") {
+        throw new Error(`Expected both dispatches for ${thinking}`);
+      }
+      expect(specialistSpawn.spec.endpoint.thinking).toBe(thinking);
+      expect(profileSpawn.spec.endpoint.thinking).toBe(thinking);
+      expect(profileSpawn.spec.profile?.launch.thinkingOptionId).toBe(thinking);
+      const run = (await rig.engine.getRun(rig.runId))!;
+      expect(run.members["specialist"]?.reasoningEffort).toBe(thinking);
+      expect(run.members["profile-worker"]?.reasoningEffort).toBe(thinking);
+      await rig.engine.stop();
+    }
+  });
+
   it("global MCP host settings default to 127.0.0.1:18787, accept overrides, and drive spawn endpoints", async () => {
     expect(DEFAULT_MCP_HOST_SETTINGS).toEqual({
       mcpAdvertiseHost: "127.0.0.1",
@@ -690,5 +808,67 @@ describe("flat role scheduling, permissions, reassign & global MCP settings", ()
     expect(customSpawn?.spec.mcpEndpoint?.artifactsUrl).toMatch(
       /^http:\/\/10\.20\.30\.40:19001\/artifacts\//,
     );
+  });
+
+  it("orch_tasks(create) auto-splits oversized or multi-line titles into a short title and preserves full text in objective", async () => {
+    expect(TASK_TITLE_MAX_LENGTH).toBe(72);
+    expect(TASK_TITLE_EXTRACT_MAX_LENGTH).toBe(60);
+
+    // Direct helper cases: normal short title stays untouched
+    expect(normalizeTaskTitleAndObjective("Short task title", "Detailed body.")).toEqual({
+      title: "Short task title",
+      objective: "Detailed body.",
+    });
+
+    // Multi-line title extracts first line/sentence and prepends full text into objective
+    const multiLineTitle =
+      "重构指挥舱任务卡片布局。\n第 1 步：折叠态严格限制 2 行标题并去掉复读状态胶囊。\n第 2 步：点击卡片后再展开完整 description。";
+    const multiNormalized = normalizeTaskTitleAndObjective(multiLineTitle, "补充验收标准：通过移动端 E2E。");
+    expect(multiNormalized.title).toBe("重构指挥舱任务卡片布局。");
+    expect(multiNormalized.title).not.toContain("\n");
+    expect(multiNormalized.title.length).toBeLessThanOrEqual(TASK_TITLE_EXTRACT_MAX_LENGTH);
+    expect(multiNormalized.objective).toContain(multiLineTitle);
+    expect(multiNormalized.objective).toContain("补充验收标准：通过移动端 E2E。");
+
+    // End-to-end via Captain orch_tasks(action="create") with >72-char single-line title and multi-line title
+    const rig = await createRig();
+    const oversizedSingleLine =
+      "Audit every workspace command center task card across mobile and desktop viewports to guarantee two-line title truncation without pushing metadata off screen";
+    const createRes = await rig.router.callCaptainTool(
+      "orch_tasks",
+      {
+        action: "create",
+        runId: rig.runId,
+        tasks: [
+          makeTaskInput({
+            id: "t-long-title",
+            title: oversizedSingleLine,
+            objective: "Keep full prompt context inside the expanded detail view.",
+            role: "specialist",
+            inScope: ["src/app.ts"],
+          }),
+          makeTaskInput({
+            id: "t-multiline-title",
+            title: multiLineTitle,
+            objective: multiLineTitle,
+            role: "engineer-1",
+            inScope: ["src/ui.ts"],
+          }),
+        ],
+      },
+      rig.captainRef,
+    );
+    expect(createRes.isError, createRes.text).toBeFalsy();
+
+    const run = (await rig.engine.getRun(rig.runId))!;
+    const longTask = run.tasks["t-long-title"]!;
+    expect(longTask.title.length).toBeLessThanOrEqual(TASK_TITLE_EXTRACT_MAX_LENGTH);
+    expect(longTask.title.endsWith("…")).toBe(true);
+    expect(longTask.objective).toContain(oversizedSingleLine);
+    expect(longTask.objective).toContain("Keep full prompt context inside the expanded detail view.");
+
+    const multiTask = run.tasks["t-multiline-title"]!;
+    expect(multiTask.title).toBe("重构指挥舱任务卡片布局。");
+    expect(multiTask.objective).toBe(multiLineTitle);
   });
 });

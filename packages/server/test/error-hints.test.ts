@@ -1792,7 +1792,7 @@ describe("actionable tool error hints", () => {
     expect(String((badVerdictPayload.details as Record<string, unknown>).expectedSignature)).toContain('verdict:"pass"|"needs_revision"|"reject"');
     expect(String(badVerdictPayload.hint)).toContain("verdict");
 
-    // 7. All 6 package.json files and mcp-server.ts are bumped to 1.3.0.
+    // 7. All 6 package.json files and mcp-server.ts are bumped to 1.3.1.
     const repoRoot = path.resolve(import.meta.dirname, "..", "..", "..");
     for (const relPkg of [
       "package.json",
@@ -1803,12 +1803,12 @@ describe("actionable tool error hints", () => {
       "packages/paseo-plugin/package.json",
     ]) {
       const parsed = JSON.parse(await fs.readFile(path.join(repoRoot, relPkg), "utf8")) as { version: string };
-      expect(parsed.version).toBe("1.3.0");
+      expect(parsed.version).toBe("1.3.1");
     }
     const mcpSource = await fs.readFile(
       path.join(repoRoot, "packages/server/src/transport/mcp-server.ts"),
       "utf8",
     );
-    expect(mcpSource).toContain('{ name: "baton", version: "1.3.0" }');
+    expect(mcpSource).toContain('{ name: "baton", version: "1.3.1" }');
   });
 });

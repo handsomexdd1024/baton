@@ -48,7 +48,12 @@ import {
   type OrchEvent,
   type WorkspaceTeamConfig,
 } from "@baton/protocol";
-import { MockHostDriver, OrchestratorEngine, ToolRouter } from "@baton/server";
+import {
+  MockHostDriver,
+  OrchestratorEngine,
+  ToolRouter,
+  type ProviderCatalogEntry,
+} from "@baton/server";
 import contributeServer from "../index.server.js";
 import contributeClient, {
   HEADER_TOGGLE_BUTTON_ID,
@@ -415,6 +420,144 @@ describe("Paseo plugin bridge, hooks, RPCs, manifest & boundary audits", () => {
     cleanup();
     expect(mock.disposed.some((d) => d.startsWith("hook:"))).toBe(true);
     await new Promise((r) => setTimeout(r, 20));
+  });
+
+  it("refreshes and returns per-model thinking options through orch.catalog", async () => {
+    const driver = new MockHostDriver({
+      providers: [{
+        hostId: "local",
+        provider: "anthropic",
+        ready: true,
+        models: [
+          { id: "claude-sonnet-4", label: "Claude Sonnet 4", thinkingOptions: [{ id: "low" }, { id: "high" }] },
+          { id: "claude-haiku-4", label: "Claude Haiku 4", thinkingOptions: [] },
+        ],
+        capabilities: {
+          supportsReasoningEffort: true,
+          supportsToolPolicies: true,
+          supportsMcpServers: true,
+          supportsAppendSystemPrompt: true,
+        },
+      }],
+    });
+    const engine = Object.create(null) as OrchestratorEngine;
+    Object.assign(engine, { deps: { driver } });
+    const mock = createMockServerContext();
+    const refresh = vi.fn(async () => undefined);
+    const paseo = { ...mock.paseo, providers: { refresh } };
+    registerOrchestratorRpcHandlers(mock.server as never, { engine });
+    const read = (input: { refresh?: boolean }) =>
+      mock.handlers.get(orchCatalogRpc.name)!(input, { paseo });
+    const catalog = (await read({ refresh: true })) as { providers: ProviderCatalogEntry[] };
+    expect(refresh).toHaveBeenCalledOnce();
+    expect(catalog.providers[0]?.models.map((model) => model.thinkingOptions?.map((option) => option.id))).toEqual([
+      ["low", "high"],
+      [],
+    ]);
+    driver.addProvider({
+      ...catalog.providers[0]!,
+      models: [{ id: "claude-sonnet-4", label: "Claude Sonnet 4", thinkingOptions: [{ id: "xhigh" }] }],
+    });
+    const refreshed = (await read({ refresh: true })) as { providers: ProviderCatalogEntry[] };
+    expect(refreshed.providers[0]?.models[0]?.thinkingOptions).toEqual([{ id: "xhigh" }]);
+  });
+
+  it("preserves every supported thinking option when actually launching a Captain", async () => {
+    const driver = new MockHostDriver();
+    const engine = Object.create(null) as OrchestratorEngine;
+    Object.assign(engine, { deps: { driver } });
+    const mock = createMockServerContext();
+    const options: Record<string, unknown>[] = [];
+    const paseo = {
+      ...mock.paseo,
+      providers: {
+        snapshot: async () => ({
+          entries: [{
+            provider: "openai",
+            enabled: true,
+            status: "ready",
+            models: [{
+              id: "gpt-5",
+              label: "GPT-5",
+              isSelectable: true,
+              thinkingOptions: ["minimal", "low", "medium", "high", "xhigh", "max"].map((id) => ({ id })),
+            }],
+          }],
+        }),
+      },
+      workspaces: {
+        list: async () => ({
+          entries: [{ id: "ws-thinking", archivingAt: null, metadata: {} }],
+        }),
+        ref: () => ({
+          agents: {
+            create: async (input: Record<string, unknown>) => {
+              options.push(input);
+              return { id: `captain-${options.length}` };
+            },
+          },
+        }),
+      },
+    };
+    registerOrchestratorRpcHandlers(mock.server as never, { engine });
+    const create = mock.handlers.get(orchCaptainCreateRpc.name)!;
+    for (const [index, thinking] of ["minimal", "low", "medium", "high", "xhigh", "max"].entries()) {
+      await create({ workspaceId: "ws-thinking", thinking }, { paseo });
+      expect(options[index]?.config).toMatchObject({ thinkingOptionId: thinking });
+    }
+  });
+
+  it("extracts exact thinking option ids from the provider snapshot for the catalog", async () => {
+    const paseo = {
+      providers: {
+        snapshot: async () => ({
+          entries: [{
+            provider: "anthropic",
+            enabled: true,
+            status: "ready",
+            models: [
+              {
+                id: "claude-sonnet-4",
+                label: "Claude Sonnet 4",
+                isSelectable: true,
+                thinkingOptions: [{ id: "low", label: "低" }, { id: "high", label: "HIGH" }],
+              },
+              {
+                id: "claude-haiku-4",
+                label: "Claude Haiku 4",
+                isSelectable: true,
+              },
+              {
+                id: "hidden-model",
+                label: "Hidden model",
+                isSelectable: false,
+                thinkingOptions: [{ id: "xhigh" }],
+              },
+            ],
+          }],
+        }),
+      },
+      hosts: { list: async () => ({ self: {}, hosts: [] }) },
+    };
+    capturing(paseo as unknown as Parameters<typeof capturing>[0]);
+    const driver = new PaseoHostDriver({ pollIntervalMs: 0 });
+    try {
+      const providers = await driver.listProviders("local");
+      expect(providers[0]?.models).toEqual([
+        {
+          id: "claude-sonnet-4",
+          label: "Claude Sonnet 4",
+          thinkingOptions: [{ id: "low" }, { id: "high" }],
+        },
+        {
+          id: "claude-haiku-4",
+          label: "Claude Haiku 4",
+        },
+      ]);
+    } finally {
+      driver.dispose();
+      clearLivePaseo(paseo as unknown as Parameters<typeof clearLivePaseo>[0]);
+    }
   });
 
   it("orch.teams.rename blocks built-in defaults, validates names, and persists stable keys", async () => {

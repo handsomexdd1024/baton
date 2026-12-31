@@ -333,8 +333,11 @@ export async function startDaemon(): Promise<Daemon> {
                   isDefault: index === 0,
                   thinkingOptions: [
                     { id: "high", label: "High", isDefault: true },
-                    { id: "medium", label: "Medium" },
+                    { id: "minimal", label: "Minimal" },
                     { id: "low", label: "Low" },
+                    { id: "medium", label: "Medium" },
+                    { id: "xhigh", label: "XHigh" },
+                    { id: "max", label: "Max" },
                   ],
                 })),
               },

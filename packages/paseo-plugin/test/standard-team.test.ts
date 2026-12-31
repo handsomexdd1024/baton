@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { REASONING_EFFORTS } from "@baton/protocol";
 import {
   DEFAULT_LOGICAL_TEAMS,
   DEFAULT_LOGICAL_TEAMS_SETTINGS,
@@ -26,7 +27,7 @@ describe("native standard-team", () => {
       expect(role.maxConcurrency).toBeGreaterThan(0);
       expect(["read-only", "write"]).toContain(role.permissions);
       if (role.thinking !== undefined) {
-        expect(["low", "medium", "high", "xhigh"]).toContain(role.thinking);
+        expect(REASONING_EFFORTS).toContain(role.thinking);
       }
     }
   });

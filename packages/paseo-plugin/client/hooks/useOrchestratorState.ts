@@ -132,7 +132,7 @@ export function resolveRoleModelFromRun(
 ): { readonly model: string | null; readonly thinking: TeamRole["thinking"] | null } {
   const match = run ? findFlatRoleEntry(run.teamTopology, instanceRole) : undefined;
   return {
-    model: match?.model ?? null,
+    model: match?.model ?? match?.profileId ?? null,
     thinking: match?.thinking ?? null,
   };
 }

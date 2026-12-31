@@ -902,7 +902,8 @@ describe("TasksView (M2-Slice-A)", () => {
     const waitingGroup = findByTestId(tree, "orch-tasks-group-waiting")[0]!;
     expect(waitingGroup).toBeDefined();
     expect(collectText(waitingGroup)).toContain(tKey("zh", "tasks.groupWaiting", { count: 1 }));
-    expect(collectText(waitingGroup)).toContain(tKey("zh", "taskStatus.waitingDependency"));
+    // No redundant waiting status pill duplicated inside the Waiting group
+    expect(findByTestId(waitingGroup, "orch-task-substatus-t-wait")).toHaveLength(0);
     expect(collectText(findByTestId(tree, "orch-task-waiting-hint-t-wait")[0])).toBe(
       tKey("zh", "taskStatus.waitingDependencyHint"),
     );
@@ -1023,15 +1024,11 @@ describe("TasksView (M2-Slice-A)", () => {
       ).toBeGreaterThanOrEqual(WCAG_AA_TEXT_RATIO);
 
       const waitingCard = findByTestId(tree, "orch-task-card-t-wait-aa")[0]!;
-      const pillText = collectElements(
-        waitingCard,
-        (el) =>
-          el.type === "Text" &&
-          String(el.props.children ?? "") === tKey("zh", "taskStatus.waitingDependency"),
-      )[0]!;
+      const rolePill = findByTestId(waitingCard, "orch-task-role-t-wait-aa")[0]!;
+      const rolePillText = collectElements(rolePill, (el) => el.type === "Text")[0]!;
       expect(
         contrastRatio(
-          String((pillText.props.style as { color?: string }).color),
+          String((rolePillText.props.style as { color?: string }).color),
           theme.colors.surface2,
         ),
       ).toBeGreaterThanOrEqual(WCAG_AA_TEXT_RATIO);
@@ -1515,10 +1512,14 @@ describe("TasksView (M2-Slice-A)", () => {
     );
 
     const card = findByTestId(tree, "orch-task-card-t-main")[0]!;
-    expect(collectText(findByTestId(card, "orch-task-expand-t-main")[0]!)).toContain(
-      "Prevent stale cache entries after invalidation",
-    );
-    expect(collectText(card)).not.toContain("Fix cache");
+    // Collapsed header renders short title clamped to 2 lines, never dumping full objective
+    const collapsedTitle = findByTestId(card, "orch-task-title-t-main")[0]!;
+    expect(collectText(collapsedTitle)).toBe("Fix cache");
+    expect(collapsedTitle.props.numberOfLines).toBe(2);
+    expect(collapsedTitle.props.ellipsizeMode).toBe("tail");
+    expect(collectText(card)).not.toContain("Prevent stale cache entries after invalidation");
+    // No redundant status pill duplicated with outer Active/Queued group headers
+    expect(findByTestId(card, "orch-task-substatus-t-main")).toHaveLength(0);
     // Role badge appears once; meta carries model(thinking) and isolation directly
     expect(collectText(card).split("engineer-1")).toHaveLength(2);
     const meta = findByTestId(card, "orch-task-meta-t-main")[0]!;
@@ -1528,8 +1529,26 @@ describe("TasksView (M2-Slice-A)", () => {
     expect(collectText(card)).not.toContain("implementation");
     expect(findByTestId(card, "orch-task-meta-t-main")[0]!.props.numberOfLines).toBeUndefined();
 
-    // Dependencies resolve related task titles, not raw ids
-    const deps = findByTestId(card, "orch-task-deps-t-main")[0]!;
+    // Dependencies and full description live inside the expanded detail section
+    expect(findByTestId(card, "orch-task-deps-t-main")).toHaveLength(0);
+    (card.props.onPress as () => void)();
+    const expandedTree = renderStateful(() =>
+      TasksView({
+        ...baseProps,
+        groups: {
+          attention: [],
+          active: [mainTask],
+          queued: [depTask, noModelTask],
+          completed: [],
+        },
+      }),
+    );
+    const expandedCard = findByTestId(expandedTree, "orch-task-card-t-main")[0]!;
+    expect(findByTestId(expandedCard, "orch-task-title-t-main")[0]!.props.numberOfLines).toBeUndefined();
+    expect(collectText(findByTestId(expandedCard, "orch-task-description-t-main")[0]!)).toBe(
+      "Prevent stale cache entries after invalidation",
+    );
+    const deps = findByTestId(expandedCard, "orch-task-deps-t-main")[0]!;
     expect(collectText(deps)).toBe(
       tKey("en", "taskView.dependsOn", { titles: "Add cache index" }),
     );
@@ -1541,6 +1560,91 @@ describe("TasksView (M2-Slice-A)", () => {
       ` · ${tKey("en", "taskView.emptyValue")} · ${tKey("en", "taskView.isolationShared")}`,
     );
     expect(collectText(noModelCard)).not.toContain("Tier");
+  });
+
+  it("clamps long titles to 2 lines when collapsed, hides redundant active/queued pills, and shows concise sub-status badges only for retrying/awaitingApproval", () => {
+    clearHooks();
+    const longTitle =
+      "Refactor the entire workspace command center task card layout to keep headers scannable across narrow viewports without truncating metadata";
+    const multiLineObjective =
+      "Line 1: Keep collapsed cards compact.\nLine 2: Show full details only after clicking.\nLine 3: Preserve dependencies and verification commands.";
+    const activeNormal = makeTask({
+      id: "t-long",
+      title: longTitle,
+      objective: multiLineObjective,
+      role: "engineer-1",
+      status: "doing",
+      group: "active",
+      repairRound: 0,
+    });
+    const activeRetrying = makeTask({
+      id: "t-retry",
+      title: "Fix flaky migration test",
+      objective: "Investigate timeout in migration runner.",
+      role: "engineer-2",
+      status: "doing",
+      group: "active",
+      repairRound: 2,
+    });
+    const queuedPending = makeTask({
+      id: "t-plan",
+      title: "Approve schema refactor plan",
+      objective: "Wait for brief approval.",
+      role: "architect-1",
+      status: "todo",
+      group: "queued",
+      planStatus: "pending",
+    });
+
+    const renderView = () =>
+      renderStateful(() =>
+        TasksView({
+          theme: darkTheme,
+          compact: false,
+          locale: "zh",
+          runId: "run-compact-cards",
+          mode: "contract",
+          groups: {
+            attention: [],
+            active: [activeNormal, activeRetrying],
+            queued: [queuedPending],
+            completed: [],
+          },
+          recentClosedRuns: [],
+          onApproveTaskPlan: vi.fn(async () => undefined),
+          onRetryTask: vi.fn(async () => undefined),
+          onCancelTask: vi.fn(async () => undefined),
+          onInspectActivityForTask: vi.fn(),
+        }),
+      );
+
+    const collapsed = renderView();
+    const longCard = findByTestId(collapsed, "orch-task-card-t-long")[0]!;
+    const titleEl = findByTestId(longCard, "orch-task-title-t-long")[0]!;
+    expect(titleEl.props.numberOfLines).toBe(2);
+    expect(titleEl.props.ellipsizeMode).toBe("tail");
+    expect(collectText(longCard)).not.toContain("Line 2: Show full details only after clicking.");
+    // No redundant status pill for normal active card; cancel icon is borderless
+    expect(findByTestId(longCard, "orch-task-substatus-t-long")).toHaveLength(0);
+    const cancelBtn = findByTestId(longCard, "orch-task-cancel-t-long")[0]!;
+    expect((cancelBtn.props.style as { borderWidth?: number }).borderWidth).toBe(0);
+    expect((cancelBtn.props.style as { backgroundColor?: string }).backgroundColor).toBe("transparent");
+
+    // Sub-status indicators appear when a card differs inside its group
+    expect(collectText(findByTestId(collapsed, "orch-task-substatus-t-retry")[0]!)).toContain(
+      tKey("zh", "taskStatus.retrying"),
+    );
+    expect(collectText(findByTestId(collapsed, "orch-task-substatus-t-plan")[0]!)).toContain(
+      tKey("zh", "taskStatus.awaitingApproval"),
+    );
+
+    // Clicking the card expands full objective and removes the 2-line clamp
+    (longCard.props.onPress as () => void)();
+    const expanded = renderView();
+    expect(findByTestId(expanded, "orch-task-title-t-long")[0]!.props.numberOfLines).toBeUndefined();
+    expect(collectText(findByTestId(expanded, "orch-task-description-t-long")[0]!)).toBe(
+      multiLineObjective,
+    );
   });
 
   it("TaskCard offers compact reassign for escalated write tasks and high-risk/final reviews, invoking flat-role promise and keeping worktree", async () => {

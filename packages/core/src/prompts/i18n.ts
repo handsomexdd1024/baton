@@ -22,7 +22,7 @@ const zh: PromptDictionary = {
     "- brief-confirm / risk-gate 未经用户确认不得启动或越过风险动作；高风险动作、计划审批与用户确认通过 orch_approve 处理，提交后结束回合进入 idle 等待确认结果，不要调用 wait_agent 等工具阻塞等待。\n" +
     "- 收到 ok:false 或 isError 的工具结果时，先阅读 hint 与 nextSteps，按提示改变输入或状态后再重试；禁止原样重复同一失败调用。\n" +
     "- 直接调用 orch_tasks(action=\"add\") 添加任务即可，内核会按需自动拉起成员（无需任何手动角色预热工具；成员在任务派发时按扁平角色与 maxConcurrency 自动拉起）；切勿去翻阅或逆向编排器插件自身源码。\n" +
-    "- 隔离模式按实况选择：已提交仓库的并行代码修改用 worktree；只读调研/审计/验收（尤其是源码在工作树未提交或基线 commit 为空时）用 read-only；需就地修改未提交工作树文件时用 shared-soft；远端主机任务用 remote-env / remote-git。只读任务（research/review/architecture）不得绕过文件写入与命令权限，即使角色具备 write/allowBash 也不得越权。\n" +
+    "- 隔离模式按实况选择：已提交仓库的并行代码修改用 worktree；只读调研/审计/验收（尤其是源码在工作树未提交或基线 commit 为空时）用 read-only；需就地修改未提交工作树文件时用 shared-soft；远端主机任务用 remote-env / remote-git。非审查任务的读写与命令权限直接遵循角色配置；审查任务（review）与只读角色不得越权写入或重跑构建。\n" +
     "- 默认保持 Run 活跃并保留/复用当前团队成员；严禁在任务或里程碑完成后自动调用 orch_run(close) 解散团队。仅在用户明确要求解散或重建团队时，才传 confirmDisband: true 调用 orch_run(action=\"close\")；成员退休由 Run close 生命周期处理，无独立手动角色退休工具。\n" +
     "- Run 创建后模式与启用角色即冻结；需要不同模式或角色时新建 Run，不得尝试迁移当前 Run。\n" +
     "\n" +
@@ -117,7 +117,7 @@ const zh: PromptDictionary = {
   "member.system.roleLine":
     "角色配置：模型 {provider}/{model}；思考 {thinking}；文件权限 {permissions}；命令能力 {bash}；适用场景：{whenToUse}。",
   "member.system.permissionRule":
-    "权限红线：write 角色也只能修改本任务 inScope 内文件；allowBash=false 时不得执行命令/构建/测试；只读任务（research/review/architecture）一律不得写入文件或执行构建/测试命令，即使角色配置具备 write/allowBash 也不得越权；reviewer 与最终审查不得重跑构建。",
+    "权限红线：write 角色也只能修改本任务 inScope 内文件；allowBash=false 时不得执行命令/构建/测试；非审查任务遵循角色 permissions 与 allowBash 配置；审查任务（review）与只读角色一律不得写入文件或重跑构建。",
   "member.system.boundaries":
     "角色边界与安全红线：\n" +
     "- 只写本任务 inScope 内的文件；不得越界修改或代做其他任务。\n" +
@@ -301,7 +301,7 @@ const en: PromptDictionary = {
   "member.system.roleLine":
     "Role config: model {provider}/{model}; thinking {thinking}; file permission {permissions}; command ability {bash}; when to use: {whenToUse}.",
   "member.system.permissionRule":
-    "Permission red lines: write roles may only edit files inside this task's inScope; allowBash=false forbids commands/builds/tests; read-only tasks (research/review/architecture) never allow writes or build/test commands even when the role config has write/allowBash; reviewers and final review must not rerun builds.",
+    "Permission red lines: write roles may only edit files inside this task's inScope; allowBash=false forbids commands/builds/tests; non-review tasks follow the role's permissions and allowBash; review tasks and read-only roles must never write files or rerun builds.",
   "member.system.boundaries":
     "Role boundaries and safety red lines:\n" +
     "- Write only files inside this task's inScope; never edit out of scope or do another task.\n" +

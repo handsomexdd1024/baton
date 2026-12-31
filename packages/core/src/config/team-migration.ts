@@ -3,7 +3,7 @@ import {
   HumanGateSchema,
   MergeStrategySchema,
   PromptLanguageSchema,
-  ReasoningEffortSchema,
+  REASONING_EFFORTS,
   RunModeSchema,
   TeamTopologySchema,
   type HumanGate,
@@ -139,13 +139,14 @@ const LEGACY_MODES: readonly RunMode[] = [
   "contract",
 ];
 
-/** `"max"` was emitted by older host configs; map deterministically to `xhigh`. */
+/** Preserve every effort emitted by legacy host configurations. */
 const LEGACY_THINKING_MAP: Record<string, ReasoningEffort> = {
+  minimal: "minimal",
   low: "low",
   medium: "medium",
   high: "high",
   xhigh: "xhigh",
-  max: "xhigh",
+  max: "max",
 };
 
 const LEGACY_FAMILY_PATTERN = /^(.+?)(?:-\*|\*)$/u;
@@ -328,7 +329,7 @@ export function migrateLegacyTeams(
             code: "UNSUPPORTED_THINKING",
             roleId,
             tier: params.tier,
-            message: `role "${roleId}" tier "${params.tier}" has unsupported legacy thinking "${rawThinking}" (expected low/medium/high/xhigh/max)`,
+            message: `role "${roleId}" tier "${params.tier}" has unsupported legacy thinking "${rawThinking}" (expected ${REASONING_EFFORTS.join("/")})`,
           });
           return;
         }

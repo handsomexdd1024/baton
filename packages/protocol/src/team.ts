@@ -55,7 +55,8 @@ export type MergeStrategy = z.infer<typeof MergeStrategySchema>;
 export const PromptLanguageSchema = z.enum(["zh", "en"]);
 export type PromptLanguage = z.infer<typeof PromptLanguageSchema>;
 
-export const ReasoningEffortSchema = z.enum(["low", "medium", "high", "xhigh"]);
+export const REASONING_EFFORTS = ["minimal", "low", "medium", "high", "xhigh", "max"] as const;
+export const ReasoningEffortSchema = z.enum(REASONING_EFFORTS);
 export type ReasoningEffort = z.infer<typeof ReasoningEffortSchema>;
 
 export const TransportModeSchema = z.enum(["direct-mcp", "proxy-relay"]);

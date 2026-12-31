@@ -242,6 +242,8 @@ describe("config-patch.ts schemas", () => {
       { field: "model", value: "claude-sonnet" },
       { field: "thinking", value: null },
       { field: "thinking", value: "xhigh" },
+      { field: "thinking", value: "minimal" },
+      { field: "thinking", value: "max" },
       { field: "whenToUse", value: "Handles escalations" },
     ];
     for (const p of rolePatches) {
