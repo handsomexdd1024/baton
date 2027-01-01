@@ -37,7 +37,7 @@ export const IGNORED_SENSITIVE_SKILL_FILE_PATTERNS: readonly RegExp[] = [
   /^\.env(?:\.|$)/i,
   /\.(?:pem|key|p12|pfx|jks|keystore)$/i,
   /^id_(?:rsa|dsa|ecdsa|ed25519)(?:\.pub)?$/i,
-  /^(?:credentials|secrets?)(?:\.[^/]+)?$/i,
+  /^(?:credentials?|secrets?)(?:[._-].*)?$/i,
 ];
 
 const BLOCKED_KEYS: ReadonlySet<string> = new Set([
@@ -705,6 +705,32 @@ async function readBoundedUtf8(
 }
 
 /**
+ * Build a redacted missing/unreadable error for an already-authorized skill.
+ * Only publicly enumerated file names (or the canonical `SKILL.md` entry) may
+ * be echoed; arbitrary request paths are omitted to preserve the zero-echo
+ * contract for member-facing error payloads.
+ */
+function skillFileNotFoundError(
+  skillId: string,
+  skill: DiscoveredSkill | undefined,
+  relFile: string,
+): KernelResult<ReadAuthorizedSkillFileResult> {
+  const publicFile =
+    relFile === SKILL_ENTRY_FILE || (skill?.files.includes(relFile) ?? false)
+      ? relFile
+      : undefined;
+  const details: { id: string; file?: string } = { id: skillId };
+  if (publicFile) details.file = publicFile;
+  return err(
+    "ERR_NOT_FOUND",
+    publicFile
+      ? `Authorized skill "${skillId}" file "${publicFile}" was not found or could not be read`
+      : `Authorized skill "${skillId}" was not found or its requested file could not be read`,
+    details,
+  );
+}
+
+/**
  * Zero-trust sandboxed skill file reader for `member_skill(action="read")`.
  *
  * Enforces:
@@ -738,10 +764,12 @@ export async function readAuthorizedSkillFile(
   const relFile = fileCheck.value;
 
   if (relFile !== SKILL_ENTRY_FILE && isIgnoredSkillCompanionPath(relFile)) {
+    // Never echo the requested hidden/sensitive target name (or skill id/host paths)
+    // in member-facing error payloads; only a generic reason code is safe.
     return err(
       "ERR_PERMISSION_DENIED",
       "Requested skill file is hidden or sensitive and cannot be read",
-      { file: relFile },
+      { reason: "path_not_permitted" },
     );
   }
 
@@ -749,36 +777,24 @@ export async function readAuthorizedSkillFile(
     options.discoveredSkills ?? (await discoverSkills(options.discoverOptions ?? {}));
   const skill = skills.find((candidate) => candidate.id === skillId);
   if (!skill) {
-    return err(
-      "ERR_NOT_FOUND",
-      `Authorized skill "${skillId}" file "${relFile}" was not found`,
-      { id: skillId, file: relFile },
-    );
+    return skillFileNotFoundError(skillId, undefined, relFile);
   }
 
   const dirReal = await realpathSafe(skill.dirPath);
   if (!dirReal) {
-    return err(
-      "ERR_NOT_FOUND",
-      `Authorized skill "${skillId}" file "${relFile}" was not found`,
-      { id: skillId, file: relFile },
-    );
+    return skillFileNotFoundError(skillId, skill, relFile);
   }
 
   const targetPath = path.join(dirReal, ...relFile.split("/"));
   const targetStat = await lstatSafe(targetPath);
   if (!targetStat) {
-    return err(
-      "ERR_NOT_FOUND",
-      `Authorized skill "${skillId}" file "${relFile}" was not found`,
-      { id: skillId, file: relFile },
-    );
+    return skillFileNotFoundError(skillId, skill, relFile);
   }
   if (targetStat.isSymbolicLink()) {
     return err(
       "ERR_PERMISSION_DENIED",
       "Skill file target must not be a symbolic link",
-      { id: skillId, file: relFile },
+      { reason: "path_not_permitted" },
     );
   }
 
@@ -787,7 +803,7 @@ export async function readAuthorizedSkillFile(
     return err(
       "ERR_PERMISSION_DENIED",
       "Skill file path escapes the authorized skill directory",
-      { id: skillId, file: relFile },
+      { reason: "path_not_permitted" },
     );
   }
 
@@ -795,17 +811,13 @@ export async function readAuthorizedSkillFile(
   try {
     resolvedStat = await fs.stat(targetReal);
   } catch {
-    return err(
-      "ERR_NOT_FOUND",
-      `Authorized skill "${skillId}" file "${relFile}" was not found`,
-      { id: skillId, file: relFile },
-    );
+    return skillFileNotFoundError(skillId, skill, relFile);
   }
   if (!resolvedStat.isFile()) {
     return err(
       "ERR_PERMISSION_DENIED",
       "Requested skill path is not a regular file",
-      { id: skillId, file: relFile },
+      { reason: "path_not_permitted" },
     );
   }
 
@@ -815,11 +827,7 @@ export async function readAuthorizedSkillFile(
       : DEFAULT_SKILL_MAX_BYTES;
   const readResult = await readBoundedUtf8(targetReal, maxBytes);
   if (!readResult) {
-    return err(
-      "ERR_NOT_FOUND",
-      `Authorized skill "${skillId}" file "${relFile}" could not be read`,
-      { id: skillId, file: relFile },
-    );
+    return skillFileNotFoundError(skillId, skill, relFile);
   }
 
   return {

@@ -4,6 +4,7 @@ import * as fs from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
 import type { OrchestratorLogger } from "../logger.js";
+import { resolveConfigDir } from "../store/config-loader.js";
 
 /**
  * Single-file, high-cohesion, cleanly deletable legacy directory migration module.
@@ -219,6 +220,11 @@ function recordSkipPath(ctx: MigrationContext, skippedPath: string): void {
   if (!ctx.skippedPaths.includes(skippedPath)) {
     ctx.skippedPaths.push(skippedPath);
   }
+}
+
+function removeSkipPath(ctx: MigrationContext, skippedPath: string): void {
+  const index = ctx.skippedPaths.indexOf(skippedPath);
+  if (index >= 0) ctx.skippedPaths.splice(index, 1);
 }
 
 function recordWarning(ctx: MigrationContext, message: string): void {
@@ -453,52 +459,137 @@ async function migrateDirectoryIntoTarget(
   recordItem(ctx, scope, legacyDir, targetDir, "merged");
 }
 
+interface ActiveWorktreeCollection {
+  readonly paths: readonly string[];
+  /** True only when `git worktree list --porcelain` succeeded and returned at least one worktree. */
+  readonly gitListReliable: boolean;
+}
+
+function isSameOrAncestorPath(ancestorPath: string, descendantPath: string): boolean {
+  const ancestor = path.resolve(ancestorPath);
+  const descendant = path.resolve(descendantPath);
+  if (ancestor === descendant) return true;
+  const prefix = ancestor.endsWith(path.sep) ? ancestor : `${ancestor}${path.sep}`;
+  return descendant.startsWith(prefix);
+}
+
+async function pathContainsRepoRoot(
+  candidatePath: string,
+  repoRoot: string,
+  repoReal: string,
+): Promise<boolean> {
+  const resolved = path.resolve(candidatePath);
+  if (
+    isSameOrAncestorPath(resolved, repoRoot) ||
+    isSameOrAncestorPath(resolved, repoReal)
+  ) {
+    return true;
+  }
+  const real = await realpathSafe(resolved);
+  if (
+    real &&
+    (isSameOrAncestorPath(real, repoRoot) ||
+      isSameOrAncestorPath(real, repoReal))
+  ) {
+    return true;
+  }
+  return false;
+}
+
+async function addNormalizedPathVariants(
+  target: Set<string>,
+  candidate: string,
+  baseDir: string,
+): Promise<void> {
+  const resolved = path.isAbsolute(candidate)
+    ? path.resolve(candidate)
+    : path.resolve(baseDir, candidate);
+  target.add(resolved);
+  const real = await realpathSafe(resolved);
+  if (real) target.add(path.resolve(real));
+}
+
 async function collectActiveWorktreePaths(
   ctx: MigrationContext,
   repoRoot: string,
   options: LegacyDirMigrationOptions,
-): Promise<string[]> {
-  const raw: string[] = [];
+): Promise<ActiveWorktreeCollection> {
+  const normalized = new Set<string>();
+  const repoResolved = path.resolve(repoRoot);
+  const repoReal = (await realpathSafe(repoResolved)) ?? repoResolved;
+
+  // Explicitly supplied active worktree paths are always honored.
   const provided = options.activeWorktreePaths;
   if (provided) {
     for (const entry of provided) {
       if (typeof entry === "string" && entry.trim().length > 0) {
-        raw.push(entry.trim());
+        await addNormalizedPathVariants(normalized, entry.trim(), repoResolved);
       }
     }
   }
 
+  // Protect the process cwd when it lives inside the repo (e.g. a member running
+  // inside a legacy/canonical worktree), but never let the repo root or one of its
+  // ancestors block migrating the repo's own `.orchestrator` entries.
+  const cwd = path.resolve(process.cwd());
+  if (
+    !isSameOrAncestorPath(cwd, repoResolved) &&
+    !isSameOrAncestorPath(cwd, repoReal)
+  ) {
+    await addNormalizedPathVariants(normalized, cwd, repoResolved);
+  }
+
+  let gitListReliable = false;
   try {
     const gitExec = options.gitExec ?? createDefaultGitExec();
     const listed = await gitExec.run(repoRoot, ["worktree", "list", "--porcelain"]);
     if (listed.exitCode === 0) {
+      const listedPaths: string[] = [];
       for (const line of listed.stdout.split(/\r?\n/)) {
         const match = /^worktree\s+(.+)$/.exec(line.trim());
         if (match && match[1]) {
-          raw.push(match[1].trim());
+          listedPaths.push(match[1].trim());
         }
+      }
+      if (listedPaths.length > 0) {
+        gitListReliable = true;
+        for (const listedPath of listedPaths) {
+          // `git worktree list` always includes the main/current worktree that
+          // contains repoRoot; that ancestor must not block migrating legacy
+          // entries nested inside the repo itself. Other listed worktrees are
+          // real active-worktree protection candidates.
+          const resolvedListed = path.isAbsolute(listedPath)
+            ? path.resolve(listedPath)
+            : path.resolve(repoRoot, listedPath);
+          if (await pathContainsRepoRoot(resolvedListed, repoResolved, repoReal)) {
+            continue;
+          }
+          await addNormalizedPathVariants(normalized, listedPath, repoRoot);
+        }
+      } else {
+        recordWarning(
+          ctx,
+          "git worktree list returned no worktrees; legacy worktrees will be left untouched",
+        );
       }
     } else {
       recordWarning(
         ctx,
-        `git worktree list exited with ${listed.exitCode}; relying on supplied activeWorktreePaths only`,
+        `git worktree list exited with ${listed.exitCode}; legacy worktrees will be left untouched (fail-closed)`,
       );
     }
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
-    recordWarning(ctx, `git worktree list failed: ${message}`);
+    recordWarning(
+      ctx,
+      `git worktree list failed: ${message}; legacy worktrees will be left untouched (fail-closed)`,
+    );
   }
 
-  const normalized = new Set<string>();
-  for (const candidate of raw) {
-    const resolved = path.isAbsolute(candidate)
-      ? path.resolve(candidate)
-      : path.resolve(repoRoot, candidate);
-    normalized.add(resolved);
-    const real = await realpathSafe(resolved);
-    if (real) normalized.add(path.resolve(real));
-  }
-  return [...normalized].sort(compareLex);
+  return {
+    paths: [...normalized].sort(compareLex),
+    gitListReliable,
+  };
 }
 
 function pathRelatedToActive(
@@ -583,6 +674,7 @@ async function migrateLegacyWorktrees(
   canonicalRoot: string,
   activePaths: readonly string[],
   gitExec: LegacyDirGitExec,
+  gitListReliable: boolean,
 ): Promise<void> {
   const scope: LegacyDirMigrationScope = "repo_runtime";
   const sourceWt = path.join(legacyRoot, "wt");
@@ -595,50 +687,87 @@ async function migrateLegacyWorktrees(
     return;
   }
 
+  // Fail closed whenever active worktree state cannot be reliably confirmed:
+  // never move or remove anything under legacy `wt` on an incomplete git list.
+  if (!gitListReliable) {
+    recordWarning(
+      ctx,
+      "git worktree list could not reliably confirm active worktrees; legacy wt left untouched (fail-closed)",
+    );
+    recordItem(
+      ctx,
+      scope,
+      sourceWt,
+      targetWt,
+      "skipped_active_worktree",
+      "active worktree state could not be confirmed; legacy wt left untouched",
+    );
+    recordSkipPath(ctx, sourceWt);
+    return;
+  }
+
   const entries = await readdirSafe(sourceWt);
   entries.sort((a, b) => compareLex(a.name, b.name));
   const movedPaths: string[] = [];
   const skippedActive: string[] = [];
+  const trackedSourcePaths = new Set<string>();
+  const trackedTargetPaths = new Set<string>();
+  const isPathActive = async (candidatePath: string): Promise<boolean> =>
+    pathRelatedToActive(candidatePath, activePaths) ||
+    (await pathRelatedToActiveReal(candidatePath, activePaths));
 
   for (const entry of entries) {
-    const sourcePath = path.join(sourceWt, entry.name);
-    const targetPath = path.join(targetWt, entry.name);
-    if (
-      pathRelatedToActive(sourcePath, activePaths) ||
-      (await pathRelatedToActiveReal(sourcePath, activePaths))
-    ) {
-      recordItem(
-        ctx,
-        scope,
-        sourcePath,
-        targetPath,
-        "skipped_active_worktree",
-        "active worktree must not be moved or removed",
-      );
-      recordSkipPath(ctx, sourcePath);
-      skippedActive.push(sourcePath);
-      continue;
-    }
-    const targetStat = await lstatSafe(targetPath);
-    if (!targetStat) {
-      await ensureDir(targetWt, ctx);
-      await relocatePath(sourcePath, targetPath, ctx);
-      if (!ctx.dryRun) ctx.migrated = true;
-      recordItem(ctx, scope, sourcePath, targetPath, "moved");
-      movedPaths.push(targetPath);
-    } else {
-      recordItem(ctx, scope, sourcePath, targetPath, "skipped_exists", "destination worktree already exists");
-      recordSkipPath(ctx, sourcePath);
+    const sourcePath = path.resolve(path.join(sourceWt, entry.name));
+    const targetPath = path.resolve(path.join(targetWt, entry.name));
+    try {
+      const sourceActive = await isPathActive(sourcePath);
+      const targetActive = await isPathActive(targetPath);
+      if (sourceActive || targetActive) {
+        recordItem(
+          ctx,
+          scope,
+          sourcePath,
+          targetPath,
+          "skipped_active_worktree",
+          sourceActive
+            ? "active worktree must not be moved or removed"
+            : "destination overlaps an active worktree; left untouched",
+        );
+        recordSkipPath(ctx, sourcePath);
+        skippedActive.push(sourcePath);
+        continue;
+      }
+      const targetStat = await lstatSafe(targetPath);
+      if (!targetStat) {
+        // Track the exact source/target pair for this run before any filesystem
+        // mutation; cleanup must never touch either side of a relocated worktree.
+        trackedSourcePaths.add(sourcePath);
+        trackedTargetPaths.add(targetPath);
+        await ensureDir(targetWt, ctx);
+        await relocatePath(sourcePath, targetPath, ctx);
+        if (!ctx.dryRun) ctx.migrated = true;
+        recordItem(ctx, scope, sourcePath, targetPath, "moved");
+        movedPaths.push(targetPath);
+      } else {
+        recordItem(ctx, scope, sourcePath, targetPath, "skipped_exists", "destination worktree already exists");
+        recordSkipPath(ctx, sourcePath);
+      }
+    } catch (error) {
+      recordError(ctx, scope, sourcePath, targetPath, error);
     }
   }
 
-  if (movedPaths.length > 0) {
-    if (!ctx.dryRun) {
+  if (movedPaths.length > 0 && !ctx.dryRun) {
+    const repairTargets: string[] = [];
+    for (const targetPath of movedPaths) {
+      if (await lstatSafe(targetPath)) repairTargets.push(targetPath);
+    }
+    if (repairTargets.length > 0) {
       try {
         const repair = await gitExec.run(repoRoot, [
           "worktree",
           "repair",
-          ...movedPaths,
+          ...repairTargets,
         ]);
         if (repair.exitCode === 0) {
           recordItem(
@@ -647,7 +776,7 @@ async function migrateLegacyWorktrees(
             sourceWt,
             targetWt,
             "repaired_worktrees",
-            `repaired ${movedPaths.length} relocated worktree(s)`,
+            `repaired ${repairTargets.length} relocated worktree(s)`,
           );
         } else {
           recordWarning(
@@ -662,60 +791,78 @@ async function migrateLegacyWorktrees(
     }
   }
 
-  // Handle any inactive leftovers still sitting under the legacy wt directory:
-  // try best-effort `git worktree remove --force`, then `git worktree prune`.
-  const leftoverEntries = await readdirSafe(sourceWt);
-  const inactiveLeftovers: string[] = [];
-  for (const entry of leftoverEntries) {
-    const abs = path.join(sourceWt, entry.name);
-    if (
-      pathRelatedToActive(abs, activePaths) ||
-      (await pathRelatedToActiveReal(abs, activePaths))
-    ) {
-      continue;
+  // Cleanup is deliberately narrow: only inactive, proven target-conflict leftovers
+  // that are neither relocated this run nor related to any active worktree may be
+  // removed. Never invoke `git worktree remove --force`; prune stale metadata after
+  // filesystem cleanup instead.
+  if (!ctx.dryRun) {
+    const leftoverEntries = await readdirSafe(sourceWt);
+    const removableLeftovers: Array<{ leftover: string; targetPath: string }> = [];
+    for (const entry of leftoverEntries) {
+      const leftover = path.resolve(path.join(sourceWt, entry.name));
+      const targetPath = path.resolve(path.join(targetWt, entry.name));
+      if (trackedSourcePaths.has(leftover) || trackedTargetPaths.has(targetPath)) {
+        continue;
+      }
+      if ((await isPathActive(leftover)) || (await isPathActive(targetPath))) {
+        recordSkipPath(ctx, leftover);
+        continue;
+      }
+      const targetStat = await lstatSafe(targetPath);
+      if (!targetStat) {
+        recordWarning(
+          ctx,
+          "legacy wt leftover has no canonical target counterpart and was left untouched",
+        );
+        recordSkipPath(ctx, leftover);
+        continue;
+      }
+      const leftoverStat = await lstatSafe(leftover);
+      if (!leftoverStat) continue;
+      if (leftoverStat.isSymbolicLink()) {
+        recordWarning(ctx, "legacy wt symbolic-link leftover was left untouched");
+        recordSkipPath(ctx, leftover);
+        continue;
+      }
+      removableLeftovers.push({ leftover, targetPath });
     }
-    inactiveLeftovers.push(abs);
-  }
-  if (inactiveLeftovers.length > 0 && !ctx.dryRun) {
-    for (const leftover of inactiveLeftovers) {
+
+    for (const { leftover, targetPath } of removableLeftovers) {
       try {
-        const removed = await gitExec.run(repoRoot, [
-          "worktree",
-          "remove",
-          "--force",
-          leftover,
-        ]);
-        if (removed.exitCode === 0) {
-          if (!(await lstatSafe(leftover))) {
-            ctx.migrated = true;
-            recordItem(
-              ctx,
-              scope,
-              leftover,
-              path.join(targetWt, path.basename(leftover)),
-              "moved",
-              "removed inactive leftover worktree",
-            );
-          }
+        await removePath(leftover, ctx);
+        if (!(await lstatSafe(leftover))) {
+          ctx.migrated = true;
+          removeSkipPath(ctx, leftover);
+          recordItem(
+            ctx,
+            scope,
+            leftover,
+            targetPath,
+            "moved",
+            "removed inactive leftover with existing canonical target",
+          );
         } else {
           recordWarning(
             ctx,
-            `git worktree remove --force skipped (${removed.exitCode}) for inactive leftover`,
+            "inactive legacy wt leftover could not be removed; left untouched",
           );
         }
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
-        recordWarning(ctx, `git worktree remove failed: ${message}`);
+        recordWarning(ctx, `inactive legacy wt leftover cleanup failed: ${message}`);
       }
     }
-    try {
-      const pruned = await gitExec.run(repoRoot, ["worktree", "prune"]);
-      if (pruned.exitCode !== 0) {
-        recordWarning(ctx, `git worktree prune exited with ${pruned.exitCode}`);
+
+    if (removableLeftovers.length > 0) {
+      try {
+        const pruned = await gitExec.run(repoRoot, ["worktree", "prune"]);
+        if (pruned.exitCode !== 0) {
+          recordWarning(ctx, `git worktree prune exited with ${pruned.exitCode}`);
+        }
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        recordWarning(ctx, `git worktree prune failed: ${message}`);
       }
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      recordWarning(ctx, `git worktree prune failed: ${message}`);
     }
   }
 
@@ -744,17 +891,29 @@ async function migrateGlobalConfig(
   env: NodeJS.ProcessEnv,
   options: LegacyDirMigrationOptions,
 ): Promise<void> {
-  const explicitOverride =
-    options.configDir?.trim() || env.BATON_CONFIG_DIR?.trim() || "";
-  const legacyInUse = Boolean(env.ORCH_CONFIG_DIR?.trim()) && !explicitOverride;
-  if (legacyInUse) {
-    safeLog(ctx, "info", "skipped_missing", "ORCH_CONFIG_DIR is still explicitly set; leaving legacy config untouched");
+  const configDirOverride = options.configDir?.trim();
+  const batonConfigOverride = env.BATON_CONFIG_DIR?.trim();
+  const orchConfigOverride = env.ORCH_CONFIG_DIR?.trim();
+  if (configDirOverride || batonConfigOverride || orchConfigOverride) {
+    // Any explicit configuration override means the automatic default migration
+    // must stop: the caller owns the target and legacy config stays untouched.
+    safeLog(
+      ctx,
+      "info",
+      "skipped_missing",
+      "explicit config directory override is set; leaving legacy config untouched",
+    );
     return;
   }
-  const targetDir = explicitOverride
-    ? path.resolve(expandHome(explicitOverride, home))
-    : path.resolve(path.join(home, CANONICAL_CONFIG_SUBDIR));
-  const legacyDir = path.resolve(path.join(home, LEGACY_CONFIG_SUBDIR));
+  const targetDir = resolveConfigDir({ env, homeDir: home });
+  // Keep the legacy sibling aligned with the same resolver as the canonical target
+  // (currently `<home>/.config/baton`; if the product later adopts XDG_CONFIG_HOME
+  // both sides move together and migration never writes to an unread location).
+  const targetBase =
+    path.basename(targetDir) === "baton"
+      ? path.dirname(targetDir)
+      : path.resolve(path.join(home, ".config"));
+  const legacyDir = path.resolve(path.join(targetBase, "orchestrator"));
   await migrateDirectoryIntoTarget(ctx, {
     scope: "global_config",
     legacyDir,
@@ -809,7 +968,8 @@ async function migrateRepoDirectory(
     return;
   }
 
-  const activePaths = await collectActiveWorktreePaths(ctx, repoRoot, options);
+  const activeInfo = await collectActiveWorktreePaths(ctx, repoRoot, options);
+  const activePaths = activeInfo.paths;
   const gitExec = options.gitExec ?? createDefaultGitExec();
 
   for (const entry of LEGACY_REPO_MIGRATION_ENTRIES) {
@@ -849,6 +1009,7 @@ async function migrateRepoDirectory(
       canonicalRoot,
       activePaths,
       gitExec,
+      activeInfo.gitListReliable,
     );
   } catch (error) {
     recordError(
