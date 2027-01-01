@@ -4031,8 +4031,6 @@ export async function verifyAndCompleteTask(
         dispatchDebugger: boolean;
       }
     | null = null;
-  const debuggerSkillWarnings: SkillMaskIntersectionWarning[] = [];
-
   const stderrTailFor = (failed: VerificationEvidence): string =>
     failed.kind === "git-diff"
       ? failed.commandsRun
@@ -4180,7 +4178,8 @@ export async function verifyAndCompleteTask(
               source: "verify_failure_debugger_takeover",
             });
             if (takeoverSkills.warning) {
-              debuggerSkillWarnings.push(takeoverSkills.warning);
+              // Structured, Conductor-side diagnostics only: NEVER forward the
+              // debugger allowlist to the revoked engineer's ERR_VERIFY_FAILED.
               engine.logger.warn(
                 "dispatch",
                 "skill_mask_intersection",
@@ -4311,9 +4310,6 @@ export async function verifyAndCompleteTask(
           ...standardFailure({
             debuggerTakeover: true,
             preDebuggerRef: transition.state.tasks[taskId]?.preDebuggerRef,
-            ...(debuggerSkillWarnings.length > 0
-              ? { warnings: [...debuggerSkillWarnings] }
-              : {}),
           }),
           hint: "This engineer attempt has been revoked; stop writing. A debugger is taking over the preserved worktree.",
           nextSteps: [
@@ -4934,8 +4930,12 @@ function reopenMergeFailureUnderDebugger(params: {
       (template
         ? `${template.role}-recovery-${seat + 1}`
         : `reviewer-${seat + 1}`);
+    // Recovery review tasks must NEVER inherit `skills` from the debugger's
+    // recovered task or another reviewer role's template: skills stay omitted
+    // (`undefined`) so the review role uses only its own role allowlist.
+    const { skills: _inheritedSkills, ...reviewBase } = template ?? recovered;
     const review: TaskContract = {
-      ...(template ?? recovered),
+      ...reviewBase,
       id,
       grade: original.grade,
       kind: "review",

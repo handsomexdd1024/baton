@@ -1101,11 +1101,18 @@ async function handleTasks(
         const { action: _ignored, ...patch } = input;
         const existingTask = state.tasks[input.taskId];
         const effectiveAmendRole = patch.role ?? existingTask?.role;
-        if (effectiveAmendRole !== undefined && patch.skills !== undefined) {
+        const effectiveAmendSkills =
+          patch.skills !== undefined ? patch.skills : existingTask?.skills;
+        if (
+          effectiveAmendRole !== undefined &&
+          (patch.skills !== undefined || patch.role !== undefined) &&
+          effectiveAmendSkills !== undefined &&
+          effectiveAmendSkills.length > 0
+        ) {
           const violation = validateTaskSkillsForRole(
             state,
             effectiveAmendRole,
-            patch.skills,
+            effectiveAmendSkills,
             { taskId: input.taskId },
           );
           if (violation) return { error: violation };
