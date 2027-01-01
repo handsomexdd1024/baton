@@ -98,7 +98,7 @@ describe("E2E real-git WorktreeManager & GitExec", () => {
       taskIds.map((id) => wt.provisionWorkspace(runId, makeTask(id, "worktree"))),
     );
 
-    const expectedCacheRoot = path.join(repoRoot, ".orchestrator", "cache");
+    const expectedCacheRoot = path.join(repoRoot, ".baton", "cache");
     const paths = new Set<string>();
 
     for (let i = 0; i < taskIds.length; i++) {
@@ -108,7 +108,7 @@ describe("E2E real-git WorktreeManager & GitExec", () => {
       expect(ws.branchName).toBe(`orch/${runId}/${id}`);
       expect(ws.baseCommit).toBe(integration.baseCommit);
       expect(ws.worktreePath).toBe(
-        path.join(repoRoot, ".orchestrator", "wt", runId, id),
+        path.join(repoRoot, ".baton", "wt", runId, id),
       );
       expect(paths.has(ws.worktreePath!)).toBe(false);
       paths.add(ws.worktreePath!);
@@ -147,7 +147,7 @@ describe("E2E real-git WorktreeManager & GitExec", () => {
     await expect(fs.access(path.join(wt1, "nested", "only-t2.bin"))).rejects.toThrow();
     await expect(fs.access(path.join(repoRoot, "only-t1.txt"))).rejects.toThrow();
 
-    // Main repo working tree stays clean because .orchestrator/ is excluded
+    // Main repo working tree stays clean because .baton/ is excluded
     expect(await git.getStatusPorcelain(repoRoot)).toEqual([]);
 
     // Rename file in t3 and verify dirty bytes measures the renamed target once
@@ -178,7 +178,7 @@ describe("E2E real-git WorktreeManager & GitExec", () => {
     expect(ro.worktreePath).toBe(repoRoot);
     expect(ro.branchName).toBeNull();
     expect(ro.baseCommit).toBe(integration.baseCommit);
-    expect(ro.env.CARGO_TARGET_DIR).toContain(".orchestrator");
+    expect(ro.env.CARGO_TARGET_DIR).toContain(".baton");
 
     const soft = await wt.provisionWorkspace(runId, makeTask("soft", "shared-soft"));
     expect(soft.worktreePath).toBe(repoRoot);

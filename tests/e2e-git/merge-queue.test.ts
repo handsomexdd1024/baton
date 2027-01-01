@@ -210,7 +210,7 @@ describe("E2E real-git MergeQueue & GC", () => {
 
     // Temp merge worktree was cleaned up
     await expect(
-      fs.access(path.join(repoRoot, ".orchestrator", "wt", runId, "_merge-mq-c2")),
+      fs.access(path.join(repoRoot, ".baton", "wt", runId, "_merge-mq-c2")),
     ).rejects.toThrow();
   });
 

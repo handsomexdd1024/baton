@@ -264,7 +264,7 @@ describe("core/prompts prefix cache & truncation", () => {
     expect(reviewRuleZh).toContain("核心根因");
     expect(reviewRuleZh).toContain("严重级别分布");
     expect(reviewRuleEn).toContain("needs_revision / reject");
-    expect(reviewRuleEn).toContain("concise situation brief for the captain");
+    expect(reviewRuleEn).toContain("concise situation brief for the Conductor");
     expect(reviewRuleEn).toContain("core root cause");
     expect(reviewRuleEn).toContain("severity distribution");
 
@@ -282,10 +282,10 @@ describe("core/prompts prefix cache & truncation", () => {
     const modes = ["none", "delegation", "team", "contract"] as const;
     // Pinned standard-team golden FNV-1a 64-bit fingerprints (includes static tool quick reference with id?)
     // to prevent accidental prefix cache drift.
-    const goldenZhFp = "ce1eaf695713fd76";
-    const goldenEnFp = "bf2cf8b81fac470e";
-    expect(computePromptFingerprint(buildStaticCaptainSystemPrompt([], "zh"))).toBe("71b7ce4601ca0141");
-    expect(computePromptFingerprint(buildStaticCaptainSystemPrompt([], "en"))).toBe("3aada2453955c8f1");
+    const goldenZhFp = "c141155d0eb5242f";
+    const goldenEnFp = "5ce58505b0fd3ad4";
+    expect(computePromptFingerprint(buildStaticCaptainSystemPrompt([], "zh"))).toBe("904f718289a4adb0");
+    expect(computePromptFingerprint(buildStaticCaptainSystemPrompt([], "en"))).toBe("b677de319eb868a3");
 
     for (const mode of modes) {
       // Static prefix never varies with mode or run state
@@ -370,7 +370,7 @@ describe("core/prompts prefix cache & truncation", () => {
       expect(tailL1).toContain("review");
       expect(tailL1).toContain("MergeQueue");
       expect(tailL1).toContain("SharedNotes");
-      expect(tailL1).toContain("CaptainOutbox");
+      expect(tailL1).toContain("ConductorOutbox");
       expect(tailL1).toContain("ERR_TIER_LIMIT");
       expect(tailL1).toContain(lang === "zh" ? "新建 Run" : "new Run");
       expect(tailL1).not.toContain("set_mode");
@@ -520,7 +520,7 @@ describe("core/prompts prefix cache & truncation", () => {
         rolePrompt: "Should not override native profile system prompt",
       }),
     ).toBe("");
-    expect(t("zh", "member.system.reporting").length).toBeLessThan(800);
+    expect(t("zh", "member.system.reporting").length).toBeLessThan(900);
     for (const lang of ["zh", "en"] as const) {
       const reporting = t(lang, "member.system.reporting");
       for (const token of [

@@ -658,7 +658,7 @@ describe("7 captain tools + 5 member tools + unified metadata + OrchEvent", () =
     expect(CAPTAIN_TOOL_NAMES).not.toContain("orch_role");
     expect(Object.keys(CAPTAIN_TOOL_SCHEMAS)).toEqual([...CAPTAIN_TOOL_NAMES]);
     expect(Object.keys(CAPTAIN_TOOL_METADATA)).toEqual([...CAPTAIN_TOOL_NAMES]);
-    expect(MEMBER_TOOL_NAMES).toHaveLength(5);
+    expect(MEMBER_TOOL_NAMES).toHaveLength(6);
     expect(Object.keys(MEMBER_TOOL_SCHEMAS)).toEqual([...MEMBER_TOOL_NAMES]);
     expect(Object.keys(MEMBER_TOOL_METADATA)).toEqual([...MEMBER_TOOL_NAMES]);
 

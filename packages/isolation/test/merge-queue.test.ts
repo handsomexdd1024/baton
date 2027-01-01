@@ -122,7 +122,7 @@ describe("isolation/MergeQueue", () => {
       "export const two = 2;\n",
     );
     expect(
-      await pathExists(path.join(repo, ".orchestrator", "wt", "run-1", "_merge-mq-2")),
+      await pathExists(path.join(repo, ".baton", "wt", "run-1", "_merge-mq-2")),
     ).toBe(false);
   });
 
@@ -186,7 +186,7 @@ describe("isolation/MergeQueue", () => {
       "export const v = 10;\n",
     );
     expect(
-      await pathExists(path.join(repo, ".orchestrator", "wt", "run-1", "_merge-mq-2")),
+      await pathExists(path.join(repo, ".baton", "wt", "run-1", "_merge-mq-2")),
     ).toBe(false);
   });
 

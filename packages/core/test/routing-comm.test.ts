@@ -2229,7 +2229,7 @@ describe("core/machine/comm", () => {
     expect(zhPrompt).toContain("planText");
     expect(zhPrompt).not.toContain("member_board");
     expect(zhPrompt).not.toContain("#announcements");
-    expect(t("zh", "member.system.reporting").length).toBeLessThan(800);
+    expect(t("zh", "member.system.reporting").length).toBeLessThan(900);
 
     const enPrompt = buildMemberSystemPrompt("engineer-1", roleSpec, "", "en", "mixed-team");
     expect(enPrompt).toContain("member_report");

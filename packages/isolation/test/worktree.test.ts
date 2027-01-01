@@ -68,6 +68,8 @@ describe("isolation/WorktreeManager", () => {
     expect(lines.filter((line) => line === ".orchestrator" || line === ".orchestrator/")).toHaveLength(0);
     expect(lines.filter((line) => line === ".baton/*")).toHaveLength(1);
     expect(lines.filter((line) => line === "!.baton/teams/")).toHaveLength(1);
+    expect(lines.filter((line) => line === "!.baton/skills/")).toHaveLength(1);
+    expect(lines.filter((line) => line === "!.baton/skills/**")).toHaveLength(1);
 
     // .orchestrator/runs/ is ignored while .orchestrator/teams/ stays visible in git status.
     await fs.mkdir(path.join(repo, ".orchestrator", "runs", "run-1"), { recursive: true });
@@ -237,8 +239,8 @@ describe("isolation/WorktreeManager", () => {
     const task = makeTask({ id: "slice-a", isolation: "worktree" });
 
     const ws = await manager.provisionWorkspace("run-1", task);
-    const expectedWt = path.join(repo, ".orchestrator", "wt", "run-1", "slice-a");
-    const cacheBase = path.join(repo, ".orchestrator", "cache");
+    const expectedWt = path.join(repo, ".baton", "wt", "run-1", "slice-a");
+    const cacheBase = path.join(repo, ".baton", "cache");
 
     expect(ws.isolation).toBe("worktree");
     expect(ws.worktreePath).toBe(expectedWt);
@@ -262,7 +264,7 @@ describe("isolation/WorktreeManager", () => {
   it("rebuilds corrupted directory at worktree path and reattaches pre-existing branch", async () => {
     const { repo, manager } = await setup();
     const { baseCommit } = await manager.ensureIntegrationBranch("run-1", "main");
-    const wtPath = path.join(repo, ".orchestrator", "wt", "run-1", "slice-r");
+    const wtPath = path.join(repo, ".baton", "wt", "run-1", "slice-r");
 
     // Pre-create a branch without a checkout and an orphan non-git directory.
     const createBranch = await git.run(repo, ["branch", "orch/run-1/slice-r", baseCommit]);
@@ -290,7 +292,7 @@ describe("isolation/WorktreeManager", () => {
     expect(fallbackWs.baseCommit).toBe(head);
     expect(fallbackWs.branchName).toBe("orch/run-missing/t1");
     expect(fallbackWs.worktreePath).toBe(
-      path.join(repo, ".orchestrator", "wt", "run-missing", "t1"),
+      path.join(repo, ".baton", "wt", "run-missing", "t1"),
     );
     expect(await pathExists(path.join(fallbackWs.worktreePath!, ".git"))).toBe(true);
 
@@ -323,7 +325,7 @@ describe("isolation/WorktreeManager", () => {
   it("provisions read-only and shared-soft workspaces with cache env and baselineDirty snapshot", async () => {
     const { repo, manager } = await setup();
     const head = await git.getHeadCommit(repo);
-    const cacheBase = path.join(repo, ".orchestrator", "cache");
+    const cacheBase = path.join(repo, ".baton", "cache");
 
     // Seed pre-existing modified, deleted, untracked file, untracked directory, and internal file.
     await fs.writeFile(path.join(repo, "src", "app.ts"), "export const v = 99;\n", "utf8");
@@ -455,7 +457,7 @@ describe("isolation/WorktreeManager", () => {
     );
 
     // Orphan directory without git worktree registration.
-    const orphanDir = path.join(repo, ".orchestrator", "wt", "run-orphan", "leftover");
+    const orphanDir = path.join(repo, ".baton", "wt", "run-orphan", "leftover");
     await fs.mkdir(orphanDir, { recursive: true });
     await fs.writeFile(path.join(orphanDir, "temp.txt"), "stale", "utf8");
 
@@ -488,8 +490,8 @@ describe("isolation/WorktreeManager", () => {
     expect(await revParseOrNull(git, repo, "refs/heads/orch/run-paused/t-pause")).not.toBeNull();
 
     // Closed/orphan/branch-only artifacts are removed; unrelated branch kept.
-    expect(await pathExists(path.join(repo, ".orchestrator", "wt", "run-closed"))).toBe(false);
-    expect(await pathExists(path.join(repo, ".orchestrator", "wt", "run-orphan"))).toBe(false);
+    expect(await pathExists(path.join(repo, ".baton", "wt", "run-closed"))).toBe(false);
+    expect(await pathExists(path.join(repo, ".baton", "wt", "run-orphan"))).toBe(false);
     expect(await revParseOrNull(git, repo, "refs/heads/orch/run-closed/main")).toBeNull();
     expect(await revParseOrNull(git, repo, "refs/heads/orch/run-closed/t-done")).toBeNull();
     expect(await revParseOrNull(git, repo, "refs/heads/orch/run-branch-only/main")).toBeNull();
@@ -507,7 +509,7 @@ describe("isolation/WorktreeManager", () => {
       makeTask({ id: "feat-1", isolation: "worktree" }),
       { lineageKey: "feat-1", leaseEpoch: 1 },
     );
-    const expectedWt = path.join(repo, ".orchestrator", "wt", "run-lin", "feat-1");
+    const expectedWt = path.join(repo, ".baton", "wt", "run-lin", "feat-1");
     expect(rootWs.worktreePath).toBe(expectedWt);
     expect(rootWs.branchName).toBe("orch/run-lin/feat-1");
     expect(rootWs.baseCommit).toBe(baseCommit);
@@ -1208,7 +1210,7 @@ describe("isolation/WorktreeManager", () => {
     );
     const expectedPath = path.join(
       repo,
-      ".orchestrator",
+      ".baton",
       "wt",
       "run-rev",
       "_review-review-task",
@@ -1258,7 +1260,7 @@ describe("isolation/WorktreeManager", () => {
       manager.provisionDetachedReviewWorktree("run-rev", "rev-1", "refs/heads/missing-ref"),
     ).rejects.toThrow(/Cannot resolve review target ref/);
     await expect(
-      pathExists(path.join(repo, ".orchestrator", "wt", "run-rev", "_review-rev-1")),
+      pathExists(path.join(repo, ".baton", "wt", "run-rev", "_review-rev-1")),
     ).resolves.toBe(false);
 
     // remove is silent when nothing was provisioned.
@@ -1303,16 +1305,25 @@ describe("isolation/WorktreeManager", () => {
     expect(lines.filter((line) => line === "!.orchestrator/verify.yml")).toHaveLength(1);
     expect(lines.filter((line) => line === "!.baton/verify.yaml")).toHaveLength(1);
     expect(lines.filter((line) => line === "!.baton/verify.yml")).toHaveLength(1);
+    expect(lines.filter((line) => line === "!.baton/skills/")).toHaveLength(1);
+    expect(lines.filter((line) => line === "!.baton/skills/**")).toHaveLength(1);
 
     await fs.mkdir(path.join(repo, ".baton", "runs", "r1"), { recursive: true });
     await fs.writeFile(path.join(repo, ".baton", "runs", "r1", "state.json"), "{}", "utf8");
     await fs.writeFile(path.join(repo, ".baton", "verify.yaml"), "version: 1\nslots: {}\n", "utf8");
+    await fs.mkdir(path.join(repo, ".baton", "skills", "alpha"), { recursive: true });
+    await fs.writeFile(
+      path.join(repo, ".baton", "skills", "alpha", "SKILL.md"),
+      "---\nname: Alpha\n---\nAlpha skill\n",
+      "utf8",
+    );
     await fs.mkdir(path.join(repo, ".orchestrator"), { recursive: true });
     await fs.writeFile(path.join(repo, ".orchestrator", "verify.yml"), "version: 1\nslots: {}\n", "utf8");
 
     const status = await git.getStatusPorcelain(repo);
     expect(status.some((entry) => entry.includes(".baton/runs"))).toBe(false);
     expect(status.some((entry) => entry.includes(".baton/verify.yaml"))).toBe(true);
+    expect(status.some((entry) => entry.includes(".baton/skills/alpha/SKILL.md"))).toBe(true);
     expect(status.some((entry) => entry.includes(".orchestrator/verify.yml"))).toBe(true);
   });
 });

@@ -164,12 +164,12 @@ describe("flat-team Captain prompts", () => {
 
   it("states the L1 direct-execution lock and forbids pipelines in both languages", () => {
     expect(buildTierPolicyBrief("delegation", "zh")).toContain(
-      "Captain 亲自调研、修改代码并实跑命令验证",
+      "Conductor 亲自调研、修改代码并实跑命令验证",
     );
     expect(buildTierPolicyBrief("delegation", "zh")).toContain("噪音检索");
     expect(buildTierPolicyBrief("delegation", "zh")).toContain("严禁多阶段流水线");
     expect(buildTierPolicyBrief("delegation", "en")).toContain(
-      "captain personally researches, edits code and runs verification commands",
+      "Conductor personally researches, edits code and runs verification commands",
     );
     expect(buildTierPolicyBrief("delegation", "en")).toContain("noisy lookup");
     expect(buildTierPolicyBrief("delegation", "en")).toContain(
@@ -210,8 +210,8 @@ describe("flat-team Captain prompts", () => {
       }
       expect(l3).toContain(
         lang === "zh"
-          ? "Captain 严禁直接修改业务文件"
-          : "captain must never edit business files directly",
+          ? "Conductor 严禁直接修改业务文件"
+          : "Conductor must never edit business files directly",
       );
     }
   });
