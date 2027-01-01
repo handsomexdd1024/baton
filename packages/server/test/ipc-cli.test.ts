@@ -97,7 +97,7 @@ describe("HTTP IPC + SSE + CLI", () => {
   async function setupEngine() {
     const repoRoot = await createTempRepo("dpo-v3-ipc-");
     tempDirs.push(repoRoot);
-    const store = new FsStore(path.join(repoRoot, ".orchestrator", "runs"));
+    const store = new FsStore(path.join(repoRoot, ".baton", "runs"));
     const git = new GitExec();
     const worktrees = new WorktreeManager(git, repoRoot);
     const verifier = new KernelVerifier(git);
@@ -445,8 +445,11 @@ describe("HTTP IPC + SSE + CLI", () => {
     expect(batonCli.code).toBe(0);
     expect(JSON.parse(batonCli.stdout)).toMatchObject({
       connected: false,
-      total: 1,
-      runs: [{ runId: "run-baton" }],
+      total: 2,
+      runs: expect.arrayContaining([
+        expect.objectContaining({ runId: "run-legacy" }),
+        expect.objectContaining({ runId: "run-baton" }),
+      ]),
     });
 
     // 2) resolveIpcSocketPaths / candidateTargets with injected homeDir

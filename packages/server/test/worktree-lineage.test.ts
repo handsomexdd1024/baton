@@ -293,7 +293,7 @@ describe("engine-dispatch worktree lineage continuity & rollback refs", () => {
     const snap1 = (await store.loadSnapshot(run.runId))!;
     const t1Attempt = snap1.tasks["T1"]!.activeAttemptId!;
     const t1Lease = snap1.leases[t1Attempt]!;
-    const expectedWt = path.join(repoRoot, ".orchestrator", "wt", run.runId, "T1");
+    const expectedWt = path.join(repoRoot, ".baton", "wt", run.runId, "T1");
     expect(t1Lease.worktreePath).toBe(expectedWt);
     expect(t1Lease.branchName).toBe(`orch/${run.runId}/T1`);
     expect(t1Lease.baseCommit).toBe(baseCommit);

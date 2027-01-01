@@ -685,7 +685,7 @@ describe("v1.3.3 server runtime field fixes", () => {
       const prompt = spawn.spec.initialPrompt;
       const reviewPath = path.join(
         rig.repoRoot,
-        ".orchestrator",
+        ".baton",
         "wt",
         rig.run.runId,
         "_review-review-1",

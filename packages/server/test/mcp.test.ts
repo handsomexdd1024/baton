@@ -374,7 +374,7 @@ describe("MCP security, bind guards, artifacts & role isolation", () => {
     expect(postRes.status).toBe(201);
   });
 
-  it("enforces MCP role isolation (member sees 5 tools, cannot invoke captain tools or escape scope)", async () => {
+  it("enforces MCP role isolation (member sees 6 tools, cannot invoke captain tools or escape scope)", async () => {
     const { repoRoot, url, auth, engine } = await setupEngine(undefined, {
       withLeaseValidator: false,
     });
@@ -460,7 +460,7 @@ describe("MCP security, bind guards, artifacts & role isolation", () => {
     expect(statusStructured).not.toHaveProperty("hint");
     expect(statusStructured).not.toHaveProperty("nextSteps");
 
-    // Member client sees strictly 5 tools
+    // Member client sees strictly 6 tools
     const memberToken = auth.mintToken({
       runId: run.runId,
       taskId: "t1",
@@ -482,7 +482,7 @@ describe("MCP security, bind guards, artifacts & role isolation", () => {
     expect(memTools.tools.map((t) => t.name).sort()).toEqual(
       [...MEMBER_TOOL_NAMES].sort(),
     );
-    expect(memTools.tools).toHaveLength(5);
+    expect(memTools.tools).toHaveLength(6);
 
     // Member cannot invoke captain tools
     for (const captainTool of ["orch_status", "orch_run", "orch_tasks", "orch_approve"]) {

@@ -212,10 +212,10 @@ describe("actionable tool error hints", () => {
     const deniedPayload = parse(notCaptain);
     expect(deniedPayload.code).toBe("ERR_PERMISSION_DENIED");
     expect(deniedPayload.message).toBe(
-      `Only Captain owning run "${run.runId}" may control it.`,
+      `Only Conductor owning run "${run.runId}" may control it.`,
     );
     expectRemediationShape(deniedPayload);
-    expect((deniedPayload.hint as string).toLowerCase()).toContain("not the captain");
+    expect((deniedPayload.hint as string).toLowerCase()).toContain("not the conductor");
 
     // ok:true results are untouched by remediation.
     const okList = await router.callCaptainTool(
@@ -1207,7 +1207,7 @@ describe("actionable tool error hints", () => {
     expect(notCaptain.isError).toBe(true);
     const notCaptainPayload = parse(notCaptain);
     expect(notCaptainPayload.code).toBe("ERR_PERMISSION_DENIED");
-    expect(notCaptainPayload.message).toContain("Only Captain owning run");
+    expect(notCaptainPayload.message).toContain("Only Conductor owning run");
     expectNoAuthContextLeak(notCaptainPayload);
 
     const notMember = await router.callMemberTool(

@@ -326,7 +326,7 @@ describe("v1.3.4 detached delivery review checkout fixes", () => {
   ): string {
     return path.join(
       rig.repoRoot,
-      ".orchestrator",
+      ".baton",
       "wt",
       rig.run.runId,
       `_review-${taskId}`,

@@ -383,7 +383,7 @@ describe("Cold boot reload notifications and runtime host settings", () => {
     expect(p3).toBe(p1);
     await Promise.all([p1, p2, p3]);
 
-    expect(listSpy).toHaveBeenCalledTimes(1);
+    expect(listSpy).toHaveBeenCalledTimes(2);
     expect(subscribeSpy).toHaveBeenCalledTimes(1);
     expect(rig.engine.isStarted()).toBe(true);
     const after = (await rig.engine.getRun(run.runId))!;
@@ -392,7 +392,7 @@ describe("Cold boot reload notifications and runtime host settings", () => {
     expect(captainMessages(rig, before)).toHaveLength(0);
 
     await rig.engine.start();
-    expect(listSpy).toHaveBeenCalledTimes(1);
+    expect(listSpy).toHaveBeenCalledTimes(2);
   });
 
   it("budget-driven pause still notifies Captain with [run_paused]", async () => {
