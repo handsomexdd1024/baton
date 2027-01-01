@@ -49,6 +49,7 @@ import {
   type WorkspaceTeamConfig,
 } from "@baton/protocol";
 import {
+  McpServerTransport,
   MockHostDriver,
   OrchestratorEngine,
   ToolRouter,
@@ -5097,5 +5098,321 @@ describe("Paseo plugin bridge, hooks, RPCs, manifest & boundary audits", () => {
     } finally {
       await fs.rm(tmp, { recursive: true, force: true });
     }
+  });
+
+  async function waitUntil(
+    predicate: () => boolean,
+    timeoutMs = 3_000,
+    message = "condition not met before timeout",
+  ): Promise<void> {
+    const deadline = Date.now() + timeoutMs;
+    while (!predicate()) {
+      if (Date.now() > deadline) throw new Error(message);
+      await new Promise<void>((resolve) => setTimeout(resolve, 10));
+    }
+  }
+
+  it("S2-D: plugin reload over a shared FsStore pauses active runs and sends zero Captain sendMessage", async () => {
+    const repoRoot = await createTempRepo("dpo-plugin-reload-");
+    tempDirs.push(repoRoot);
+    const configDir = path.join(repoRoot, ".dpo-test-config");
+    process.env.ORCH_REPO_ROOT = repoRoot;
+    process.env.BATON_CONFIG_DIR = configDir;
+    process.env.ORCH_LOG_DIR = path.join(repoRoot, ".dpo-test-logs");
+
+    vi.spyOn(McpServerTransport.prototype, "startHttp").mockImplementation(
+      async (opts) => ({
+        url: `http://${opts.host}:${opts.port}`,
+        close: async () => undefined,
+      }),
+    );
+
+    const runsDir = path.join(configDir, "runs");
+    const store = new FsStore(runsDir);
+    const git = new GitExec();
+    const worktrees = new WorktreeManager(git, repoRoot);
+    const seedEngine = new OrchestratorEngine({
+      store,
+      driver: new MockHostDriver(),
+      worktrees,
+      verifier: new KernelVerifier(git),
+      mergeQueue: new MergeQueue(git, worktrees, repoRoot),
+      loadTeams: async () => ({ "default-dev": makeTopology() }),
+      sweepIntervalMs: 0,
+    });
+    const captainRef: AgentRef = {
+      hostId: "local",
+      workspaceId: "ws-reload",
+      agentId: "cap-reload",
+    };
+    const seedRun = async (runId: string, status: "active" | "paused") => {
+      await seedEngine.createRun({
+        runId,
+        repoRoot,
+        teamName: "default-dev",
+        mode: "contract",
+        gate: "risk-gate",
+        captainRef,
+        testAuthorExempt: true,
+        integrationSmokeCommands: [],
+      });
+      await store.withRunLock(runId, async () => {
+        const latest = (await store.loadSnapshot(runId))!;
+        await store.saveSnapshotAtomic({
+          ...latest,
+          status,
+          bootId: "seed-previous-boot",
+          updatedAt: Date.now(),
+        });
+      });
+    };
+    await seedRun("run-plugin-reload-active", "active");
+    await seedRun("run-plugin-reload-paused", "paused");
+
+    const sent: Array<{ agentId: string; text: string }> = [];
+    const fakePaseo = {
+      agents: {
+        ref: (id: string) => {
+          const snapshot = { id, status: "idle", activeTurn: null, archivedAt: null };
+          return {
+            id,
+            current: () => snapshot,
+            refresh: async () => ({ agent: snapshot }),
+            send: async (text: string) => {
+              sent.push({ agentId: id, text });
+            },
+          };
+        },
+        subscribe: () => () => undefined,
+        list: async () => [],
+      },
+      hosts: {
+        list: async () => ({ self: { label: "Local Paseo", serverId: null }, hosts: [] }),
+        subscribe: () => () => undefined,
+      },
+      providers: {
+        snapshot: async () => ({ entries: [] }),
+        listAvailable: async () => ({ entries: [] }),
+      },
+    };
+
+    // First contribute: cold-boots the pre-seeded active run into paused without notifying Captain.
+    const mock1 = createMockServerContext();
+    const cleanup1 = contributeServer({ ...mock1.server, paseo: fakePaseo } as never);
+    const wake1 = (await mock1.handlers.get(orchWakeRpc.name)!(
+      {},
+      { paseo: fakePaseo },
+    )) as { ok: boolean; reconciledRunIds: string[] };
+    expect(wake1.ok).toBe(true);
+    expect(wake1.reconciledRunIds).toEqual(["run-plugin-reload-active"]);
+    expect(sent).toEqual([]);
+    expect((await store.loadSnapshot("run-plugin-reload-active"))!.status).toBe("paused");
+    expect((await store.loadSnapshot("run-plugin-reload-paused"))!.status).toBe("paused");
+    cleanup1();
+    await new Promise<void>((resolve) => setTimeout(resolve, 50));
+
+    // Reload: a second contributeServer over the same FsStore must not send to Captain.
+    const mock2 = createMockServerContext();
+    const cleanup2 = contributeServer({ ...mock2.server, paseo: fakePaseo } as never);
+    const wake2 = (await mock2.handlers.get(orchWakeRpc.name)!(
+      {},
+      { paseo: fakePaseo },
+    )) as { ok: boolean; reconciledRunIds: string[] };
+    expect(wake2.ok).toBe(true);
+    expect(wake2.reconciledRunIds).toEqual([]);
+    await new Promise<void>((resolve) => setTimeout(resolve, 50));
+    expect(sent.filter((entry) => entry.agentId === captainRef.agentId)).toEqual([]);
+    expect(sent).toEqual([]);
+    expect((await store.loadSnapshot("run-plugin-reload-active"))!.status).toBe("paused");
+    expect((await store.loadSnapshot("run-plugin-reload-paused"))!.status).toBe("paused");
+    cleanup2();
+    await new Promise<void>((resolve) => setTimeout(resolve, 50));
+  });
+
+  it("S2-D: mcpSettingsHandle push hot-updates runtime settings without restarting the MCP HTTP listener", async () => {
+    const repoRoot = await createTempRepo("dpo-plugin-runtime-settings-");
+    tempDirs.push(repoRoot);
+    process.env.ORCH_REPO_ROOT = repoRoot;
+    process.env.BATON_CONFIG_DIR = path.join(repoRoot, ".dpo-test-config");
+    process.env.ORCH_LOG_DIR = path.join(repoRoot, ".dpo-test-logs");
+
+    const initialValues = {
+      mcpAdvertiseHost: "127.0.0.1",
+      mcpPort: 21_001,
+      sharedNoteMaxBytes: 65_536,
+      captainKeepaliveIntervalSec: 60,
+    };
+    let currentState: { status: "ready"; revision: string; values: unknown } = {
+      status: "ready",
+      revision: "rev-1",
+      values: initialValues,
+    };
+    const mcpListeners: Array<(state: unknown) => unknown> = [];
+    const mock = createMockServerContext();
+    const wrappedServer = {
+      ...mock.server,
+      registerSettings(def: { id: string; scope: string; version: number }) {
+        if (def.id === "mcp") {
+          const handle = {
+            def,
+            read: async () => currentState,
+            subscribe(listener: (state: unknown) => unknown) {
+              mcpListeners.push(listener);
+              return () => {
+                const index = mcpListeners.indexOf(listener);
+                if (index >= 0) mcpListeners.splice(index, 1);
+              };
+            },
+          };
+          mock.settings.set(def.id, handle);
+          return handle;
+        }
+        return mock.server.registerSettings(def);
+      },
+    };
+
+    const startedServers: Array<{
+      url: string;
+      close: ReturnType<typeof vi.fn>;
+    }> = [];
+    const startSpy = vi
+      .spyOn(McpServerTransport.prototype, "startHttp")
+      .mockImplementation(async (opts) => {
+        const close = vi.fn(async () => undefined);
+        const url = `http://${opts.host}:${opts.port}`;
+        startedServers.push({ url, close });
+        return { url, close };
+      });
+
+    const engines: OrchestratorEngine[] = [];
+    const originalApply = OrchestratorEngine.prototype.applyRuntimeSettings;
+    const applySpy = vi
+      .spyOn(OrchestratorEngine.prototype, "applyRuntimeSettings")
+      .mockImplementation(function (
+        this: OrchestratorEngine,
+        settings: Parameters<OrchestratorEngine["applyRuntimeSettings"]>[0],
+      ) {
+        if (!engines.includes(this)) engines.push(this);
+        return originalApply.call(this, settings);
+      });
+
+    const fakePaseo = {
+      agents: {
+        ref: (id: string) => ({ id, current: () => null, subscribe: () => () => undefined }),
+        subscribe: () => () => undefined,
+        list: async () => [],
+      },
+      hosts: {
+        list: async () => ({ self: { label: "Local Paseo", serverId: null }, hosts: [] }),
+        subscribe: () => () => undefined,
+      },
+      providers: {
+        snapshot: async () => ({ entries: [] }),
+        listAvailable: async () => ({ entries: [] }),
+      },
+      workspaces: { list: async () => ({ entries: [] }) },
+    };
+
+    const dispose = contributeServer({ ...wrappedServer, paseo: fakePaseo } as never);
+    expect([...mock.settings.keys()].sort()).toEqual(["mcp", "teams"]);
+
+    const wake = (await mock.handlers.get(orchWakeRpc.name)!(
+      {},
+      { paseo: fakePaseo },
+    )) as { ok: boolean };
+    expect(wake.ok).toBe(true);
+    await waitUntil(
+      () => startedServers.length === 1,
+      3_000,
+      "MCP HTTP startup was not wired from initial mcp settings",
+    );
+
+    const engine = engines[0]!;
+    expect(engine.getSharedNoteMaxBytes()).toBe(65_536);
+    expect(engine.captainOutbox.keepaliveStartedMs).toBe(60_000);
+    expect(engine.captainOutbox.keepaliveEndedMs).toBe(60_000);
+    expect(startSpy).toHaveBeenCalledTimes(1);
+    const startUrl = startedServers[0]!.url;
+    const initialCatalog = (await mock.handlers.get(orchCatalogRpc.name)!(
+      {},
+      { paseo: fakePaseo },
+    )) as { mcpStatus: { state: string; address: string | null } };
+    expect(initialCatalog.mcpStatus).toEqual({ state: "running", address: startUrl });
+
+    const emitSettings = async (state: unknown): Promise<void> => {
+      currentState = state as typeof currentState;
+      for (const listener of [...mcpListeners]) {
+        await listener(currentState);
+      }
+    };
+
+    // Push update changing only the two runtime fields: applied immediately, no listener restart.
+    const applyCallsBeforePush = applySpy.mock.calls.length;
+    await emitSettings({
+      status: "ready",
+      revision: "rev-2",
+      values: {
+        ...initialValues,
+        sharedNoteMaxBytes: 40_000,
+        captainKeepaliveIntervalSec: 0,
+      },
+    });
+    expect(applySpy.mock.calls.length).toBe(applyCallsBeforePush + 1);
+    expect(engine.getSharedNoteMaxBytes()).toBe(40_000);
+    expect(engine.captainOutbox.keepaliveStartedMs).toBe(0);
+    expect(engine.captainOutbox.keepaliveEndedMs).toBe(0);
+    expect(startSpy).toHaveBeenCalledTimes(1);
+    expect(startedServers[0]!.close).not.toHaveBeenCalled();
+
+    await emitSettings({
+      status: "ready",
+      revision: "rev-3",
+      values: {
+        ...initialValues,
+        sharedNoteMaxBytes: 50_000,
+        captainKeepaliveIntervalSec: 120,
+      },
+    });
+    expect(engine.getSharedNoteMaxBytes()).toBe(50_000);
+    expect(engine.captainOutbox.keepaliveStartedMs).toBe(120_000);
+    expect(engine.captainOutbox.keepaliveEndedMs).toBe(120_000);
+    expect(startSpy).toHaveBeenCalledTimes(1);
+    expect(startedServers[0]!.close).not.toHaveBeenCalled();
+    const updatedCatalog = (await mock.handlers.get(orchCatalogRpc.name)!(
+      {},
+      { paseo: fakePaseo },
+    )) as { mcpStatus: { state: string; address: string | null } };
+    expect(updatedCatalog.mcpStatus).toEqual({ state: "running", address: startUrl });
+
+    // Unavailable settings reset the endpoint defaults (127.0.0.1:18787), which
+    // legitimately restarts HTTP, while runtime fields also fall back to defaults.
+    await emitSettings({ status: "missing", revision: null, values: undefined });
+    expect(engine.getSharedNoteMaxBytes()).toBe(32_768);
+    expect(engine.captainOutbox.keepaliveStartedMs).toBe(210_000);
+    expect(engine.captainOutbox.keepaliveEndedMs).toBe(180_000);
+    await waitUntil(
+      () => startedServers.length === 2 && startedServers[0]!.close.mock.calls.length === 1,
+      3_000,
+      "missing-settings fallback did not restart HTTP on default endpoint",
+    );
+    expect(startedServers[1]!.url).toBe("http://127.0.0.1:18787");
+    const fallbackCatalog = (await mock.handlers.get(orchCatalogRpc.name)!(
+      {},
+      { paseo: fakePaseo },
+    )) as { mcpStatus: { state: string; address: string | null } };
+    expect(fallbackCatalog.mcpStatus).toEqual({
+      state: "running",
+      address: "http://127.0.0.1:18787",
+    });
+
+    dispose();
+    expect(mcpListeners).toHaveLength(0);
+    await waitUntil(
+      () =>
+        startedServers[1]!.close.mock.calls.length === 1 &&
+        !engine.isStarted(),
+      3_000,
+      "plugin dispose did not close the MCP HTTP listener and stop the engine",
+    );
   });
 });

@@ -320,6 +320,10 @@ export default function contribute(server: PluginServerContext) {
   // host settings. It is never tied to team roles, tiers, or route profiles.
   const syncMcpServer = (settings: McpHostSettings): void => {
     const normalized = normalizeMcpHostSettings(settings);
+    // Apply runtime host settings (shared-note cap + Captain keepalive
+    // intervals) on every sync, before the endpoint no-op early return, so
+    // startup and mcpSettingsHandle pushes hot-update without restarting HTTP.
+    engine.applyRuntimeSettings(normalized);
     const host = normalized.mcpAdvertiseHost;
     const port = normalized.mcpPort;
     const key = `${host}:${port}`;
@@ -585,6 +589,13 @@ export default function contribute(server: PluginServerContext) {
         await engine.stop().catch((error: unknown) => {
           warn("engine stop failed", error);
         });
+        // Stop the host driver polling timer and detach live/remote
+        // subscriptions so a plugin reload leaves no lingering handles.
+        try {
+          driver.dispose();
+        } catch (error) {
+          warn("Paseo host driver dispose failed", error);
+        }
       });
   };
 }
