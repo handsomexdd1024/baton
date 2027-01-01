@@ -90,6 +90,7 @@ export interface LaunchWizardCardProps {
     teamId: string;
     mode: SelectableEscalatorMode;
     gate?: HumanGate;
+    enabledRoles?: ReadonlyArray<string>;
     captainProfileId?: string;
     reviewPolicy?: ReviewPolicy;
   }) => void | Promise<unknown>;
@@ -191,6 +192,63 @@ export function LaunchWizardCard({
   const effectiveGate: HumanGate =
     selectedMode === "delegation" ? "auto" : selectedGate;
   const selectedTeamRoles = selectedTeam?.roles ?? [];
+  const launchRolePreset = selectedTeam
+    ? resolveLaunchRolePreset(selectedTeam, selectedMode)
+    : null;
+  const rolePresetKey = `${selectedTeam?.id ?? ""}::${selectedMode}`;
+  const presetRoleIds = launchRolePreset ? [...launchRolePreset.roles] : [];
+  const [roleSelection, setRoleSelection] = useState<{
+    readonly key: string;
+    readonly ids: readonly string[];
+  }>({ key: rolePresetKey, ids: presetRoleIds });
+  const [roleSelectionError, setRoleSelectionError] = useState<{
+    readonly key: string;
+    readonly message: string;
+  } | null>(null);
+  // Switching team or mode synchronously resets the pre-selection to
+  // `enabledInModes` (keyed state avoids stale selection + effect timing).
+  const enabledRoleIds =
+    roleSelection.key === rolePresetKey ? roleSelection.ids : presetRoleIds;
+  const activeRoleSelectionError =
+    roleSelectionError && roleSelectionError.key === rolePresetKey
+      ? roleSelectionError.message
+      : null;
+  const effectiveEnabledRoles = useMemo(() => {
+    const roles = selectedTeam?.roles ?? [];
+    const enabled = new Set(enabledRoleIds);
+    return roles
+      .filter((role) => enabled.has(role.id))
+      .map((role) => role.id);
+  }, [selectedTeam, enabledRoleIds]);
+  const hasTeamRoles = selectedTeamRoles.length > 0;
+  const roleSelectionInvalid =
+    hasTeamRoles && effectiveEnabledRoles.length === 0;
+  const handleToggleRole = (roleId: string): void => {
+    const isSelected = effectiveEnabledRoles.includes(roleId);
+    if (isSelected) {
+      if (hasTeamRoles && effectiveEnabledRoles.length <= 1) {
+        setRoleSelectionError({
+          key: rolePresetKey,
+          message: t("wizard.atLeastOneRoleRequired"),
+        });
+        return;
+      }
+      setRoleSelectionError(null);
+      setRoleSelection({
+        key: rolePresetKey,
+        ids: effectiveEnabledRoles.filter((id) => id !== roleId),
+      });
+      return;
+    }
+    setRoleSelectionError(null);
+    const next = new Set([...effectiveEnabledRoles, roleId]);
+    setRoleSelection({
+      key: rolePresetKey,
+      ids: selectedTeamRoles
+        .filter((role) => next.has(role.id))
+        .map((role) => role.id),
+    });
+  };
   const teamDefaultReviewPolicy = useMemo(
     () => resolveEffectiveReviewPolicy(selectedTeam?.reviewPolicy, selectedTeamRoles),
     [selectedTeam?.reviewPolicy, selectedTeamRoles],
@@ -228,9 +286,19 @@ export function LaunchWizardCard({
     return validateReviewPolicyForTopology(
       effectiveReviewPolicy,
       { roles: [...selectedTeamRoles] },
-      { modes: [selectedMode === "team" ? "team" : "contract"] },
+      {
+        modes: [selectedMode === "team" ? "team" : "contract"],
+        enabledRolesMask: effectiveEnabledRoles,
+      },
     );
-  }, [showGateSelector, selectedTeam, effectiveReviewPolicy, selectedTeamRoles, selectedMode]);
+  }, [
+    showGateSelector,
+    selectedTeam,
+    effectiveReviewPolicy,
+    selectedTeamRoles,
+    selectedMode,
+    effectiveEnabledRoles,
+  ]);
   const handleReviewPolicyChange = (next: ReviewPolicy) => {
     if (!effectiveTeamId) return;
     const isSameAsDefault = areReviewPoliciesEqual(next, teamDefaultReviewPolicy);
@@ -257,11 +325,11 @@ export function LaunchWizardCard({
       : null;
   const effectiveProfileId = selectedProfile?.id ?? "";
   const selectedTierLabel = t(`tier.${selectedMode}.name` as "tier.delegation.name");
-  const launchRolePreset = selectedTeam
-    ? resolveLaunchRolePreset(selectedTeam, selectedMode)
-    : null;
   const launchDisabled =
-    launching || teams.length === 0 || reviewPolicyIssues.length > 0;
+    launching ||
+    teams.length === 0 ||
+    reviewPolicyIssues.length > 0 ||
+    roleSelectionInvalid;
 
   const selectedTierTextColor = resolveReadableTextOnSurface(
     theme.colors.accent,
@@ -994,27 +1062,78 @@ export function LaunchWizardCard({
           >
             {t("wizard.enabledRolesLabel", { tier: selectedTierLabel })}
           </Text>
-          {launchRolePreset.roles.length > 0 ? (
-            <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
-              {launchRolePreset.roles.map((role) => (
-                <StatusBadge
-                  key={role}
-                  testID={`orch-wizard-enabled-role-${role}`}
-                  theme={theme}
-                  layout={layout}
-                  label={role}
-                  tone="info"
-                />
-              ))}
-            </View>
-          ) : (
+          <Text
+            testID="orch-wizard-role-mask-hint"
+            style={{ color: mutedOnSurface2, fontSize: theme.fontSize?.sm ?? 12 }}
+          >
+            {t("wizard.enabledRolesHint")}
+          </Text>
+          <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+            {selectedTeam.roles.map((role) => {
+              const enabled = effectiveEnabledRoles.includes(role.id);
+              return (
+                <Pressable
+                  key={role.id}
+                  testID={
+                    enabled
+                      ? `orch-wizard-enabled-role-${role.id}`
+                      : `orch-wizard-role-chip-${role.id}`
+                  }
+                  accessibilityRole="button"
+                  accessibilityLabel={t("wizard.roleToggleA11y", {
+                    role: role.id,
+                  })}
+                  accessibilityState={{ selected: enabled, checked: enabled }}
+                  onPress={() => handleToggleRole(role.id)}
+                  style={({ pressed }) => ({
+                    minHeight: 36,
+                    paddingHorizontal: 10,
+                    paddingVertical: 6,
+                    borderRadius: 999,
+                    borderWidth: 1,
+                    borderColor: enabled
+                      ? theme.colors.accent
+                      : theme.colors.border,
+                    backgroundColor: enabled
+                      ? theme.colors.surface1
+                      : theme.colors.surface2,
+                    alignItems: "center",
+                    justifyContent: "center",
+                    opacity: pressed ? 0.75 : 1,
+                  })}
+                >
+                  <Text
+                    style={{
+                      color: enabled
+                        ? selectedTierTextColor
+                        : mutedOnSurface2,
+                      fontSize: theme.fontSize?.sm ?? 12,
+                      fontWeight: enabled ? "700" : "500",
+                    }}
+                  >
+                    {role.id}
+                  </Text>
+                </Pressable>
+              );
+            })}
+          </View>
+          {effectiveEnabledRoles.length === 0 ? (
             <Text
               testID="orch-wizard-no-enabled-roles"
               style={{ color: mutedOnSurface2, fontSize: theme.fontSize?.sm ?? 12 }}
             >
               {t("wizard.noRolesEnabled")}
             </Text>
-          )}
+          ) : null}
+          {activeRoleSelectionError || roleSelectionInvalid ? (
+            <Text
+              testID="orch-wizard-role-mask-warning"
+              accessibilityRole="alert"
+              style={{ color: dangerTextColor, fontSize: theme.fontSize?.sm ?? 12 }}
+            >
+              {t("wizard.atLeastOneRoleRequired")}
+            </Text>
+          ) : null}
 
         </View>
       ) : null}
@@ -1293,6 +1412,7 @@ export function LaunchWizardCard({
                 roles={selectedTeamRoles}
                 value={effectiveReviewPolicy}
                 modeScope={selectedMode === "team" ? "team" : "contract"}
+                enabledRolesMask={effectiveEnabledRoles}
                 testIDPrefix="orch-wizard-review-policy"
                 onChange={handleReviewPolicyChange}
               />
@@ -1319,6 +1439,7 @@ export function LaunchWizardCard({
               teamId: effectiveTeamId,
               mode: selectedMode,
               gate: effectiveGate,
+              enabledRoles: effectiveEnabledRoles,
               ...(showGateSelector ? { reviewPolicy: effectiveReviewPolicy } : {}),
               ...(effectiveProfileId
                 ? { captainProfileId: effectiveProfileId }

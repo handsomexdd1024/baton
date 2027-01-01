@@ -100,12 +100,17 @@ export interface FlatRoleOption {
 function readFlatRoles(run: RunState): ReadonlyArray<TeamRole> {
   const topology = run.teamTopology;
   if (!Array.isArray(topology?.roles)) return [];
-  const enabled = new Set(run.enabledRoles ?? []);
-  return topology.roles.filter(
-    (role) =>
-      role.enabledInModes.includes(run.mode) &&
-      (enabled.size === 0 || enabled.has(role.id)),
-  );
+  if (run.mode === "none") return [];
+  const enabledRoles = run.enabledRoles ?? [];
+  const bounded = run.enabledRolesBounded === true || enabledRoles.length > 0;
+  if (bounded) {
+    // Bounded runs freeze their launch-time mask; never fall back to
+    // `enabledInModes` (an explicit empty mask fails closed to no roles).
+    const enabled = new Set(enabledRoles);
+    return topology.roles.filter((role) => enabled.has(role.id));
+  }
+  // Legacy unbounded snapshots (pre-v1.5) derive roles from mode membership.
+  return topology.roles.filter((role) => role.enabledInModes.includes(run.mode));
 }
 
 function findFlatRoleEntry(
@@ -290,6 +295,7 @@ interface RawAgentCandidate {
   readonly archivedAt?: unknown;
   readonly title?: unknown;
   readonly metadata?: unknown;
+  readonly labels?: unknown;
   readonly updatedAt?: unknown;
   readonly lastActivityAt?: unknown;
   readonly createdAt?: unknown;
@@ -355,18 +361,41 @@ export function extractStandbyCaptainInfo(
     agent.metadata && typeof agent.metadata === "object"
       ? (agent.metadata as Record<string, unknown>)
       : null;
-  if (meta?.["orchestrator.captain"] !== true) return null;
-  const rawTeam = meta["orchestrator.team"];
+  const labels =
+    agent.labels && typeof agent.labels === "object"
+      ? (agent.labels as Record<string, unknown>)
+      : null;
+  const rawKind =
+    typeof labels?.["orchestrator"] === "string"
+      ? (labels["orchestrator"] as string).trim().toLowerCase()
+      : "";
+  const isKindLabel =
+    rawKind === "conductor" || rawKind === "captain" || rawKind === "lead";
+  const isCaptainMetadata =
+    meta?.["orchestrator.captain"] === true ||
+    (typeof meta?.["orchestrator.team"] === "string" &&
+      (meta["orchestrator.team"] as string).trim().length > 0);
+  if (!isCaptainMetadata && !isKindLabel) return null;
+  const rawTeam = meta?.["orchestrator.team"];
   const teamName =
     typeof rawTeam === "string" && rawTeam.trim().length > 0
       ? rawTeam.trim()
       : undefined;
-  const rawMode = meta["orchestrator.mode"];
+  const rawMode = meta?.["orchestrator.mode"];
   const mode = isSelectableMode(rawMode) ? rawMode : undefined;
+  const rawEnabledRoles = meta?.["orchestrator.enabledRoles"];
+  const enabledRoles =
+    Array.isArray(rawEnabledRoles) &&
+    rawEnabledRoles.every(
+      (item) => typeof item === "string" && item.trim().length > 0,
+    )
+      ? rawEnabledRoles.map((item) => (item as string).trim())
+      : undefined;
   return {
     agentId: agent.id as string,
     ...(teamName ? { teamName } : {}),
     ...(mode ? { mode } : {}),
+    ...(enabledRoles !== undefined ? { enabledRoles } : {}),
     ...(typeof agent.title === "string" ? { title: agent.title } : {}),
     status: toStandbyStatus(agent.status),
   };
@@ -733,6 +762,10 @@ function buildRunSnapshot(run: RunState): RunSnapshotSummary {
     captainAgentId: run.captainRef.agentId,
     captainWakePaused: run.captainWakePaused,
     finalReviewStatus: deriveStaticFinalReviewStatus(run),
+    ...(run.enabledRoles ? { enabledRoles: run.enabledRoles } : {}),
+    ...(typeof run.enabledRolesBounded === "boolean"
+      ? { enabledRolesBounded: run.enabledRolesBounded }
+      : {}),
     ...(run.reviewPolicy ? { reviewPolicy: run.reviewPolicy } : {}),
     ...(run.closeReason ? { closeReason: run.closeReason } : {}),
     ...(run.closeWarnings && run.closeWarnings.length > 0
@@ -1198,6 +1231,7 @@ export interface UseOrchestratorStateResult {
     teamId: string;
     mode: SelectableEscalatorMode;
     gate?: HumanGate;
+    enabledRoles?: ReadonlyArray<string>;
     captainProfileId?: string;
     reviewPolicy?: ReviewPolicy;
   }) => Promise<string | null>;
@@ -1852,6 +1886,7 @@ export function useOrchestratorState({
       teamId: string;
       mode: SelectableEscalatorMode;
       gate?: HumanGate;
+      enabledRoles?: ReadonlyArray<string>;
       captainProfileId?: string;
       reviewPolicy?: ReviewPolicy;
     }) => {
@@ -1865,6 +1900,9 @@ export function useOrchestratorState({
         teamName: input.teamId || undefined,
         mode: input.mode,
         gate,
+        ...(input.enabledRoles !== undefined
+          ? { enabledRoles: [...input.enabledRoles] }
+          : {}),
         ...(input.reviewPolicy ? { reviewPolicy: input.reviewPolicy } : {}),
         ...(input.captainProfileId ? { profileId: input.captainProfileId } : {}),
       });
@@ -1872,6 +1910,9 @@ export function useOrchestratorState({
         agentId: created.agentId,
         ...(input.teamId ? { teamName: input.teamId } : {}),
         mode: input.mode,
+        ...(input.enabledRoles !== undefined
+          ? { enabledRoles: [...input.enabledRoles] }
+          : {}),
         ...(created.title ? { title: created.title } : {}),
         status: "idle",
       };
@@ -1892,6 +1933,7 @@ export function useOrchestratorState({
       teamId: string;
       mode: SelectableEscalatorMode;
       gate?: HumanGate;
+      enabledRoles?: ReadonlyArray<string>;
       captainProfileId?: string;
       reviewPolicy?: ReviewPolicy;
     }): Promise<string | null> => {
@@ -2323,6 +2365,9 @@ export function useOrchestratorState({
             teamId: command.teamId,
             mode: command.mode,
             ...(command.gate ? { gate: command.gate } : {}),
+            ...(command.enabledRoles !== undefined
+              ? { enabledRoles: [...command.enabledRoles] }
+              : {}),
           });
           return;
         }

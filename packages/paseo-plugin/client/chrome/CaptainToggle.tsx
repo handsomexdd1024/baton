@@ -37,9 +37,23 @@ export const GATE_METADATA_KEY = "orchestrator.gate";
 
 const OFF_VALUE = "__off__";
 
+const CONDUCTOR_KIND_VALUES = new Set(["conductor", "captain", "lead"]);
+
+function isConductorKindValue(raw: unknown): boolean {
+  return (
+    typeof raw === "string" &&
+    CONDUCTOR_KIND_VALUES.has(raw.trim().toLowerCase())
+  );
+}
+
 function isCaptainEnabled(metadata: Readonly<Record<string, unknown>>): boolean {
   return (
     metadata[CAPTAIN_METADATA_KEY] === true ||
+    isConductorKindValue(metadata["orchestrator"]) ||
+    isConductorKindValue(metadata["orchestrator.kind"]) ||
+    isConductorKindValue(metadata["orchestrator.role"]) ||
+    isConductorKindValue(metadata["orchestrator.label"]) ||
+    isConductorKindValue(metadata["orchestrator.type"]) ||
     (typeof metadata[TEAM_METADATA_KEY] === "string" &&
       (metadata[TEAM_METADATA_KEY] as string).trim().length > 0)
   );
