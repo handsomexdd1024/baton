@@ -1654,11 +1654,21 @@ export function TeamsScreen({ theme, layout }: PluginScreenProps) {
       setConfirmState(null);
       return;
     }
-    const nextTeams = resetTeamInListToStandard(currentTeams, selectedTeamIndex);
-    // Keep the current revision for optimistic concurrency, and make the reset
-    // result differ from the pre-reset draft baseline so the debounced autosave
-    // persists it instead of treating it as a no-op.
-    lastSavedRef.current = JSON.stringify(currentTeams);
+    const targetTeam = currentTeams[selectedTeamIndex]!;
+    // Reset only the selected target so invalid unsaved draft fields on sibling
+    // teams never trip TeamTopologySchema.parse inside the shared helper.
+    const resetTarget = resetTeamInListToStandard([targetTeam], 0)[0]!;
+    const nextTeams = currentTeams.map((team, index) =>
+      index === selectedTeamIndex ? resetTarget : team,
+    );
+    // Keep the current revision for optimistic concurrency. Only bump the
+    // pre-reset baseline when the reset actually changes the draft: when the
+    // target already matches defaults, preserving the server-confirmed
+    // baseline lets pending debounced edits on sibling teams still autosave.
+    const rawCurrent = JSON.stringify(currentTeams);
+    if (JSON.stringify(nextTeams) !== rawCurrent) {
+      lastSavedRef.current = rawCurrent;
+    }
     setTeamsDraft(nextTeams);
     // Stay on the team being reset; only the selected role resets to the first
     // role of the rebuilt default role list.
@@ -2610,10 +2620,12 @@ export function TeamsScreen({ theme, layout }: PluginScreenProps) {
                 testID="teams-reset-defaults-btn"
                 label={t("teamWorkbench.resetDefaults")}
                 onPress={() => {
+                  if (!currentTeam) return;
                   setMenuOpen(false);
                   setConfirmState({ kind: "reset" });
                 }}
                 variant="secondary"
+                disabled={currentTeam === null}
               />
               <ActionButton
                 theme={theme}
