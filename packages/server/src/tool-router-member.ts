@@ -4,7 +4,6 @@ import path from "node:path";
 import {
   CAPTAIN_OUTBOX_MAX_TEXT_CHARS,
   MEMBER_TOOL_SCHEMAS,
-  SHARED_NOTE_MAX_BYTES,
   agentRefEquals,
   buildErrorPayload,
   err,
@@ -1846,6 +1845,7 @@ async function handleNote(
   input: MemberNoteInput,
   callerRef: AgentRef,
 ): Promise<ToolCallResult> {
+  const maxBytes = engine.getSharedNoteMaxBytes();
   if (input.action === "list" || input.action === "read") {
     let result: ToolCallResult | null = null;
     await engine.deps.store.withRunLock(input.runId, async () => {
@@ -1874,12 +1874,18 @@ async function handleNote(
       if (input.action === "read") {
         const meta = state.sharedNotes[input.key];
         if (!meta) {
-          result = fail("ERR_NOT_FOUND", `Shared note "${input.key}" not found`);
+          result = fail("ERR_NOT_FOUND", `Shared note "${input.key}" not found`, {
+            key: input.key,
+            maxBytes,
+          });
           return;
         }
         const body = await engine.deps.store.readSharedNote(input.runId, input.key);
         if (body === null) {
-          result = fail("ERR_NOT_FOUND", `Shared note "${input.key}" body not found`);
+          result = fail("ERR_NOT_FOUND", `Shared note "${input.key}" body not found`, {
+            key: input.key,
+            maxBytes,
+          });
           return;
         }
         const drained = drainMemberPendingDeliveries(state, role, now);
@@ -1934,11 +1940,11 @@ async function handleNote(
   }
 
   const bytes = Buffer.byteLength(input.body, "utf8");
-  if (bytes > SHARED_NOTE_MAX_BYTES) {
+  if (bytes > maxBytes) {
     return fail(
       "ERR_CONTRACT_VIOLATION",
-      `Shared note "${input.key}" exceeds maximum size (${bytes} > ${SHARED_NOTE_MAX_BYTES} bytes)`,
-      { key: input.key, bytes, maxBytes: SHARED_NOTE_MAX_BYTES },
+      `Shared note "${input.key}" exceeds maximum size (${bytes} > ${maxBytes} bytes)`,
+      { key: input.key, bytes, maxBytes },
     );
   }
 
@@ -1977,6 +1983,7 @@ async function handleNote(
         title: input.title,
         authorRole: role,
         bytes,
+        maxBytes,
         ...(input.expectedRevision !== undefined
           ? { expectedRevision: input.expectedRevision }
           : {}),
@@ -1987,7 +1994,7 @@ async function handleNote(
       result = failKernel(metaRes);
       return;
     }
-    await engine.deps.store.writeSharedNote(input.runId, input.key, input.body);
+    await engine.deps.store.writeSharedNote(input.runId, input.key, input.body, maxBytes);
     const drained = drainMemberPendingDeliveries(metaRes.value.state, role, now);
     const drainedMember = drained.state.members[role] ?? member;
     const nextState: RunState = {

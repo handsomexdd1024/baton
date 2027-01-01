@@ -91,7 +91,9 @@ import {
 } from "./tool-router-member.js";
 import { ActiveLeaseRegistry, redactSessionId } from "./lease-registry.js";
 import {
+  DEFAULT_SHARED_NOTE_MAX_BYTES,
   normalizeMcpHostSettings,
+  resolveCaptainKeepaliveIntervalsMs,
   type McpHostSettings,
 } from "./mcp-settings.js";
 import { McpAuthAuthority, type McpTokenClaims } from "./transport/mcp-auth.js";
@@ -398,6 +400,8 @@ export class OrchestratorEngine {
   private sweepTimer: NodeJS.Timeout | null = null;
   private sweepInFlight: Promise<void> | null = null;
   private started = false;
+  private startPromise: Promise<void> | null = null;
+  private sharedNoteMaxBytes: number = DEFAULT_SHARED_NOTE_MAX_BYTES;
 
   constructor(public readonly deps: EngineDeps) {
     this.bootId = randomUUID();
@@ -450,6 +454,22 @@ export class OrchestratorEngine {
     } catch {
       return normalizeMcpHostSettings(undefined);
     }
+  }
+
+  getSharedNoteMaxBytes(): number {
+    return this.sharedNoteMaxBytes;
+  }
+
+  /**
+   * Applies host runtime settings (dynamic shared-note size cap and Captain
+   * keepalive intervals) to the live engine without restarting it.
+   */
+  applyRuntimeSettings(settings: McpHostSettings): void {
+    const normalized = normalizeMcpHostSettings(settings);
+    this.sharedNoteMaxBytes = normalized.sharedNoteMaxBytes;
+    this.captainOutbox.updateKeepaliveIntervals(
+      resolveCaptainKeepaliveIntervalsMs(normalized.captainKeepaliveIntervalSec),
+    );
   }
 
   isStarted(): boolean {
@@ -568,9 +588,17 @@ export class OrchestratorEngine {
       updatedState = resumed.state;
     });
     if (!found) return { ok: false, flushed: false };
+    const latestState = (await this.deps.store.loadSnapshot(runId)) ?? updatedState;
+    if (!latestState || latestState.status !== "active") {
+      return {
+        ok: true,
+        ...(latestState ? { state: latestState } : {}),
+        flushed: false,
+      };
+    }
     this.captainOutbox.resetSendBackoff(runId);
     const flushed = await this.flushCaptainOutbox(runId);
-    const latest = (await this.deps.store.loadSnapshot(runId)) ?? updatedState;
+    const latest = (await this.deps.store.loadSnapshot(runId)) ?? latestState;
     return { ok: true, ...(latest ? { state: latest } : {}), flushed };
   }
 
@@ -1961,8 +1989,19 @@ export class OrchestratorEngine {
     return { ok: true };
   }
 
-  async start(): Promise<void> {
-    if (this.started) return;
+  start(): Promise<void> {
+    if (this.startPromise) return this.startPromise;
+    if (this.started) return Promise.resolve();
+    const promise = this.runStart().finally(() => {
+      if (this.startPromise === promise) {
+        this.startPromise = null;
+      }
+    });
+    this.startPromise = promise;
+    return promise;
+  }
+
+  private async runStart(): Promise<void> {
     this.started = true;
     this.stallTriage.reset();
     this.logger.info("engine", "start", `Engine starting (bootId=${this.bootId})`, {
@@ -1972,8 +2011,7 @@ export class OrchestratorEngine {
     const runIds = await this.deps.store.listRunIds();
     const ts = this.now();
     for (const runId of runIds) {
-      let pausedInfo: {
-        captainRef: AgentRef;
+      let coldBootInfo: {
         interruptedLeaseIds: string[];
         resetMergingIds: string[];
       } | null = null;
@@ -2010,25 +2048,29 @@ export class OrchestratorEngine {
         ) {
           await this.persistAndEmit(nextState, reconciled.events);
           if (reconciled.paused) {
-            pausedInfo = {
-              captainRef: nextState.captainRef,
+            // Cold-boot pause must not wake Captain: persist state/events and
+            // sync the outbox, but leave wake-up to explicit resume.
+            this.captainOutbox.syncRunState(nextState, ts);
+            coldBootInfo = {
               interruptedLeaseIds: reconciled.interruptedLeaseIds,
               resetMergingIds,
             };
           } else if (resetMergingIds.length > 0) {
-            mergeRecoveryInfo = {
-              captainRef: nextState.captainRef,
-              resetMergingIds,
-            };
+            this.captainOutbox.syncRunState(nextState, ts);
+            if (nextState.status === "active" && !nextState.captainWakePaused) {
+              mergeRecoveryInfo = {
+                captainRef: nextState.captainRef,
+                resetMergingIds,
+              };
+            }
           }
         } else {
           this.captainOutbox.syncRunState(nextState, ts);
         }
       });
 
-      if (pausedInfo) {
-        const info = pausedInfo as {
-          captainRef: AgentRef;
+      if (coldBootInfo) {
+        const info = coldBootInfo as {
           interruptedLeaseIds: string[];
           resetMergingIds: string[];
         };
@@ -2036,20 +2078,22 @@ export class OrchestratorEngine {
           info.resetMergingIds.length > 0
             ? `; reset stuck merging entries to queued: ${info.resetMergingIds.join(", ")}`
             : "";
-        await this.notifyCaptain(
-          runId,
-          `[cold_boot_paused] Run "${runId}" was paused during cold-boot recovery (interrupted lease(s): ${
+        this.logger.warn(
+          "engine",
+          "cold_boot_paused",
+          `Run "${runId}" paused during cold-boot recovery (interrupted lease(s): ${
             info.interruptedLeaseIds.length === 0
               ? "none"
               : info.interruptedLeaseIds.join(", ")
-          }${mergingNote}). Resume explicitly to continue.`,
-          `cold_boot_paused:${this.bootId}`,
-          { kind: "cold_boot_paused", immediate: true, wakeRequired: true },
+          }${mergingNote}); Captain wake suppressed until explicit resume`,
+          {
+            runId,
+            details: {
+              interruptedLeaseIds: info.interruptedLeaseIds,
+              resetMergingIds: info.resetMergingIds,
+            },
+          },
         );
-        this.logger.warn("engine", "cold_boot_paused", `Run "${runId}" paused during cold-boot recovery`, {
-          runId,
-          details: { interruptedLeaseIds: info.interruptedLeaseIds, resetMergingIds: info.resetMergingIds },
-        });
       } else if (mergeRecoveryInfo) {
         const info = mergeRecoveryInfo as {
           captainRef: AgentRef;
@@ -2068,6 +2112,12 @@ export class OrchestratorEngine {
       }
     }
 
+    if (!this.started) return;
+    if (this.deps.getMcpSettings) {
+      this.applyRuntimeSettings(await this.resolveMcpHostSettings());
+      if (!this.started) return;
+    }
+
     this.unsubscribeDriver = this.deps.driver.subscribeEvents((ev) => {
       void this.handleHostEvent(ev);
     });
@@ -2084,6 +2134,7 @@ export class OrchestratorEngine {
   }
 
   async stop(): Promise<void> {
+    this.started = false;
     if (this.sweepTimer) {
       clearInterval(this.sweepTimer);
       this.sweepTimer = null;
@@ -2092,16 +2143,19 @@ export class OrchestratorEngine {
       this.unsubscribeDriver();
       this.unsubscribeDriver = null;
     }
-    this.started = false;
     this.advanceQueued.clear();
+    const pendingStart = this.startPromise;
+    const outboxDispose = this.captainOutbox.dispose();
     await Promise.allSettled([
+      ...(pendingStart ? [pendingStart] : []),
       ...(this.sweepInFlight ? [this.sweepInFlight] : []),
       ...this.advanceInFlight.values(),
       ...this.pendingEventNotifications,
       this.stallTriage.dispose(),
+      outboxDispose,
     ]);
+    this.started = false;
     this.pendingEventNotifications.clear();
-    await this.captainOutbox.dispose();
     this.logger.info("engine", "stop", `Engine stopped (bootId=${this.bootId})`, {
       details: { bootId: this.bootId },
     });

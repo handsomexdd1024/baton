@@ -299,7 +299,7 @@ describe("Audit regressions (server engine, tool routers & HTTP IPC)", () => {
     return run;
   }
 
-  it("AUD-03: wakes Captain on task completion, all-terminal, review verdict/repair, approval request, merge succeeded/conflict/smoke_failed, budget pause, and cold-boot pause", async () => {
+  it("AUD-03: wakes Captain on task completion, all-terminal, review verdict/repair, approval request, merge succeeded/conflict/smoke_failed, and budget pause, but not on cold-boot pause", async () => {
     let clock = 1_740_000_000_000;
     const rig = await createRig({ now: () => (clock += 5) });
     const run = await createActiveRun(rig, "run-aud03");
@@ -589,7 +589,7 @@ describe("Audit regressions (server engine, tool routers & HTTP IPC)", () => {
       ),
     ).toBe(true);
 
-    // Cold-boot pause on restart with an active run + active lease wakes Captain & resets stuck merging entry (AUD-03 + AUD-06)
+    // Cold-boot pause on restart with an active run + active lease pauses the run & resets stuck merging entry WITHOUT waking Captain (AUD-03 + AUD-06)
     const coldRig = await createRig({ repoRoot: rig.repoRoot, driver: rig.driver, autoStart: false });
     const coldRun = await coldRig.engine.createRun({
       runId: "run-aud03-cold",
@@ -637,18 +637,20 @@ describe("Audit regressions (server engine, tool routers & HTTP IPC)", () => {
         leased.value.events,
       );
     });
+    const captainMessagesBeforeColdStart = captainMessages(rig.driver, rig.captainRef);
     await coldRig.engine.start();
     closers.push(async () => {
       await coldRig.engine.stop();
     });
+    await flushMicrotasks();
     const afterCold = (await coldRig.engine.getRun(coldRun.runId))!;
     expect(afterCold.status).toBe("paused");
     expect(afterCold.mergeQueue.find((e) => e.id === "mq-stuck-cold")?.status).toBe("queued");
+    const captainMessagesAfterColdStart = captainMessages(rig.driver, rig.captainRef);
+    expect(captainMessagesAfterColdStart).toEqual(captainMessagesBeforeColdStart);
     expect(
-      captainMessages(rig.driver, rig.captainRef).some((m) =>
-        m.includes("[cold_boot_paused]"),
-      ),
-    ).toBe(true);
+      captainMessagesAfterColdStart.some((m) => m.includes("[cold_boot_paused]")),
+    ).toBe(false);
   });
 
   it("AUD-04 & AUD-05: review task cannot call member_task(done); shared-soft & artifact-bundle pass member_verdict and catch drift", async () => {

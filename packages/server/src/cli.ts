@@ -264,6 +264,8 @@ const serveCommand = async (opts: CliOptions, repoRoot: string): Promise<number>
     return normalizeMcpHostSettings({
       mcpAdvertiseHost: advertiseHost,
       mcpPort: advertisedPort,
+      sharedNoteMaxBytes: base.sharedNoteMaxBytes,
+      captainKeepaliveIntervalSec: base.captainKeepaliveIntervalSec,
     });
   };
   const loadTeams = async (root: string): Promise<Record<string, TeamTopology>> => {

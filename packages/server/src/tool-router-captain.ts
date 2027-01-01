@@ -43,7 +43,6 @@ import {
   CAPTAIN_TOOL_NAMES,
   CAPTAIN_TOOL_SCHEMAS,
   NOTE_INLINE_MAX_CHARS,
-  SHARED_NOTE_MAX_BYTES,
   SharedNoteKeySchema,
   TeamTopologySchema,
   agentRefEquals,
@@ -1974,6 +1973,7 @@ async function handleMessage(engine: OrchestratorEngine, input: OrchMessageInput
 }
 
 async function handleNote(engine: OrchestratorEngine, input: OrchNoteInput, callerRef: AgentRef): Promise<ToolCallResult> {
+  const maxBytes = engine.getSharedNoteMaxBytes();
   if (input.action === "list") {
     const loaded = await getAuthorized(engine, input.runId, callerRef);
     if (loaded.failure || !loaded.state) return loaded.failure ?? failResult({ code: "ERR_NOT_FOUND", message: "Run not found" });
@@ -2000,17 +2000,29 @@ async function handleNote(engine: OrchestratorEngine, input: OrchNoteInput, call
       });
     }
     const meta = loaded.state.sharedNotes[input.key];
-    if (!meta) return failResult({ code: "ERR_NOT_FOUND", message: `Shared note "${input.key}" not found` });
+    if (!meta) {
+      return failResult({
+        code: "ERR_NOT_FOUND",
+        message: `Shared note "${input.key}" not found`,
+        details: { key: input.key, maxBytes },
+      });
+    }
     const body = await engine.deps.store.readSharedNote(input.runId, input.key);
-    if (body === null) return failResult({ code: "ERR_NOT_FOUND", message: `Shared note "${input.key}" body not found` });
+    if (body === null) {
+      return failResult({
+        code: "ERR_NOT_FOUND",
+        message: `Shared note "${input.key}" body not found`,
+        details: { key: input.key, maxBytes },
+      });
+    }
     return successResult({ runId: input.runId, meta, body });
   }
   const bytes = Buffer.byteLength(input.body, "utf8");
-  if (bytes > SHARED_NOTE_MAX_BYTES) {
+  if (bytes > maxBytes) {
     return failResult({
       code: "ERR_CONTRACT_VIOLATION",
-      message: `Shared note "${input.key}" exceeds maximum size (${bytes} > ${SHARED_NOTE_MAX_BYTES} bytes)`,
-      details: { key: input.key, bytes, maxBytes: SHARED_NOTE_MAX_BYTES },
+      message: `Shared note "${input.key}" exceeds maximum size (${bytes} > ${maxBytes} bytes)`,
+      details: { key: input.key, bytes, maxBytes },
     });
   }
   return await mutate(engine, input.runId, callerRef, async (state, now) => {
@@ -2034,12 +2046,13 @@ async function handleNote(engine: OrchestratorEngine, input: OrchNoteInput, call
         title: input.title,
         authorRole: "captain",
         bytes,
+        maxBytes,
         ...(input.expectedRevision !== undefined ? { expectedRevision: input.expectedRevision } : {}),
       },
       now,
     );
     if (!metaRes.ok) return { error: metaRes.error };
-    await engine.deps.store.writeSharedNote(input.runId, input.key, input.body);
+    await engine.deps.store.writeSharedNote(input.runId, input.key, input.body, maxBytes);
     return {
       state: metaRes.value.state,
       events: metaRes.value.events,

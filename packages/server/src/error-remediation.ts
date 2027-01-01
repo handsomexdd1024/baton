@@ -117,6 +117,22 @@ function detailsString(
   return typeof value === "string" && value.length > 0 ? value : undefined;
 }
 
+function resolveSharedNoteMaxBytes(
+  details: Record<string, unknown> | undefined,
+  context: Record<string, unknown> | undefined,
+): number {
+  for (const candidate of [details?.maxBytes, context?.maxBytes]) {
+    if (
+      typeof candidate === "number" &&
+      Number.isInteger(candidate) &&
+      candidate > 0
+    ) {
+      return candidate;
+    }
+  }
+  return SHARED_NOTE_MAX_BYTES;
+}
+
 function buildContext(
   state: RunState | null | undefined,
   taskId?: string,
@@ -214,17 +230,20 @@ function remediationForRole(
     const roles = context?.roles as string[] | undefined;
     if (/Shared note/i.test(message) && /not found/i.test(message)) {
       const key = detailsString(details, "key") ?? parseQuoted(message, [/Shared note "([^"]+)"/]) ?? "unknown";
+      const maxBytes = resolveSharedNoteMaxBytes(details, context);
       result = {
         message: `Shared note "${key}" not found. Existing: ${idsOrNone(noteKeys ?? [])}.`,
-        hint: `Use an existing shared note key or create it with a body <= ${SHARED_NOTE_MAX_BYTES} bytes; do not retry the missing key.`,
+        hint: `Use an existing shared note key or create it with a body <= ${maxBytes} bytes; do not retry the missing key.`,
         nextSteps: [
           role === "captain"
             ? "Call orch_note(action=\"list\") to see existing note keys."
             : "Call member_note(action=\"list\") to see existing note keys.",
           "Retry read/write with an exact listed key or create a new note key.",
-          `Keep note bodies <= ${SHARED_NOTE_MAX_BYTES} bytes and pass note:<key> refs in reports.`,
+          `Keep note bodies <= ${maxBytes} bytes and pass note:<key> refs in reports.`,
         ],
       };
+      extra.key = key;
+      extra.maxBytes = maxBytes;
     } else if (/Merge queue entry/i.test(message) && /not found/i.test(message)) {
       const entryId = parseQuoted(message, [/Merge queue entry "([^"]+)"/]) ?? "unknown";
       result = {
@@ -816,7 +835,7 @@ function remediationForRole(
     } else if (/Shared note .*exceeds|exceeds maximum size/i.test(message)) {
       const key = detailsString(details, "key") ?? parseQuoted(message, [/Shared note "([^"]+)"/]) ?? "unknown";
       const bytes = details.bytes ?? parseQuoted(message, [/\((\d+) >/]) ?? "?";
-      const maxBytes = details.maxBytes ?? SHARED_NOTE_MAX_BYTES;
+      const maxBytes = resolveSharedNoteMaxBytes(details, context);
       result = {
         message: `Note "${key}" is ${bytes} bytes > ${maxBytes} bytes; nothing was written.`,
         hint: `Shorten or split the note to <= ${maxBytes} bytes; nothing was written and identical retry fails.`,

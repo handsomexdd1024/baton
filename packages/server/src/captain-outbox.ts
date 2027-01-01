@@ -20,6 +20,7 @@ import {
   type RunState,
 } from "@baton/protocol";
 import type { OrchestratorEngine } from "./engine.js";
+import type { CaptainKeepaliveIntervalsMs } from "./mcp-settings.js";
 
 export const DEFAULT_CAPTAIN_DEBOUNCE_MS = CAPTAIN_OUTBOX_FAST_DEBOUNCE_MS;
 export const DEFAULT_CAPTAIN_MAX_WAIT_MS = CAPTAIN_OUTBOX_FAST_MAX_WAIT_MS;
@@ -30,10 +31,7 @@ export const DEFAULT_CAPTAIN_SEND_BACKOFF_BASE_MS = 5_000;
 export const DEFAULT_CAPTAIN_SEND_BACKOFF_MAX_MS = 60_000;
 export const DEFAULT_CAPTAIN_SEND_MAX_CONSECUTIVE_FAILURES = 5;
 
-const PAUSED_TRANSITION_NOTICE_KINDS = new Set([
-  "run_paused",
-  "cold_boot_paused",
-]);
+const PAUSED_TRANSITION_NOTICE_KINDS = new Set(["run_paused"]);
 
 export interface CaptainOutboxSchedulerOptions {
   debounceMs?: number;
@@ -134,8 +132,8 @@ export class CaptainOutboxScheduler {
   readonly debounceMs: number;
   readonly maxWaitMs: number;
   readonly watchdogIntervalMs: number;
-  readonly keepaliveStartedMs: number;
-  readonly keepaliveEndedMs: number;
+  keepaliveStartedMs: number;
+  keepaliveEndedMs: number;
   readonly sendBackoffBaseMs: number;
   readonly sendBackoffMaxMs: number;
   readonly maxConsecutiveSendFailures: number;
@@ -184,6 +182,26 @@ export class CaptainOutboxScheduler {
     }
     const now = this.engine.now();
     for (const runId of this.timings.keys()) {
+      this.rearmKeepaliveTimer(runId, now);
+    }
+  }
+
+  /**
+   * Hot-updates keepalive intervals for all tracked runs.
+   * Passing intervals with values <= 0 disables keepalive timers immediately.
+   */
+  updateKeepaliveIntervals(intervals: CaptainKeepaliveIntervalsMs): void {
+    const nextStarted = intervals.keepaliveStartedMs;
+    const nextEnded = intervals.keepaliveEndedMs;
+    const changed =
+      nextStarted !== this.keepaliveStartedMs || nextEnded !== this.keepaliveEndedMs;
+    if (!changed) return;
+    this.keepaliveStartedMs = nextStarted;
+    this.keepaliveEndedMs = nextEnded;
+    if (!this.started || this.disposed) return;
+    const now = this.engine.now();
+    for (const runId of this.timings.keys()) {
+      this.cancelKeepaliveTimer(runId);
       this.rearmKeepaliveTimer(runId, now);
     }
   }
@@ -1131,9 +1149,10 @@ export class CaptainOutboxScheduler {
       let candidateState = state;
       let heldItems: RunState["captainOutbox"] = [];
       if (state.status === "paused") {
-        // Allow only a single fresh pause-transition notice ([run_paused] /
-        // [cold_boot_paused]) from an explicit non-watchdog flush; block all
-        // other items and retries while paused.
+        // Allow only a single fresh pause-transition notice ([run_paused]) from
+        // an explicit non-watchdog flush; block all other items and retries
+        // while paused. Cold-boot pauses leave the run paused without waking
+        // Captain, so [cold_boot_paused] is intentionally not allowed here.
         const isFreshPauseNotice = (item: RunState["captainOutbox"][number]): boolean =>
           item.status === "pending" &&
           item.retryCount === 0 &&

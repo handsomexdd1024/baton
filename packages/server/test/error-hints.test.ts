@@ -16,6 +16,7 @@ import {
   type TeamTopology,
 } from "@baton/protocol";
 import {
+  DEFAULT_MCP_HOST_SETTINGS,
   HttpIpcServer,
   MockHostDriver,
   OrchestratorEngine,
@@ -390,6 +391,18 @@ describe("actionable tool error hints", () => {
     expect(noteOversize.details?.key).toBe("big");
     expect(noteOversize.details?.bytes).toBe(40000);
 
+    const noteOversizeDynamic = remediateCaptainError(state, "orch_note", "write", {
+      code: "ERR_CONTRACT_VIOLATION",
+      message: 'Shared note "big-dyn" exceeds maximum size (70000 > 65536 bytes)',
+      details: { key: "big-dyn", bytes: 70000, maxBytes: 65536 },
+    });
+    expect(noteOversizeDynamic.message).toBe(
+      'Note "big-dyn" is 70000 bytes > 65536 bytes; nothing was written.',
+    );
+    expect(noteOversizeDynamic.hint).toContain("<= 65536 bytes");
+    expect(noteOversizeDynamic.nextSteps.join(" ")).toContain("<= 65536 bytes");
+    expect(noteOversizeDynamic.details?.maxBytes).toBe(65536);
+
     const noteMissing = remediateCaptainError(state, "orch_note", "read", {
       code: "ERR_NOT_FOUND",
       message: 'Shared note "missing" not found',
@@ -397,6 +410,31 @@ describe("actionable tool error hints", () => {
     });
     expect(noteMissing.message).toBe('Shared note "missing" not found. Existing: none.');
     expect(noteMissing.nextSteps[0]).toContain('orch_note(action="list")');
+    expect(noteMissing.hint).toContain("<= 32768 bytes");
+
+    const noteMissingDynamic = remediateCaptainError(state, "orch_note", "read", {
+      code: "ERR_NOT_FOUND",
+      message: 'Shared note "missing-dyn" not found',
+      details: { key: "missing-dyn", maxBytes: 65536 },
+    });
+    expect(noteMissingDynamic.hint).toContain("<= 65536 bytes");
+    expect(noteMissingDynamic.nextSteps.join(" ")).toContain("<= 65536 bytes");
+    expect(noteMissingDynamic.nextSteps.join(" ")).not.toContain("32768");
+    expect(noteMissingDynamic.details?.maxBytes).toBe(65536);
+
+    const noteMissingDynamicMember = remediateMemberError(
+      state,
+      "member_note",
+      "read",
+      { role: "engineer-1" },
+      {
+        code: "ERR_NOT_FOUND",
+        message: 'Shared note "missing-dyn-member" not found',
+        details: { key: "missing-dyn-member", maxBytes: 65536 },
+      },
+    );
+    expect(noteMissingDynamicMember.hint).toContain("<= 65536 bytes");
+    expect(noteMissingDynamicMember.nextSteps.join(" ")).toContain("<= 65536 bytes");
 
     const roleMissing = remediateCaptainError(state, "orch_tasks", "add", {
       code: "ERR_NOT_FOUND",
@@ -1811,5 +1849,108 @@ describe("actionable tool error hints", () => {
       "utf8",
     );
     expect(mcpSource).toContain('{ name: "baton", version: "1.3.4" }');
+  });
+
+  it("S2-A: applyRuntimeSettings dynamically propagates sharedNoteMaxBytes through member/captain note routers", async () => {
+    const { engine, router, run, store, engRef } = await seedRun();
+    await store.withRunLock(run.runId, async () => {
+      const latest = (await store.loadSnapshot(run.runId))!;
+      await engine.persistAndEmit({ ...latest, status: "active" }, []);
+    });
+    expect(engine.getSharedNoteMaxBytes()).toBe(32_768);
+    engine.applyRuntimeSettings({
+      ...DEFAULT_MCP_HOST_SETTINGS,
+      sharedNoteMaxBytes: 65_536,
+    });
+    expect(engine.getSharedNoteMaxBytes()).toBe(65_536);
+
+    // A member note above the old default (40_000) now succeeds under 65_536.
+    const okMember = await router.callMemberTool(
+      "member_note",
+      {
+        action: "write",
+        runId: run.runId,
+        key: "dynamic-member",
+        title: "Dynamic member note",
+        body: "m".repeat(40_000),
+      },
+      engRef,
+    );
+    expect(okMember.isError, okMember.text).toBeFalsy();
+
+    // Over the dynamic cap is rejected with details.maxBytes and dynamic hint.
+    const overMember = await router.callMemberTool(
+      "member_note",
+      {
+        action: "write",
+        runId: run.runId,
+        key: "dynamic-too-big",
+        title: "Huge member note",
+        body: "m".repeat(70_000),
+      },
+      engRef,
+    );
+    expect(overMember.isError).toBe(true);
+    const overMemberPayload = parse(overMember);
+    expect(overMemberPayload.code).toBe("ERR_CONTRACT_VIOLATION");
+    expect(overMemberPayload.message).toContain("> 65536 bytes");
+    expect((overMemberPayload.details as Record<string, unknown>).maxBytes).toBe(65_536);
+    expect(String(overMemberPayload.hint)).toContain("<= 65536 bytes");
+    expect(JSON.stringify(overMemberPayload.nextSteps)).toContain("<= 65536 bytes");
+
+    // Missing-note read error echoes the dynamic cap in details and remediation.
+    const missingMember = await router.callMemberTool(
+      "member_note",
+      { action: "read", runId: run.runId, key: "no-such-dyn" },
+      engRef,
+    );
+    expect(missingMember.isError).toBe(true);
+    const missingMemberPayload = parse(missingMember);
+    expect(missingMemberPayload.code).toBe("ERR_NOT_FOUND");
+    expect((missingMemberPayload.details as Record<string, unknown>).maxBytes).toBe(65_536);
+    expect(String(missingMemberPayload.hint)).toContain("<= 65536 bytes");
+    expect(JSON.stringify(missingMemberPayload.nextSteps)).toContain("<= 65536 bytes");
+
+    // Captain note route shares the same dynamic cap and error details.
+    const okCaptain = await router.callCaptainTool(
+      "orch_note",
+      {
+        action: "write",
+        runId: run.runId,
+        key: "dynamic-captain",
+        title: "Dynamic captain note",
+        body: "c".repeat(40_000),
+      },
+      CAPTAIN_REF,
+    );
+    expect(okCaptain.isError, okCaptain.text).toBeFalsy();
+
+    const overCaptain = await router.callCaptainTool(
+      "orch_note",
+      {
+        action: "write",
+        runId: run.runId,
+        key: "dynamic-cap-big",
+        title: "Huge captain note",
+        body: "c".repeat(70_000),
+      },
+      CAPTAIN_REF,
+    );
+    expect(overCaptain.isError).toBe(true);
+    const overCaptainPayload = parse(overCaptain);
+    expect(overCaptainPayload.code).toBe("ERR_CONTRACT_VIOLATION");
+    expect((overCaptainPayload.details as Record<string, unknown>).maxBytes).toBe(65_536);
+    expect(String(overCaptainPayload.hint)).toContain("<= 65536 bytes");
+
+    const missingCaptain = await router.callCaptainTool(
+      "orch_note",
+      { action: "read", runId: run.runId, key: "no-such-cap-dyn" },
+      CAPTAIN_REF,
+    );
+    expect(missingCaptain.isError).toBe(true);
+    const missingCaptainPayload = parse(missingCaptain);
+    expect(missingCaptainPayload.code).toBe("ERR_NOT_FOUND");
+    expect((missingCaptainPayload.details as Record<string, unknown>).maxBytes).toBe(65_536);
+    expect(String(missingCaptainPayload.hint)).toContain("<= 65536 bytes");
   });
 });

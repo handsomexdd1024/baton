@@ -23,11 +23,13 @@ import {
   DEFAULT_CAPTAIN_SEND_BACKOFF_MAX_MS,
   DEFAULT_CAPTAIN_SEND_MAX_CONSECUTIVE_FAILURES,
   DEFAULT_CAPTAIN_WATCHDOG_MS,
+  DEFAULT_MCP_HOST_SETTINGS,
   HttpIpcServer,
   MockHostDriver,
   OrchestratorEngine,
   ToolRouter,
   processMergeQueueForRun,
+  type EngineDeps,
 } from "@baton/server";
 import { makeTeamRole, makeTopology } from "../../core/test/fixtures.js";
 import { dispatchReadyTasks } from "../src/engine-dispatch.js";
@@ -108,6 +110,7 @@ describe("CaptainOutbox hybrid scheduler & Prefix Cache keepalive", () => {
     captainKeepaliveStartedMs?: number;
     captainKeepaliveEndedMs?: number;
     autoStart?: boolean;
+    getMcpSettings?: EngineDeps["getMcpSettings"];
   }) {
     if (opts?.useFakeTimers) {
       vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date"] });
@@ -176,6 +179,9 @@ describe("CaptainOutbox hybrid scheduler & Prefix Cache keepalive", () => {
         : {}),
       ...(opts?.captainKeepaliveEndedMs !== undefined
         ? { captainKeepaliveEndedMs: opts.captainKeepaliveEndedMs }
+        : {}),
+      ...(opts?.getMcpSettings !== undefined
+        ? { getMcpSettings: opts.getMcpSettings }
         : {}),
       now: () => Date.now(),
     });
@@ -2935,5 +2941,177 @@ describe("CaptainOutbox hybrid scheduler & Prefix Cache keepalive", () => {
     } finally {
       await handle.close();
     }
+  });
+
+  it("S2-A: updateKeepaliveIntervals hot-updates existing timers, disables keepalive at <=0, and re-arms when re-enabled", async () => {
+    const rig = await createRig({ useFakeTimers: true });
+    await addActiveTask(rig);
+    const anchorAt = Date.now();
+    rig.engine.captainOutbox.onCaptainTurnStarted(rig.runId, anchorAt);
+    await rig.engine.handleHostEvent({
+      type: "turn_finished",
+      agentRef: rig.captainRef,
+      at: anchorAt,
+    });
+    const before = rig.engine.captainOutbox.getRunTimingSnapshot(rig.runId)!;
+    expect(before.keepaliveTimerActive).toBe(true);
+    expect(before.keepaliveDueAt).toBe(anchorAt + 210_000);
+
+    rig.engine.captainOutbox.updateKeepaliveIntervals({
+      keepaliveStartedMs: 60_000,
+      keepaliveEndedMs: 45_000,
+    });
+    expect(rig.engine.captainOutbox.keepaliveStartedMs).toBe(60_000);
+    expect(rig.engine.captainOutbox.keepaliveEndedMs).toBe(45_000);
+    const afterUpdate = rig.engine.captainOutbox.getRunTimingSnapshot(rig.runId)!;
+    expect(afterUpdate.keepaliveTimerActive).toBe(true);
+    expect(afterUpdate.keepaliveDueAt).toBe(anchorAt + 60_000);
+
+    const logStart = rig.driver.calls.length;
+    await vi.advanceTimersByTimeAsync(59_999);
+    expect(captainMessages(rig, logStart)).toHaveLength(0);
+    await vi.advanceTimersByTimeAsync(1);
+    await waitForRealIo(() => captainMessages(rig, logStart).length >= 1);
+    const updatedMsgs = captainMessages(rig, logStart);
+    expect(updatedMsgs).toHaveLength(1);
+    if (updatedMsgs[0]!.method === "sendMessage") {
+      expect(updatedMsgs[0]!.text).toContain('kind="keepalive"');
+    }
+
+    // Disabling (<=0) cancels the existing keepalive timer immediately.
+    rig.engine.captainOutbox.updateKeepaliveIntervals({
+      keepaliveStartedMs: 0,
+      keepaliveEndedMs: 0,
+    });
+    expect(rig.engine.captainOutbox.keepaliveStartedMs).toBe(0);
+    expect(rig.engine.captainOutbox.keepaliveEndedMs).toBe(0);
+    const disabled = rig.engine.captainOutbox.getRunTimingSnapshot(rig.runId)!;
+    expect(disabled.keepaliveTimerActive).toBe(false);
+    expect(disabled.keepaliveDueAt).toBeNull();
+    const logDisabled = rig.driver.calls.length;
+    await vi.advanceTimersByTimeAsync(600_000);
+    expect(captainMessages(rig, logDisabled)).toHaveLength(0);
+
+    // Re-enabling hot-updates the same run's timer without recreating the engine.
+    rig.engine.captainOutbox.updateKeepaliveIntervals({
+      keepaliveStartedMs: 30_000,
+      keepaliveEndedMs: 30_000,
+    });
+    const reenabled = rig.engine.captainOutbox.getRunTimingSnapshot(rig.runId)!;
+    expect(reenabled.keepaliveTimerActive).toBe(true);
+    expect(reenabled.keepaliveDueAt).not.toBeNull();
+    await vi.advanceTimersByTimeAsync(1);
+    await waitForRealIo(() => captainMessages(rig, logDisabled).length >= 1);
+  });
+
+  it("S2-A: start applies resolveMcpHostSettings before outbox start and applyRuntimeSettings hot-updates maxBytes and keepalive intervals", async () => {
+    const rig = await createRig({
+      useFakeTimers: true,
+      getMcpSettings: () => ({
+        mcpAdvertiseHost: "127.0.0.1",
+        mcpPort: 18787,
+        sharedNoteMaxBytes: 65_536,
+        captainKeepaliveIntervalSec: 60,
+      }),
+    });
+    expect(rig.engine.getSharedNoteMaxBytes()).toBe(65_536);
+    expect(rig.engine.captainOutbox.keepaliveStartedMs).toBe(60_000);
+    expect(rig.engine.captainOutbox.keepaliveEndedMs).toBe(60_000);
+
+    await addActiveTask(rig);
+    const anchorAt = Date.now();
+    rig.engine.captainOutbox.onCaptainTurnStarted(rig.runId, anchorAt);
+    await rig.engine.handleHostEvent({
+      type: "turn_finished",
+      agentRef: rig.captainRef,
+      at: anchorAt,
+    });
+    const before = rig.engine.captainOutbox.getRunTimingSnapshot(rig.runId)!;
+    expect(before.keepaliveTimerActive).toBe(true);
+    expect(before.keepaliveDueAt).toBe(anchorAt + 60_000);
+
+    rig.engine.applyRuntimeSettings({
+      ...DEFAULT_MCP_HOST_SETTINGS,
+      sharedNoteMaxBytes: 40_000,
+      captainKeepaliveIntervalSec: 0,
+    });
+    expect(rig.engine.getSharedNoteMaxBytes()).toBe(40_000);
+    expect(rig.engine.captainOutbox.keepaliveStartedMs).toBe(0);
+    expect(rig.engine.captainOutbox.keepaliveEndedMs).toBe(0);
+    const disabled = rig.engine.captainOutbox.getRunTimingSnapshot(rig.runId)!;
+    expect(disabled.keepaliveTimerActive).toBe(false);
+    expect(disabled.keepaliveDueAt).toBeNull();
+
+    rig.engine.applyRuntimeSettings({
+      ...DEFAULT_MCP_HOST_SETTINGS,
+      sharedNoteMaxBytes: 50_000,
+      captainKeepaliveIntervalSec: 120,
+    });
+    expect(rig.engine.getSharedNoteMaxBytes()).toBe(50_000);
+    expect(rig.engine.captainOutbox.keepaliveStartedMs).toBe(120_000);
+    expect(rig.engine.captainOutbox.keepaliveEndedMs).toBe(120_000);
+    const rearmed = rig.engine.captainOutbox.getRunTimingSnapshot(rig.runId)!;
+    expect(rearmed.keepaliveTimerActive).toBe(true);
+    expect(rearmed.keepaliveDueAt).toBe(anchorAt + 120_000);
+  });
+
+  it("S2-A: cold_boot_paused is not a paused-transition wake notice; resumeCaptainWake on paused returns flushed:false while run_paused still flushes", async () => {
+    const rig = await createRig({ useFakeTimers: true, captainKeepaliveEndedMs: 0 });
+    await addActiveTask(rig, "T-paused-transition");
+    const paused = await rig.engine.pauseRun(rig.runId, "pause_for_s2a", {
+      notifyCaptain: false,
+    });
+    expect(paused.ok).toBe(true);
+
+    await rig.store.withRunLock(rig.runId, async () => {
+      const cur = (await rig.store.loadSnapshot(rig.runId))!;
+      const cold = enqueueCaptainOutbox(
+        cur,
+        {
+          source: "kernel_event",
+          kind: "cold_boot_paused",
+          fromRole: "kernel",
+          text: "[cold_boot_paused] must not wake",
+          wakeRequired: true,
+        },
+        Date.now(),
+      );
+      if (cold.enqueued) await rig.engine.persistAndEmit(cold.state, []);
+    });
+
+    const sendSpy = vi.spyOn(rig.driver, "sendMessage");
+    expect(await rig.engine.captainOutbox.flushCaptainOutbox(rig.runId)).toBe(false);
+    expect(sendSpy).not.toHaveBeenCalled();
+
+    const resumed = await rig.engine.resumeCaptainWake(rig.runId, "still_paused");
+    expect(resumed.ok).toBe(true);
+    expect(resumed.flushed).toBe(false);
+    expect(resumed.state?.status).toBe("paused");
+    expect(resumed.state?.captainWakePaused).toBe(false);
+    expect(sendSpy).not.toHaveBeenCalled();
+
+    await rig.store.withRunLock(rig.runId, async () => {
+      const cur = (await rig.store.loadSnapshot(rig.runId))!;
+      const runPaused = enqueueCaptainOutbox(
+        cur,
+        {
+          source: "kernel_event",
+          kind: "run_paused",
+          fromRole: "kernel",
+          text: "[run_paused] budget pause wake",
+          wakeRequired: true,
+        },
+        Date.now() + 1,
+      );
+      if (runPaused.enqueued) {
+        await rig.engine.persistAndEmit(runPaused.state, []);
+      }
+    });
+
+    expect(await rig.engine.captainOutbox.flushCaptainOutbox(rig.runId)).toBe(true);
+    await waitForRealIo(() => sendSpy.mock.calls.length >= 1);
+    const sentTexts = sendSpy.mock.calls.map((call) => String(call[1]));
+    expect(sentTexts.some((text) => text.includes("[run_paused]"))).toBe(true);
+    expect(sentTexts.some((text) => text.includes("[cold_boot_paused]"))).toBe(false);
   });
 });
