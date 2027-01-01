@@ -1,3 +1,4 @@
+import { resolveRoleAllowedSkills } from "@baton/core";
 import {
   CAPTAIN_TOOL_NAMES,
   ERROR_HINT_MAX_CHARS,
@@ -108,6 +109,37 @@ function resolveCaller(
   return info;
 }
 
+/**
+ * Role-only lookup used for auth-boundary remediation guidance. Unlike
+ * `resolveCaller`, it never copies `activeAttemptId` or other lease state into
+ * the caller info, so restricted errors keep their redaction boundary while
+ * still resolving zero-vs-nonzero skill guidance by role.
+ */
+function resolveRoleOnly(
+  state: RunState | null | undefined,
+  caller: string | AgentRef | RemediationCaller | null | undefined,
+): string | undefined {
+  if (!state || !caller) return undefined;
+  if (typeof caller === "string") {
+    if (state.members[caller]) return caller;
+    return state.leases[caller]?.role;
+  }
+  const obj = caller as RemediationCaller & Partial<AgentRef>;
+  if (typeof obj.role === "string" && obj.role.length > 0) return obj.role;
+  const ref =
+    obj.callerRef ??
+    (typeof obj.hostId === "string" &&
+    typeof obj.workspaceId === "string" &&
+    typeof obj.agentId === "string"
+      ? (caller as AgentRef)
+      : undefined);
+  if (!ref) return undefined;
+  for (const member of Object.values(state.members)) {
+    if (refEquals(member.agentRef, ref)) return member.role;
+  }
+  return undefined;
+}
+
 function parseQuoted(message: string, patterns: RegExp[]): string | undefined {
   for (const pattern of patterns) {
     const match = pattern.exec(message);
@@ -174,6 +206,29 @@ function idsOrNone(ids: readonly string[]): string {
   return ids.length > 0 ? ids.join(", ") : "none";
 }
 
+/**
+ * Resolve the caller role's authorized skill allowlist for remediation
+ * guidance only. Never emit the returned ids in member-facing text; callers
+ * use this solely to distinguish a zero-mounted role (fail-closed: tell the
+ * member they have no read access and must contact the Conductor) from a
+ * non-zero allowlist (only then point at member_skill(action="list")).
+ */
+function roleSkillAllowlistForGuidance(
+  state: RunState | null | undefined,
+  roleName: string | undefined,
+): readonly string[] | undefined {
+  if (!state || !roleName) return undefined;
+  return resolveRoleAllowedSkills({
+    role: roleName,
+    ...(state.roleSkillMask !== undefined
+      ? { roleSkillMask: state.roleSkillMask }
+      : {}),
+    ...(state.teamTopology !== undefined
+      ? { topology: state.teamTopology }
+      : {}),
+  });
+}
+
 function remediationForRole(
   role: "captain" | "member",
   tool: string,
@@ -213,6 +268,7 @@ function remediationForRole(
     state?.runId;
   const roleName =
     info.role ??
+    detailsString(details, "role") ??
     (role === "captain"
       ? "captain"
       : parseQuoted(message, [/Role "([^"]+)"/, /role "([^"]+)"/]));
@@ -266,31 +322,60 @@ function remediationForRole(
       };
       return markExtra(result);
     }
-    result = {
-      message:
-        "Skill access denied: requested skill is not authorized for your role or active task.",
-      hint:
-        "Requested skill is not authorized for your current role or task mask (unset/empty enabledSkills means 0 skills allowed). 请求的 Skill 未对当前角色或任务授权（未配置或空数组均表示 0 个 Skill）。",
-      nextSteps: [
-        "Call member_skill(action=\"list\", runId) to see only the skills authorized for your role/task.",
-        "Do not retry or attempt to read any skill outside that list.",
-        "Report a question or blocker to the Conductor via member_report if you believe the mask is wrong.",
-      ],
-    };
+    const allowedForGuidance = roleSkillAllowlistForGuidance(state, roleName);
+    const hasAuthorizedSkills =
+      allowedForGuidance !== undefined && allowedForGuidance.length > 0;
+    result = hasAuthorizedSkills
+      ? {
+          message:
+            "Skill access denied: requested skill is not authorized for your role or active task.",
+          hint:
+            "Requested skill is not authorized for your current role or task mask; only skills in your role/task allowlist are readable. 请求的 Skill 未对当前角色或任务授权；仅可读取角色/任务白名单中的 Skill。",
+          nextSteps: [
+            "Call member_skill(action=\"list\", runId) to see only the skills authorized for your role/task.",
+            "Do not retry or attempt to read any skill outside that list.",
+            "Report a question or blocker to the Conductor via member_report if you believe the mask is wrong.",
+          ],
+        }
+      : {
+          message:
+            "Skill access denied: requested skill is not authorized for your role or active task.",
+          hint:
+            "Requested skill is not authorized for your current role or task mask. No skills are mounted for this role (unset/empty enabledSkills means 0 skills allowed), so you have no skill read access. 当前角色未挂载任何 Skill（未配置或空数组均表示 0 个），无权读取任何 Skill。",
+          nextSteps: [
+            "Do not call member_skill(list|read) for unmounted skills; this role has 0 authorized skills.",
+            "Contact the Conductor via member_report(question|blocker) to adjust the role-skill mask or mount authorized skills.",
+            "Do not retry the same unauthorized skill access unchanged and do not read skill directories directly.",
+          ],
+        };
     return markExtra(result);
   }
 
   if (error.code === "ERR_PERMISSION_DENIED" && role === "member" && tool === "member_skill") {
-    result = {
-      message: "Skill access denied: requested skill or file path is not authorized.",
-      hint:
-        "Only skills authorized by your role/task mask are readable, and file paths must stay inside the skill directory. 仅可读取角色/任务遮罩授权的 Skill，且文件路径不得离开技能目录。",
-      nextSteps: [
-        "Call member_skill(action=\"list\", runId) to inspect authorized skills.",
-        "Retry only an authorized skill id with a safe relative file path.",
-        "Report a question or blocker to the Conductor via member_report if access is still needed.",
-      ],
-    };
+    const allowedForGuidance = roleSkillAllowlistForGuidance(state, roleName);
+    const hasAuthorizedSkills =
+      allowedForGuidance !== undefined && allowedForGuidance.length > 0;
+    result = hasAuthorizedSkills
+      ? {
+          message: "Skill access denied: requested skill or file path is not authorized.",
+          hint:
+            "Only skills authorized by your role/task mask are readable, and file paths must stay inside the skill directory. 仅可读取角色/任务遮罩授权的 Skill，且文件路径不得离开技能目录。",
+          nextSteps: [
+            "Call member_skill(action=\"list\", runId) to inspect authorized skills.",
+            "Retry only an authorized skill id with a safe relative file path.",
+            "Report a question or blocker to the Conductor via member_report if access is still needed.",
+          ],
+        }
+      : {
+          message: "Skill access denied: requested skill or file path is not authorized.",
+          hint:
+            "Skill access denied. No skills are mounted for your role (unset/empty enabledSkills means 0 skills allowed), so no skill or file is readable. 当前角色未挂载任何 Skill（未配置或空数组均表示 0 个），无权读取任何 Skill 或文件。",
+          nextSteps: [
+            "Do not call member_skill(list|read); this role has 0 authorized skills.",
+            "Contact the Conductor via member_report(question|blocker) to adjust the role-skill mask or mount authorized skills.",
+            "Do not probe skill directories or host paths outside member_skill.",
+          ],
+        };
     return markExtra(result);
   }
 
@@ -1053,6 +1138,9 @@ export function remediateMemberError(
 ): RemediationResult {
   const restricted = isAuthorizationBoundaryCode(error.code);
   const info = resolveCaller(restricted ? null : state, caller);
+  if (restricted && info.role === undefined) {
+    info.role = resolveRoleOnly(state, caller);
+  }
   return remediationForRole("member", tool, action, state, info, error);
 }
 

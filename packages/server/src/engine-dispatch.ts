@@ -180,24 +180,6 @@ async function loadRoleAuthorizedSkillSummaries(
   }
 }
 
-function renderMemberSkillPromptSection(
-  skills: readonly PublicSkillSummary[],
-  params: { runId: string; role: string },
-): string {
-  const header = `\n\n## Authorized Skills (role "${params.role}")\n`;
-  if (skills.length === 0) {
-    return `${header}This role has 0 skills mounted; no skills are authorized. Do not attempt to read skills via member_skill.\n`;
-  }
-  const lines = skills.map((skill) => {
-    const files = skill.files.length > 0 ? skill.files.join(", ") : "(none)";
-    return `- ${skill.id} (name: ${skill.name}; scope: ${skill.scope}; files: ${files}): ${skill.description}`;
-  });
-  return (
-    `${header}Only the following authorized skills are readable for this role/task mask:\n` +
-    `${lines.join("\n")}\n` +
-    `Use member_skill(action="list", runId="${params.runId}") to list authorized skills and member_skill(action="read", runId="${params.runId}", id="<skill id>", file="<relative file>") to read one.\n`
-  );
-}
 const MAX_ATTESTATION_DIFF_CHARS = 6_000;
 
 function escapeXml(value: unknown): string {
@@ -3378,18 +3360,17 @@ export async function dispatchReadyTasks(
             : {}),
         },
       );
-      const systemPrompt =
-        buildMemberSystemPrompt(
-          concreteRole,
-          effectiveRole,
-          resolveRolePresetPrompt(effectiveRole),
-          snapshot.language,
-          snapshot.teamName,
-        ) +
-        renderMemberSkillPromptSection(roleSkills.skills, {
-          runId,
-          role: concreteRole,
-        });
+      // Shared prompt contract: Pass ONLY the role allowlist summaries
+      // (never task.skills) through buildMemberSystemPrompt's authorizedSkills
+      // index so the Turn 0 skill list stays role-only and prefix-cache stable.
+      const systemPrompt = buildMemberSystemPrompt(
+        concreteRole,
+        effectiveRole,
+        resolveRolePresetPrompt(effectiveRole),
+        snapshot.language,
+        snapshot.teamName,
+        roleSkills.skills,
+      );
       const batonSkillMaskEnv: Record<string, string> = {
         ...(ws.env ?? {}),
         BATON_SKILL_MASK: roleSkills.roleAllowedSkills.join(","),

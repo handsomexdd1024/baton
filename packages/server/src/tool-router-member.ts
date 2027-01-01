@@ -3223,10 +3223,15 @@ export type MemberSkillReadResult = ReadAuthorizedSkillFileResult & {
 };
 
 /**
- * Phase 1 minimal compilable stub for `member_skill` (list | read).
- * Phase 2 wires `discoverSkills({ repoRoot: state.repoRoot })` filtered strictly
- * to `allowedSkills` by `skill.id` and projected via `toPublicSkillSummary`, and
- * completes disk/realpath sandbox enforcement inside `readAuthorizedSkillFile`.
+ * Zero-trust `member_skill` (list | read). Authorization is fail-closed:
+ * - run must be active;
+ * - caller must be a registered, non-retired member;
+ * - caller must hold its own acceptable active lease whose task/attempt/epoch,
+ *   role and agentRef binding all agree with the member and task records;
+ * - allowed skills are the role allowlist narrowed by the active task's skills;
+ *   when the active task cannot be resolved there is NO role-only fallback.
+ * Every list entry is projected through `toPublicSkillSummary` and read
+ * failures never disclose unauthorized skill names or host paths.
  */
 async function handleSkill(
   engine: OrchestratorEngine,
@@ -3239,23 +3244,60 @@ async function handleSkill(
       runId: input.runId,
     });
   }
-  const caller = resolveCaller(state, callerRef);
-  if (!caller) {
+  const inactive = requireActiveRun(state, `access skills for run "${input.runId}"`);
+  if (inactive) return inactive;
+  const resolved = resolveCallerOrFail(state, callerRef);
+  if (!resolved.ok) return resolved.result;
+  const { role, member } = resolved.caller;
+
+  // member_skill accepts no caller-supplied attemptId: authorization derives
+  // solely from the member's own active task/attempt binding and the matching
+  // active lease record. Any gap fails closed.
+  const activeTaskId = member.activeTaskId;
+  const activeAttemptId = member.activeAttemptId;
+  const memberStateAcceptable =
+    member.state === "working" || member.state === "attention";
+  if (
+    activeTaskId === null ||
+    activeAttemptId === null ||
+    !memberStateAcceptable
+  ) {
     return fail(
-      "ERR_PERMISSION_DENIED",
-      `Caller is not a registered member of run "${input.runId}"`,
-      { runId: input.runId },
+      "ERR_LEASE_REVOKED",
+      `Caller role "${role}" does not hold an acceptable active lease in run "${state.runId}"`,
+      { runId: state.runId, role },
     );
   }
-  const activeTask = caller.member.activeTaskId
-    ? state.tasks[caller.member.activeTaskId]
-    : undefined;
+  const activeTask = state.tasks[activeTaskId];
+  if (!activeTask || activeTask.status !== "doing") {
+    return fail(
+      "ERR_LEASE_REVOKED",
+      `Caller role "${role}" does not hold an active lease bound to a doing task in run "${state.runId}"`,
+      { runId: state.runId, role },
+    );
+  }
+  const leaseCheck = requireLease(state, activeTaskId, activeAttemptId, resolved.caller);
+  if (!leaseCheck.ok) return failKernel(leaseCheck);
+  const lease = leaseCheck.value;
+  if (
+    lease.attemptId !== activeAttemptId ||
+    lease.taskId !== activeTaskId ||
+    lease.role !== role ||
+    !agentRefEquals(lease.agentRef, callerRef)
+  ) {
+    return fail(
+      "ERR_PERMISSION_DENIED",
+      `Active lease binding for caller role "${role}" is inconsistent in run "${state.runId}"`,
+      { runId: state.runId, role },
+    );
+  }
+
   const roleAllowed = resolveRoleAllowedSkills({
-    role: caller.role,
+    role,
     roleSkillMask: state.roleSkillMask,
     topology: state.teamTopology,
   });
-  const allowedSkills = intersectTaskSkills(roleAllowed, activeTask?.skills);
+  const allowedSkills = intersectTaskSkills(roleAllowed, activeTask.skills);
 
   if (input.action === "list") {
     // Zero-trust listing: only skills explicitly authorized for this member's
@@ -3270,7 +3312,7 @@ async function handleSkill(
       return fail(
         "ERR_PERMISSION_DENIED",
         "Skill access denied: unable to enumerate authorized skills.",
-        { runId: input.runId, role: caller.role },
+        { runId: input.runId, role },
       );
     }
     const skills: PublicSkillSummary[] = discovered
@@ -3279,7 +3321,7 @@ async function handleSkill(
       .sort((a, b) => a.id.localeCompare(b.id));
     const payload: MemberSkillListResult = {
       runId: input.runId,
-      role: caller.role,
+      role,
       skills,
     };
     return success(payload);
@@ -3299,14 +3341,14 @@ async function handleSkill(
       return fail(
         "ERR_PERMISSION_DENIED",
         "Skill access denied: requested skill is not authorized for your role or active task.",
-        { runId: input.runId, role: caller.role },
+        { runId: input.runId, role },
       );
     }
     if (readRes.error.code === "ERR_PERMISSION_DENIED") {
       return fail(
         "ERR_PERMISSION_DENIED",
         "Skill access denied: requested file path is outside the authorized skill directory.",
-        { runId: input.runId, role: caller.role },
+        { runId: input.runId, role },
       );
     }
     return fail(readRes.error.code, readRes.error.message, readRes.error.details);
@@ -3314,7 +3356,7 @@ async function handleSkill(
 
   const payload: MemberSkillReadResult = {
     runId: input.runId,
-    role: caller.role,
+    role,
     ...readRes.value,
   };
   return success({ ...payload });
@@ -3459,9 +3501,7 @@ export async function routeMemberTool(
         state !== null &&
         role !== undefined &&
         state.members[role]?.state !== "retired" &&
-        errorPayload.code !== "ERR_LEASE_REVOKED" &&
-        errorPayload.code !== "ERR_PERMISSION_DENIED" &&
-        errorPayload.code !== "ERR_SKILL_MASKED"
+        errorPayload.code !== "ERR_LEASE_REVOKED"
           ? state
           : null;
       const callerInfo: RemediationCaller = {
