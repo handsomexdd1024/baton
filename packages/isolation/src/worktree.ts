@@ -30,7 +30,7 @@ export interface ProvisionedWorkspace {
 export interface ProvisionWorkspaceOptions {
   /**
    * Task-family lineage root key used to index the physical worktree directory
-   * (`.orchestrator/wt/<runId>/<lineageKey>`) and working branch
+   * (`.baton/wt/<runId>/<lineageKey>`) and working branch
    * (`orch/<runId>/<lineageKey>`). Defaults to `task.rootTaskId ?? task.id`.
    */
   lineageKey?: string;
@@ -77,6 +77,7 @@ export const TRACKABLE_CONFIG_ALLOWLIST_GLOBS: readonly string[] = [
   ".baton/verify.yaml",
   ".baton/verify.yml",
   ".baton/teams/**",
+  ".baton/skills/**",
   ".orchestrator/verify.yaml",
   ".orchestrator/verify.yml",
   ".orchestrator/teams/**",
@@ -348,6 +349,11 @@ export class WorktreeManager {
   }
 
   private get wtRoot(): string {
+    return path.join(this.root, BATON_DIR, "wt");
+  }
+
+  /** Legacy runtime worktree root retained so GC can sweep orphaned `.orchestrator/wt` dirs. */
+  private get legacyWtRoot(): string {
     return path.join(this.root, ORCH_DIR, "wt");
   }
 
@@ -369,7 +375,7 @@ export class WorktreeManager {
   }
 
   private cacheEnv(): Record<string, string> {
-    const base = path.join(this.root, ORCH_DIR, "cache");
+    const base = path.join(this.root, BATON_DIR, "cache");
     return {
       CARGO_TARGET_DIR: path.join(base, "cargo-target"),
       GOCACHE: path.join(base, "go-build"),
@@ -475,6 +481,19 @@ export class WorktreeManager {
         !lines.includes(`!${BATON_DIR}/teams`)
       ) {
         additions.push(`!${BATON_DIR}/teams/`);
+      }
+      if (
+        !hasFullBatonDirIgnore &&
+        !lines.includes(`!${BATON_DIR}/skills/`) &&
+        !lines.includes(`!${BATON_DIR}/skills`)
+      ) {
+        additions.push(`!${BATON_DIR}/skills/`);
+      }
+      if (
+        !hasFullBatonDirIgnore &&
+        !lines.includes(`!${BATON_DIR}/skills/**`)
+      ) {
+        additions.push(`!${BATON_DIR}/skills/**`);
       }
       if (!hasFullBatonDirIgnore) {
         for (const verifyFile of ["verify.yaml", "verify.yml"]) {
@@ -1154,10 +1173,13 @@ export class WorktreeManager {
   ): Promise<{ removedPaths: string[]; removedBranches: string[]; removedRefs: string[] }> {
     const root = this.root;
     const wtRoot = this.wtRoot;
+    const runtimeRoots = [wtRoot, this.legacyWtRoot];
     const stale = new Set<string>();
 
-    for (const dir of await entriesOf(wtRoot)) {
-      if (dir.isDirectory() && !activeRunIds.has(dir.name)) stale.add(dir.name);
+    for (const candidateRoot of runtimeRoots) {
+      for (const dir of await entriesOf(candidateRoot)) {
+        if (dir.isDirectory() && !activeRunIds.has(dir.name)) stale.add(dir.name);
+      }
     }
 
     const refs = await this.git.run(root, [
@@ -1193,9 +1215,13 @@ export class WorktreeManager {
       .map((line) => line.slice("worktree ".length).trim())
       .filter((line) => line.length > 0);
     const runOfPath = (target: string): string | null => {
-      const rel = path.relative(wtRoot, path.resolve(target));
-      if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) return null;
-      return rel.split(path.sep)[0] ?? null;
+      const resolved = path.resolve(target);
+      for (const candidateRoot of runtimeRoots) {
+        const rel = path.relative(candidateRoot, resolved);
+        if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) continue;
+        return rel.split(path.sep)[0] ?? null;
+      }
+      return null;
     };
     for (const target of registered) {
       const runId = runOfPath(target);
@@ -1206,20 +1232,24 @@ export class WorktreeManager {
     const removedBranches: string[] = [];
     const removedRefs: string[] = [];
     for (const runId of [...stale].sort()) {
-      const runDir = path.join(wtRoot, runId);
+      const runDirs = runtimeRoots.map((candidateRoot) => path.join(candidateRoot, runId));
       const paths = new Set<string>();
       for (const target of registered) {
         if (runOfPath(target) === runId) paths.add(path.resolve(target));
       }
-      for (const dir of await entriesOf(runDir)) {
-        if (dir.isDirectory()) paths.add(path.join(runDir, dir.name));
+      for (const runDir of runDirs) {
+        for (const dir of await entriesOf(runDir)) {
+          if (dir.isDirectory()) paths.add(path.join(runDir, dir.name));
+        }
       }
       for (const wtPath of [...paths].sort()) {
         this.git.assertPathInsideRoot(root, wtPath);
         await this.removeWorktreeDir(wtPath);
         removedPaths.push(wtPath);
       }
-      await fs.rm(runDir, { recursive: true, force: true });
+      for (const runDir of runDirs) {
+        await fs.rm(runDir, { recursive: true, force: true });
+      }
       for (const branch of branches) {
         if (runOfBranch(branch) !== runId) continue;
         if (await this.deleteBranch(branch).catch(() => false)) removedBranches.push(branch);

@@ -107,7 +107,7 @@ export class MergeQueue {
 
       const tmpWt = this.git.assertPathInsideRoot(
         this.root,
-        path.join(this.root, ".orchestrator", "wt", runId, `_merge-${entry.id}`),
+        path.join(this.root, ".baton", "wt", runId, `_merge-${entry.id}`),
       );
       await fs.mkdir(path.dirname(tmpWt), { recursive: true });
 
@@ -442,7 +442,7 @@ export class MergeQueue {
     if (ffCheck.exitCode !== 0 && strategy === "merge") {
       const tmpWt = this.git.assertPathInsideRoot(
         this.root,
-        path.join(this.root, ".orchestrator", "wt", `_deliver-${Date.now()}`),
+        path.join(this.root, ".baton", "wt", `_deliver-${Date.now()}`),
       );
       await fs.mkdir(path.dirname(tmpWt), { recursive: true });
       await this.git

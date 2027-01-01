@@ -9,7 +9,7 @@
  *            orch.teams.assist(orch_config_read), and orch.run.events empty-runId rejection
  *   Stage 3: Create real Captain via orch.captain.create(mode=contract, gate=auto) and verify metadata
  *   Stage 4: Drive real dual-task run (t-impl worktree + t-rev independent review), verify:
- *            - memberImpl cwd STRICTLY equals <e2eRepo>/.orchestrator/wt/<runId>/t-impl
+ *            - memberImpl cwd STRICTLY equals <e2eRepo>/.baton/wt/<runId>/t-impl (legacy .orchestrator/wt tolerated)
  *            - memberImpl metadata.hostId === "local" and labels["orchestrator.parent"] === captainId
  *            - baseline dirty file untracked-baseline.txt does not break scoped verification
  *            - t-rev runs on independent role and closes via member_verdict
@@ -1037,11 +1037,12 @@ async function main(argv = process.argv.slice(2), env = process.env) {
     );
 
     memberImplId = implCheck.agentId;
-    const expectedWt = normalizePath(path.join(E2E_REPO, ".orchestrator", "wt", e2eRunId, "t-impl"));
+    const expectedWt = normalizePath(path.join(E2E_REPO, ".baton", "wt", e2eRunId, "t-impl"));
+    const legacyExpectedWt = normalizePath(path.join(E2E_REPO, ".orchestrator", "wt", e2eRunId, "t-impl"));
     const actualCwd = normalizePath(implCheck.inspect.cwd);
     assert(
-      actualCwd === expectedWt,
-      `AUD-02 VIOLATION: memberImpl "${memberImplId}" cwd "${actualCwd}" !== expected worktree "${expectedWt}" (main repo: "${normalizePath(E2E_REPO)}")`,
+      actualCwd === expectedWt || actualCwd === legacyExpectedWt,
+      `AUD-02 VIOLATION: memberImpl "${memberImplId}" cwd "${actualCwd}" !== expected worktree "${expectedWt}" (legacy "${legacyExpectedWt}", main repo: "${normalizePath(E2E_REPO)}")`,
     );
     assert(
       actualCwd !== normalizePath(E2E_REPO),

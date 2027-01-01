@@ -9,6 +9,8 @@ coverage/
 .baton/*
 !.baton/teams/
 !.baton/teams/**
+!.baton/skills/
+!.baton/skills/**
 !.baton/verify.yaml
 !.baton/verify.yml
 *.log
