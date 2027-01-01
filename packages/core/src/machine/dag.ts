@@ -29,6 +29,7 @@ import {
   isWorkspaceWriterKind,
   resolveAllowedReviewRoles,
   resolveRoleFamily,
+  resolveRunVisibleRoles,
   resolveTeamRole,
   resolveDefaultIsolation,
   resolveEffectiveReviewQuorum,
@@ -2071,13 +2072,18 @@ function resolveRereviewRoles(params: {
   // Flat roles: dual quorum draws from allowedRoles enabled in this run
   // (e.g. reviewer, specialist, tech-lead) or multi-instance siblings.
   // Singleton role ids must never be fabricated as `id-2`.
+  // Use `resolveRunVisibleRoles` so bounded/explicit `enabledRoles` masks
+  // preserve opted-in optional roles (e.g. `specialist` with `enabledInModes: []`),
+  // while legacy pre-v1.5 unbounded snapshots retain `enabledInModes` fallback.
   const allowedReviewSet = new Set(resolveAllowedReviewRoles(state, "task"));
-  const reviewRoleCandidates = (state.teamTopology?.roles ?? [])
+  const visibleReviewTopologyRoles = state.teamTopology
+    ? resolveRunVisibleRoles(state, state.teamTopology)
+    : [];
+  const reviewRoleCandidates = visibleReviewTopologyRoles
     .filter(
       (entry) =>
         (allowedReviewSet.has(entry.id) ||
           isRoleAllowedForReview(state, entry.id, "task")) &&
-        entry.enabledInModes.includes(state.mode) &&
         !roles.includes(entry.id) &&
         isDistinctFromAuthor(entry.id) &&
         isRoleEnabledForRun(state, entry.id),
