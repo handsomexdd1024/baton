@@ -19,6 +19,7 @@ import {
   type VerifySlotName,
 } from "@baton/protocol";
 import { pruneStaleMemberDeliveries } from "./comm.js";
+import { normalizeSkillIds } from "../store/skills.js";
 import {
   MODE_POLICY_TABLE,
   hasIndependentReviewPass,
@@ -1287,6 +1288,8 @@ export function addTasksToRun(
       input.objective,
     );
     const dedupedAfter = [...new Set(input.after)];
+    const normalizedSkills =
+      input.skills !== undefined ? normalizeSkillIds(input.skills) : undefined;
     const contract: TaskContract = {
       id,
       grade: input.grade,
@@ -1300,6 +1303,7 @@ export function addTasksToRun(
       inScope: [...input.inScope],
       outOfScope: [...input.outOfScope],
       acceptance: [...input.acceptance],
+      ...(normalizedSkills !== undefined ? { skills: normalizedSkills } : {}),
       verifyCommands: [...input.verifyCommands],
       isolation: resolvedIsolation,
       reviewedTaskId: input.reviewedTaskId,
@@ -1733,7 +1737,8 @@ export function amendTaskInRun(
     patch.verifyCommands !== undefined ||
     patch.objective !== undefined ||
     patch.after !== undefined ||
-    patch.role !== undefined;
+    patch.role !== undefined ||
+    patch.skills !== undefined;
 
   const updatedTask: TaskContract = {
     ...existing,
@@ -1746,6 +1751,7 @@ export function amendTaskInRun(
     objective: patch.objective ?? existing.objective,
     after: nextAfter,
     role: patch.role ?? existing.role,
+    ...(patch.skills !== undefined ? { skills: normalizeSkillIds(patch.skills) } : {}),
     contractRevision: existing.contractRevision + 1,
     updatedAt: now,
   };

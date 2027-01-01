@@ -6,6 +6,7 @@ import type {
   TeamRole,
 } from "@baton/protocol";
 import { isReadOnlyTaskKind } from "../machine/mode.js";
+import { normalizeSkillIds, type PublicSkillSummary } from "../store/skills.js";
 import { t } from "./i18n.js";
 
 export const MAX_DEP_SUMMARY_CHARS = 2_000;
@@ -55,10 +56,18 @@ export function resolveRolePresetPrompt(
   return (roleSpec.rolePrompt ?? "").trim();
 }
 
+function compareSkillIds(a: PublicSkillSummary, b: PublicSkillSummary): number {
+  return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+}
+
 /**
  * Member system prompt: this role's direct-model config, permissions, role
- * instructions and the common member safety red lines. Captain dispatch rules and
+ * instructions and the common member safety red lines. Conductor dispatch rules and
  * other roles' rules are deliberately absent to keep the prompt small.
+ *
+ * Prefix-cache protection: when `authorizedSkills` is provided, the minimal skill
+ * index is frozen at Turn 0 sorted by `id` (id, description, optional companion
+ * file names only); an empty allowlist emits no skill section at all.
  */
 export function buildMemberSystemPrompt(
   role: string,
@@ -66,6 +75,7 @@ export function buildMemberSystemPrompt(
   roleInstructions: string,
   lang: PromptLanguage,
   teamName: string = DEFAULT_TEAM_LABEL,
+  authorizedSkills?: readonly PublicSkillSummary[],
 ): string {
   const none = t(lang, "member.initial.none");
   const resolvedTeamName =
@@ -92,6 +102,25 @@ export function buildMemberSystemPrompt(
     );
   } else {
     sections.push(t(lang, "member.system.noInstructions"));
+  }
+
+  if (authorizedSkills && authorizedSkills.length > 0) {
+    const sortedSkills = [...authorizedSkills].sort(compareSkillIds);
+    const skillLines: string[] = [t(lang, "member.skills.header")];
+    for (const skill of sortedSkills) {
+      const fileSuffix =
+        skill.files && skill.files.length > 0
+          ? t(lang, "member.skills.files", { files: skill.files.join(", ") })
+          : "";
+      skillLines.push(
+        t(lang, "member.skills.line", {
+          id: skill.id,
+          description: skill.description,
+          filesSuffix: fileSuffix,
+        }),
+      );
+    }
+    sections.push(skillLines.join("\n"));
   }
 
   sections.push(
@@ -177,6 +206,15 @@ export function buildInitialTaskPacket(
 
   if (task.isolation === "shared-soft" && !isReadOnlyTaskKind(task.kind)) {
     sections.push(t(lang, "member.initial.sharedSoftSafety"));
+  }
+
+  const assignedSkills = normalizeSkillIds(task.skills);
+  if (assignedSkills.length > 0) {
+    sections.push(
+      t(lang, "member.initial.skillsHint", {
+        skills: assignedSkills.join(", "),
+      }),
+    );
   }
 
   if (completedDeps.length > 0) {

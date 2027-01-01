@@ -1,3 +1,4 @@
+import * as fs from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
 import {
@@ -431,27 +432,276 @@ function validateRelativeSkillFile(
   return { ok: true, value: segments.join("/") };
 }
 
+function collapseSingleLine(input: string): string {
+  return input.replace(/\s+/g, " ").trim();
+}
+
+function unquoteYamlScalar(raw: string): string {
+  const trimmed = raw.trim();
+  if (trimmed.length >= 2) {
+    const first = trimmed[0];
+    const last = trimmed[trimmed.length - 1];
+    if ((first === '"' && last === '"') || (first === "'" && last === "'")) {
+      return trimmed.slice(1, -1);
+    }
+  }
+  return trimmed;
+}
+
+interface ParsedSkillDocument {
+  readonly name?: string;
+  readonly description?: string;
+  readonly body: string;
+}
+
+function parseSkillDocument(rawContent: string): ParsedSkillDocument {
+  const content = rawContent.replace(/^\uFEFF/, "");
+  const lines = content.split(/\r?\n/);
+  let bodyStart = 0;
+  const fields: Record<string, string> = {};
+
+  if (lines.length > 0 && lines[0]!.trim() === "---") {
+    let closing = -1;
+    for (let i = 1; i < lines.length; i += 1) {
+      const line = lines[i]!.trim();
+      if (line === "---" || line === "...") {
+        closing = i;
+        break;
+      }
+    }
+    if (closing > 0) {
+      bodyStart = closing + 1;
+      let blockKey: string | null = null;
+      let blockValue: string[] = [];
+      const flushBlock = (): void => {
+        if (blockKey && blockValue.length > 0) {
+          fields[blockKey] = blockValue.join(" ");
+        }
+        blockKey = null;
+        blockValue = [];
+      };
+      for (let i = 1; i < closing; i += 1) {
+        const line = lines[i]!;
+        const trimmed = line.trim();
+        const keyMatch = /^([A-Za-z0-9_.-]+)\s*:\s*(.*)$/.exec(line);
+        if (keyMatch && !/^\s/.test(line)) {
+          flushBlock();
+          const key = keyMatch[1]!.toLowerCase();
+          const value = keyMatch[2]!.trim();
+          if (/^[>|][+-]?$/.test(value)) {
+            blockKey = key;
+            blockValue = [];
+          } else if (value.length === 0) {
+            // Nested mapping or list: ignore for simple frontmatter parsing.
+            blockKey = null;
+          } else {
+            fields[key] = unquoteYamlScalar(value);
+          }
+        } else if (blockKey && trimmed.length > 0 && /^\s/.test(line)) {
+          blockValue.push(trimmed);
+        } else if (trimmed.length === 0) {
+          // Blank line inside block scalar: harmless.
+        } else {
+          flushBlock();
+        }
+      }
+      flushBlock();
+    }
+  }
+
+  const bodyLines = lines.slice(bodyStart);
+  let bodyFirstLine = "";
+  for (const line of bodyLines) {
+    const trimmed = line.trim();
+    if (trimmed.length === 0) continue;
+    bodyFirstLine = trimmed.replace(/^#+\s*/, "").replace(/^[-*]\s+/, "").trim();
+    if (bodyFirstLine.length > 0) break;
+  }
+
+  const parsedName = fields["name"] !== undefined
+    ? collapseSingleLine(fields["name"])
+    : undefined;
+  const parsedDescription = fields["description"] !== undefined
+    ? collapseSingleLine(fields["description"])
+    : undefined;
+
+  return {
+    name: parsedName && parsedName.length > 0 ? parsedName : undefined,
+    description:
+      parsedDescription && parsedDescription.length > 0
+        ? parsedDescription
+        : undefined,
+    body: bodyFirstLine,
+  };
+}
+
+async function enumerateCompanionFiles(rootRealDir: string): Promise<string[]> {
+  const out: string[] = [];
+  const walk = async (dirPath: string, relPrefix: string): Promise<void> => {
+    let entries;
+    try {
+      entries = await fs.readdir(dirPath, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      const name = entry.name;
+      if (name.length === 0 || name.startsWith(".")) continue;
+      const relPosix = relPrefix.length > 0 ? `${relPrefix}/${name}` : name;
+      if (isIgnoredSkillCompanionPath(relPosix)) continue;
+      const absPath = path.join(dirPath, name);
+      let stat;
+      try {
+        stat = await fs.lstat(absPath);
+      } catch {
+        continue;
+      }
+      if (stat.isSymbolicLink()) continue;
+      if (stat.isDirectory()) {
+        await walk(absPath, relPosix);
+      } else if (stat.isFile()) {
+        out.push(relPosix);
+      }
+    }
+  };
+  await walk(rootRealDir, "");
+  return out.sort(compareLex);
+}
+
+async function lstatSafe(
+  targetPath: string,
+): Promise<Awaited<ReturnType<typeof fs.lstat>> | null> {
+  try {
+    return await fs.lstat(targetPath);
+  } catch {
+    return null;
+  }
+}
+
+async function realpathSafe(targetPath: string): Promise<string | null> {
+  try {
+    return await fs.realpath(targetPath);
+  } catch {
+    return null;
+  }
+}
+
+async function readSkillEntryFile(skillDir: string): Promise<string | null> {
+  try {
+    return await fs.readFile(path.join(skillDir, SKILL_ENTRY_FILE), "utf8");
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Discover available skills across repository-scoped and global-scoped roots.
  *
- * Phase 1 Code-as-Contract skeleton. Phase 2 implements:
- * - Scanning roots from `resolveSkillDiscoveryRoots(options)` in strict priority order:
+ * Scans roots from `resolveSkillDiscoveryRoots(options)` in strict priority order:
  *   `<repoRoot>/.baton/skills/<id>/SKILL.md` -> `<repoRoot>/.agents/skills/<id>/SKILL.md`
- *   -> `<configDir>/skills/<id>/SKILL.md` (earlier root overrides later root on identical `id`).
- * - Setting `id` to the skill directory basename `<id>` (ignoring hidden/dot dirs and symlinks).
- * - Parsing `SKILL.md` YAML frontmatter `name` (falling back to `id` when absent/blank)
- *   and `description` (falling back to first body summary/heading line), collapsing
- *   `description` into a single trimmed line (`/\s+/g` -> `" "`).
- * - Recursively enumerating auxiliary/companion regular files under `<skillDir>` as sorted
- *   POSIX relative paths `files: string[]`, strictly skipping `SKILL.md`, all symlinks
- *   (files & dirs), hidden dotfiles/dotdirs, and sensitive files (`isIgnoredSkillCompanionPath`).
- * - Resolving canonical `fs.realpath` for `dirPath` and `skillFilePath` (server-side only).
- * - Deterministic lexicographical ordering by `id`.
+ *   -> `extraRepoDirs` -> `<configDir>/skills/<id>/SKILL.md` -> `extraGlobalDirs`.
+ * Earlier roots strictly override later roots on identical directory `id`.
  */
 export async function discoverSkills(
-  _options: DiscoverSkillsOptions = {},
+  options: DiscoverSkillsOptions = {},
 ): Promise<DiscoveredSkill[]> {
-  return [];
+  const roots = resolveSkillDiscoveryRoots(options);
+  const discovered = new Map<string, DiscoveredSkill>();
+
+  for (const root of roots) {
+    let entries;
+    try {
+      entries = await fs.readdir(root.rootPath, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      const id = entry.name;
+      if (id.length === 0 || id.startsWith(".")) continue;
+      if (discovered.has(id)) continue;
+      if (BLOCKED_KEYS.has(id)) continue;
+
+      const skillDir = path.join(root.rootPath, id);
+      const dirStat = await lstatSafe(skillDir);
+      if (!dirStat || dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+        continue;
+      }
+
+      const skillFilePathRaw = path.join(skillDir, SKILL_ENTRY_FILE);
+      const entryStat = await lstatSafe(skillFilePathRaw);
+      if (
+        !entryStat ||
+        entryStat.isSymbolicLink() ||
+        !entryStat.isFile()
+      ) {
+        continue;
+      }
+
+      const content = await readSkillEntryFile(skillDir);
+      if (content === null) continue;
+
+      const dirReal = await realpathSafe(skillDir);
+      const skillFileReal = await realpathSafe(skillFilePathRaw);
+      if (!dirReal || !skillFileReal) continue;
+
+      const parsed = parseSkillDocument(content);
+      const name = parsed.name ?? id;
+      const description = parsed.description ?? collapseSingleLine(parsed.body);
+      const files = await enumerateCompanionFiles(dirReal);
+
+      discovered.set(id, {
+        id,
+        name,
+        description,
+        scope: root.scope,
+        files,
+        dirPath: dirReal,
+        skillFilePath: skillFileReal,
+      });
+    }
+  }
+
+  return [...discovered.values()].sort((a, b) => compareLex(a.id, b.id));
+}
+
+function isWithinDirectory(realTarget: string, realRoot: string): boolean {
+  if (realTarget === realRoot) return false;
+  const rootWithSep = realRoot.endsWith(path.sep)
+    ? realRoot
+    : `${realRoot}${path.sep}`;
+  return realTarget.startsWith(rootWithSep);
+}
+
+async function readBoundedUtf8(
+  targetPath: string,
+  maxBytes: number,
+): Promise<{ content: string; truncated: boolean } | null> {
+  let handle;
+  try {
+    handle = await fs.open(targetPath, "r");
+    const fileStat = await handle.stat();
+    const limit = Math.max(0, Math.floor(maxBytes));
+    const toRead = Math.min(fileStat.size, limit);
+    const truncated = fileStat.size > limit;
+    if (toRead <= 0) {
+      return { content: "", truncated };
+    }
+    const buffer = Buffer.alloc(toRead);
+    const { bytesRead } = await handle.read(buffer, 0, toRead, 0);
+    const slice = buffer.subarray(0, bytesRead);
+    const content = new TextDecoder("utf-8", { fatal: false }).decode(slice);
+    return { content, truncated };
+  } catch {
+    return null;
+  } finally {
+    if (handle) {
+      try {
+        await handle.close();
+      } catch {
+        // ignore close failures
+      }
+    }
+  }
 }
 
 /**
@@ -463,7 +713,7 @@ export async function discoverSkills(
  * 2. `file` MUST be a safe relative path (defaults to `SKILL.md`); absolute paths,
  *    NUL bytes, and `.`/`..` traversal fail immediately with `ERR_PERMISSION_DENIED`
  *    without echoing host paths.
- * 3. Phase 2 completes disk lookup (`discoveredSkills ?? await discoverSkills(discoverOptions)`),
+ * 3. Disk lookup (`discoveredSkills ?? await discoverSkills(discoverOptions)`),
  *    matching by canonical `skill.id`, rejecting hidden/sensitive targets unless `SKILL.md`,
  *    verifying `fs.realpath` containment strictly inside `realpath(skill.dirPath)` (blocking
  *    symlink escapes), regular-file check, and bounded UTF-8 read (`maxBytes`).
@@ -485,10 +735,103 @@ export async function readAuthorizedSkillFile(
   if (!fileCheck.ok) {
     return fileCheck;
   }
+  const relFile = fileCheck.value;
 
-  return err(
-    "ERR_NOT_FOUND",
-    `Authorized skill "${skillId}" file "${fileCheck.value}" is not available yet (Phase 1 contract skeleton)`,
-    { id: skillId, file: fileCheck.value },
-  );
+  if (relFile !== SKILL_ENTRY_FILE && isIgnoredSkillCompanionPath(relFile)) {
+    return err(
+      "ERR_PERMISSION_DENIED",
+      "Requested skill file is hidden or sensitive and cannot be read",
+      { file: relFile },
+    );
+  }
+
+  const skills =
+    options.discoveredSkills ?? (await discoverSkills(options.discoverOptions ?? {}));
+  const skill = skills.find((candidate) => candidate.id === skillId);
+  if (!skill) {
+    return err(
+      "ERR_NOT_FOUND",
+      `Authorized skill "${skillId}" file "${relFile}" was not found`,
+      { id: skillId, file: relFile },
+    );
+  }
+
+  const dirReal = await realpathSafe(skill.dirPath);
+  if (!dirReal) {
+    return err(
+      "ERR_NOT_FOUND",
+      `Authorized skill "${skillId}" file "${relFile}" was not found`,
+      { id: skillId, file: relFile },
+    );
+  }
+
+  const targetPath = path.join(dirReal, ...relFile.split("/"));
+  const targetStat = await lstatSafe(targetPath);
+  if (!targetStat) {
+    return err(
+      "ERR_NOT_FOUND",
+      `Authorized skill "${skillId}" file "${relFile}" was not found`,
+      { id: skillId, file: relFile },
+    );
+  }
+  if (targetStat.isSymbolicLink()) {
+    return err(
+      "ERR_PERMISSION_DENIED",
+      "Skill file target must not be a symbolic link",
+      { id: skillId, file: relFile },
+    );
+  }
+
+  const targetReal = await realpathSafe(targetPath);
+  if (!targetReal || !isWithinDirectory(targetReal, dirReal)) {
+    return err(
+      "ERR_PERMISSION_DENIED",
+      "Skill file path escapes the authorized skill directory",
+      { id: skillId, file: relFile },
+    );
+  }
+
+  let resolvedStat;
+  try {
+    resolvedStat = await fs.stat(targetReal);
+  } catch {
+    return err(
+      "ERR_NOT_FOUND",
+      `Authorized skill "${skillId}" file "${relFile}" was not found`,
+      { id: skillId, file: relFile },
+    );
+  }
+  if (!resolvedStat.isFile()) {
+    return err(
+      "ERR_PERMISSION_DENIED",
+      "Requested skill path is not a regular file",
+      { id: skillId, file: relFile },
+    );
+  }
+
+  const maxBytes =
+    options.maxBytes !== undefined && Number.isFinite(options.maxBytes)
+      ? options.maxBytes
+      : DEFAULT_SKILL_MAX_BYTES;
+  const readResult = await readBoundedUtf8(targetReal, maxBytes);
+  if (!readResult) {
+    return err(
+      "ERR_NOT_FOUND",
+      `Authorized skill "${skillId}" file "${relFile}" could not be read`,
+      { id: skillId, file: relFile },
+    );
+  }
+
+  return {
+    ok: true,
+    value: {
+      id: skill.id,
+      name: skill.name,
+      scope: skill.scope,
+      file: relFile,
+      content: readResult.content,
+      bytes: Buffer.byteLength(readResult.content, "utf8"),
+      truncated: readResult.truncated,
+    },
+  };
 }

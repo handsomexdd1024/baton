@@ -4,7 +4,8 @@ import type {
   RunState,
   TeamTopology,
 } from "@baton/protocol";
-import { MODE_POLICY_TABLE, resolveRunVisibleRoles } from "../machine/mode.js";
+import { resolveRunVisibleRoles } from "../machine/mode.js";
+import { resolveRoleAllowedSkills } from "../store/skills.js";
 import { t } from "./i18n.js";
 
 function compareStrings(a: string, b: string): number {
@@ -140,19 +141,29 @@ export function buildRunTailInjection(
   const modeRoles = [...resolveRunVisibleRoles(state, topology)].sort((a, b) =>
     compareStrings(a.id, b.id),
   );
-  const roleLines = modeRoles.map((role) =>
-    t(lang, "run.tail.roleLine", {
+  const roleLines = modeRoles.map((role) => {
+    const authorizedSkills = resolveRoleAllowedSkills({
       role: role.id,
-      provider: role.profileId ? `Profile:${role.profileId}` : role.provider ?? none,
-      model: role.model ?? none,
-      thinking: role.thinking ?? none,
-      permissions: role.permissions,
-      bash: role.allowBash === true ? yes : no,
-      maxConcurrency: role.maxConcurrency,
-      whenToUse: role.whenToUse,
-      host: role.host ?? "local",
-    }),
-  );
+      roleSkillMask: state.roleSkillMask,
+      topology,
+      roleSpec: role,
+    });
+    const skillList =
+      authorizedSkills.length > 0 ? authorizedSkills.join(", ") : none;
+    return (
+      t(lang, "run.tail.roleLine", {
+        role: role.id,
+        provider: role.profileId ? `Profile:${role.profileId}` : role.provider ?? none,
+        model: role.model ?? none,
+        thinking: role.thinking ?? none,
+        permissions: role.permissions,
+        bash: role.allowBash === true ? yes : no,
+        maxConcurrency: role.maxConcurrency,
+        whenToUse: role.whenToUse,
+        host: role.host ?? "local",
+      }) + t(lang, "run.tail.roleSkills", { skills: skillList })
+    );
+  });
   const roleSection: string[] = [t(lang, "run.tail.roles")];
   if (roleLines.length === 0) {
     roleSection.push(t(lang, "run.tail.rolesEmpty"));
