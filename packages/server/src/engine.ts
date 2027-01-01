@@ -1,4 +1,5 @@
 import { randomBytes, randomUUID } from "node:crypto";
+import { stat } from "node:fs/promises";
 import path from "node:path";
 import {
   MODE_POLICY_TABLE,
@@ -36,7 +37,7 @@ import {
   setRunGate,
   type CaptainOutboxPolicy,
   type ConcurrencyTracker,
-  type FsStore,
+  FsStore,
   type LivenessPolicy,
   type OrchestratorLogger,
 } from "@baton/core";
@@ -2004,26 +2005,46 @@ export class OrchestratorEngine {
    */
   private async migrateLegacyRepoDirsSafe(repoRoot: string): Promise<void> {
     try {
-      const runIds = await this.deps.store.listRunIds().catch(() => [] as string[]);
-      const activeWorktreePaths = new Set<string>();
-      for (const runId of runIds) {
-        const state = await this.deps.store.loadSnapshot(runId).catch(() => null);
-        if (!state) continue;
-        if (state.status !== "active" && state.status !== "paused") continue;
-        for (const lease of Object.values(state.leases)) {
-          if (!lease.worktreePath) continue;
-          if (
-            lease.status === "active" ||
-            lease.status === "waiting_dependency" ||
-            lease.status === "stalled" ||
-            lease.status === "host_offline"
-          ) {
-            activeWorktreePaths.add(lease.worktreePath);
-          }
-        }
-      }
       const legacyRunsDir = path.resolve(repoRoot, ".orchestrator", "runs");
       const storeBaseDir = path.resolve(this.deps.store.baseDir);
+      const runIds = await this.deps.store.listRunIds().catch(() => [] as string[]);
+      const activeWorktreePaths = new Set<string>();
+      const collectActiveWorktreePaths = async (
+        store: Pick<FsStore, "listRunIds" | "loadSnapshot">,
+        ids: string[],
+      ): Promise<void> => {
+        for (const runId of ids) {
+          const state = await store.loadSnapshot(runId).catch(() => null);
+          if (!state) continue;
+          if (state.status !== "active" && state.status !== "paused") continue;
+          for (const lease of Object.values(state.leases)) {
+            if (!lease.worktreePath) continue;
+            if (
+              lease.status === "active" ||
+              lease.status === "waiting_dependency" ||
+              lease.status === "stalled" ||
+              lease.status === "host_offline"
+            ) {
+              activeWorktreePaths.add(lease.worktreePath);
+            }
+          }
+        }
+      };
+      await collectActiveWorktreePaths(this.deps.store, runIds);
+      if (storeBaseDir !== legacyRunsDir) {
+        const legacyRunsDirExists = await stat(legacyRunsDir)
+          .then((info) => info.isDirectory())
+          .catch(() => false);
+        if (legacyRunsDirExists) {
+          // Fault-tolerant scan of not-yet-migrated legacy runs so their live
+          // worktrees are protected before the runs directory is relocated.
+          const legacyStore = new FsStore(legacyRunsDir);
+          const legacyRunIds = await legacyStore
+            .listRunIds()
+            .catch(() => [] as string[]);
+          await collectActiveWorktreePaths(legacyStore, legacyRunIds);
+        }
+      }
       if (storeBaseDir === legacyRunsDir && runIds.length > 0) {
         // Never relocate the runs directory out from under an attached legacy store.
         this.logger.debug(
@@ -2091,10 +2112,10 @@ export class OrchestratorEngine {
       details: { bootId: this.bootId, sweepIntervalMs: this.deps.sweepIntervalMs ?? DEFAULT_SWEEP_INTERVAL_MS },
     });
 
-    const runIds = await this.deps.store.listRunIds();
     if (this.deps.worktrees?.repoRoot) {
       await this.migrateLegacyRepoDirsSafe(this.deps.worktrees.repoRoot);
     }
+    const runIds = await this.deps.store.listRunIds();
     const ts = this.now();
     for (const runId of runIds) {
       let coldBootInfo: {

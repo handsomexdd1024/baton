@@ -2806,14 +2806,16 @@ export function registerOrchestratorRpcHandlers(
       deps.defaultRepoRoot?.trim() ||
       engine.deps.worktrees?.repoRoot ||
       process.cwd();
-    let repoRoot = fallbackRepoRoot;
+    let repoRoot: string | undefined = fallbackRepoRoot;
     const workspaceId = input.workspaceId?.trim();
     if (workspaceId) {
       const workspaceDirectory = await resolveWorkspaceDirectoryForRpc(
         paseo,
         workspaceId,
       );
-      if (workspaceDirectory) repoRoot = workspaceDirectory;
+      // Never fall back to another repository's fallbackRepoRoot when an
+      // explicit workspaceId cannot be resolved: global skills only.
+      repoRoot = workspaceDirectory || undefined;
     }
     try {
       const discovered = await discoverSkills({ repoRoot });
