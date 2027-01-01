@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import type { PluginServerContext, PluginSettings } from "@getpaseo/plugin/server";
 import {
@@ -8,7 +9,6 @@ import {
   loadTeamsConfig,
   migrateLegacyOrchestratorDirs,
   readTeamsMigrationStatus,
-  resolveTeamsConfigDir,
   TeamsFileSchema,
   type TeamsMigrationStatus,
 } from "@baton/core";
@@ -49,7 +49,16 @@ import {
   registerOrchestratorRpcHandlers,
 } from "./server/rpc-handlers.js";
 import { createWorkspaceTeamStore } from "./server/workspace-teams.js";
-import type { CatalogMcpStatus } from "./shared/rpc.js";
+import {
+  orchSkillsListRpc,
+  orchTeamsAssistApplyRpc,
+  orchTeamsReadRpc,
+  orchTeamsRenameRpc,
+  orchTeamsSaveRpc,
+  orchWorkspaceTeamReadRpc,
+  orchWorkspaceTeamSaveRpc,
+  type CatalogMcpStatus,
+} from "./shared/rpc.js";
 import {
   DEFAULT_LOGICAL_TEAMS,
   TeamsSettingsSchema,
@@ -59,13 +68,43 @@ import {
 
 const PLUGIN_TAG = "[baton]";
 
+function resolvePluginHomeDir(env: NodeJS.ProcessEnv = process.env): string {
+  return env.HOME?.trim() || os.homedir();
+}
+
+/**
+ * Resolves the plugin config directory before legacy migration runs.
+ *
+ * - explicit `BATON_CONFIG_DIR` wins;
+ * - explicit `ORCH_CONFIG_DIR` is kept for backward compatibility (global
+ *   config migration is skipped when it is set);
+ * - otherwise use the canonical post-migration `~/.config/baton` path so the
+ *   plugin never binds to `~/.config/orchestrator` while startup migration is
+ *   about to relocate it.
+ */
+function resolvePluginConfigDir(env: NodeJS.ProcessEnv = process.env): string {
+  const batonOverride = env.BATON_CONFIG_DIR?.trim();
+  if (batonOverride) return path.resolve(batonOverride);
+  const orchOverride = env.ORCH_CONFIG_DIR?.trim();
+  if (orchOverride) return path.resolve(orchOverride);
+  return path.resolve(path.join(resolvePluginHomeDir(env), ".config", "baton"));
+}
+
+function shouldScanLegacyRunsDir(env: NodeJS.ProcessEnv = process.env): boolean {
+  return !(
+    env.ORCH_RUNS_DIR?.trim() ||
+    env.ORCH_CONFIG_DIR?.trim() ||
+    env.BATON_CONFIG_DIR?.trim()
+  );
+}
+
 /**
  * Synchronously query the active teams store / legacy migration report from
  * disk. Defaults to the same config-directory precedence the plugin uses
- * (`resolveTeamsConfigDir`), and never mutates files.
+ * (`resolvePluginConfigDir`), and never mutates files.
  */
 export function getTeamsMigrationStatus(
-  configDir: string = resolveTeamsConfigDir(),
+  configDir: string = resolvePluginConfigDir(),
 ): TeamsMigrationStatus {
   return readTeamsMigrationStatus({ configDir });
 }
@@ -115,27 +154,36 @@ async function readFileStamp(filePath: string): Promise<string | null> {
 /**
  * Collects active worktree paths for every active/paused run so legacy
  * `.orchestrator` migration never relocates a directory backing a live lease.
+ * Each run store is scanned fault-tolerantly: a missing or unreadable runs
+ * directory simply contributes no paths.
  */
 async function collectActiveWorktreePathsForMigration(
-  store: FsStore,
+  stores: readonly FsStore[],
 ): Promise<string[]> {
   const paths = new Set<string>();
-  const runIds = await store.listRunIds();
-  for (const runId of runIds) {
-    let state;
+  for (const store of stores) {
+    let runIds: string[];
     try {
-      state = await store.loadSnapshot(runId);
+      runIds = await store.listRunIds();
     } catch {
       continue;
     }
-    if (!state) continue;
-    if (state.status !== "active" && state.status !== "paused") continue;
-    for (const lease of Object.values(state.leases ?? {})) {
-      if (
-        typeof lease.worktreePath === "string" &&
-        lease.worktreePath.trim().length > 0
-      ) {
-        paths.add(lease.worktreePath);
+    for (const runId of runIds) {
+      let state;
+      try {
+        state = await store.loadSnapshot(runId);
+      } catch {
+        continue;
+      }
+      if (!state) continue;
+      if (state.status !== "active" && state.status !== "paused") continue;
+      for (const lease of Object.values(state.leases ?? {})) {
+        if (
+          typeof lease.worktreePath === "string" &&
+          lease.worktreePath.trim().length > 0
+        ) {
+          paths.add(lease.worktreePath);
+        }
       }
     }
   }
@@ -149,6 +197,45 @@ function indexTeams(teams: readonly TeamTopology[]): Record<string, TeamTopology
     if (!(team.name in indexed)) indexed[team.name] = team;
   }
   return indexed;
+}
+
+/**
+ * Wraps a PluginServerContext so selected RPC handlers wait for the boot
+ * legacy-directory migration before touching configDir-backed disk state.
+ * Subscription registrations and other handlers pass through unchanged.
+ */
+function createMigrationGatedServer(
+  server: PluginServerContext,
+  gatedRpcNames: ReadonlySet<string>,
+  legacyMigrationReady: Promise<void>,
+): PluginServerContext {
+  return new Proxy(server, {
+    get(target, prop) {
+      if (prop === "handle") {
+        const register = (
+          target.handle as unknown as (...args: unknown[]) => unknown
+        ).bind(target);
+        return (
+          contract: { name?: string },
+          handler: (...args: unknown[]) => unknown,
+        ): unknown => {
+          if (
+            contract &&
+            typeof contract.name === "string" &&
+            gatedRpcNames.has(contract.name)
+          ) {
+            return register(contract, async (...args: unknown[]) => {
+              await legacyMigrationReady;
+              return await handler(...args);
+            });
+          }
+          return register(contract, handler);
+        };
+      }
+      const value = Reflect.get(target, prop, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  }) as PluginServerContext;
 }
 
 /**
@@ -167,10 +254,10 @@ export default function contribute(server: PluginServerContext) {
   }
 
   const repoRoot = resolveRepoRoot();
-  // Use the existing legacy-aware resolver: BATON_CONFIG_DIR/~/.config/baton
-  // stay preferred, while ORCH_CONFIG_DIR/~/.config/orchestrator-only hosts
-  // migrate once from their real legacy config directory.
-  const configDir = resolveTeamsConfigDir();
+  // Resolve the config directory to the canonical post-migration location
+  // unless an explicit override is set, so configDir/savedTeamsPath/runsDir/
+  // logger never bind to `~/.config/orchestrator` while migration relocates it.
+  const configDir = resolvePluginConfigDir();
   const logger = new FileOrchestratorLogger({ configDir });
   const warn = (message: string, error?: unknown): void => {
     if (error === undefined) {
@@ -182,7 +269,64 @@ export default function contribute(server: PluginServerContext) {
     });
   };
   const savedTeamsPath = path.join(configDir, "teams.json");
-  void logger.hydrateFromDisk();
+  const runsDir =
+    process.env.ORCH_RUNS_DIR?.trim() || path.join(configDir, "runs");
+  const store = new FsStore(runsDir);
+  const git = new GitExec();
+
+  // Legacy `.orchestrator` -> `.baton` migration starts as early as possible
+  // at plugin boot. Every failure is caught and only logged; the returned
+  // promise never rejects and startup is never blocked.
+  const runLegacyDirMigration = async (): Promise<void> => {
+    try {
+      const runStores: FsStore[] = [store];
+      if (shouldScanLegacyRunsDir()) {
+        // Before migration the legacy runs dir may still hold live leases;
+        // scan it alongside the canonical runs dir so those worktrees are
+        // never relocated underneath a running Run.
+        runStores.push(
+          new FsStore(
+            path.join(resolvePluginHomeDir(), ".config", "orchestrator", "runs"),
+          ),
+        );
+      }
+      const activeWorktreePaths =
+        await collectActiveWorktreePathsForMigration(runStores);
+      const result = await migrateLegacyOrchestratorDirs({
+        repoRoot,
+        activeWorktreePaths,
+        gitExec: git,
+        logger,
+      });
+      logger.info("plugin", "legacy_dir_migration", "Legacy directory migration completed", {
+        details: {
+          ok: result.ok,
+          migrated: result.migrated,
+          itemCount: result.items.length,
+          skippedCount: result.skippedPaths.length,
+          warningCount: result.warnings.length,
+          errorCount: result.errors.length,
+        },
+      });
+      for (const message of result.warnings) {
+        logger.warn("plugin", "legacy_dir_migration_warning", message);
+      }
+      for (const message of result.errors) {
+        logger.error("plugin", "legacy_dir_migration_error", message);
+      }
+      if (!result.ok) {
+        logger.warn("plugin", "legacy_dir_migration_failed", "Legacy directory migration reported errors", {
+          details: { errors: result.errors },
+        });
+      }
+    } catch (error) {
+      warn("legacy directory migration failed; continuing startup", error);
+    }
+  };
+  const legacyMigrationReady = runLegacyDirMigration();
+  void legacyMigrationReady
+    .then(() => logger.hydrateFromDisk())
+    .catch(() => undefined);
   logger.info("plugin", "init", "Initializing Baton plugin", {
     details: {
       repoRoot,
@@ -216,6 +360,7 @@ export default function contribute(server: PluginServerContext) {
   };
 
   const loadSavedTeams = async (): Promise<TeamTopology[] | null> => {
+    await legacyMigrationReady;
     const stamp = await readFileStamp(savedTeamsPath);
     if (
       sessionTeams !== null &&
@@ -276,6 +421,7 @@ export default function contribute(server: PluginServerContext) {
   const loadTeams = async (
     targetRepoRoot: string,
   ): Promise<Record<string, TeamTopology>> => {
+    await legacyMigrationReady;
     const persisted = await loadSavedTeams();
     if (persisted && persisted.length > 0) {
       return indexTeams(persisted);
@@ -304,50 +450,6 @@ export default function contribute(server: PluginServerContext) {
     return indexTeams(DEFAULT_LOGICAL_TEAMS);
   };
 
-  const runsDir =
-    process.env.ORCH_RUNS_DIR?.trim() || path.join(configDir, "runs");
-  const store = new FsStore(runsDir);
-  const git = new GitExec();
-
-  // Legacy `.orchestrator` -> `.baton` migration runs best-effort at plugin
-  // boot. Every failure is caught and only logged; startup is never blocked.
-  const runLegacyDirMigration = async (): Promise<void> => {
-    try {
-      const activeWorktreePaths =
-        await collectActiveWorktreePathsForMigration(store);
-      const result = await migrateLegacyOrchestratorDirs({
-        repoRoot,
-        activeWorktreePaths,
-        gitExec: git,
-        logger,
-      });
-      logger.info("plugin", "legacy_dir_migration", "Legacy directory migration completed", {
-        details: {
-          ok: result.ok,
-          migrated: result.migrated,
-          itemCount: result.items.length,
-          skippedCount: result.skippedPaths.length,
-          warningCount: result.warnings.length,
-          errorCount: result.errors.length,
-        },
-      });
-      for (const message of result.warnings) {
-        logger.warn("plugin", "legacy_dir_migration_warning", message);
-      }
-      for (const message of result.errors) {
-        logger.error("plugin", "legacy_dir_migration_error", message);
-      }
-      if (!result.ok) {
-        logger.warn("plugin", "legacy_dir_migration_failed", "Legacy directory migration reported errors", {
-          details: { errors: result.errors },
-        });
-      }
-    } catch (error) {
-      warn("legacy directory migration failed; continuing startup", error);
-    }
-  };
-  void runLegacyDirMigration();
-
   const worktrees = new WorktreeManager(git, repoRoot);
   const verifier = new KernelVerifier(git);
   const mergeQueue = new MergeQueue(git, worktrees, repoRoot);
@@ -369,8 +471,10 @@ export default function contribute(server: PluginServerContext) {
         },
         warn,
       ),
-    resolveWorkspaceTeam: (workspaceId) =>
-      workspaceTeams.loadCached(workspaceId),
+    resolveWorkspaceTeam: async (workspaceId) => {
+      await legacyMigrationReady;
+      return workspaceTeams.loadCached(workspaceId);
+    },
     logger,
   });
   const router = new ToolRouter(engine);
@@ -489,6 +593,7 @@ export default function contribute(server: PluginServerContext) {
     teamsSettingsHandle,
     async (values) => {
       const next = values as TeamsSettings;
+      await legacyMigrationReady;
       sessionTeams = next.teams;
       sessionTeamsStamp = await readFileStamp(savedTeamsPath);
       sessionTeamsSource = "settings";
@@ -558,16 +663,33 @@ export default function contribute(server: PluginServerContext) {
     onAgentClosed: (agentId) => {
       rpcHandle?.settlePatchTurn(agentId, true);
     },
-    resolveWorkspaceTeam: async (workspaceId, paseo) =>
-      (
+    resolveWorkspaceTeam: async (workspaceId, paseo) => {
+      await legacyMigrationReady;
+      return (
         await workspaceTeams.read(
           workspaceId,
           serverPaseo ?? paseo ?? tryLivePaseo() ?? undefined,
         )
-      ).config,
+      ).config;
+    },
   });
 
-  rpcHandle = registerOrchestratorRpcHandlers(server, {
+  const migrationGatedRpcNames = new Set<string>([
+    orchTeamsReadRpc.name,
+    orchTeamsSaveRpc.name,
+    orchTeamsRenameRpc.name,
+    orchTeamsAssistApplyRpc.name,
+    orchWorkspaceTeamReadRpc.name,
+    orchWorkspaceTeamSaveRpc.name,
+    orchSkillsListRpc.name,
+  ]);
+  const rpcServer = createMigrationGatedServer(
+    server,
+    migrationGatedRpcNames,
+    legacyMigrationReady,
+  );
+
+  rpcHandle = registerOrchestratorRpcHandlers(rpcServer, {
     engine,
     logger,
     defaultRepoRoot: repoRoot,
@@ -577,19 +699,24 @@ export default function contribute(server: PluginServerContext) {
     listNativeProfiles: (hostId) => driver.listNativeAgentProfiles(hostId),
     waitForTurn: hooks.waitForTurn,
     getMcpStatus: () => mcpStatus,
-    loadWorkspaceTeam: (workspaceId, paseo) =>
-      workspaceTeams.read(
+    loadWorkspaceTeam: async (workspaceId, paseo) => {
+      await legacyMigrationReady;
+      return workspaceTeams.read(
         workspaceId,
         serverPaseo ?? paseo ?? tryLivePaseo() ?? undefined,
-      ),
-    saveWorkspaceTeam: (workspaceId, config, paseo, expectedRevision) =>
-      workspaceTeams.save(
+      );
+    },
+    saveWorkspaceTeam: async (workspaceId, config, paseo, expectedRevision) => {
+      await legacyMigrationReady;
+      return workspaceTeams.save(
         workspaceId,
         config,
         serverPaseo ?? paseo ?? tryLivePaseo() ?? undefined,
         expectedRevision,
-      ),
+      );
+    },
     onTeamsChanged: async (settings) => {
+      await legacyMigrationReady;
       const teams = settings.teams;
       await writeJsonAtomic(savedTeamsPath, { teams });
       // Clear the pending report only after the atomic teams.json save succeeds.
@@ -602,8 +729,8 @@ export default function contribute(server: PluginServerContext) {
     getTeamsMigrationStatus: () => getTeamsMigrationStatus(configDir),
   });
 
-  const started = engine
-    .start()
+  const started = legacyMigrationReady
+    .then(() => engine.start())
     .then(async () => {
       if (disposed) return;
       const settings = await readMcpHostSettings(
