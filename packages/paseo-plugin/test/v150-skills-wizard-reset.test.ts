@@ -519,6 +519,7 @@ const envSnapshot: Record<string, string | undefined> = {
   ORCH_RUNS_DIR: process.env.ORCH_RUNS_DIR,
   ORCH_LOG_DIR: process.env.ORCH_LOG_DIR,
   ORCH_LOG_LEVEL: process.env.ORCH_LOG_LEVEL,
+  XDG_DATA_HOME: process.env.XDG_DATA_HOME,
 };
 
 async function makeTempDir(prefix: string): Promise<string> {
@@ -1452,17 +1453,22 @@ describe("v1.5.0 Conductor terminology and compatibility", () => {
 });
 
 describe("v1.5.0 plugin boot migration fault isolation", () => {
-  it("keeps plugin startup alive when legacy directory migration throws", async () => {
+  it("keeps plugin startup alive when legacy directory migration reports errors", async () => {
     const tmp = await makeTempDir("v150-boot-migration-");
     const repoRoot = path.join(tmp, "repo");
-    await fs.mkdir(repoRoot, { recursive: true });
-    const runsFile = path.join(tmp, "runs-is-a-file");
-    await fs.writeFile(runsFile, "not a directory", "utf8");
+    await fs.mkdir(path.join(repoRoot, ".orchestrator", "teams"), {
+      recursive: true,
+    });
+    // A regular file where the canonical `<repo>/.baton` directory belongs
+    // makes the per-item relocate step fail; migration must collect the error
+    // and still let the plugin register handlers and start.
+    await fs.writeFile(path.join(repoRoot, ".baton"), "not a directory", "utf8");
     process.env.HOME = tmp;
     process.env.BATON_CONFIG_DIR = path.join(tmp, "baton-config");
     delete process.env.ORCH_CONFIG_DIR;
+    delete process.env.ORCH_RUNS_DIR;
+    delete process.env.XDG_DATA_HOME;
     process.env.ORCH_REPO_ROOT = repoRoot;
-    process.env.ORCH_RUNS_DIR = runsFile;
     process.env.ORCH_LOG_DIR = path.join(tmp, "logs");
     process.env.ORCH_LOG_LEVEL = "debug";
 
@@ -1480,10 +1486,12 @@ describe("v1.5.0 plugin boot migration fault isolation", () => {
     const logPath = path.join(tmp, "logs", "orchestrator.log.jsonl");
     const log = await pollLogForText(
       logPath,
-      "legacy directory migration failed; continuing startup",
+      "Legacy directory migration reported errors",
       2000,
     );
-    expect(log).toContain("legacy directory migration failed; continuing startup");
+    expect(log).toContain("Legacy directory migration reported errors");
+    expect(log).toContain("legacy_dir_migration_failed");
+    expect(log).toContain("\"ok\":false");
 
     expect(() => cleanup?.()).not.toThrow();
     await new Promise((resolve) => setTimeout(resolve, 50));

@@ -19,6 +19,7 @@ const origEnv = {
   ORCH_LOG_DIR: process.env.ORCH_LOG_DIR,
   ORCH_REPO_ROOT: process.env.ORCH_REPO_ROOT,
   HOME: process.env.HOME,
+  XDG_DATA_HOME: process.env.XDG_DATA_HOME,
 };
 
 afterEach(async () => {
@@ -179,6 +180,8 @@ describe("plugin teams legacy migration status", () => {
     await mkdir(configDir, { recursive: true });
     await writeLegacy(configDir);
     delete process.env.BATON_CONFIG_DIR;
+    delete process.env.XDG_DATA_HOME;
+    process.env.HOME = root;
     process.env.ORCH_CONFIG_DIR = configDir;
     process.env.ORCH_REPO_ROOT = root;
     process.env.ORCH_LOG_DIR = logsDir;
@@ -215,18 +218,18 @@ describe("plugin teams legacy migration status", () => {
     }
   });
 
-  it("migrates from an existing ~/.config/orchestrator and never treats it as active when ~/.config/baton exists", async () => {
-    const home = await tempDir("dpo-home-legacy-");
-    const repo = await tempDir("dpo-home-repo-");
-    const logs = path.join(repo, "logs");
-    const legacyDir = path.join(home, ".config", "orchestrator");
-    await mkdir(legacyDir, { recursive: true });
-    await writeLegacy(legacyDir);
+  it("migrates legacy ~/.config/orchestrator into ~/.config/baton at boot without overriding canonical files", async () => {
+    const legacyOnlyHome = await tempDir("dpo-home-legacy-");
+    const legacyOnlyRepo = await tempDir("dpo-home-legacy-repo-");
+    const legacyOnlyDir = path.join(legacyOnlyHome, ".config", "orchestrator");
+    await mkdir(legacyOnlyDir, { recursive: true });
+    await writeLegacy(legacyOnlyDir);
     delete process.env.BATON_CONFIG_DIR;
     delete process.env.ORCH_CONFIG_DIR;
-    process.env.HOME = home;
-    process.env.ORCH_REPO_ROOT = repo;
-    process.env.ORCH_LOG_DIR = logs;
+    delete process.env.XDG_DATA_HOME;
+    process.env.HOME = legacyOnlyHome;
+    process.env.ORCH_REPO_ROOT = legacyOnlyRepo;
+    process.env.ORCH_LOG_DIR = path.join(legacyOnlyRepo, "logs");
 
     const legacyMock = createMockServerContext();
     const legacyCleanup = contributeServer(legacyMock.server as never);
@@ -235,39 +238,128 @@ describe("plugin teams legacy migration status", () => {
       expect(read.source).toBe("settings");
       expect(read.teams[0]?.name).toBe("legacy-flat");
       expect(read.migrationStatus?.source).toBe("teams");
-      expect(await readFile(path.join(legacyDir, "teams.json"), "utf8")).toContain(
-        "legacy-flat",
-      );
 
-      // Once a new ~/.config/baton exists, the legacy orchestrator dir is no
-      // longer an active teams source even if legacy files remain there.
-      await writeLegacy(legacyDir);
-      const batonDir = path.join(home, ".config", "baton");
-      await mkdir(batonDir, { recursive: true });
-      const batonMock = createMockServerContext();
-      const batonCleanup = contributeServer(batonMock.server as never);
-      try {
-        const fresh = (await call(batonMock, orchTeamsReadRpc.name)) as TeamsReadResponse;
-        expect(fresh.source).toBe("defaults");
-        expect(fresh.teams).toEqual(DEFAULT_LOGICAL_TEAMS);
-        expect(fresh.migrationStatus).toEqual({
-          teams: null,
-          source: "defaults",
-          warnings: [],
-          migration: null,
-          recoveryRequired: false,
-        });
-        await expect(
-          readFile(path.join(batonDir, "teams.json"), "utf8"),
-        ).rejects.toThrow();
-        expect(await readFile(path.join(legacyDir, "logical-teams.json"), "utf8")).toContain(
-          "legacy-flat",
-        );
-      } finally {
-        await disposePlugin(batonCleanup);
-      }
+      // Boot migration relocates the whole legacy config dir into the canonical
+      // ~/.config/baton location, and teams.json lands there once read migrates
+      // the flat logical-teams store.
+      const canonicalDir = path.join(legacyOnlyHome, ".config", "baton");
+      expect(
+        await readFile(path.join(canonicalDir, "teams.json"), "utf8"),
+      ).toContain("legacy-flat");
+      expect(
+        await readFile(
+          path.join(canonicalDir, "host-routes.json.migrated.bak"),
+          "utf8",
+        ),
+      ).toContain("scoped-writer");
+      expect(
+        await readFile(
+          path.join(canonicalDir, "logical-teams.json.migrated.bak"),
+          "utf8",
+        ),
+      ).toContain("legacy-flat");
+      await expect(
+        readFile(path.join(legacyOnlyDir, "logical-teams.json"), "utf8"),
+      ).rejects.toThrow();
+      await expect(
+        readFile(path.join(legacyOnlyDir, "teams.json"), "utf8"),
+      ).rejects.toThrow();
+      expect(read.migrationStatus?.teams).toEqual(read.teams);
     } finally {
       await disposePlugin(legacyCleanup);
+    }
+
+    // Canonical ~/.config/baton already has teams.json and legacy files
+    // coexist without conflicts: canonical teams.json keeps its original value
+    // and non-conflicting legacy siblings incrementally migrate into baton.
+    const existingHome = await tempDir("dpo-home-existing-");
+    const existingRepo = await tempDir("dpo-home-existing-repo-");
+    const existingBatonDir = path.join(existingHome, ".config", "baton");
+    const existingLegacyDir = path.join(existingHome, ".config", "orchestrator");
+    await mkdir(existingBatonDir, { recursive: true });
+    await mkdir(existingLegacyDir, { recursive: true });
+    await writeLegacy(existingLegacyDir);
+    const canonicalPayload = { teams: DEFAULT_LOGICAL_TEAMS };
+    await writeFile(
+      path.join(existingBatonDir, "teams.json"),
+      JSON.stringify(canonicalPayload, null, 2),
+      "utf8",
+    );
+    process.env.HOME = existingHome;
+    process.env.ORCH_REPO_ROOT = existingRepo;
+    process.env.ORCH_LOG_DIR = path.join(existingRepo, "logs");
+
+    const existingMock = createMockServerContext();
+    const existingCleanup = contributeServer(existingMock.server as never);
+    try {
+      const read = (await call(existingMock, orchTeamsReadRpc.name)) as TeamsReadResponse;
+      expect(read.source).toBe("settings");
+      expect(read.teams).toEqual(DEFAULT_LOGICAL_TEAMS);
+      expect(read.migrationStatus?.source).toBe("teams");
+      expect(
+        JSON.parse(
+          await readFile(path.join(existingBatonDir, "teams.json"), "utf8"),
+        ),
+      ).toEqual(canonicalPayload);
+      expect(
+        await readFile(path.join(existingBatonDir, "logical-teams.json"), "utf8"),
+      ).toContain("legacy-flat");
+      expect(
+        await readFile(path.join(existingBatonDir, "host-routes.json"), "utf8"),
+      ).toContain("scoped-writer");
+      await expect(
+        readFile(path.join(existingLegacyDir, "logical-teams.json"), "utf8"),
+      ).rejects.toThrow();
+    } finally {
+      await disposePlugin(existingCleanup);
+    }
+
+    // Conflicting canonical teams.json is never overwritten by a legacy
+    // teams.json copy; non-conflicting siblings still migrate incrementally.
+    const conflictHome = await tempDir("dpo-home-conflict-");
+    const conflictRepo = await tempDir("dpo-home-conflict-repo-");
+    const conflictBatonDir = path.join(conflictHome, ".config", "baton");
+    const conflictLegacyDir = path.join(conflictHome, ".config", "orchestrator");
+    await mkdir(conflictBatonDir, { recursive: true });
+    await mkdir(conflictLegacyDir, { recursive: true });
+    await writeLegacy(conflictLegacyDir);
+    await writeFile(
+      path.join(conflictLegacyDir, "teams.json"),
+      JSON.stringify({ teams: [{ id: "legacy-conflict", name: "legacy-conflict" }] }),
+      "utf8",
+    );
+    await writeFile(
+      path.join(conflictBatonDir, "teams.json"),
+      JSON.stringify(canonicalPayload, null, 2),
+      "utf8",
+    );
+    process.env.HOME = conflictHome;
+    process.env.ORCH_REPO_ROOT = conflictRepo;
+    process.env.ORCH_LOG_DIR = path.join(conflictRepo, "logs");
+
+    const conflictMock = createMockServerContext();
+    const conflictCleanup = contributeServer(conflictMock.server as never);
+    try {
+      const read = (await call(conflictMock, orchTeamsReadRpc.name)) as TeamsReadResponse;
+      expect(read.source).toBe("settings");
+      expect(read.teams).toEqual(DEFAULT_LOGICAL_TEAMS);
+      expect(read.migrationStatus?.source).toBe("teams");
+      expect(
+        JSON.parse(
+          await readFile(path.join(conflictBatonDir, "teams.json"), "utf8"),
+        ),
+      ).toEqual(canonicalPayload);
+      expect(
+        await readFile(path.join(conflictLegacyDir, "teams.json"), "utf8"),
+      ).toContain("legacy-conflict");
+      expect(
+        await readFile(path.join(conflictBatonDir, "host-routes.json"), "utf8"),
+      ).toContain("scoped-writer");
+      expect(
+        await readFile(path.join(conflictBatonDir, "logical-teams.json"), "utf8"),
+      ).toContain("legacy-flat");
+    } finally {
+      await disposePlugin(conflictCleanup);
     }
   });
 
@@ -277,6 +369,8 @@ describe("plugin teams legacy migration status", () => {
     await mkdir(configDir, { recursive: true });
     await writeLegacy(configDir, [VALID_LEGACY_TEAM, BROKEN_LEGACY_TEAM]);
     delete process.env.BATON_CONFIG_DIR;
+    delete process.env.XDG_DATA_HOME;
+    process.env.HOME = root;
     process.env.ORCH_CONFIG_DIR = configDir;
     process.env.ORCH_REPO_ROOT = root;
     process.env.ORCH_LOG_DIR = path.join(root, "logs");
@@ -325,6 +419,8 @@ describe("plugin teams legacy migration status", () => {
     await mkdir(configDir, { recursive: true });
     await writeLegacy(configDir, [BROKEN_LEGACY_TEAM]);
     delete process.env.BATON_CONFIG_DIR;
+    delete process.env.XDG_DATA_HOME;
+    process.env.HOME = root;
     process.env.ORCH_CONFIG_DIR = configDir;
     process.env.ORCH_REPO_ROOT = root;
     process.env.ORCH_LOG_DIR = path.join(root, "logs");
@@ -360,6 +456,7 @@ describe("plugin teams legacy migration status", () => {
     const cleanRoot = await tempDir("dpo-default-clean-");
     const cleanConfig = path.join(cleanRoot, "config");
     await mkdir(cleanConfig, { recursive: true });
+    process.env.HOME = cleanRoot;
     process.env.ORCH_CONFIG_DIR = cleanConfig;
     process.env.ORCH_REPO_ROOT = cleanRoot;
     process.env.ORCH_LOG_DIR = path.join(cleanRoot, "logs");
