@@ -782,6 +782,199 @@ describe("v1.5.0 skills RPC", () => {
     expect(wsResult.skills.find((skill) => skill.id === "repo-skill")).toBeUndefined();
     expect(JSON.stringify(wsResult)).not.toContain(tmp);
   });
+
+  it("explicit unresolvable workspaceId returns only global skills and never falls back to defaultRepoRoot", async () => {
+    const tmp = await makeTempDir("v150-skills-unresolved-");
+    const hostRepoRoot = path.join(tmp, "host-repo");
+    const configDir = path.join(tmp, "baton-config");
+    await writeSkill(
+      path.join(hostRepoRoot, ".baton", "skills"),
+      "host-only",
+      "Host Only",
+      "HOST_ONLY_DESCRIPTION",
+    );
+    await writeSkill(
+      path.join(hostRepoRoot, ".baton", "skills"),
+      "shared",
+      "Host Shared",
+      "HOST_SHARED_DESCRIPTION",
+    );
+    await writeSkill(
+      path.join(configDir, "skills"),
+      "global-only",
+      "Global Only",
+      "GLOBAL_ONLY_DESCRIPTION",
+    );
+    await writeSkill(
+      path.join(configDir, "skills"),
+      "shared",
+      "Global Shared",
+      "GLOBAL_SHARED_DESCRIPTION",
+    );
+    process.env.BATON_CONFIG_DIR = configDir;
+    delete process.env.ORCH_CONFIG_DIR;
+
+    const mock = createMockServerContext();
+    const engine = {
+      now: () => 1000,
+      deps: {
+        worktrees: { repoRoot: hostRepoRoot },
+        driver: { listProviders: async () => [] },
+      },
+    };
+    registerOrchestratorRpcHandlers(mock.server as never, {
+      engine: engine as never,
+      defaultRepoRoot: hostRepoRoot,
+    });
+    const handler = mock.handlers.get(orchSkillsListRpc.name);
+    expect(handler).toBeDefined();
+
+    const paseo = {
+      workspaces: {
+        ref: () => null,
+        list: async () => ({ entries: [] }),
+      },
+    };
+    const result = (await handler!({ workspaceId: "ws-missing" }, { paseo })) as {
+      skills: Array<Record<string, unknown>>;
+    };
+    expect(result.skills.map((skill) => skill.id).sort()).toEqual([
+      "global-only",
+      "shared",
+    ]);
+    expect(result.skills.every((skill) => skill.scope === "global")).toBe(true);
+    expect(result.skills.find((skill) => skill.id === "shared")).toEqual({
+      id: "shared",
+      name: "Global Shared",
+      description: "GLOBAL_SHARED_DESCRIPTION",
+      scope: "global",
+      files: [],
+    });
+    const serialized = JSON.stringify(result);
+    for (const forbidden of [
+      "host-only",
+      "HOST_ONLY_DESCRIPTION",
+      "Host Shared",
+      "HOST_SHARED_DESCRIPTION",
+      hostRepoRoot,
+      tmp,
+    ]) {
+      expect(serialized).not.toContain(forbidden);
+    }
+  });
+
+  it("explicit resolvable workspaceId scans only the target workspace + global skills and target repo skills override global same-id skills", async () => {
+    const tmp = await makeTempDir("v150-skills-target-");
+    const hostRepoRoot = path.join(tmp, "host-repo");
+    const targetWorkspaceRoot = path.join(tmp, "target-workspace");
+    const configDir = path.join(tmp, "baton-config");
+    await writeSkill(
+      path.join(hostRepoRoot, ".baton", "skills"),
+      "host-only",
+      "Host Only",
+      "HOST_ONLY_DESCRIPTION",
+    );
+    await writeSkill(
+      path.join(hostRepoRoot, ".baton", "skills"),
+      "shared",
+      "Host Shared",
+      "HOST_SHARED_DESCRIPTION",
+    );
+    await writeSkill(
+      path.join(configDir, "skills"),
+      "global-only",
+      "Global Only",
+      "GLOBAL_ONLY_DESCRIPTION",
+    );
+    await writeSkill(
+      path.join(configDir, "skills"),
+      "shared",
+      "Global Shared",
+      "GLOBAL_SHARED_DESCRIPTION",
+    );
+    await writeSkill(
+      path.join(targetWorkspaceRoot, ".baton", "skills"),
+      "ws-only",
+      "Workspace Only",
+      "WS_ONLY_DESCRIPTION",
+      { "helper.md": "helper" },
+    );
+    await writeSkill(
+      path.join(targetWorkspaceRoot, ".baton", "skills"),
+      "shared",
+      "Workspace Shared",
+      "WORKSPACE_SHARED_DESCRIPTION",
+    );
+    process.env.BATON_CONFIG_DIR = configDir;
+    delete process.env.ORCH_CONFIG_DIR;
+
+    const mock = createMockServerContext();
+    const engine = {
+      now: () => 1000,
+      deps: {
+        worktrees: { repoRoot: hostRepoRoot },
+        driver: { listProviders: async () => [] },
+      },
+    };
+    registerOrchestratorRpcHandlers(mock.server as never, {
+      engine: engine as never,
+      defaultRepoRoot: hostRepoRoot,
+    });
+    const handler = mock.handlers.get(orchSkillsListRpc.name);
+    expect(handler).toBeDefined();
+
+    const workspace = { id: "ws-target", workspaceDirectory: targetWorkspaceRoot };
+    const paseo = {
+      workspaces: {
+        ref: (id: string) =>
+          id === "ws-target"
+            ? { current: () => workspace, refresh: async () => workspace }
+            : null,
+        list: async () => ({ entries: [workspace] }),
+      },
+    };
+    const result = (await handler!({ workspaceId: "ws-target" }, { paseo })) as {
+      skills: Array<Record<string, unknown>>;
+    };
+    expect(result.skills.map((skill) => skill.id).sort()).toEqual([
+      "global-only",
+      "shared",
+      "ws-only",
+    ]);
+    expect(result.skills.find((skill) => skill.id === "ws-only")).toEqual({
+      id: "ws-only",
+      name: "Workspace Only",
+      description: "WS_ONLY_DESCRIPTION",
+      scope: "repo",
+      files: ["helper.md"],
+    });
+    expect(result.skills.find((skill) => skill.id === "shared")).toEqual({
+      id: "shared",
+      name: "Workspace Shared",
+      description: "WORKSPACE_SHARED_DESCRIPTION",
+      scope: "repo",
+      files: [],
+    });
+    expect(result.skills.find((skill) => skill.id === "global-only")).toEqual({
+      id: "global-only",
+      name: "Global Only",
+      description: "GLOBAL_ONLY_DESCRIPTION",
+      scope: "global",
+      files: [],
+    });
+    const serialized = JSON.stringify(result);
+    for (const forbidden of [
+      "host-only",
+      "HOST_ONLY_DESCRIPTION",
+      "Host Shared",
+      "HOST_SHARED_DESCRIPTION",
+      hostRepoRoot,
+      targetWorkspaceRoot,
+      tmp,
+    ]) {
+      expect(serialized).not.toContain(forbidden);
+    }
+  });
 });
 
 describe("v1.5.0 LaunchWizardCard role mask", () => {

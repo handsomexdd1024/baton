@@ -13,6 +13,7 @@ import {
   issueLease,
   readAuthorizedSkillFile,
   resolveRoleAllowedSkills,
+  resumePausedRun,
 } from "@baton/core";
 import {
   GitExec,
@@ -38,6 +39,7 @@ import {
 import {
   CAPTAIN_REF,
   makeMember,
+  makeRunState,
   makeTaskInput,
   makeTeamRole,
   makeTopology,
@@ -1253,6 +1255,149 @@ describe("v1.5.0 role-Skill masking and Conductor recovery", () => {
         expect(prompt).not.toContain(forbidden);
       }
     }
+  });
+
+  it("engine.start migrates legacy .orchestrator/runs into .baton/runs before reconcileColdBoot while protecting active worktrees", async () => {
+    const repoRoot = await makeRepo();
+    cleanups.push(async () => {
+      await fs.rm(repoRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 30 });
+    });
+    const runId = "run-legacy-active";
+    const legacyBootId = "legacy-boot-id";
+    const activeWorktreePath = path.join(repoRoot, ".orchestrator", "wt", "active-legacy-wt");
+    await fs.mkdir(activeWorktreePath, { recursive: true });
+    await fs.writeFile(
+      path.join(activeWorktreePath, "work.txt"),
+      "active legacy worktree content\n",
+      "utf8",
+    );
+    const topology = skillTopology();
+    const memberAgentRef: AgentRef = {
+      hostId: "local",
+      workspaceId: "ws-v150-legacy",
+      agentId: "ag-legacy-engineer-1",
+    };
+    const now = Date.now();
+    const seeded = addTasksToRun(
+      {
+        ...makeRunState({
+          runId,
+          bootId: legacyBootId,
+          repoRoot,
+          teamName: topology.name,
+          teamTopology: topology,
+          mode: "contract",
+          gate: "auto",
+          status: "active",
+          enabledRoles: ["engineer", "debugger", "researcher", "reviewer"],
+          enabledRolesBounded: true,
+        }),
+        members: {
+          "engineer-1": makeMember("engineer-1", memberAgentRef, {
+            state: "working",
+            activeTaskId: "t-legacy-live",
+            activeAttemptId: null,
+          }),
+        },
+      },
+      [
+        makeTaskInput({
+          id: "t-legacy-live",
+          title: "Legacy active worktree task",
+          role: "engineer-1",
+          kind: "research",
+          isolation: "read-only",
+          inScope: [],
+          verifyCommands: [],
+          reviewQuorum: 0,
+        }),
+      ],
+      now,
+    );
+    expect(seeded.ok, seeded.ok ? undefined : seeded.error.message).toBe(true);
+    if (!seeded.ok) return;
+    const leased = issueLease(
+      seeded.value.state,
+      {
+        taskId: "t-legacy-live",
+        role: "engineer-1",
+        agentRef: memberAgentRef,
+        baseCommit: null,
+        worktreePath: activeWorktreePath,
+        branchName: "orch/run-legacy-active/t-legacy-live",
+      },
+      now + 1,
+    );
+    expect(leased.ok, leased.ok ? undefined : leased.error.message).toBe(true);
+    if (!leased.ok) return;
+    const legacyRun = { ...leased.value.state, status: "active", bootId: legacyBootId };
+
+    // Only the legacy .orchestrator/runs directory exists before engine.start();
+    // the canonical .baton/runs directory does not exist yet.
+    const legacyStore = new FsStore(path.join(repoRoot, ".orchestrator", "runs"));
+    await legacyStore.saveSnapshotAtomic(legacyRun);
+    expect(await legacyStore.loadSnapshot(runId)).not.toBeNull();
+
+    const store = new FsStore(path.join(repoRoot, ".baton", "runs"));
+    const gitExec = new GitExec();
+    const worktrees = new WorktreeManager(gitExec, repoRoot);
+    const verifier = new KernelVerifier(gitExec);
+    const mergeQueue = new MergeQueue(gitExec, worktrees, repoRoot);
+    const driver = new MockHostDriver();
+    const engine = new OrchestratorEngine({
+      store,
+      driver,
+      worktrees,
+      verifier,
+      mergeQueue,
+      sweepIntervalMs: 0,
+      loadTeams: async () => ({ [topology.name]: topology }),
+    });
+    cleanups.push(async () => {
+      await engine.stop();
+    });
+    expect(await store.loadSnapshot(runId)).toBeNull();
+    await engine.start();
+
+    // 1) .orchestrator/runs migrated into .baton/runs.
+    const migrated = await store.loadSnapshot(runId);
+    expect(migrated).not.toBeNull();
+    const migratedSnapshotPath = path.join(repoRoot, ".baton", "runs", runId, "snapshot.json");
+    expect((await fs.stat(migratedSnapshotPath)).isFile()).toBe(true);
+    expect(
+      await fs.stat(path.join(repoRoot, ".orchestrator", "runs")).then(
+        (info) => info.isDirectory(),
+        () => false,
+      ),
+    ).toBe(false);
+
+    // 2) The first cold-boot reconcile covered the migrated run: run paused,
+    // active lease interrupted, and the pre-cold-boot bootId kept until resume.
+    const reloaded = (await engine.getRun(runId))!;
+    expect(reloaded.status).toBe("paused");
+    expect(reloaded.bootId).toBe(legacyBootId);
+    const interruptedLeaseId = leased.value.lease.attemptId;
+    expect(reloaded.leases[interruptedLeaseId]?.status).toBe("interrupted");
+    expect(reloaded.leases[interruptedLeaseId]?.worktreePath).toBe(activeWorktreePath);
+
+    // bootId adoption is an explicit-resume concern per core liveness contract.
+    const resumed = resumePausedRun(reloaded, engine.bootId, engine.now());
+    expect(resumed.ok, resumed.ok ? undefined : resumed.error.message).toBe(true);
+    if (resumed.ok) {
+      expect(resumed.value.state.bootId).toBe(engine.bootId);
+      expect(resumed.value.state.status).toBe("active");
+    }
+
+    // 3) The active worktree path was protected from the legacy wt migration.
+    expect(await fs.readFile(path.join(activeWorktreePath, "work.txt"), "utf8")).toBe(
+      "active legacy worktree content\n",
+    );
+    expect(
+      await fs.stat(path.join(repoRoot, ".baton", "wt", "active-legacy-wt")).then(
+        () => true,
+        () => false,
+      ),
+    ).toBe(false);
   });
 });
 
