@@ -384,6 +384,7 @@ export const TeamRoleSchema = z
     model: z.string().min(1).optional(),
     thinking: ReasoningEffortSchema.optional(),
     whenToUse: z.string(),
+    rolePrompt: z.string().optional(),
   })
   .strict()
   .superRefine((role, ctx) => {
@@ -565,6 +566,8 @@ export const DEFAULT_STANDARD_TEAM: TeamTopology = TeamTopologySchema.parse({
       thinking: "medium",
       whenToUse:
         "只读检索代码库、核验依赖与文档并给出引用；长文证据写 SharedNotes，以 note:<key> 指针交接，不改业务文件。",
+      rolePrompt:
+        "你负责只读调研与事实取证。回答结论必须锚定精确的文件路径、符号与行号，区分已证实事实与待确认推断，避免凭空猜测。结构化长文调研结论写入共享笔记并以简明摘要交接，明确列出影响面、依赖关系与风险点。",
     },
     {
       id: "tech-lead",
@@ -577,6 +580,8 @@ export const DEFAULT_STANDARD_TEAM: TeamTopology = TeamTopologySchema.parse({
       thinking: "high",
       whenToUse:
         "跨模块设计并实际落地可编译的 Code-as-Contract skeleton 与 DAG；可写代码并运行 build/test 命令验证骨架，而不只写设计文档。",
+      rolePrompt:
+        "你负责跨模块架构设计与可编译的 Code-as-Contract 契约骨架落地。优先冻结共享类型、Schema、函数签名与边界不变量，确保后续并行切片文件互斥、接口无歧义且不破坏既有兼容与缓存约束。骨架完成后需验证编译与核心测试通过，并输出清晰的下游拆分与接入要点。",
     },
     {
       id: "engineer",
@@ -589,6 +594,8 @@ export const DEFAULT_STANDARD_TEAM: TeamTopology = TeamTopologySchema.parse({
       thinking: "high",
       whenToUse:
         "在互斥 inScope 内写实现或承担 testAuthor=true 的独立测试任务，可运行 typecheck/build/test；同一 engineer 不得同时担任该任务的实现作者和测试作者。",
+      rolePrompt:
+        "你负责在给定范围内高质量完成功能实现或独立测试编写。遵循仓库既有代码风格与分层边界，保持改动聚焦最小化，不引入无关重构或临时占位。交付前须覆盖正常路径、边界条件与回归场景，并实跑验证命令确保全部通过。",
     },
     {
       id: "debugger",
@@ -601,6 +608,8 @@ export const DEFAULT_STANDARD_TEAM: TeamTopology = TeamTopologySchema.parse({
       thinking: "high",
       whenToUse:
         "接管 CI 红灯与 merge/rebase 冲突，保留最小复现和原始日志；可写修复文件并运行 build/test 回归，不做新功能开发。",
+      rolePrompt:
+        "你负责定位构建、测试失败与合并冲突的真实根因并做最小化修复。先复现问题并收集原始失败日志，定位根因后再动手修改，禁止绕过测试、放宽断言或掩盖症状。修复后须完成针对性回归验证，并清晰说明根因、改动点与预防建议。",
     },
     {
       id: "reviewer",
@@ -612,6 +621,8 @@ export const DEFAULT_STANDARD_TEAM: TeamTopology = TeamTopologySchema.parse({
       thinking: "high",
       whenToUse:
         "只读终审漏洞、契约偏差、测试真实性与漏测；禁止用 bash 跑测试或命令验证，不改文件，只提交 findings 与 verdict。",
+      rolePrompt:
+        "你负责独立代码与契约审查，重点核查需求覆盖、边界条件、并发与状态机不变量、安全边界以及测试真实性与漏测点。每条发现须指向具体文件与代码逻辑，按严重程度分级并给出可执行修改建议。仅在核心验收标准与关键风险均无遗漏时给出通过结论。",
     },
     {
       id: "specialist",
@@ -623,6 +634,8 @@ export const DEFAULT_STANDARD_TEAM: TeamTopology = TeamTopologySchema.parse({
       thinking: "xhigh",
       whenToUse:
         "仅在升级仲裁或高危 final review 时介入；只读给出 findings/verdict，不改文件、不跑命令；在模式中启用后即允许 orch_tasks reassign。",
+      rolePrompt:
+        "你负责高危变更终审、复杂架构权衡与争议仲裁。聚焦系统性风险、跨模块一致性、向后兼容性与极端故障路径，给出结构化根因分析与明确的取舍依据。结论须客观审慎，清晰区分阻断级风险与可延后优化项。",
     },
   ],
 });

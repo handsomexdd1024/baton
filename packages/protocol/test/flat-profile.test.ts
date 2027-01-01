@@ -38,6 +38,40 @@ describe("flat native Profile roles", () => {
     }
   });
 
+  it("allows optional rolePrompt on both direct and profile roles while preserving strictness", () => {
+    const directWithPrompt = TeamRoleSchema.parse({
+      ...baseRole,
+      provider: "reviewer-provider",
+      model: "review-model",
+      rolePrompt: "Focus on contract invariants.",
+    });
+    expect(directWithPrompt.rolePrompt).toBe("Focus on contract invariants.");
+
+    const profileWithPrompt = TeamRoleSchema.parse({
+      ...baseRole,
+      profileId: "review-native",
+      rolePrompt: "Preserved across direct/profile toggle.",
+    });
+    expect(profileWithPrompt.profileId).toBe("review-native");
+    expect(profileWithPrompt.rolePrompt).toBe("Preserved across direct/profile toggle.");
+
+    const legacyWithoutPrompt = TeamRoleSchema.parse({
+      ...baseRole,
+      provider: "reviewer-provider",
+      model: "review-model",
+    });
+    expect(legacyWithoutPrompt.rolePrompt).toBeUndefined();
+
+    expect(
+      TeamRoleSchema.safeParse({
+        ...baseRole,
+        provider: "reviewer-provider",
+        model: "review-model",
+        unknownPromptField: "nope",
+      }).success,
+    ).toBe(false);
+  });
+
   it("persists one default Captain profile, not a workspace OCC profile binding", () => {
     const team = TeamTopologySchema.parse({
       id: "standard-team",

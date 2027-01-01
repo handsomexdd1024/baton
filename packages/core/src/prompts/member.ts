@@ -41,6 +41,21 @@ function bulletList(values: readonly string[], none: string): string {
 }
 
 /**
+ * Resolves a role's preset system prompt instructions for member dispatch/hooks.
+ * When `profileId` is set (reusing a native Paseo agent profile), returns `""`
+ * so the native profile supplies its own system prompt; otherwise returns the
+ * trimmed `rolePrompt` (or `""` if unset/blank).
+ */
+export function resolveRolePresetPrompt(
+  roleSpec: Pick<TeamRole, "profileId" | "rolePrompt">,
+): string {
+  if (typeof roleSpec.profileId === "string" && roleSpec.profileId.trim().length > 0) {
+    return "";
+  }
+  return (roleSpec.rolePrompt ?? "").trim();
+}
+
+/**
  * Member system prompt: this role's direct-model config, permissions, role
  * instructions and the common member safety red lines. Captain dispatch rules and
  * other roles' rules are deliberately absent to keep the prompt small.

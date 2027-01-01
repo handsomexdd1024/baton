@@ -24,6 +24,8 @@ describe("native standard-team", () => {
       expect(role.provider.length).toBeGreaterThan(0);
       expect(role.model.length).toBeGreaterThan(0);
       expect(role.whenToUse.length).toBeGreaterThan(0);
+      expect(typeof role.rolePrompt).toBe("string");
+      expect((role.rolePrompt ?? "").trim().length).toBeGreaterThan(0);
       expect(role.maxConcurrency).toBeGreaterThan(0);
       expect(["read-only", "write"]).toContain(role.permissions);
       if (role.thinking !== undefined) {

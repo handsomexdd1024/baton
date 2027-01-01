@@ -81,6 +81,7 @@ const ROLE_FIELDS: readonly (keyof TeamRole)[] = [
   "model",
   "thinking",
   "whenToUse",
+  "rolePrompt",
 ];
 
 function roleFieldValue(role: TeamRole, field: keyof TeamRole): unknown {
@@ -124,6 +125,13 @@ function setRoleField(
     case "whenToUse":
       role.whenToUse = String(value);
       break;
+    case "rolePrompt":
+      if (value === null || (typeof value === "string" && value.trim().length === 0)) {
+        delete role.rolePrompt;
+      } else {
+        role.rolePrompt = String(value);
+      }
+      break;
     default:
       break;
   }
@@ -132,6 +140,10 @@ function setRoleField(
 function roleFieldPatchValue(
   op: Extract<ConfigPatchOp, { op: "update_role_field" }>,
 ): unknown {
+  if (op.field === "rolePrompt") {
+    if (op.value === null || op.value.trim().length === 0) return null;
+    return op.value;
+  }
   return op.value;
 }
 

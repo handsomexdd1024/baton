@@ -378,12 +378,18 @@ export class FsStore {
     runId: string,
     key: string,
     body: string,
+    maxBytes: number = SHARED_NOTE_MAX_BYTES,
   ): Promise<{ bytes: number }> {
     const safeKey = SharedNoteKeySchema.parse(key);
-    const bytes = Buffer.byteLength(body, "utf8");
-    if (bytes > SHARED_NOTE_MAX_BYTES) {
+    if (!Number.isInteger(maxBytes) || maxBytes <= 0) {
       throw new Error(
-        `Shared note "${safeKey}" exceeds maximum size (${bytes} > ${SHARED_NOTE_MAX_BYTES} bytes)`,
+        `Shared note maxBytes must be a positive integer (got ${String(maxBytes)})`,
+      );
+    }
+    const bytes = Buffer.byteLength(body, "utf8");
+    if (bytes > maxBytes) {
+      throw new Error(
+        `Shared note "${safeKey}" exceeds maximum size (${bytes} > ${maxBytes} bytes)`,
       );
     }
     const dir = this.runDir(runId);

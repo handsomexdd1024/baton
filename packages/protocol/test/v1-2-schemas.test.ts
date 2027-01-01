@@ -245,6 +245,8 @@ describe("config-patch.ts schemas", () => {
       { field: "thinking", value: "minimal" },
       { field: "thinking", value: "max" },
       { field: "whenToUse", value: "Handles escalations" },
+      { field: "rolePrompt", value: "Focus on contract safety." },
+      { field: "rolePrompt", value: null },
     ];
     for (const p of rolePatches) {
       expect(
@@ -286,6 +288,15 @@ describe("config-patch.ts schemas", () => {
         roleId: "engineer",
         field: "thinking",
         value: "turbo",
+      }),
+    ).toThrow();
+    expect(() =>
+      ConfigPatchOpSchema.parse({
+        op: "update_role_field",
+        teamId: "default-dev",
+        roleId: "engineer",
+        field: "rolePrompt",
+        value: 123,
       }),
     ).toThrow();
     expect(() =>

@@ -23,6 +23,7 @@ import {
   MAX_TOTAL_DEP_SUMMARY_CHARS,
   reconcileColdBoot,
   resolveConfigDir,
+  resolveRolePresetPrompt,
   resolveTeamsDir,
   resumePausedRun,
   t,
@@ -506,6 +507,19 @@ describe("core/prompts prefix cache & truncation", () => {
     expect(sysPromptZh).toContain("hint");
     expect(sysPromptZh).toContain("nextSteps");
     expect(sysPromptZh).toContain("禁止原样重复同一失败调用");
+
+    // resolveRolePresetPrompt returns trimmed rolePrompt only when profileId is unset.
+    expect(resolveRolePresetPrompt({ rolePrompt: "  Keep contracts minimal. \n" })).toBe(
+      "Keep contracts minimal.",
+    );
+    expect(resolveRolePresetPrompt({ rolePrompt: "   " })).toBe("");
+    expect(resolveRolePresetPrompt({})).toBe("");
+    expect(
+      resolveRolePresetPrompt({
+        profileId: "native-profile",
+        rolePrompt: "Should not override native profile system prompt",
+      }),
+    ).toBe("");
     expect(t("zh", "member.system.reporting").length).toBeLessThan(800);
     for (const lang of ["zh", "en"] as const) {
       const reporting = t(lang, "member.system.reporting");
@@ -821,6 +835,17 @@ describe("core/store/fs-store", () => {
     await expect(
       store.writeSharedNote("run-1", "too-big", "x".repeat(SHARED_NOTE_MAX_BYTES + 1)),
     ).rejects.toThrow();
+    // Custom maxBytes override: allows larger bodies and enforces smaller caps
+    const largeBody = "x".repeat(SHARED_NOTE_MAX_BYTES + 512);
+    const writtenLarge = await store.writeSharedNote("run-1", "big-allowed", largeBody, 65_536);
+    expect(writtenLarge.bytes).toBe(SHARED_NOTE_MAX_BYTES + 512);
+    expect(await store.readSharedNote("run-1", "big-allowed")).toBe(largeBody);
+    await expect(
+      store.writeSharedNote("run-1", "small-cap", "x".repeat(1_025), 1_024),
+    ).rejects.toThrow(/1025 > 1024 bytes/);
+    await expect(
+      store.writeSharedNote("run-1", "bad-cap", "ok", 0),
+    ).rejects.toThrow(/positive integer/);
   });
 
   it("saves SHA-256 artifacts atomically and defends against path traversal", async () => {

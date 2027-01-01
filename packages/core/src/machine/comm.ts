@@ -100,6 +100,7 @@ export interface RecordSharedNoteMetaInput {
   authorRole: string;
   bytes: number;
   expectedRevision?: number;
+  maxBytes?: number;
 }
 
 const TERMINAL_TASK_STATUSES: ReadonlySet<TaskContract["status"]> = new Set([
@@ -1451,15 +1452,23 @@ export function recordSharedNoteMeta(
       key,
     });
   }
+  const maxBytes = input.maxBytes ?? SHARED_NOTE_MAX_BYTES;
+  if (!Number.isInteger(maxBytes) || maxBytes <= 0) {
+    return err(
+      "ERR_CONTRACT_VIOLATION",
+      `Shared note maxBytes must be a positive integer (got ${String(input.maxBytes)})`,
+      { key, maxBytes: input.maxBytes },
+    );
+  }
   if (
     !Number.isInteger(input.bytes) ||
     input.bytes < 0 ||
-    input.bytes > SHARED_NOTE_MAX_BYTES
+    input.bytes > maxBytes
   ) {
     return err(
       "ERR_CONTRACT_VIOLATION",
-      `Shared note "${key}" exceeds maximum size (${input.bytes} > ${SHARED_NOTE_MAX_BYTES} bytes)`,
-      { key, bytes: input.bytes, maxBytes: SHARED_NOTE_MAX_BYTES },
+      `Shared note "${key}" exceeds maximum size (${input.bytes} > ${maxBytes} bytes)`,
+      { key, bytes: input.bytes, maxBytes },
     );
   }
 

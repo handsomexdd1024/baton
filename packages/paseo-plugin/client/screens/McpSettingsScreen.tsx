@@ -29,7 +29,14 @@ export function McpSettingsScreen({ theme, layout }: PluginSurfaceProps) {
     }
     setHost(trimmed);
     setHostError(false);
-    await settings.save({ mcpAdvertiseHost: trimmed, mcpPort: port }, settings.revision);
+    await settings.save(
+      {
+        ...settings.values,
+        mcpAdvertiseHost: trimmed,
+        mcpPort: port,
+      },
+      settings.revision,
+    );
   };
   const reset = async () => {
     const ok = await settings.reset();

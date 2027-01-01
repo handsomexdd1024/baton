@@ -22,6 +22,7 @@ export const RoleFieldPatchSchema = z.discriminatedUnion("field", [
     value: ReasoningEffortSchema.nullable(),
   }),
   z.object({ field: z.literal("whenToUse"), value: z.string() }),
+  z.object({ field: z.literal("rolePrompt"), value: z.string().nullable() }),
 ]);
 export type RoleFieldPatch = z.infer<typeof RoleFieldPatchSchema>;
 

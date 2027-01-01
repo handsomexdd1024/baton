@@ -2095,14 +2095,67 @@ describe("core/machine/comm", () => {
     expect(badKey.ok).toBe(false);
     if (!badKey.ok) expect(badKey.error.code).toBe("ERR_CONTRACT_VIOLATION");
 
-    // Oversized note rejected
+    // Oversized note rejected (default SHARED_NOTE_MAX_BYTES)
     const tooBig = recordSharedNoteMeta(
       base,
       { key: "big", title: "Big", authorRole: "captain", bytes: SHARED_NOTE_MAX_BYTES + 1 },
       NOW,
     );
     expect(tooBig.ok).toBe(false);
-    if (!tooBig.ok) expect(tooBig.error.code).toBe("ERR_CONTRACT_VIOLATION");
+    if (!tooBig.ok) {
+      expect(tooBig.error.code).toBe("ERR_CONTRACT_VIOLATION");
+      expect(tooBig.error.details?.maxBytes).toBe(SHARED_NOTE_MAX_BYTES);
+    }
+
+    // Custom maxBytes override: allows larger size and enforces custom cap in details
+    const customAllowed = recordSharedNoteMeta(
+      base,
+      {
+        key: "big-ok",
+        title: "Big OK",
+        authorRole: "captain",
+        bytes: 40_000,
+        maxBytes: 65_536,
+      },
+      NOW,
+    );
+    expect(customAllowed.ok).toBe(true);
+    if (customAllowed.ok) {
+      expect(customAllowed.value.meta.bytes).toBe(40_000);
+    }
+
+    const customTooBig = recordSharedNoteMeta(
+      base,
+      {
+        key: "small-cap",
+        title: "Small Cap",
+        authorRole: "captain",
+        bytes: 1_025,
+        maxBytes: 1_024,
+      },
+      NOW,
+    );
+    expect(customTooBig.ok).toBe(false);
+    if (!customTooBig.ok) {
+      expect(customTooBig.error.code).toBe("ERR_CONTRACT_VIOLATION");
+      expect(customTooBig.error.details?.maxBytes).toBe(1_024);
+    }
+
+    for (const invalidMaxBytes of [0, -1, 1.5, Number.NaN]) {
+      const badMax = recordSharedNoteMeta(
+        base,
+        {
+          key: "bad-cap",
+          title: "Bad Cap",
+          authorRole: "captain",
+          bytes: 10,
+          maxBytes: invalidMaxBytes,
+        },
+        NOW,
+      );
+      expect(badMax.ok).toBe(false);
+      if (!badMax.ok) expect(badMax.error.code).toBe("ERR_CONTRACT_VIOLATION");
+    }
 
     // expectedRevision on nonexistent note fails
     const missingRev = recordSharedNoteMeta(

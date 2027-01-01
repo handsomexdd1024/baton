@@ -17,7 +17,9 @@ import type {
 } from "@baton/protocol";
 import { TeamRoleSchema } from "@baton/protocol";
 import {
+  DEFAULT_CAPTAIN_KEEPALIVE_INTERVAL_SEC,
   DEFAULT_MCP_HOST_SETTINGS,
+  DEFAULT_SHARED_NOTE_MAX_BYTES,
   MockHostDriver,
   OrchestratorEngine,
   ToolRouter,
@@ -738,11 +740,17 @@ describe("flat role scheduling, permissions, reassign & global MCP settings", ()
     expect(DEFAULT_MCP_HOST_SETTINGS).toEqual({
       mcpAdvertiseHost: "127.0.0.1",
       mcpPort: 18787,
+      sharedNoteMaxBytes: DEFAULT_SHARED_NOTE_MAX_BYTES,
+      captainKeepaliveIntervalSec: DEFAULT_CAPTAIN_KEEPALIVE_INTERVAL_SEC,
     });
     expect(normalizeMcpHostSettings(undefined)).toEqual(DEFAULT_MCP_HOST_SETTINGS);
     expect(
       normalizeMcpHostSettings({ mcpAdvertiseHost: " 10.20.30.40 ", mcpPort: 19001 }),
-    ).toEqual({ mcpAdvertiseHost: "10.20.30.40", mcpPort: 19001 });
+    ).toEqual({
+      ...DEFAULT_MCP_HOST_SETTINGS,
+      mcpAdvertiseHost: "10.20.30.40",
+      mcpPort: 19001,
+    });
     expect(normalizeMcpHostSettings({ mcpAdvertiseHost: "   ", mcpPort: 70_000 })).toEqual(
       DEFAULT_MCP_HOST_SETTINGS,
     );
@@ -778,9 +786,14 @@ describe("flat role scheduling, permissions, reassign & global MCP settings", ()
     );
 
     const customRig = await createRig({
-      getMcpSettings: async () => ({ mcpAdvertiseHost: "10.20.30.40", mcpPort: 19001 }),
+      getMcpSettings: async () => ({
+        ...DEFAULT_MCP_HOST_SETTINGS,
+        mcpAdvertiseHost: "10.20.30.40",
+        mcpPort: 19001,
+      }),
     });
     expect(await customRig.engine.resolveMcpHostSettings()).toEqual({
+      ...DEFAULT_MCP_HOST_SETTINGS,
       mcpAdvertiseHost: "10.20.30.40",
       mcpPort: 19001,
     });

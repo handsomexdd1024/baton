@@ -963,6 +963,81 @@ describe("config-patch engine, semantic diff & 4 flat recipes", () => {
     expect(JSON.stringify(team)).toBe(beforeTeamJson);
   });
 
+  it("supports rolePrompt patch updates, clearing via null/blank string, and semantic diff", () => {
+    const { team } = makeSharedTeamsFixture();
+
+    // Clearing an already-absent rolePrompt produces no diff and keeps field absent.
+    const noopClear = applyConfigPatchOps([team], [
+      { op: "update_role_field", teamId: "agy-team", roleId: "engineer", field: "rolePrompt", value: "   " },
+      { op: "update_role_field", teamId: "agy-team", roleId: "engineer", field: "rolePrompt", value: null },
+    ]);
+    expect(noopClear.ok).toBe(true);
+    if (!noopClear.ok) return;
+    expect(noopClear.value.diff).toEqual([]);
+    expect(noopClear.value.teams[0]!.roles.find((r) => r.id === "engineer")?.rolePrompt).toBeUndefined();
+
+    // Setting rolePrompt updates role and appears in both patch diff and generateSemanticDiff.
+    const setRes = applyConfigPatchOps([team], [
+      {
+        op: "update_role_field",
+        teamId: "agy-team",
+        roleId: "engineer",
+        field: "rolePrompt",
+        value: "Write focused changes with unit tests.",
+      },
+    ]);
+    expect(setRes.ok).toBe(true);
+    if (!setRes.ok) return;
+    expect(setRes.value.teams[0]!.roles.find((r) => r.id === "engineer")?.rolePrompt).toBe(
+      "Write focused changes with unit tests.",
+    );
+    expect(setRes.value.diff).toEqual([
+      expect.objectContaining({
+        scope: "role",
+        target: "engineer",
+        field: "rolePrompt",
+        kind: "updated",
+        before: null,
+        after: "Write focused changes with unit tests.",
+      }),
+    ]);
+    expect(generateSemanticDiff([team], setRes.value.teams)).toEqual([
+      expect.objectContaining({
+        scope: "role",
+        target: "engineer",
+        field: "rolePrompt",
+        kind: "updated",
+        before: null,
+        after: "Write focused changes with unit tests.",
+      }),
+    ]);
+
+    // Clearing via empty string deletes rolePrompt and records transition to null.
+    const clearBlank = applyConfigPatchOps(setRes.value.teams, [
+      { op: "update_role_field", teamId: "agy-team", roleId: "engineer", field: "rolePrompt", value: "" },
+    ]);
+    expect(clearBlank.ok).toBe(true);
+    if (!clearBlank.ok) return;
+    expect("rolePrompt" in clearBlank.value.teams[0]!.roles.find((r) => r.id === "engineer")!).toBe(false);
+    expect(clearBlank.value.diff).toEqual([
+      expect.objectContaining({
+        scope: "role",
+        target: "engineer",
+        field: "rolePrompt",
+        before: "Write focused changes with unit tests.",
+        after: null,
+      }),
+    ]);
+
+    // Clearing via null also deletes rolePrompt.
+    const clearNull = applyConfigPatchOps(setRes.value.teams, [
+      { op: "update_role_field", teamId: "agy-team", roleId: "engineer", field: "rolePrompt", value: null },
+    ]);
+    expect(clearNull.ok).toBe(true);
+    if (!clearNull.ok) return;
+    expect("rolePrompt" in clearNull.value.teams[0]!.roles.find((r) => r.id === "engineer")!).toBe(false);
+  });
+
   it("returns ERR_NOT_FOUND for missing targets in applyConfigPatchOps", () => {
     const { team } = makeSharedTeamsFixture();
     const res = applyConfigPatchOps([team], [
