@@ -1842,13 +1842,13 @@ describe("actionable tool error hints", () => {
       "packages/paseo-plugin/package.json",
     ]) {
       const parsed = JSON.parse(await fs.readFile(path.join(repoRoot, relPkg), "utf8")) as { version: string };
-      expect(parsed.version).toBe("1.4.0");
+      expect(parsed.version).toBe("1.5.0");
     }
     const mcpSource = await fs.readFile(
       path.join(repoRoot, "packages/server/src/transport/mcp-server.ts"),
       "utf8",
     );
-    expect(mcpSource).toContain('{ name: "baton", version: "1.4.0" }');
+    expect(mcpSource).toContain('{ name: "baton", version: "1.5.0" }');
   });
 
   it("S2-A: applyRuntimeSettings dynamically propagates sharedNoteMaxBytes through member/captain note routers", async () => {
