@@ -1144,6 +1144,12 @@ const en = {
     modeLabelContract: "L3 Contract",
     whenToUseLabel: "When to use",
     whenToUsePlaceholder: "Describe when this role should be used",
+    rolePromptLabel: "Role prompt",
+    rolePromptPlaceholder: "Describe standing instructions for this role (optional)",
+    rolePromptHint:
+      "Injected into the member system prompt's role instructions section when the role uses a direct model. Permissions, safety rules and reporting rules are appended automatically.",
+    rolePromptProfileNote:
+      "This role reuses a Paseo Agent Profile, so its system prompt comes from the selected Profile. The role prompt is kept here and restored when you switch back to a direct model.",
     roleIdLabel: "Role ID",
     roleIdPlaceholder: "Unique role ID",
     teamNameLabel: "Team name",
@@ -1389,6 +1395,12 @@ const en = {
     mcpHostPlaceholder: "127.0.0.1",
     mcpPortLabel: "Listen port",
     portLabel: "18787",
+    sharedNoteMaxBytesLabel: "Shared note max bytes",
+    sharedNoteMaxBytesHint:
+      "Maximum size of a single shared note in bytes (1024–1048576). Default 32768.",
+    captainKeepaliveIntervalLabel: "Captain keepalive interval (seconds)",
+    captainKeepaliveIntervalHint:
+      "Seconds between Captain keepalive messages (0–3600). Set 0 to disable keepalive.",
     save: "Save",
     reset: "Reset",
     loading: "Loading settings…",
@@ -2512,6 +2524,12 @@ const zh = {
     modeLabelContract: "L3 契约工程",
     whenToUseLabel: "适用场景",
     whenToUsePlaceholder: "描述何时使用该角色",
+    rolePromptLabel: "角色提示词",
+    rolePromptPlaceholder: "填写该角色的预置系统提示词（可选）",
+    rolePromptHint:
+      "角色使用直连模型时，该提示词会注入成员系统提示词的角色专属指令段；权限、安全红线与汇报规则会自动追加，无需重复。",
+    rolePromptProfileNote:
+      "该角色复用 Paseo Agent Profile（模板），系统提示词由所选模板提供。当前角色提示词会保留在这里，切回直连模型时自动恢复。",
     roleIdLabel: "角色 ID",
     roleIdPlaceholder: "唯一角色 ID",
     teamNameLabel: "团队名称",
@@ -2752,6 +2770,12 @@ const zh = {
     mcpHostPlaceholder: "127.0.0.1",
     mcpPortLabel: "监听端口",
     portLabel: "18787",
+    sharedNoteMaxBytesLabel: "共享笔记大小上限（字节）",
+    sharedNoteMaxBytesHint:
+      "单条共享笔记的大小上限，单位为字节（1024–1048576）。默认 32768。",
+    captainKeepaliveIntervalLabel: "Captain 保活间隔（秒）",
+    captainKeepaliveIntervalHint:
+      "Captain 保活消息的发送间隔，单位为秒（0–3600）。设为 0 表示禁用保活。",
     save: "保存",
     reset: "重置",
     loading: "正在加载设置…",

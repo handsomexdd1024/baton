@@ -1134,7 +1134,7 @@ describe("TeamsScreen direct role editor", () => {
     }
   });
 
-  it("updates id, permissions, allowBash, modes, whenToUse and maxConcurrency in place with single-line inputs", () => {
+  it("updates id, permissions, allowBash, modes, whenToUse and maxConcurrency in place with a multiline whenToUse input", () => {
     const app = mount();
     try {
       const idInput = findOne(app.tree, "teams-role-id-input");
@@ -1164,7 +1164,8 @@ describe("TeamsScreen direct role editor", () => {
       expect(findOne(app.tree, "teams-role-modes-contract").props.selected).toBe(true);
 
       const whenInput = findOne(app.tree, "teams-role-when-to-use");
-      expect((whenInput.props as Record<string, unknown>).multiline ?? false).toBe(false);
+      expect((whenInput.props as Record<string, unknown>).multiline ?? false).toBe(true);
+      expect(whenInput.props.onContentSizeChange).toEqual(expect.any(Function));
       whenInput.props.onChangeText?.("Investigate open bugs");
       app.render();
       expect((findOne(app.tree, "teams-role-when-to-use").props as Record<string, unknown>).value).toBe("Investigate open bugs");
@@ -1704,7 +1705,13 @@ describe("TeamsScreen helpers and i18n", () => {
     expect(liveCatalog.providers[0]?.models[1]?.thinkingOptions).toEqual([]);
     expect(createCatalog().providers[0]?.models[0]).not.toHaveProperty("thinkingOptions");
     const teams = normalizeWorkbenchTeams(createTeamsFixture()) as never as Array<{
-      roles: Array<{ model: string; host?: string; provider: string; thinking?: string }>;
+      roles: Array<{
+        model: string;
+        host?: string;
+        provider: string;
+        thinking?: string;
+        rolePrompt?: string;
+      }>;
     }>;
     expect(teams).toHaveLength(2);
     expect(teams[0]!.roles).toHaveLength(3);
@@ -1737,7 +1744,30 @@ describe("TeamsScreen helpers and i18n", () => {
     expect(createCustomRole(teams[0] as never, catalog)).toMatchObject({
       id: "custom-role",
       permissions: "read-only",
+      rolePrompt: "",
     });
+    // normalizeWorkbenchTeams keeps rolePrompt for direct and profile roles.
+    const withPrompts = normalizeWorkbenchTeams([
+      {
+        ...createTeamsFixture()[0]!,
+        roles: [
+          {
+            ...createTeamsFixture()[0]!.roles[0]!,
+            rolePrompt: "  Direct prompt  ",
+          },
+          {
+            ...createTeamsFixture()[0]!.roles[1]!,
+            profileId: "local-profile",
+            rolePrompt: "Profile-kept prompt",
+          },
+        ],
+      },
+    ]) as never as Array<{
+      roles: Array<{ rolePrompt?: string; profileId?: string }>;
+    }>;
+    expect(withPrompts[0]!.roles[0]!.rolePrompt).toBe("  Direct prompt  ");
+    expect(withPrompts[0]!.roles[1]!.profileId).toBe("local-profile");
+    expect(withPrompts[0]!.roles[1]!.rolePrompt).toBe("Profile-kept prompt");
     expect(WORKBENCH_MODES).toEqual(["delegation", "team", "contract"]);
     expect(WORKBENCH_THINKING).toEqual(["minimal", "low", "medium", "high", "xhigh", "max"]);
   });
@@ -1761,6 +1791,10 @@ describe("TeamsScreen helpers and i18n", () => {
       "teamWorkbench.stallAlertsDisabled",
       "teamWorkbench.stallAlertsHint",
       "teamWorkbench.stallAlertsInactiveNotice",
+      "teamWorkbench.rolePromptLabel",
+      "teamWorkbench.rolePromptPlaceholder",
+      "teamWorkbench.rolePromptHint",
+      "teamWorkbench.rolePromptProfileNote",
     ] as const) {
       expect(tKey("en", key)).not.toBe(key);
       expect(tKey("zh", key)).not.toBe(key);
@@ -1919,6 +1953,212 @@ describe("TeamsScreen helpers and i18n", () => {
       } finally {
         app.dispose();
       }
+    }
+  });
+});
+
+describe("TeamsScreen role prompt and dynamic multiline heights", () => {
+  const profileCatalog = () => ({
+    ...createCatalog(),
+    profiles: [
+      {
+        id: "local-profile",
+        name: "Local Profile",
+        hostId: "local",
+        provider: "deepseek-harness-native",
+        model: "byr/deepseek-v4.1-flash",
+      },
+    ],
+  });
+
+  const dispatchContentHeight = (
+    app: App,
+    testID: string,
+    height: number,
+  ): void => {
+    const input = findOne(app.tree, testID);
+    const onChange = (input.props as {
+      onContentSizeChange?: (event: unknown) => void;
+    }).onContentSizeChange;
+    onChange?.({ nativeEvent: { contentSize: { height, width: 100 } } });
+    app.render();
+  };
+
+  it("renders a taller multiline rolePrompt input for direct roles with dynamic clamp", () => {
+    const app = mount();
+    try {
+      const whenInput = findOne(app.tree, "teams-role-when-to-use");
+      expect((whenInput.props as Record<string, unknown>).multiline).toBe(true);
+      expect(typeof whenInput.props.onContentSizeChange).toBe("function");
+      expect(styleOf(app.tree, "teams-role-when-to-use")).toMatchObject({
+        minHeight: 58,
+        maxHeight: 200,
+        height: 58,
+        textAlignVertical: "top",
+      });
+
+      const promptInput = findOne(app.tree, "teams-role-prompt");
+      expect((promptInput.props as Record<string, unknown>).multiline).toBe(true);
+      expect((promptInput.props as Record<string, unknown>).value).toBe("");
+      expect(typeof promptInput.props.onContentSizeChange).toBe("function");
+      expect(styleOf(app.tree, "teams-role-prompt")).toMatchObject({
+        minHeight: 120,
+        maxHeight: 340,
+        height: 120,
+        textAlignVertical: "top",
+      });
+      expect(textOf(findOne(app.tree, "teams-role-prompt-hint"))).toContain(
+        tKey("en", "teamWorkbench.rolePromptHint"),
+      );
+      expect(findAll(app.tree, "teams-role-prompt-profile-note")).toHaveLength(0);
+
+      (promptInput.props as { onChangeText?: (value: string) => void }).onChangeText?.(
+        "Prefer small surgical fixes",
+      );
+      app.render();
+      expect(
+        (findOne(app.tree, "teams-role-prompt").props as Record<string, unknown>).value,
+      ).toBe("Prefer small surgical fixes");
+
+      dispatchContentHeight(app, "teams-role-prompt", 180.2);
+      expect(styleOf(app.tree, "teams-role-prompt").height).toBe(181);
+      dispatchContentHeight(app, "teams-role-prompt", 999);
+      expect(styleOf(app.tree, "teams-role-prompt").height).toBe(340);
+      dispatchContentHeight(app, "teams-role-prompt", 10);
+      expect(styleOf(app.tree, "teams-role-prompt").height).toBe(120);
+      dispatchContentHeight(app, "teams-role-prompt", 172);
+      expect(styleOf(app.tree, "teams-role-prompt").height).toBe(172);
+
+      // Invalid / malformed events never overwrite the last valid measurement.
+      findOne(app.tree, "teams-role-prompt").props.onContentSizeChange?.({
+        nativeEvent: { contentSize: { height: -5 } },
+      });
+      app.render();
+      findOne(app.tree, "teams-role-prompt").props.onContentSizeChange?.(undefined);
+      app.render();
+      expect(styleOf(app.tree, "teams-role-prompt").height).toBe(172);
+
+      dispatchContentHeight(app, "teams-role-when-to-use", 123);
+      expect(styleOf(app.tree, "teams-role-when-to-use").height).toBe(123);
+      dispatchContentHeight(app, "teams-role-when-to-use", 500);
+      expect(styleOf(app.tree, "teams-role-when-to-use").height).toBe(200);
+      dispatchContentHeight(app, "teams-role-when-to-use", 20);
+      expect(styleOf(app.tree, "teams-role-when-to-use").height).toBe(58);
+
+      // Switching role resets both measured heights back to their minimums.
+      dispatchContentHeight(app, "teams-role-when-to-use", 123);
+      dispatchContentHeight(app, "teams-role-prompt", 180);
+      findOne(app.tree, "teams-role-option-engineer").props.onPress?.();
+      app.render();
+      expect(styleOf(app.tree, "teams-role-when-to-use").height).toBe(58);
+      expect(styleOf(app.tree, "teams-role-prompt").height).toBe(120);
+      expect(
+        (findOne(app.tree, "teams-role-prompt").props as Record<string, unknown>).value,
+      ).toBe("");
+
+      // Switching team also resets measured heights.
+      dispatchContentHeight(app, "teams-role-when-to-use", 123);
+      dispatchContentHeight(app, "teams-role-prompt", 180);
+      findOne(app.tree, "teams-team-option-team-beta").props.onPress?.();
+      app.render();
+      expect(styleOf(app.tree, "teams-role-when-to-use").height).toBe(58);
+      expect(styleOf(app.tree, "teams-role-prompt").height).toBe(120);
+      expect(
+        (findOne(app.tree, "teams-role-id-input").props as Record<string, unknown>).value,
+      ).toBe("planner");
+    } finally {
+      app.dispose();
+    }
+  });
+
+  it("uses compact min/max bounds for both multiline inputs", () => {
+    mockWindowDimensions.width = 390;
+    mockWindowDimensions.height = 844;
+    const app = mount({ compact: true });
+    try {
+      expect(styleOf(app.tree, "teams-role-when-to-use")).toMatchObject({
+        minHeight: 64,
+        maxHeight: 160,
+        height: 64,
+      });
+      expect(styleOf(app.tree, "teams-role-prompt")).toMatchObject({
+        minHeight: 132,
+        maxHeight: 280,
+        height: 132,
+      });
+      dispatchContentHeight(app, "teams-role-when-to-use", 500);
+      dispatchContentHeight(app, "teams-role-prompt", 500);
+      expect(styleOf(app.tree, "teams-role-when-to-use").height).toBe(160);
+      expect(styleOf(app.tree, "teams-role-prompt").height).toBe(280);
+    } finally {
+      app.dispose();
+      mockWindowDimensions.width = 1280;
+      mockWindowDimensions.height = 800;
+    }
+  });
+
+  it("shows the profile note on profile binding and preserves rolePrompt when switching back to direct", () => {
+    setCatalogResponse(profileCatalog());
+    const app = mount();
+    try {
+      (findOne(app.tree, "teams-role-prompt").props as {
+        onChangeText?: (value: string) => void;
+      }).onChangeText?.("Keep this prompt");
+      app.render();
+      dispatchContentHeight(app, "teams-role-prompt", 150);
+      expect(styleOf(app.tree, "teams-role-prompt").height).toBe(150);
+
+      findOne(app.tree, "teams-role-binding-profile").props.onPress?.();
+      app.render();
+      expect(findAll(app.tree, "teams-role-prompt")).toHaveLength(0);
+      expect(findAll(app.tree, "teams-role-prompt-hint")).toHaveLength(0);
+      const note = findOne(app.tree, "teams-role-prompt-profile-note");
+      expect(textOf(note)).toContain(
+        tKey("en", "teamWorkbench.rolePromptProfileNote"),
+      );
+      expect(findOne(app.tree, "teams-role-binding-profile").props.selected).toBe(true);
+      expect(findOne(app.tree, "teams-role-binding-direct").props.selected).toBe(false);
+
+      findOne(app.tree, "teams-role-binding-direct").props.onPress?.();
+      app.render();
+      expect(findAll(app.tree, "teams-role-prompt-profile-note")).toHaveLength(0);
+      const restored = findOne(app.tree, "teams-role-prompt");
+      expect((restored.props as Record<string, unknown>).value).toBe("Keep this prompt");
+      expect(styleOf(app.tree, "teams-role-prompt").height).toBe(120);
+    } finally {
+      app.dispose();
+    }
+  });
+
+  it("autosaves rolePrompt across profile and direct switches without losing it", async () => {
+    setCatalogResponse(profileCatalog());
+    vi.useFakeTimers();
+    const save = defaultSaveHandler();
+    const app = mount();
+    try {
+      (findOne(app.tree, "teams-role-prompt").props as {
+        onChangeText?: (value: string) => void;
+      }).onChangeText?.("Persisted role prompt");
+      app.render();
+      findOne(app.tree, "teams-role-binding-profile").props.onPress?.();
+      app.render();
+      expect(findAll(app.tree, "teams-role-prompt")).toHaveLength(0);
+      findOne(app.tree, "teams-role-binding-direct").props.onPress?.();
+      app.render();
+      expect(
+        (findOne(app.tree, "teams-role-prompt").props as Record<string, unknown>).value,
+      ).toBe("Persisted role prompt");
+
+      await vi.advanceTimersByTimeAsync(500);
+      await flushPromises();
+      expect(save).toHaveBeenCalledTimes(1);
+      const savedTeams = (save.mock.calls[0]![0] as {
+        teams: Array<{ roles: Array<Record<string, unknown>> }>;
+      }).teams;
+      expect(savedTeams[0]!.roles[0]!.rolePrompt).toBe("Persisted role prompt");
+    } finally {
+      app.dispose();
+      vi.useRealTimers();
     }
   });
 });

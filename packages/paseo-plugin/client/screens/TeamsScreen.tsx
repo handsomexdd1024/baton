@@ -287,6 +287,9 @@ export function normalizeWorkbenchTeams(raw: unknown): TeamTopology[] {
           maxConcurrency,
           enabledInModes: modes,
           whenToUse: asString(src.whenToUse),
+          ...(typeof src.rolePrompt === "string"
+            ? { rolePrompt: src.rolePrompt }
+            : {}),
         };
         if (typeof src.profileId === "string") {
           return {
@@ -708,6 +711,7 @@ export function createCustomRole(
     provider: provider?.provider ?? "",
     model,
     whenToUse: "",
+    rolePrompt: "",
   };
 }
 
@@ -923,6 +927,31 @@ function assistValidationOk(job: AssistJobView): boolean {
   return job.validation.ok && job.validation.errors.length === 0;
 }
 
+/** Reads the measured content height from RN / RNW onContentSizeChange events. */
+function readContentSizeHeight(event: unknown): number | null {
+  if (!event || typeof event !== "object") return null;
+  const source = event as {
+    nativeEvent?: { contentSize?: { height?: unknown } };
+    contentSize?: { height?: unknown };
+  };
+  const height =
+    source.nativeEvent?.contentSize?.height ?? source.contentSize?.height;
+  if (typeof height !== "number" || !Number.isFinite(height) || height <= 0) {
+    return null;
+  }
+  return Math.ceil(height);
+}
+
+/** Clamps a measured multiline height to the configured min/max bounds. */
+function clampMultilineHeight(
+  measured: number | null,
+  minHeight: number,
+  maxHeight: number,
+): number {
+  if (measured === null) return minHeight;
+  return Math.min(Math.max(measured, minHeight), maxHeight);
+}
+
 export function TeamsScreen({ theme, layout }: PluginScreenProps) {
   const { t, locale: rawLocale } = useTranslation(messages);
   const locale = resolveUiLocale(rawLocale);
@@ -1029,6 +1058,10 @@ export function TeamsScreen({ theme, layout }: PluginScreenProps) {
   const effectiveHeight =
     windowHeight > 0 ? windowHeight : layout.compact ? 844 : 900;
   const compact = effectiveWidth < 720;
+  const whenToUseMinHeight = compact ? 64 : 58;
+  const whenToUseMaxHeight = compact ? 160 : 200;
+  const rolePromptMinHeight = compact ? 132 : 120;
+  const rolePromptMaxHeight = compact ? 280 : 340;
   const horizontalPad = compact ? 6 : 16;
   const workbenchGap = compact ? 8 : 14;
   const leftWidth = compact
@@ -1051,6 +1084,15 @@ export function TeamsScreen({ theme, layout }: PluginScreenProps) {
   const [assistState, setAssistState] = useState<AssistState>({
     phase: "idle",
   });
+  // Measured multiline heights live at the screen level: the test harness
+  // re-renders nested function components with fresh hooks, and RNW only
+  // reports content size on mount and on edits.
+  const [whenToUseHeight, setWhenToUseHeight] = useState<number | null>(null);
+  const [rolePromptHeight, setRolePromptHeight] = useState<number | null>(null);
+  const resetMultilineHeights = () => {
+    setWhenToUseHeight(null);
+    setRolePromptHeight(null);
+  };
 
   const lastSavedRef = useRef<string | null>(null);
   const revisionRef = useRef<string | null>(null);
@@ -1096,6 +1138,7 @@ export function TeamsScreen({ theme, layout }: PluginScreenProps) {
     setSelectedTeamIndex(0);
     setSelectedRoleIndex(0);
     setCustomModelOpen(false);
+    resetMultilineHeights();
   }, [teamsQuery.data]);
 
   // Debounced autosave of the full flat teams list. Only the server's response
@@ -1225,6 +1268,7 @@ export function TeamsScreen({ theme, layout }: PluginScreenProps) {
     setSelectedTeamIndex(nextTeamIndex);
     setSelectedRoleIndex(nextRoleIndex);
     setCustomModelOpen(false);
+    resetMultilineHeights();
   };
 
   const reloadAll = async () => {
@@ -1314,8 +1358,10 @@ export function TeamsScreen({ theme, layout }: PluginScreenProps) {
       ...(role.host ? { host: role.host } : {}),
       profileId: preferredProfileId,
       whenToUse: role.whenToUse,
+      rolePrompt: role.rolePrompt ?? "",
     }));
     setCustomModelOpen(false);
+    setRolePromptHeight(null);
   };
 
   const switchRoleToDirect = () => {
@@ -1341,20 +1387,24 @@ export function TeamsScreen({ theme, layout }: PluginScreenProps) {
       provider: provider?.provider ?? "",
       model: provider?.models[0]?.id ?? "",
       whenToUse: role.whenToUse,
+      rolePrompt: role.rolePrompt ?? "",
     }));
     setCustomModelOpen(false);
+    setRolePromptHeight(null);
   };
 
   const selectTeam = (index: number) => {
     setSelectedTeamIndex(index);
     setSelectedRoleIndex(0);
     setCustomModelOpen(false);
+    resetMultilineHeights();
   };
 
   const selectRole = (index: number) => {
     setSelectedRoleIndex(index);
     setActiveDetailView("role");
     setCustomModelOpen(false);
+    resetMultilineHeights();
   };
 
   const handleRootLayout = (event: LayoutChangeEvent) => {
@@ -1412,6 +1462,7 @@ export function TeamsScreen({ theme, layout }: PluginScreenProps) {
     setSelectedRoleIndex(nextRoles.length - 1);
     setActiveDetailView("role");
     setCustomModelOpen(false);
+    resetMultilineHeights();
   };
 
   const handleAddTeam = () => {
@@ -1442,6 +1493,7 @@ export function TeamsScreen({ theme, layout }: PluginScreenProps) {
     setSelectedRoleIndex(0);
     setCustomModelOpen(false);
     setMenuOpen(false);
+    resetMultilineHeights();
   };
 
   const handleCloneTeam = () => {
@@ -1471,6 +1523,7 @@ export function TeamsScreen({ theme, layout }: PluginScreenProps) {
     setSelectedRoleIndex(0);
     setCustomModelOpen(false);
     setMenuOpen(false);
+    resetMultilineHeights();
   };
 
   const handleDeleteTeam = (teamIndex: number) => {
@@ -1484,6 +1537,7 @@ export function TeamsScreen({ theme, layout }: PluginScreenProps) {
     setSelectedRoleIndex(0);
     setCustomModelOpen(false);
     setConfirmState(null);
+    resetMultilineHeights();
   };
 
   const handleDeleteRole = (roleIndex: number) => {
@@ -1507,6 +1561,7 @@ export function TeamsScreen({ theme, layout }: PluginScreenProps) {
     setSelectedRoleIndex(nextRoleIndex);
     setCustomModelOpen(false);
     setConfirmState(null);
+    resetMultilineHeights();
   };
 
   const handleResetDefaults = () => {
@@ -1522,6 +1577,7 @@ export function TeamsScreen({ theme, layout }: PluginScreenProps) {
     setCustomModelOpen(false);
     setAutoSaveStatus({ kind: "idle" });
     setConfirmState(null);
+    resetMultilineHeights();
   };
 
   const handleConfirm = () => {
@@ -3634,8 +3690,92 @@ export function TeamsScreen({ theme, layout }: PluginScreenProps) {
                       updateRole({ whenToUse: value })
                     }
                     placeholder={t("teamWorkbench.whenToUsePlaceholder")}
-                    style={inputStyle}
+                    multiline
+                    onContentSizeChange={(event) => {
+                      const measured = readContentSizeHeight(event);
+                      if (measured === null) return;
+                      setWhenToUseHeight((previous) =>
+                        previous === measured ? previous : measured,
+                      );
+                    }}
+                    style={{
+                      ...inputStyle,
+                      height: clampMultilineHeight(
+                        whenToUseHeight,
+                        whenToUseMinHeight,
+                        whenToUseMaxHeight,
+                      ),
+                      minHeight: whenToUseMinHeight,
+                      maxHeight: whenToUseMaxHeight,
+                      textAlignVertical: "top",
+                    }}
                   />
+                </View>
+
+                <View style={fieldBlockStyle}>
+                  <Text style={fieldLabelStyle}>
+                    {t("teamWorkbench.rolePromptLabel")}
+                  </Text>
+                  {isProfileRole ? (
+                    <Text
+                      testID="teams-role-prompt-profile-note"
+                      style={{
+                        color: mutedText,
+                        fontSize: smallFont,
+                        lineHeight: smallFont * 1.35,
+                        flexShrink: 1,
+                        padding: compact ? 8 : 10,
+                        borderRadius: 8,
+                        borderWidth: 1,
+                        borderColor: theme.colors.border,
+                        backgroundColor: theme.colors.surface2,
+                      }}
+                    >
+                      {t("teamWorkbench.rolePromptProfileNote")}
+                    </Text>
+                  ) : (
+                    <>
+                      <TextInput
+                        testID="teams-role-prompt"
+                        accessibilityLabel={t("teamWorkbench.rolePromptLabel")}
+                        value={selectedRole.rolePrompt ?? ""}
+                        onChangeText={(value) =>
+                          updateRole({ rolePrompt: value })
+                        }
+                        placeholder={t("teamWorkbench.rolePromptPlaceholder")}
+                        multiline
+                        onContentSizeChange={(event) => {
+                          const measured = readContentSizeHeight(event);
+                          if (measured === null) return;
+                          setRolePromptHeight((previous) =>
+                            previous === measured ? previous : measured,
+                          );
+                        }}
+                        style={{
+                          ...inputStyle,
+                          height: clampMultilineHeight(
+                            rolePromptHeight,
+                            rolePromptMinHeight,
+                            rolePromptMaxHeight,
+                          ),
+                          minHeight: rolePromptMinHeight,
+                          maxHeight: rolePromptMaxHeight,
+                          textAlignVertical: "top",
+                        }}
+                      />
+                      <Text
+                        testID="teams-role-prompt-hint"
+                        style={{
+                          color: mutedText,
+                          fontSize: smallFont,
+                          lineHeight: smallFont * 1.35,
+                          flexShrink: 1,
+                        }}
+                      >
+                        {t("teamWorkbench.rolePromptHint")}
+                      </Text>
+                    </>
+                  )}
                 </View>
 
                 {currentTeam !== null && currentTeam.roles.length > 1 ? (

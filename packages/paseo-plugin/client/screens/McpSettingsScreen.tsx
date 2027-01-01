@@ -4,7 +4,14 @@ import { useSettings, useTranslation, type PluginSurfaceProps } from "@getpaseo/
 import { ActionButton, ErrorBanner, ScrollView, TextInput } from "../ui-kit.js";
 import { DraftNumericInput } from "../components/DraftNumericInput.js";
 import { messages } from "../i18n.js";
-import { DEFAULT_MCP_SETTINGS, mcpSettingsDefinition } from "../../shared/mcp-settings.js";
+import {
+  DEFAULT_MCP_SETTINGS,
+  MAX_CAPTAIN_KEEPALIVE_INTERVAL_SEC,
+  MAX_SHARED_NOTE_MAX_BYTES,
+  MIN_CAPTAIN_KEEPALIVE_INTERVAL_SEC,
+  MIN_SHARED_NOTE_MAX_BYTES,
+  mcpSettingsDefinition,
+} from "../../shared/mcp-settings.js";
 
 /** Global daemon settings. No team selector or per-role network fields belong here. */
 export function McpSettingsScreen({ theme, layout }: PluginSurfaceProps) {
@@ -12,12 +19,20 @@ export function McpSettingsScreen({ theme, layout }: PluginSurfaceProps) {
   const settings = useSettings(mcpSettingsDefinition);
   const [host, setHost] = useState(DEFAULT_MCP_SETTINGS.mcpAdvertiseHost);
   const [port, setPort] = useState<number>(DEFAULT_MCP_SETTINGS.mcpPort);
+  const [sharedNoteMaxBytes, setSharedNoteMaxBytes] = useState<number>(
+    DEFAULT_MCP_SETTINGS.sharedNoteMaxBytes,
+  );
+  const [captainKeepaliveIntervalSec, setCaptainKeepaliveIntervalSec] = useState<number>(
+    DEFAULT_MCP_SETTINGS.captainKeepaliveIntervalSec,
+  );
   const [hostError, setHostError] = useState(false);
 
   useEffect(() => {
     if (settings.status !== "ready") return;
     setHost(settings.values.mcpAdvertiseHost);
     setPort(settings.values.mcpPort);
+    setSharedNoteMaxBytes(settings.values.sharedNoteMaxBytes);
+    setCaptainKeepaliveIntervalSec(settings.values.captainKeepaliveIntervalSec);
     setHostError(false);
   }, [settings.status, settings.status === "ready" ? settings.revision : ""]);
 
@@ -34,6 +49,8 @@ export function McpSettingsScreen({ theme, layout }: PluginSurfaceProps) {
         ...settings.values,
         mcpAdvertiseHost: trimmed,
         mcpPort: port,
+        sharedNoteMaxBytes,
+        captainKeepaliveIntervalSec,
       },
       settings.revision,
     );
@@ -43,6 +60,8 @@ export function McpSettingsScreen({ theme, layout }: PluginSurfaceProps) {
     if (ok) {
       setHost(DEFAULT_MCP_SETTINGS.mcpAdvertiseHost);
       setPort(DEFAULT_MCP_SETTINGS.mcpPort);
+      setSharedNoteMaxBytes(DEFAULT_MCP_SETTINGS.sharedNoteMaxBytes);
+      setCaptainKeepaliveIntervalSec(DEFAULT_MCP_SETTINGS.captainKeepaliveIntervalSec);
       setHostError(false);
     }
   };
@@ -107,6 +126,58 @@ export function McpSettingsScreen({ theme, layout }: PluginSurfaceProps) {
           allowEmpty={false}
           inputTestID="baton-mcp-port"
         />
+        <View style={{ gap: 4 }}>
+          <DraftNumericInput
+            theme={theme}
+            layout={layout}
+            label={t("settings.sharedNoteMaxBytesLabel")}
+            value={sharedNoteMaxBytes}
+            onChange={(next) =>
+              setSharedNoteMaxBytes(next ?? DEFAULT_MCP_SETTINGS.sharedNoteMaxBytes)
+            }
+            min={MIN_SHARED_NOTE_MAX_BYTES}
+            max={MAX_SHARED_NOTE_MAX_BYTES}
+            integer
+            allowEmpty={false}
+            inputTestID="baton-shared-note-max-bytes"
+          />
+          <Text
+            style={{
+              color: theme.colors.foregroundMuted,
+              fontSize: theme.fontSize?.sm ?? 12,
+              lineHeight: (theme.fontSize?.sm ?? 12) * 1.35,
+            }}
+          >
+            {t("settings.sharedNoteMaxBytesHint")}
+          </Text>
+        </View>
+        <View style={{ gap: 4 }}>
+          <DraftNumericInput
+            theme={theme}
+            layout={layout}
+            label={t("settings.captainKeepaliveIntervalLabel")}
+            value={captainKeepaliveIntervalSec}
+            onChange={(next) =>
+              setCaptainKeepaliveIntervalSec(
+                next ?? DEFAULT_MCP_SETTINGS.captainKeepaliveIntervalSec,
+              )
+            }
+            min={MIN_CAPTAIN_KEEPALIVE_INTERVAL_SEC}
+            max={MAX_CAPTAIN_KEEPALIVE_INTERVAL_SEC}
+            integer
+            allowEmpty={false}
+            inputTestID="baton-captain-keepalive-interval-sec"
+          />
+          <Text
+            style={{
+              color: theme.colors.foregroundMuted,
+              fontSize: theme.fontSize?.sm ?? 12,
+              lineHeight: (theme.fontSize?.sm ?? 12) * 1.35,
+            }}
+          >
+            {t("settings.captainKeepaliveIntervalHint")}
+          </Text>
+        </View>
         <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
           <ActionButton
             testID="baton-mcp-save"
