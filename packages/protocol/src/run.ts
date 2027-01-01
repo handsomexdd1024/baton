@@ -194,7 +194,8 @@ export const RunStateSchema = z.object({
   modeLocked: z.boolean().default(true),
   enabledRoles: z.array(z.string().min(1)).default([]),
   /**
-   * Launch-time frozen role-to-skill allowlist mask (keyed by role family id).
+   * Launch-time frozen role-to-skill allowlist mask (keyed by role family id;
+   * values are canonical skill directory `id`s).
    * Missing role key or empty array `[]` means 0 skills mounted; never allow-all.
    */
   roleSkillMask: RoleSkillMaskSchema.optional(),

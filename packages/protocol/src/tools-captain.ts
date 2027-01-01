@@ -34,7 +34,7 @@ export const NewTaskInputSchema = z
     outOfScope: z.array(z.string()).default([]),
     acceptance: z.array(z.string()).default([]),
     verifyCommands: z.array(z.string()).default([]),
-    /** Optional per-task skill narrow-down subset (intersects with role allowed skills). */
+    /** Optional per-task skill id narrow-down subset (canonical directory `id`s; intersects with role allowed skills). */
     skills: z.array(z.string().min(1)).optional(),
     isolation: TaskIsolationSchema.optional(),
     reviewedTaskId: z.string().optional(),
@@ -110,7 +110,7 @@ export const OrchRunCreateInputSchema = z.object({
   runOverlay: RunOverlaySchema.optional(),
   integrationSmokeCommands: z.array(z.string()).optional(),
   enabledRoles: z.array(z.string().min(1)).optional(),
-  /** Optional launch-time role-to-skill allowlist mask override; empty/omitted means 0 skills. */
+  /** Optional launch-time role-to-skill id allowlist mask override; empty/omitted means 0 skills. */
   roleSkillMask: RoleSkillMaskSchema.optional(),
   testAuthorExempt: z.boolean().optional(),
 });

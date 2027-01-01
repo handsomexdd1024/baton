@@ -11,7 +11,9 @@ import {
 } from "@baton/core";
 import {
   isTerminalRunStatus,
+  resolveEffectiveReviewPolicy,
   teamKey,
+  validateReviewPolicyForTopology,
   validateTeamName,
   type ConfigPatchOp,
   type ConfigProposePatchInput,
@@ -46,6 +48,7 @@ import {
 } from "../shared/settings.js";
 import { deriveStaticFinalReviewStatus } from "../shared/ui-contracts.js";
 import {
+  CAPTAIN_ENABLED_ROLES_METADATA_KEY,
   CatalogProfileSchema,
   orchApprovalResolveRpc,
   orchCaptainCreateRpc,
@@ -1424,6 +1427,76 @@ export function registerOrchestratorRpcHandlers(
       (effectiveTeamId ? wsPolicyOverrides[effectiveTeamId] : undefined) ??
       workspaceTeam?.topology.reviewPolicy ??
       selectedTeam?.reviewPolicy;
+    const resolvedTopologyForMask =
+      workspaceTeam?.topology ??
+      selectedTeam ??
+      (!requestedTeamName ? defaultTeam : undefined);
+    let normalizedEnabledRoles: string[] | undefined;
+    if (input.enabledRoles !== undefined) {
+      const cleaned = [
+        ...new Set(
+          input.enabledRoles
+            .map((role) => role.trim())
+            .filter((role) => role.length > 0),
+        ),
+      ];
+      if (mode === "none") {
+        if (cleaned.length > 0) {
+          throw rpcError(
+            "ERR_CONTRACT_VIOLATION",
+            `Launch enabledRoles cannot be non-empty in mode "${mode}"`,
+          );
+        }
+        normalizedEnabledRoles = [];
+      } else {
+        if (cleaned.length === 0) {
+          throw rpcError(
+            "ERR_CONTRACT_VIOLATION",
+            `Launch enabledRoles must contain at least one role in mode "${mode}"`,
+          );
+        }
+        if (resolvedTopologyForMask) {
+          const topologyRoleIds = new Set(
+            resolvedTopologyForMask.roles.map((role) => role.id),
+          );
+          const unsupportedRoles = cleaned.filter(
+            (roleId) => !topologyRoleIds.has(roleId),
+          );
+          if (unsupportedRoles.length > 0) {
+            throw rpcError(
+              "ERR_CONTRACT_VIOLATION",
+              `Launch enabledRoles are outside the selected team topology: ${unsupportedRoles.join(", ")}`,
+            );
+          }
+          if (
+            (mode === "team" || mode === "contract") &&
+            effectiveReviewPolicy
+          ) {
+            const policyIssues = validateReviewPolicyForTopology(
+              resolveEffectiveReviewPolicy(
+                effectiveReviewPolicy,
+                resolvedTopologyForMask.roles,
+              ),
+              resolvedTopologyForMask,
+              { modes: [mode], enabledRolesMask: cleaned },
+            );
+            if (policyIssues.length > 0) {
+              const describeIssue = (
+                item: (typeof policyIssues)[number],
+              ): string =>
+                item.code === "allowed_roles_empty"
+                  ? `${item.gate} requires at least one allowed review role when quorum=${item.required}`
+                  : `${item.gate} requires total review concurrency >= ${item.required} in mode "${item.mode}" (available: ${item.available})`;
+              throw rpcError(
+                "ERR_CONTRACT_VIOLATION",
+                `Invalid enabledRoles for reviewPolicy (${mode}): ${policyIssues.map(describeIssue).join("; ")}`,
+              );
+            }
+          }
+        }
+        normalizedEnabledRoles = cleaned;
+      }
+    }
     let title = input.title?.trim() || "";
     if (!title) {
       let existingAgents: ReadonlyArray<ExistingCaptainLike> = [];
@@ -1469,6 +1542,9 @@ export function registerOrchestratorRpcHandlers(
         ...(teamName ? { "orchestrator.team": teamName } : {}),
         "orchestrator.mode": mode,
         "orchestrator.gate": gate,
+        ...(normalizedEnabledRoles !== undefined
+          ? { [CAPTAIN_ENABLED_ROLES_METADATA_KEY]: normalizedEnabledRoles }
+          : {}),
         ...(effectiveReviewPolicy
           ? { "orchestrator.reviewPolicy": effectiveReviewPolicy }
           : {}),
@@ -2645,7 +2721,8 @@ export function registerOrchestratorRpcHandlers(
   server.handle(orchSkillsListRpc, async (_input, context) => {
     capturing(context);
     // Phase 1 minimal compilable stub; Phase 2 resolves workspace repoRoot and
-    // calls `discoverSkills({ repoRoot, homeDir })`, projecting safe summaries.
+    // calls `discoverSkills({ repoRoot, configDir, homeDir })`, mapping via
+    // `toPublicSkillSummary` to `{ id, name, description, scope, files }` (no absolute paths).
     return { skills: [] };
   });
 

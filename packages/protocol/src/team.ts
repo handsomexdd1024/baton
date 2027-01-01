@@ -124,7 +124,8 @@ export const RolePermissionsSchema = z.enum(["read-only", "write"]);
 export type RolePermissions = z.infer<typeof RolePermissionsSchema>;
 
 /**
- * Per-role skill allowlist map keyed by role id (or role family id).
+ * Per-role skill id allowlist map keyed by role id (or role family id).
+ * Values are canonical skill directory identifiers (`id`, matching `DiscoveredSkill.id`).
  * Missing role key or empty array `[]` both mean 0 skills mounted; never allow-all.
  */
 export const RoleSkillMaskSchema = z.record(
@@ -396,7 +397,7 @@ export const TeamRoleSchema = z
     whenToUse: z.string(),
     rolePrompt: z.string().optional(),
     /**
-     * Explicit skill allowlist mounted for this role.
+     * Explicit skill id allowlist mounted for this role (canonical directory `id`s).
      * IMPORTANT: Both unset (`undefined`) and empty array (`[]`) mean 0 skills
      * mounted — NEVER interpret omitted or empty as allow-all.
      * 未设置或空数组 [] 均代表挂载 0 个 Skill，严禁解释为全部放行。

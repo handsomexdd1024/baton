@@ -112,10 +112,11 @@ export interface LogicalTeamSummary {
 export type SkillScopeSummary = "repo" | "global";
 
 export interface DiscoveredSkillSummary {
+  readonly id: string;
   readonly name: string;
   readonly description: string;
   readonly scope: SkillScopeSummary;
-  readonly source: string;
+  readonly files: ReadonlyArray<string>;
 }
 
 export interface HostAgentProfileSummary {

@@ -45,6 +45,7 @@ import {
   isRoleAllowedForReview,
   isWorkspaceWriterKind,
   issueLease,
+  readAuthorizedSkillFile,
   recordCommLog,
   recordSharedNoteMeta,
   redactLogString,
@@ -58,6 +59,8 @@ import {
   resolveRoleFamily,
   resolveTeamRole,
   ROLE_UNRESOLVED_REASON,
+  type PublicSkillSummary,
+  type ReadAuthorizedSkillFileResult,
 } from "@baton/core";
 import {
   computeArtifactBundleDigest,
@@ -3191,14 +3194,36 @@ const MEMBER_ACTION_SIGNATURES: Readonly<
   },
   member_skill: {
     list: '{ action:"list", runId }',
-    read: '{ action:"read", runId, name, file? }',
+    read: '{ action:"read", runId, id, file? }',
   },
 };
 
 /**
+ * Frozen path-redacted output contract for `member_skill(action="list")`.
+ * Contains ONLY authorized skill summaries (`{ id, name, description, scope, files }`);
+ * NEVER includes server-side `dirPath` or `skillFilePath`.
+ */
+export type MemberSkillListResult = {
+  readonly runId: string;
+  readonly role: string;
+  readonly skills: readonly PublicSkillSummary[];
+};
+
+/**
+ * Frozen path-redacted output contract for `member_skill(action="read")`.
+ * Contains ONLY `{ runId, role, id, name, scope, file, content, bytes, truncated }`;
+ * NEVER includes server-side `dirPath` or `skillFilePath`.
+ */
+export type MemberSkillReadResult = ReadAuthorizedSkillFileResult & {
+  readonly runId: string;
+  readonly role: string;
+};
+
+/**
  * Phase 1 minimal compilable stub for `member_skill` (list | read).
- * Phase 2 wires `discoverSkills` and zero-trust `readAuthorizedSkillFile`
- * realpath sandbox enforcement using the run's repoRoot & active task intersection.
+ * Phase 2 wires `discoverSkills({ repoRoot: state.repoRoot })` filtered strictly
+ * to `allowedSkills` by `skill.id` and projected via `toPublicSkillSummary`, and
+ * completes disk/realpath sandbox enforcement inside `readAuthorizedSkillFile`.
  */
 async function handleSkill(
   engine: OrchestratorEngine,
@@ -3230,40 +3255,32 @@ async function handleSkill(
   const allowedSkills = intersectTaskSkills(roleAllowed, activeTask?.skills);
 
   if (input.action === "list") {
-    // Phase 2 populates discovered skill metadata (name/description/scope/source)
-    // strictly filtered to `allowedSkills`.
-    return success({
+    // Phase 2 populates discovered skill summaries (`toPublicSkillSummary`)
+    // strictly filtered to `allowedSkills` by `skill.id` (no dirPath/skillFilePath).
+    const payload: MemberSkillListResult = {
       runId: input.runId,
       role: caller.role,
       skills: [],
-      allowedSkills,
-    });
+    };
+    return success(payload);
   }
 
-  const requestedName = input.name.trim();
-  if (!allowedSkills.includes(requestedName)) {
-    return fail(
-      "ERR_SKILL_MASKED",
-      `Skill "${input.name}" is not authorized for role "${caller.role}"`,
-      {
-        runId: input.runId,
-        role: caller.role,
-        skill: input.name,
-        allowedSkills,
-      },
-    );
+  const readRes = await readAuthorizedSkillFile({
+    id: input.id,
+    file: input.file,
+    allowedSkills,
+    discoverOptions: { repoRoot: state.repoRoot },
+  });
+  if (!readRes.ok) {
+    return fail(readRes.error.code, readRes.error.message, readRes.error.details);
   }
 
-  return fail(
-    "ERR_NOT_FOUND",
-    `Skill "${requestedName}" sandbox reader is not wired yet (Phase 1 stub)`,
-    {
-      runId: input.runId,
-      role: caller.role,
-      skill: requestedName,
-      ...(input.file ? { file: input.file } : {}),
-    },
-  );
+  const payload: MemberSkillReadResult = {
+    runId: input.runId,
+    role: caller.role,
+    ...readRes.value,
+  };
+  return success({ ...payload });
 }
 
 function buildMemberSchemaViolation(
@@ -3375,7 +3392,7 @@ export async function routeMemberTool(
     default:
       return fail("ERR_PERMISSION_DENIED", `Tool "${name}" is not a member tool`);
   }
-  const inp = parsed.data as { runId?: string; action?: string; taskId?: string; attemptId?: string; kind?: string; key?: string; name?: string; file?: string };
+  const inp = parsed.data as { runId?: string; action?: string; taskId?: string; attemptId?: string; kind?: string; key?: string; id?: string; file?: string };
   if (result.isError) {
     const errorPayload = result.data as {
       code: string;
@@ -3406,7 +3423,8 @@ export async function routeMemberTool(
         role !== undefined &&
         state.members[role]?.state !== "retired" &&
         errorPayload.code !== "ERR_LEASE_REVOKED" &&
-        errorPayload.code !== "ERR_PERMISSION_DENIED"
+        errorPayload.code !== "ERR_PERMISSION_DENIED" &&
+        errorPayload.code !== "ERR_SKILL_MASKED"
           ? state
           : null;
       const callerInfo: RemediationCaller = {

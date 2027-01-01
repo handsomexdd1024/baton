@@ -165,8 +165,8 @@ export const TaskContractSchema = z.object({
   acceptance: z.array(z.string()).default([]),
   verifyCommands: z.array(z.string()).default([]),
   /**
-   * Optional per-task skill narrow-down list. Intersects with the role's
-   * allowed skills and can never expand beyond the role's mask.
+   * Optional per-task skill id narrow-down list (canonical directory `id`s).
+   * Intersects with the role's allowed skills and can never expand beyond the role's mask.
    */
   skills: z.array(z.string().min(1)).optional(),
   isolation: TaskIsolationSchema.default("worktree"),

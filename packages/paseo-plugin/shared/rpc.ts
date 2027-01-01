@@ -623,13 +623,16 @@ export const orchNoteReadRpc = defineRpc({
   output: OrchNoteReadOutputSchema,
 });
 
+/** Agent metadata key storing the launch-validated `enabledRoles` mask on Captain sessions. */
+export const CAPTAIN_ENABLED_ROLES_METADATA_KEY = "orchestrator.enabledRoles";
+
 export const OrchCaptainCreateInputSchema = z.object({
   workspaceId: z.string().min(1).optional(),
   teamName: z.string().min(1).optional(),
   mode: RunModeSchema.optional(),
   gate: HumanGateSchema.optional(),
   reviewPolicy: ReviewPolicySchema.optional(),
-  /** Optional launch-time role-family mask forwarded to session preset binding & orch_run(create). */
+  /** Optional launch-time role-family mask validated & stored at `metadata[CAPTAIN_ENABLED_ROLES_METADATA_KEY]`. */
   enabledRoles: z.array(z.string().min(1)).optional(),
   profileId: z.string().min(1).optional(),
   provider: z.string().min(1).optional(),
@@ -748,11 +751,16 @@ export const orchLogsClearRpc = defineRpc({
 export const SkillScopeSchema = z.enum(["repo", "global"]);
 export type SkillScope = z.infer<typeof SkillScopeSchema>;
 
+/**
+ * Redacted public skill summary returned by `orch.skills.list`.
+ * Never exposes server-side absolute paths (`dirPath`, `skillFilePath`).
+ */
 export const DiscoveredSkillSchema = z.object({
+  id: z.string().min(1),
   name: z.string().min(1),
   description: z.string().default(""),
   scope: SkillScopeSchema,
-  source: z.string().min(1),
+  files: z.array(z.string().min(1)).default([]),
 });
 export type DiscoveredSkill = z.infer<typeof DiscoveredSkillSchema>;
 

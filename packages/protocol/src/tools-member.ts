@@ -111,7 +111,8 @@ export const MemberSkillInputSchema = z.discriminatedUnion("action", [
   z.object({
     action: z.literal("read"),
     runId: z.string().min(1),
-    name: z.string().min(1),
+    /** Canonical skill directory identifier (`id`), matching `member_skill(list)` and role/task allowlists. */
+    id: z.string().min(1),
     file: z.string().min(1).optional(),
   }),
 ]);

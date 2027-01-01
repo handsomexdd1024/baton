@@ -86,6 +86,6 @@ export const MEMBER_TOOL_METADATA: Readonly<
   member_skill: {
     title: "Member Skills / 授权技能读取",
     description:
-      "List skills authorized for your current role/task or read an authorized skill's SKILL.md or companion file inside its sandboxed directory. 列出当前角色/任务获授权的 Skill 或在沙盒内读取已授权 Skill 的 SKILL.md 及附属文件。 Actions: list{runId} | read{runId,name,file?}.",
+      "List skills authorized for your current role/task or read an authorized skill's SKILL.md or companion file inside its sandboxed directory by skill id. 列出当前角色/任务获授权的 Skill 或按 skill id 在沙盒内读取已授权 Skill 的 SKILL.md 及附属文件。 Actions: list{runId} | read{runId,id,file?}.",
   },
 };
