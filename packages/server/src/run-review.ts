@@ -43,6 +43,7 @@ export interface FinalReviewProgress {
   passedMemberIds: string[];
   passedRoles: string[];
   rejectedOrNeedsRevisionCount: number;
+  blockingReviewTaskIds: string[];
   activeReviewTaskIds: string[];
   latestReviewTaskId: string | null;
   latestReviewStatus: TaskContract["status"] | null;
@@ -114,6 +115,7 @@ export function summarizeFinalReviewProgress(params: {
       passedMemberIds: [],
       passedRoles: [],
       rejectedOrNeedsRevisionCount: 0,
+      blockingReviewTaskIds: [],
       activeReviewTaskIds,
       latestReviewTaskId: latest?.id ?? null,
       latestReviewStatus: latest?.status ?? null,
@@ -124,10 +126,16 @@ export function summarizeFinalReviewProgress(params: {
   // Group done verdicts matching the current target tree/HEAD by distinct member instance.
   // Keeping each member's latest verdict prevents duplicate passes from the same member
   // from satisfying quorum=2, and any new commit/tree hash automatically invalidates prior passes.
-  const latestByMember = new Map<
-    string,
-    { verdict: "pass" | "needs_revision" | "reject"; role: string; submittedAt: number }
-  >();
+  interface LatestVerdictEntry {
+    taskId: string;
+    createdAt: number;
+    after: string[];
+    memberKey: string;
+    role: string;
+    verdict: "pass" | "needs_revision" | "reject";
+    submittedAt: number;
+  }
+  const latestByMember = new Map<string, LatestVerdictEntry>();
   for (const task of reviews) {
     if (task.status !== "done" || !task.verdict) continue;
     if (!isRoleAllowedForReview(state, task.verdict.reviewerRole, scope)) continue;
@@ -140,24 +148,48 @@ export function summarizeFinalReviewProgress(params: {
     const prev = latestByMember.get(memberKey);
     if (!prev || task.verdict.submittedAt >= prev.submittedAt) {
       latestByMember.set(memberKey, {
-        verdict: task.verdict.verdict,
+        taskId: task.id,
+        createdAt: task.createdAt,
+        after: [...(task.after ?? [])],
+        memberKey,
         role: task.verdict.reviewerRole,
+        verdict: task.verdict.verdict,
         submittedAt: task.verdict.submittedAt,
       });
     }
   }
 
+  const entries = [...latestByMember.values()];
+  // A non-pass verdict is superseded only by a sequential follow-up pass from a
+  // DIFFERENT member instance of the SAME reviewer role on the same target. This
+  // allows a fresh re-review instance to clear an earlier needs_revision, while
+  // a concurrent sibling in a quorum=2 batch (created before the prior verdict
+  // was submitted and not chained via `after`) or a different-role reviewer can
+  // never override it.
+  const isSuperseded = (entry: LatestVerdictEntry): boolean =>
+    entry.verdict !== "pass" &&
+    entries.some(
+      (candidate) =>
+        candidate.verdict === "pass" &&
+        candidate.memberKey !== entry.memberKey &&
+        candidate.role === entry.role &&
+        candidate.submittedAt >= entry.submittedAt &&
+        (candidate.createdAt >= entry.submittedAt ||
+          candidate.after.includes(entry.taskId)),
+    );
+
   const passedMemberIds: string[] = [];
   const passedRoles: string[] = [];
-  let rejectedOrNeedsRevisionCount = 0;
-  for (const [memberKey, entry] of latestByMember.entries()) {
+  const blockingReviewTaskIds: string[] = [];
+  for (const entry of entries) {
     if (entry.verdict === "pass") {
-      passedMemberIds.push(memberKey);
+      passedMemberIds.push(entry.memberKey);
       passedRoles.push(entry.role);
-    } else {
-      rejectedOrNeedsRevisionCount += 1;
+    } else if (!isSuperseded(entry)) {
+      blockingReviewTaskIds.push(entry.taskId);
     }
   }
+  const rejectedOrNeedsRevisionCount = blockingReviewTaskIds.length;
 
   const satisfied =
     rejectedOrNeedsRevisionCount === 0 && passedMemberIds.length >= quorum;
@@ -170,6 +202,7 @@ export function summarizeFinalReviewProgress(params: {
     passedMemberIds,
     passedRoles,
     rejectedOrNeedsRevisionCount,
+    blockingReviewTaskIds,
     activeReviewTaskIds,
     latestReviewTaskId: latest?.id ?? null,
     latestReviewStatus: latest?.status ?? null,
@@ -224,13 +257,17 @@ export function inspectFinalReviewGate(params: {
     progress.allowedRoles.length > 0
       ? progress.allowedRoles.join(", ")
       : "reviewer";
+  const blockingText =
+    progress.blockingReviewTaskIds.length > 0
+      ? ` Unsuperseded non-pass verdict(s) from review task(s) [${progress.blockingReviewTaskIds.join(", ")}] still block final review approval; a sequential same-role re-review pass on the same target (or a new target) is required.`
+      : "";
   return {
     code: "ERR_REVIEW_GATE_PENDING",
     message:
       progress.quorum === 2
         ? `Cannot ${verb} run "${state.runId}" before ${progress.quorum} independent final reviews pass (${progress.passedCount}/${progress.quorum} passed on current target)`
         : `Cannot ${verb} run "${state.runId}" before ${progress.quorum} current full-scope review passes`,
-    hint: `Current ReviewPolicy requires ${progress.quorum} independent pass verdict(s) on the current target from allowedRoles [${rolesText}].`,
+    hint: `Current ReviewPolicy requires ${progress.quorum} independent pass verdict(s) on the current target from allowedRoles [${rolesText}].${blockingText}`,
     nextSteps: [
       `Dispatch ${Math.max(1, progress.quorum - progress.passedCount)} final review task(s) with kind="review", reviewScope="${scope}", and role in [${rolesText}].`,
       "Ensure each required reviewer submits member_verdict(verdict=\"pass\") against the current target HEAD/treeHash.",
@@ -242,6 +279,8 @@ export function inspectFinalReviewGate(params: {
       quorum: progress.quorum,
       passedCount: progress.passedCount,
       remainingCount: Math.max(0, progress.quorum - progress.passedCount),
+      rejectedOrNeedsRevisionCount: progress.rejectedOrNeedsRevisionCount,
+      blockingReviewTaskIds: progress.blockingReviewTaskIds,
       passedRoles: progress.passedRoles,
       allowedRoles: progress.allowedRoles,
       targetHead,

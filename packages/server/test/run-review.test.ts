@@ -9,8 +9,12 @@ import {
   commitFile,
   createTempGitRepo,
 } from "../../isolation/test/helpers.js";
-import { TaskContractSchema, type TaskContract, type RunMode } from "@baton/protocol";
-import { computeFinalReviewTarget, inspectFinalReviewGate } from "../src/run-review.js";
+import { TaskContractSchema, type AgentRef, type TaskContract, type RunMode } from "@baton/protocol";
+import {
+  computeFinalReviewTarget,
+  inspectFinalReviewGate,
+  summarizeFinalReviewProgress,
+} from "../src/run-review.js";
 
 const NOW = 1_735_300_000_000;
 
@@ -29,6 +33,10 @@ function makeWriteTask(): TaskContract {
   });
 }
 
+function reviewerRef(agentId: string): AgentRef {
+  return { hostId: "local", workspaceId: "ws-main", agentId };
+}
+
 function makeReview(overrides: {
   id: string;
   scope: "task" | "run" | "delivery";
@@ -37,6 +45,10 @@ function makeReview(overrides: {
   createdAt: number;
   verdict?: "pass" | "needs_revision" | "reject";
   reviewedTaskId?: string;
+  reviewerRef?: AgentRef;
+  reviewerRole?: string;
+  submittedAt?: number;
+  after?: string[];
 }): TaskContract {
   return TaskContractSchema.parse({
     id: overrides.id,
@@ -48,20 +60,36 @@ function makeReview(overrides: {
     isolation: "read-only",
     reviewScope: overrides.scope,
     reviewedTaskId: overrides.reviewedTaskId,
+    after: overrides.after ?? [],
     reviewTargetHead: overrides.targetHead,
     status: "done",
     verdict: {
       verdict: overrides.verdict ?? "pass",
       verdictStartTreeHash: overrides.treeHash,
-      reviewerRef: REVIEWER_REF,
-      reviewerRole: "reviewer",
+      reviewerRef: overrides.reviewerRef ?? REVIEWER_REF,
+      reviewerRole: overrides.reviewerRole ?? "reviewer",
       summary: `verdict ${overrides.verdict ?? "pass"}`,
       findings: [],
-      submittedAt: overrides.createdAt,
+      submittedAt: overrides.submittedAt ?? overrides.createdAt,
     },
     createdAt: overrides.createdAt,
     updatedAt: overrides.createdAt,
   });
+}
+
+function quorum2ReviewPolicy() {
+  const allowedRoles = ["reviewer", "specialist", "tech-lead"];
+  return {
+    l2: { finalReview: { quorum: 2 as const, allowedRoles } },
+    l3: {
+      sliceReview: {
+        scope: "high-risk" as const,
+        quorum: 1 as const,
+        allowedRoles,
+      },
+      finalReview: { quorum: 2 as const, allowedRoles },
+    },
+  };
 }
 
 async function gitText(git: GitExec, repoRoot: string, args: string[]): Promise<string> {
@@ -179,6 +207,368 @@ describe("final-run review gate", () => {
     expect(blocker?.details).toMatchObject({
       reason: "final_review_stale_or_not_passed",
       latestReviewTaskId: "R-new-needs-revision",
+    });
+  });
+
+  it("supersedes a prior needs_revision verdict when a sequential same-role re-review passes on the same target", () => {
+    const priorNeedsRevision = makeReview({
+      id: "R1",
+      scope: "run",
+      targetHead: "candidate-tree",
+      treeHash: "candidate-tree",
+      createdAt: NOW + 10,
+      submittedAt: NOW + 10,
+      verdict: "needs_revision",
+      reviewerRef: reviewerRef("ag-rev-A"),
+    });
+    const sequentialPass = makeReview({
+      id: "R2",
+      scope: "run",
+      targetHead: "candidate-tree",
+      treeHash: "candidate-tree",
+      createdAt: NOW + 11,
+      submittedAt: NOW + 11,
+      reviewerRef: reviewerRef("ag-rev-B"),
+    });
+    const state = gateState("team", [
+      makeWriteTask(),
+      priorNeedsRevision,
+      sequentialPass,
+    ]);
+
+    expect(summarizeFinalReviewProgress({
+      state,
+      scope: "run",
+      targetHead: "candidate-tree",
+      targetTreeHash: "candidate-tree",
+    })).toMatchObject({
+      passedCount: 1,
+      rejectedOrNeedsRevisionCount: 0,
+      blockingReviewTaskIds: [],
+      satisfied: true,
+    });
+    expect(inspectFinalReviewGate({
+      state,
+      scope: "run",
+      targetHead: "candidate-tree",
+      targetTreeHash: "candidate-tree",
+    })).toBeNull();
+  });
+
+  it("supersedes a prior non-pass verdict when the follow-up pass is linked via after despite an earlier createdAt", () => {
+    const priorNeedsRevision = makeReview({
+      id: "R1",
+      scope: "run",
+      targetHead: "candidate-tree",
+      treeHash: "candidate-tree",
+      createdAt: NOW + 10,
+      submittedAt: NOW + 10,
+      verdict: "reject",
+      reviewerRef: reviewerRef("ag-rev-A"),
+    });
+    const linkedPass = makeReview({
+      id: "R2",
+      scope: "run",
+      targetHead: "candidate-tree",
+      treeHash: "candidate-tree",
+      createdAt: NOW + 5,
+      submittedAt: NOW + 20,
+      after: ["R1"],
+      reviewerRef: reviewerRef("ag-rev-B"),
+    });
+    const state = gateState("team", [
+      makeWriteTask(),
+      priorNeedsRevision,
+      linkedPass,
+    ]);
+
+    expect(summarizeFinalReviewProgress({
+      state,
+      scope: "run",
+      targetHead: "candidate-tree",
+      targetTreeHash: "candidate-tree",
+    })).toMatchObject({
+      passedCount: 1,
+      rejectedOrNeedsRevisionCount: 0,
+      blockingReviewTaskIds: [],
+      satisfied: true,
+    });
+    expect(inspectFinalReviewGate({
+      state,
+      scope: "run",
+      targetHead: "candidate-tree",
+      targetTreeHash: "candidate-tree",
+    })).toBeNull();
+  });
+
+  it("keeps a concurrent quorum=2 sibling pass from superseding a prior needs_revision verdict", () => {
+    const priorNeedsRevision = makeReview({
+      id: "R1",
+      scope: "run",
+      targetHead: "candidate-tree",
+      treeHash: "candidate-tree",
+      createdAt: NOW + 10,
+      submittedAt: NOW + 10,
+      verdict: "needs_revision",
+      reviewerRef: reviewerRef("ag-rev-A"),
+    });
+    const concurrentSiblingPass = makeReview({
+      id: "R2",
+      scope: "run",
+      targetHead: "candidate-tree",
+      treeHash: "candidate-tree",
+      createdAt: NOW + 5,
+      submittedAt: NOW + 12,
+      reviewerRef: reviewerRef("ag-rev-B"),
+    });
+    const state = makeRunState({
+      mode: "team",
+      reviewPolicy: quorum2ReviewPolicy(),
+      tasks: {
+        ...Object.fromEntries([makeWriteTask()].map((t) => [t.id, t])),
+        R1: priorNeedsRevision,
+        R2: concurrentSiblingPass,
+      },
+    });
+
+    const progress = summarizeFinalReviewProgress({
+      state,
+      scope: "run",
+      targetHead: "candidate-tree",
+      targetTreeHash: "candidate-tree",
+    });
+    expect(progress).toMatchObject({
+      quorum: 2,
+      passedCount: 1,
+      rejectedOrNeedsRevisionCount: 1,
+      blockingReviewTaskIds: ["R1"],
+      satisfied: false,
+    });
+    const blocker = inspectFinalReviewGate({
+      state,
+      scope: "run",
+      targetHead: "candidate-tree",
+      targetTreeHash: "candidate-tree",
+    });
+    expect(blocker?.details).toMatchObject({
+      rejectedOrNeedsRevisionCount: 1,
+      blockingReviewTaskIds: ["R1"],
+    });
+    expect(blocker?.hint).toContain("R1");
+  });
+
+  it("allows quorum=2 to pass after a sequential same-role re-review clears the needs_revision verdict", () => {
+    const priorNeedsRevision = makeReview({
+      id: "R1",
+      scope: "run",
+      targetHead: "candidate-tree",
+      treeHash: "candidate-tree",
+      createdAt: NOW + 10,
+      submittedAt: NOW + 10,
+      verdict: "needs_revision",
+      reviewerRef: reviewerRef("ag-rev-A"),
+    });
+    const specialistPass = makeReview({
+      id: "R2",
+      scope: "run",
+      targetHead: "candidate-tree",
+      treeHash: "candidate-tree",
+      createdAt: NOW + 20,
+      submittedAt: NOW + 20,
+      reviewerRole: "specialist",
+      reviewerRef: reviewerRef("ag-spec-B"),
+    });
+    const sequentialReviewerPass = makeReview({
+      id: "R3",
+      scope: "run",
+      targetHead: "candidate-tree",
+      treeHash: "candidate-tree",
+      createdAt: NOW + 30,
+      submittedAt: NOW + 30,
+      reviewerRef: reviewerRef("ag-rev-C"),
+    });
+    const state = makeRunState({
+      mode: "team",
+      reviewPolicy: quorum2ReviewPolicy(),
+      tasks: {
+        T1: makeWriteTask(),
+        R1: priorNeedsRevision,
+        R2: specialistPass,
+        R3: sequentialReviewerPass,
+      },
+    });
+
+    expect(summarizeFinalReviewProgress({
+      state,
+      scope: "run",
+      targetHead: "candidate-tree",
+      targetTreeHash: "candidate-tree",
+    })).toMatchObject({
+      quorum: 2,
+      passedCount: 2,
+      rejectedOrNeedsRevisionCount: 0,
+      blockingReviewTaskIds: [],
+      satisfied: true,
+    });
+    expect(inspectFinalReviewGate({
+      state,
+      scope: "run",
+      targetHead: "candidate-tree",
+      targetTreeHash: "candidate-tree",
+    })).toBeNull();
+  });
+
+  it("does not allow a different-role reviewer to supersede a needs_revision verdict on the same target", () => {
+    const priorNeedsRevision = makeReview({
+      id: "R1",
+      scope: "run",
+      targetHead: "candidate-tree",
+      treeHash: "candidate-tree",
+      createdAt: NOW + 10,
+      submittedAt: NOW + 10,
+      verdict: "needs_revision",
+      reviewerRef: reviewerRef("ag-rev-A"),
+    });
+    const specialistPass = makeReview({
+      id: "R2",
+      scope: "run",
+      targetHead: "candidate-tree",
+      treeHash: "candidate-tree",
+      createdAt: NOW + 20,
+      submittedAt: NOW + 20,
+      reviewerRole: "specialist",
+      reviewerRef: reviewerRef("ag-spec-B"),
+    });
+    const state = gateState("team", [
+      makeWriteTask(),
+      priorNeedsRevision,
+      specialistPass,
+    ]);
+
+    expect(summarizeFinalReviewProgress({
+      state,
+      scope: "run",
+      targetHead: "candidate-tree",
+      targetTreeHash: "candidate-tree",
+    })).toMatchObject({
+      passedCount: 1,
+      rejectedOrNeedsRevisionCount: 1,
+      blockingReviewTaskIds: ["R1"],
+      satisfied: false,
+    });
+    const blocker = inspectFinalReviewGate({
+      state,
+      scope: "run",
+      targetHead: "candidate-tree",
+      targetTreeHash: "candidate-tree",
+    });
+    expect(blocker?.details).toMatchObject({
+      rejectedOrNeedsRevisionCount: 1,
+      blockingReviewTaskIds: ["R1"],
+    });
+    expect(blocker?.hint).toContain("a sequential same-role re-review pass");
+  });
+
+  it("blocks when an older pass is followed by a newer needs_revision from a different agent", () => {
+    const oldPass = makeReview({
+      id: "R-old-pass",
+      scope: "run",
+      targetHead: "candidate-tree",
+      treeHash: "candidate-tree",
+      createdAt: NOW + 1,
+      submittedAt: NOW + 1,
+      reviewerRef: reviewerRef("ag-rev-A"),
+    });
+    const newerNeedsRevision = makeReview({
+      id: "R-new-needs-revision",
+      scope: "run",
+      targetHead: "candidate-tree",
+      treeHash: "candidate-tree",
+      createdAt: NOW + 20,
+      submittedAt: NOW + 20,
+      verdict: "needs_revision",
+      reviewerRef: reviewerRef("ag-rev-B"),
+    });
+    const state = gateState("team", [
+      makeWriteTask(),
+      oldPass,
+      newerNeedsRevision,
+    ]);
+
+    expect(summarizeFinalReviewProgress({
+      state,
+      scope: "run",
+      targetHead: "candidate-tree",
+      targetTreeHash: "candidate-tree",
+    })).toMatchObject({
+      passedCount: 1,
+      rejectedOrNeedsRevisionCount: 1,
+      blockingReviewTaskIds: ["R-new-needs-revision"],
+      satisfied: false,
+    });
+    const blocker = inspectFinalReviewGate({
+      state,
+      scope: "run",
+      targetHead: "candidate-tree",
+      targetTreeHash: "candidate-tree",
+    });
+    expect(blocker?.details).toMatchObject({
+      rejectedOrNeedsRevisionCount: 1,
+      blockingReviewTaskIds: ["R-new-needs-revision"],
+    });
+  });
+
+  it("does not let two pass verdicts from the same agent satisfy quorum=2", () => {
+    const firstPass = makeReview({
+      id: "R1",
+      scope: "run",
+      targetHead: "candidate-tree",
+      treeHash: "candidate-tree",
+      createdAt: NOW + 1,
+      submittedAt: NOW + 1,
+      reviewerRef: reviewerRef("ag-rev-A"),
+    });
+    const secondPass = makeReview({
+      id: "R2",
+      scope: "run",
+      targetHead: "candidate-tree",
+      treeHash: "candidate-tree",
+      createdAt: NOW + 20,
+      submittedAt: NOW + 20,
+      reviewerRef: reviewerRef("ag-rev-A"),
+    });
+    const state = makeRunState({
+      mode: "team",
+      reviewPolicy: quorum2ReviewPolicy(),
+      tasks: {
+        T1: makeWriteTask(),
+        R1: firstPass,
+        R2: secondPass,
+      },
+    });
+
+    expect(summarizeFinalReviewProgress({
+      state,
+      scope: "run",
+      targetHead: "candidate-tree",
+      targetTreeHash: "candidate-tree",
+    })).toMatchObject({
+      quorum: 2,
+      passedCount: 1,
+      rejectedOrNeedsRevisionCount: 0,
+      blockingReviewTaskIds: [],
+      satisfied: false,
+    });
+    const blocker = inspectFinalReviewGate({
+      state,
+      scope: "run",
+      targetHead: "candidate-tree",
+      targetTreeHash: "candidate-tree",
+    });
+    expect(blocker?.details).toMatchObject({
+      reason: "final_review_quorum_incomplete",
+      passedCount: 1,
+      remainingCount: 1,
     });
   });
 

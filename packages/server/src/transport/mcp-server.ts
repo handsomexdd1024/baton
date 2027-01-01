@@ -378,7 +378,7 @@ async function claimsStateProblem(
 
 function createRoleScopedServer(router: ToolRouter, identity: McpIdentity): Server {
   const server = new Server(
-    { name: "baton", version: "1.3.3" },
+    { name: "baton", version: "1.3.4" },
     { capabilities: { tools: {} } },
   );
 

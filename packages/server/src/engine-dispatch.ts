@@ -95,14 +95,20 @@ export interface CiAttestationDiff {
 }
 
 export interface ReviewTargetCoordinates {
-  reviewedTaskId: string;
+  reviewedTaskId?: string | null;
   worktreePath: string | null;
   branchName: string | null;
   baseCommit: string | null;
   resultTreeHash: string | null;
   mergedCommit?: string | null;
   integrationBranch?: string | null;
+  reviewScope?: "task" | "run" | "delivery";
   detachedCheckout?: boolean;
+}
+
+export interface DetachedDeliveryCheckout {
+  worktreePath: string;
+  commit: string;
 }
 
 export interface ReviewTargetOverrides {
@@ -248,14 +254,24 @@ export function collectReviewTargetCoordinates(
 export function buildReviewTargetBlock(
   coordinates: ReviewTargetCoordinates,
 ): string {
-  const lines = [
-    "<review_target>",
-    `  <reviewedTaskId>${escapeXml(coordinates.reviewedTaskId)}</reviewedTaskId>`,
-    `  <worktreePath>${escapeXml(coordinates.worktreePath ?? "unknown")}</worktreePath>`,
+  const worktreePath = coordinates.worktreePath ?? "unknown";
+  const lines = ["<review_target>"];
+  if (coordinates.reviewedTaskId) {
+    lines.push(
+      `  <reviewedTaskId>${escapeXml(coordinates.reviewedTaskId)}</reviewedTaskId>`,
+    );
+  }
+  if (coordinates.reviewScope) {
+    lines.push(
+      `  <reviewScope>${escapeXml(coordinates.reviewScope)}</reviewScope>`,
+    );
+  }
+  lines.push(
+    `  <worktreePath>${escapeXml(worktreePath)}</worktreePath>`,
     `  <branchName>${escapeXml(coordinates.branchName ?? "unknown")}</branchName>`,
     `  <baseCommit>${escapeXml(coordinates.baseCommit ?? "unknown")}</baseCommit>`,
     `  <resultTreeHash>${escapeXml(coordinates.resultTreeHash ?? "unknown")}</resultTreeHash>`,
-  ];
+  );
   if (coordinates.mergedCommit) {
     lines.push(`  <mergedCommit>${escapeXml(coordinates.mergedCommit)}</mergedCommit>`);
   }
@@ -264,11 +280,20 @@ export function buildReviewTargetBlock(
       `  <integrationBranch>${escapeXml(coordinates.integrationBranch)}</integrationBranch>`,
     );
   }
-  lines.push(
-    coordinates.detachedCheckout === true
-      ? `  <instruction>The reviewed task has already merged and its old worktree/branch has been cleaned up. The kernel checked out a read-only detached snapshot at <worktreePath> (commit ${escapeXml(coordinates.mergedCommit ?? "unknown")}). Read the files directly under worktreePath for this review; do not expect the original branch or worktree to still exist.</instruction>`
-      : "  <instruction>Your cwd may be the main repo default branch, NOT the change under review. Inspect the files under worktreePath, or compare baseCommit..branchName with git diff; never mis-review old main-branch code.</instruction>",
-  );
+  if (
+    coordinates.detachedCheckout === true &&
+    coordinates.reviewScope === "delivery"
+  ) {
+    lines.push(
+      `  <instruction>The kernel checked out a read-only detached snapshot of the delivery candidate (commit ${escapeXml(coordinates.mergedCommit ?? "unknown")} on ${escapeXml(coordinates.integrationBranch ?? "unknown")}) at <worktreePath> (${escapeXml(worktreePath)}), which is also your cwd. Read the files directly under worktreePath for this review (relative or absolute paths); do not expect any original task worktree or branch to still exist.</instruction>`,
+    );
+  } else {
+    lines.push(
+      coordinates.detachedCheckout === true
+        ? `  <instruction>The reviewed task has already merged and its old worktree/branch has been cleaned up. The kernel checked out a read-only detached snapshot at <worktreePath> (commit ${escapeXml(coordinates.mergedCommit ?? "unknown")}). Read the files directly under worktreePath for this review; do not expect the original branch or worktree to still exist.</instruction>`
+        : "  <instruction>Your cwd may be the main repo default branch, NOT the change under review. Inspect the files under worktreePath, or compare baseCommit..branchName with git diff; never mis-review old main-branch code.</instruction>",
+    );
+  }
   lines.push("</review_target>");
   return lines.join("\n");
 }
@@ -1978,6 +2003,7 @@ async function buildTaskPacketWithExecutionEvidence(
   pendingDeliveries: readonly MemberPendingDelivery[] | undefined,
   opts: { runId: string; hotDirtyFiles?: readonly string[] },
   scopedReviewExecutionPacket = "",
+  detachedDeliveryCheckout?: DetachedDeliveryCheckout,
 ): Promise<string> {
   const initial = buildInitialTaskPacket(
     task,
@@ -2050,6 +2076,23 @@ async function buildTaskPacketWithExecutionEvidence(
       }
     }
   }
+  if (
+    task.kind === "review" &&
+    task.reviewScope === "delivery" &&
+    detachedDeliveryCheckout
+  ) {
+    reviewCoordinates = {
+      reviewedTaskId: task.reviewedTaskId ?? null,
+      worktreePath: detachedDeliveryCheckout.worktreePath,
+      branchName: state.integrationBranch,
+      baseCommit: state.runBaseHead ?? state.baseBranch,
+      resultTreeHash: reviewCoordinates?.resultTreeHash ?? null,
+      mergedCommit: detachedDeliveryCheckout.commit,
+      integrationBranch: state.integrationBranch,
+      reviewScope: "delivery",
+      detachedCheckout: true,
+    };
+  }
   const reviewTargetBlock = reviewCoordinates
     ? buildReviewTargetBlock(reviewCoordinates)
     : "";
@@ -2069,6 +2112,8 @@ async function buildTaskPacketWithExecutionEvidence(
     } else if (reviewTargetBlock) {
       sections.push(reviewTargetBlock);
     }
+  } else if (reviewTargetBlock) {
+    sections.push(reviewTargetBlock);
   }
   if (task.preDebuggerRef) {
     const diff = await collectAttestationDiff(engine, state, task, task.preDebuggerRef);
@@ -2473,6 +2518,8 @@ export async function dispatchReadyTasks(
     let spawnedAgentRef: AgentRef | null = null;
     let issuedSessionId: string | null = null;
     let leased = false;
+    let detachedDeliveryCheckout: DetachedDeliveryCheckout | undefined;
+    let deliveryReviewCleanup: (() => Promise<void>) | null = null;
     try {
       const providerCaps = await resolveProviderCaps(
         engine,
@@ -2579,6 +2626,60 @@ export async function dispatchReadyTasks(
         (preProvisionTask.reviewScope === "run" || preProvisionTask.reviewScope === "delivery")
           ? await buildScopedReviewExecutionPacket(engine, preProvisionSnap, preProvisionTask)
           : "";
+      if (
+        preProvisionTask.kind === "review" &&
+        preProvisionTask.reviewScope === "delivery"
+      ) {
+        const repoRoot = preProvisionSnap.repoRoot;
+        const targetRef =
+          preProvisionTask.reviewTargetHead ??
+          `refs/heads/${preProvisionSnap.integrationBranch}`;
+        try {
+          const detached = await engine
+            .worktreesFor(repoRoot)
+            .provisionDetachedReviewWorktree(runId, preProvisionTask.id, targetRef);
+          detachedDeliveryCheckout = {
+            worktreePath: detached.worktreePath,
+            commit: detached.commit,
+          };
+          ws.worktreePath = detached.worktreePath;
+          deliveryReviewCleanup = async () => {
+            await engine
+              .worktreesFor(repoRoot)
+              .removeDetachedReviewWorktree(runId, preProvisionTask.id)
+              .catch(() => undefined);
+          };
+        } catch (provisionErr) {
+          const message =
+            provisionErr instanceof Error
+              ? provisionErr.message
+              : String(provisionErr);
+          if (engine.deps.logger) {
+            engine.logger.error(
+              "dispatch",
+              "delivery_review_worktree_failed",
+              `dispatchReadyTasks(${runId}, ${preProvisionTask.id}): failed to provision detached delivery review worktree from "${targetRef}"`,
+              {
+                runId,
+                taskId: preProvisionTask.id,
+                role: concreteRole,
+                details: { targetRef, error: message },
+              },
+            );
+          } else {
+            console.error(
+              `[orchestrator] dispatchReadyTasks(${runId}, ${preProvisionTask.id}): failed to provision detached delivery review worktree from "${targetRef}":`,
+              provisionErr,
+            );
+          }
+          await engine
+            .worktreesFor(repoRoot)
+            .removeDetachedReviewWorktree(runId, preProvisionTask.id)
+            .catch(() => undefined);
+          releaseSlot();
+          continue;
+        }
+      }
       // AUD-43: cryptographic suffix prevents attemptId collisions.
       let freshLeaseEpoch = preProvisionTask.leaseEpoch + 1;
       let attemptId = `att-${preProvisionTask.id}-e${freshLeaseEpoch}-${engine.now()}-${randomUUID().slice(0, 8)}`;
@@ -2876,6 +2977,7 @@ export async function dispatchReadyTasks(
             drained.deliveries,
             { runId, ...packetOpts },
             scopedReviewExecutionPacket,
+            detachedDeliveryCheckout,
           );
           reuseAgentRef = curMember.agentRef;
 
@@ -2912,6 +3014,11 @@ export async function dispatchReadyTasks(
         });
 
         if (!reuseLeased) {
+          if (deliveryReviewCleanup) {
+            await deliveryReviewCleanup();
+            deliveryReviewCleanup = null;
+            detachedDeliveryCheckout = undefined;
+          }
           releaseSlot();
           continue;
         }
@@ -3028,6 +3135,11 @@ export async function dispatchReadyTasks(
           }
 
           if (sendThrew || !rolledBackOk) {
+            if (deliveryReviewCleanup) {
+              await deliveryReviewCleanup();
+              deliveryReviewCleanup = null;
+              detachedDeliveryCheckout = undefined;
+            }
             continue;
           }
           // sendMessage returned false (e.g. previous turn_finished not landed
@@ -3041,6 +3153,11 @@ export async function dispatchReadyTasks(
               roleFamily,
               topology,
             );
+            if (deliveryReviewCleanup) {
+              await deliveryReviewCleanup();
+              deliveryReviewCleanup = null;
+              detachedDeliveryCheckout = undefined;
+            }
             continue;
           }
           acquired = true;
@@ -3140,6 +3257,7 @@ export async function dispatchReadyTasks(
         undefined,
         { runId, ...packetOpts },
         scopedReviewExecutionPacket,
+        detachedDeliveryCheckout,
       );
       const sameHostAsCaptain = await isSameHostAsCaptain(
         engine,
@@ -3386,6 +3504,11 @@ export async function dispatchReadyTasks(
         if (spawnedAgentRef) {
           await engine.deps.driver.archiveAgent(spawnedAgentRef).catch(() => undefined);
         }
+        if (deliveryReviewCleanup) {
+          await deliveryReviewCleanup();
+          deliveryReviewCleanup = null;
+          detachedDeliveryCheckout = undefined;
+        }
         releaseSlot();
       } else {
         if (
@@ -3507,6 +3630,10 @@ export async function dispatchReadyTasks(
       }
       if (!leased && spawnedAgentRef) {
         await engine.deps.driver.archiveAgent(spawnedAgentRef).catch(() => undefined);
+      }
+      if (!leased && deliveryReviewCleanup) {
+        await deliveryReviewCleanup();
+        deliveryReviewCleanup = null;
       }
       releaseSlot();
     }
