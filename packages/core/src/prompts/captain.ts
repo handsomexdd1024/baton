@@ -4,7 +4,7 @@ import type {
   RunState,
   TeamTopology,
 } from "@baton/protocol";
-import { MODE_POLICY_TABLE } from "../machine/mode.js";
+import { MODE_POLICY_TABLE, resolveRunVisibleRoles } from "../machine/mode.js";
 import { t } from "./i18n.js";
 
 function compareStrings(a: string, b: string): number {
@@ -134,17 +134,12 @@ export function buildRunTailInjection(
   }
   sections.push(roleBoundaryLines.join("\n"));
 
-  // A non-empty enabledRoles is the immutable launch-time role-family mask.
-  // Legacy snapshots use an empty mask and retain the complete topology view.
-  const enabledRoles = new Set(state.enabledRoles ?? []);
-  const maskRoles = enabledRoles.size > 0;
-  const modeRoles = [...topology.roles]
-    .filter(
-      (role) =>
-        role.enabledInModes.includes(state.mode) &&
-        (!maskRoles || enabledRoles.has(role.id)),
-    )
-    .sort((a, b) => compareStrings(a.id, b.id));
+  // Explicit / bounded enabledRoles is the authoritative immutable launch-time
+  // role-family mask (preserving opted-in optional roles such as `specialist`);
+  // only legacy pre-v1.5 unbounded snapshots fall back to `enabledInModes`.
+  const modeRoles = [...resolveRunVisibleRoles(state, topology)].sort((a, b) =>
+    compareStrings(a.id, b.id),
+  );
   const roleLines = modeRoles.map((role) =>
     t(lang, "run.tail.roleLine", {
       role: role.id,

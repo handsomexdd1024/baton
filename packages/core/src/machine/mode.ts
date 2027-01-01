@@ -316,18 +316,148 @@ export function resolveModeEnabledRoles(
   topology: Pick<TeamTopology, "roles">,
   mode: RunMode,
 ): string[] {
+  if (mode === "none") return [];
   return topology.roles
     .filter((entry) => entry.enabledInModes.includes(mode))
     .map((entry) => entry.id);
 }
 
-/** Empty enabledRoles is the legacy opt-out; otherwise only the launch-time family mask is callable. */
+/**
+ * True ONLY for legacy pre-v1.5 snapshots that lack `enabledRolesBounded: true`
+ * and have an empty `enabledRoles` list in a non-`none` mode.
+ *
+ * Newly created v1.5+ runs always set `enabledRolesBounded: true` and MUST
+ * NEVER reuse legacy empty-array fail-open behavior.
+ */
+export function isLegacyUnboundedEnabledRoles(
+  state: Pick<RunState, "enabledRoles"> &
+    Partial<Pick<RunState, "mode" | "enabledRolesBounded">>,
+): boolean {
+  if (state.mode === "none") return false;
+  if (state.enabledRolesBounded === true) return false;
+  return (state.enabledRoles ?? []).length === 0;
+}
+
+/**
+ * Resolve and validate the launch-time frozen `enabledRoles` mask for a run.
+ *
+ * Shared contract for `orch.captain.create` RPC and `OrchestratorEngine.createRun`:
+ * - Omitted (`undefined`):
+ *   - L0 (`mode === "none"`) freezes `[]`.
+ *   - Non-L0 modes default to `resolveModeEnabledRoles(topology, mode)`.
+ * - Explicit (`requestedRoles !== undefined`):
+ *   - Trims and deduplicates role ids preserving order.
+ *   - L0 (`mode === "none"`): rejects non-empty lists (`ERR_CONTRACT_VIOLATION`); freezes `[]`.
+ *   - Non-L0 modes: rejects empty lists (`ERR_CONTRACT_VIOLATION`).
+ *   - Validates every entry belongs to `topology.roles` (`ERR_CONTRACT_VIOLATION` on unknown roles).
+ *   - Freezes the explicit topology-validated roles AS-IS without filtering by
+ *     `role.enabledInModes`, so opted-in optional roles (e.g. `specialist` with
+ *     default `enabledInModes: []`) are preserved rather than silently dropped.
+ */
+export function resolveLaunchEnabledRoles(
+  topology: Pick<TeamTopology, "roles">,
+  mode: RunMode,
+  requestedRoles?: readonly string[],
+): KernelResult<string[]> {
+  if (requestedRoles === undefined) {
+    return ok(resolveModeEnabledRoles(topology, mode));
+  }
+
+  const cleaned = [
+    ...new Set(
+      requestedRoles
+        .map((role) => role.trim())
+        .filter((role) => role.length > 0),
+    ),
+  ];
+
+  if (mode === "none") {
+    if (cleaned.length > 0) {
+      return err(
+        "ERR_CONTRACT_VIOLATION",
+        `Launch enabledRoles cannot be non-empty in mode "${mode}"`,
+        { mode, requestedRoles: cleaned },
+      );
+    }
+    return ok([]);
+  }
+
+  if (cleaned.length === 0) {
+    return err(
+      "ERR_CONTRACT_VIOLATION",
+      `Launch enabledRoles must contain at least one role in mode "${mode}"`,
+      { mode },
+    );
+  }
+
+  const topologyRoleIds = new Set(topology.roles.map((role) => role.id));
+  const unsupportedRoles = cleaned.filter(
+    (roleId) => !topologyRoleIds.has(roleId),
+  );
+  if (unsupportedRoles.length > 0) {
+    return err(
+      "ERR_CONTRACT_VIOLATION",
+      `Launch enabledRoles are outside the selected team topology: ${unsupportedRoles.join(", ")}`,
+      { mode, unsupportedRoles },
+    );
+  }
+
+  return ok(cleaned);
+}
+
+/**
+ * Resolve the topology roles active/visible for a run (used by prompt tail
+ * injection, reviewer discovery, and UI role lists).
+ *
+ * - L0 (`mode === "none"`): always `[]`.
+ * - Bounded or non-empty `state.enabledRoles`: authoritative mask over
+ *   `topology.roles` (including opted-in optional roles like `specialist` whose
+ *   `enabledInModes` does not list `state.mode`; bounded empty `[]` returns `[]`).
+ * - Legacy pre-v1.5 unbounded snapshots (`isLegacyUnboundedEnabledRoles(state)`):
+ *   falls back to `role.enabledInModes.includes(state.mode)`.
+ */
+export function resolveRunVisibleRoles(
+  state: Pick<RunState, "mode" | "enabledRoles"> &
+    Partial<Pick<RunState, "enabledRolesBounded">>,
+  topology: Pick<TeamTopology, "roles">,
+): TeamTopology["roles"] {
+  if (state.mode === "none") return [];
+  if (isLegacyUnboundedEnabledRoles(state)) {
+    return topology.roles.filter((role) =>
+      role.enabledInModes.includes(state.mode),
+    );
+  }
+  const enabled = (state.enabledRoles ?? [])
+    .map((entry) => entry.trim())
+    .filter((entry) => entry.length > 0);
+  if (enabled.length === 0) return [];
+  const enabledFamilies = new Set(
+    enabled.map((entry) => resolveRoleFamily(entry, topology)),
+  );
+  return topology.roles.filter(
+    (role) => enabled.includes(role.id) || enabledFamilies.has(role.id),
+  );
+}
+
+/**
+ * Check whether a concrete role or instance is allowed in this run.
+ *
+ * - L0 (`mode === "none"`): always `false`.
+ * - Non-empty `enabledRoles`: strictly allows ONLY listed role families.
+ * - Empty `enabledRoles`:
+ *   - Bounded v1.5+ runs (`enabledRolesBounded === true`): fail CLOSED (`false`).
+ *   - Legacy pre-v1.5 snapshots (`isLegacyUnboundedEnabledRoles(state)`): `true`.
+ */
 export function isRoleEnabledForRun(
-  state: Pick<RunState, "enabledRoles" | "teamTopology">,
+  state: Pick<RunState, "enabledRoles" | "teamTopology"> &
+    Partial<Pick<RunState, "mode" | "enabledRolesBounded">>,
   role: string,
 ): boolean {
+  if (state.mode === "none") return false;
   const enabled = state.enabledRoles ?? [];
-  if (enabled.length === 0) return true;
+  if (enabled.length === 0) {
+    return isLegacyUnboundedEnabledRoles(state);
+  }
   const topology = state.teamTopology;
   const family = resolveRoleFamily(role, topology);
   return enabled.some(

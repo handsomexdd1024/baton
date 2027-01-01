@@ -49,6 +49,7 @@ export const RunSummarySchema = z.object({
   mode: RunModeSchema,
   modeLocked: z.boolean().default(true),
   enabledRoles: z.array(z.string().min(1)).default([]),
+  enabledRolesBounded: z.boolean().optional(),
   gate: HumanGateSchema,
   mergeStrategy: MergeStrategySchema.default("rebase"),
   status: RunStatusSchema,

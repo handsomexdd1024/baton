@@ -286,8 +286,10 @@ export function computeReviewGateCapacity(
   enabledRolesMask?: readonly string[],
 ): number {
   const allowedSet = new Set(allowedRoles.map((id) => id.trim()).filter(Boolean));
+  // Explicit `enabledRolesMask` (even `[]`) is authoritative and never fails open;
+  // only omitted `undefined` falls back to `role.enabledInModes.includes(mode)`.
   const maskSet =
-    enabledRolesMask && enabledRolesMask.length > 0
+    enabledRolesMask !== undefined
       ? new Set(enabledRolesMask.map((id) => id.trim()).filter(Boolean))
       : null;
   let total = 0;

@@ -108,15 +108,43 @@ export const MemberSkillInputSchema = z.discriminatedUnion("action", [
     action: z.literal("list"),
     runId: z.string().min(1),
   }),
-  z.object({
-    action: z.literal("read"),
-    runId: z.string().min(1),
-    /** Canonical skill directory identifier (`id`), matching `member_skill(list)` and role/task allowlists. */
-    id: z.string().min(1),
-    file: z.string().min(1).optional(),
-  }),
+  z
+    .object({
+      action: z.literal("read"),
+      runId: z.string().min(1),
+      /** Canonical skill directory identifier (`id`), matching `member_skill(list)` and role/task allowlists. */
+      id: z.string().min(1).optional(),
+      /** Backward-compatible alias for `id`, normalized to canonical skill `id` by the router. */
+      name: z.string().min(1).optional(),
+      file: z.string().min(1).optional(),
+    })
+    .superRefine((val, ctx) => {
+      const id = val.id?.trim() ?? "";
+      const name = val.name?.trim() ?? "";
+      if (id.length === 0 && name.length === 0) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["id"],
+          message:
+            'Provide canonical skill "id" (or alias "name") for member_skill(read)',
+        });
+      } else if (id.length > 0 && name.length > 0 && id !== name) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["name"],
+          message: `Conflicting skill identifiers: id="${id}" and alias name="${name}" must match when both are provided`,
+        });
+      }
+    }),
 ]);
 export type MemberSkillInput = z.infer<typeof MemberSkillInputSchema>;
+
+/** Normalize `member_skill(action="read")` `id` / alias `name` into canonical skill directory `id`. */
+export function resolveMemberSkillReadId(
+  input: Extract<MemberSkillInput, { action: "read" }>,
+): string {
+  return input.id?.trim() || input.name?.trim() || "";
+}
 
 export const MEMBER_TOOL_NAMES = [
   "member_task",

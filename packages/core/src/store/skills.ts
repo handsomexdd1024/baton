@@ -75,8 +75,10 @@ export interface PublicSkillSummary {
   /**
    * Sorted POSIX relative paths of companion/auxiliary files under `<skillDir>`
    * (excluding `SKILL.md`, hidden dotfiles/dotdirs, sensitive credential files, and all symlinks).
+   * Wire-compatible `string[]` so `PublicSkillSummary`, RPC `DiscoveredSkillSchema`,
+   * and UI `DiscoveredSkillSummary` are mutually assignable without readonly friction.
    */
-  readonly files: readonly string[];
+  readonly files: string[];
 }
 
 /**
@@ -84,7 +86,9 @@ export interface PublicSkillSummary {
  * NEVER serialize `dirPath` or `skillFilePath` to RPC clients or member tools;
  * always project via `toPublicSkillSummary`.
  */
-export interface DiscoveredSkill extends PublicSkillSummary {
+export interface DiscoveredSkill extends Omit<PublicSkillSummary, "files"> {
+  /** Sorted POSIX relative paths of companion/auxiliary files (readonly internally; copied to `string[]` on projection). */
+  readonly files: readonly string[];
   /** Canonical resolved realpath of the skill root directory (server-side sandbox root). */
   readonly dirPath: string;
   /** Canonical resolved realpath of the skill's `SKILL.md` entry file (server-side only). */
@@ -93,7 +97,8 @@ export interface DiscoveredSkill extends PublicSkillSummary {
 
 /**
  * Project a `DiscoveredSkill` into its safe public/member summary, stripping
- * server-side absolute paths (`dirPath`, `skillFilePath`).
+ * server-side absolute paths (`dirPath`, `skillFilePath`) and returning a fresh
+ * mutable `string[]` copy of `files`.
  */
 export function toPublicSkillSummary(
   skill: DiscoveredSkill,

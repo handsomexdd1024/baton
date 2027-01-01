@@ -116,7 +116,7 @@ export interface DiscoveredSkillSummary {
   readonly name: string;
   readonly description: string;
   readonly scope: SkillScopeSummary;
-  readonly files: ReadonlyArray<string>;
+  readonly files: string[];
 }
 
 export interface HostAgentProfileSummary {
@@ -279,6 +279,7 @@ export interface RunSnapshotSummary {
   /** Optional here so older tests and externally supplied snapshots remain renderable. */
   readonly modeLocked?: boolean;
   readonly enabledRoles?: ReadonlyArray<string>;
+  readonly enabledRolesBounded?: boolean;
   readonly roleSkillMask?: Readonly<Record<string, ReadonlyArray<string>>>;
   readonly gate: HumanGate;
   readonly status: RunStatus;

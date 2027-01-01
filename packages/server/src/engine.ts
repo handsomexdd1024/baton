@@ -15,6 +15,7 @@ import {
   finalizeNonTerminalLeases,
   findExpiredTrailingReviewQuorums,
   hasRunnableOrInFlightMerge,
+  isLegacyUnboundedEnabledRoles,
   isMergeQueueEntryReady,
   isNonTerminalLeaseStatus,
   markLeaseHostOffline,
@@ -25,6 +26,7 @@ import {
   resetInflightCaptainOutbox,
   resolveHardZeroOutputWallMs,
   resolveAllowedReviewRoles,
+  resolveLaunchEnabledRoles,
   resolveRunReviewPolicy,
   restoreHostOnline,
   revokeActiveLease,
@@ -1254,7 +1256,9 @@ export class OrchestratorEngine {
           topology,
           {
             modes: modesToValidate,
-            enabledRolesMask: state.enabledRoles,
+            ...(isLegacyUnboundedEnabledRoles(state)
+              ? {}
+              : { enabledRolesMask: state.enabledRoles }),
           },
         );
         if (validationErrors.length > 0) {
@@ -2264,26 +2268,17 @@ export class OrchestratorEngine {
         `ERR_NOT_FOUND: Team topology "${input.teamName}" not found; configure a flat team with roles and create a new run`,
       );
     }
-    const topologyRoleIds = new Set(resolvedTopology.roles.map((role) => role.id));
-    const requestedRoles =
-      input.enabledRoles ?? resolvedTopology.roles.map((role) => role.id);
-    const unsupportedRoles = requestedRoles.filter(
-      (role) => !topologyRoleIds.has(role),
+    const resolvedRolesResult = resolveLaunchEnabledRoles(
+      resolvedTopology,
+      effectiveMode,
+      input.enabledRoles,
     );
-    if (unsupportedRoles.length > 0) {
+    if (!resolvedRolesResult.ok) {
       throw new Error(
-        `ERR_CONTRACT_VIOLATION: Launch enabledRoles are outside the selected team topology: ${unsupportedRoles.join(", ")}`,
+        `${resolvedRolesResult.error.code}: ${resolvedRolesResult.error.message}`,
       );
     }
-    // Frozen at creation: selected roles intersected with each role's enabledInModes.
-    const enabledRoles = [
-      ...new Set(requestedRoles),
-    ].filter((roleId) =>
-      resolvedTopology.roles.some(
-        (role) =>
-          role.id === roleId && role.enabledInModes.includes(effectiveMode),
-      ),
-    );
+    const enabledRoles = resolvedRolesResult.value;
     const runBase = effectiveMode === "team"
       ? await captureRunBaseSnapshot({ git: wt.git, repoRoot: input.repoRoot, runId })
       : { head: null, snapshotCommit: null, dirty: {} };
@@ -2343,11 +2338,12 @@ export class OrchestratorEngine {
       teamName: input.teamName,
       displayName: effectiveDisplayName,
       customDisplayName,
-      // The resolved flat topology snapshot and role mask freeze at creation.
+      // The resolved flat topology snapshot and bounded role mask freeze at creation.
       teamTopology: resolvedTopology,
       mode: effectiveMode,
       modeLocked: true,
       enabledRoles,
+      enabledRolesBounded: true,
       reviewPolicy: effectiveReviewPolicy,
       ...(input.testAuthorExempt !== undefined
         ? { testAuthorExempt: input.testAuthorExempt }

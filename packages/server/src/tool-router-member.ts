@@ -8,6 +8,7 @@ import {
   buildErrorPayload,
   err,
   formatAgentRef,
+  resolveMemberSkillReadId,
   type AgentRef,
   type ArtifactEntry,
   type AttemptLease,
@@ -3194,7 +3195,7 @@ const MEMBER_ACTION_SIGNATURES: Readonly<
   },
   member_skill: {
     list: '{ action:"list", runId }',
-    read: '{ action:"read", runId, id, file? }',
+    read: '{ action:"read", runId, id (or alias name), file? }',
   },
 };
 
@@ -3206,7 +3207,7 @@ const MEMBER_ACTION_SIGNATURES: Readonly<
 export type MemberSkillListResult = {
   readonly runId: string;
   readonly role: string;
-  readonly skills: readonly PublicSkillSummary[];
+  readonly skills: PublicSkillSummary[];
 };
 
 /**
@@ -3266,7 +3267,7 @@ async function handleSkill(
   }
 
   const readRes = await readAuthorizedSkillFile({
-    id: input.id,
+    id: resolveMemberSkillReadId(input),
     file: input.file,
     allowedSkills,
     discoverOptions: { repoRoot: state.repoRoot },
@@ -3392,7 +3393,7 @@ export async function routeMemberTool(
     default:
       return fail("ERR_PERMISSION_DENIED", `Tool "${name}" is not a member tool`);
   }
-  const inp = parsed.data as { runId?: string; action?: string; taskId?: string; attemptId?: string; kind?: string; key?: string; id?: string; file?: string };
+  const inp = parsed.data as { runId?: string; action?: string; taskId?: string; attemptId?: string; kind?: string; key?: string; id?: string; name?: string; file?: string };
   if (result.isError) {
     const errorPayload = result.data as {
       code: string;

@@ -5,8 +5,10 @@ import type {
 } from "@getpaseo/plugin/server";
 import {
   buildRecipePatchOps,
+  resolveLaunchEnabledRoles,
   type OrchestratorLogStore,
   type OrchestratorLogger,
+  type PublicSkillSummary,
   type RecipeProviderCatalogEntry,
 } from "@baton/core";
 import {
@@ -46,7 +48,10 @@ import {
   type WorkspaceTeamReadResult,
   type WorkspaceTeamSaveResult,
 } from "../shared/settings.js";
-import { deriveStaticFinalReviewStatus } from "../shared/ui-contracts.js";
+import {
+  deriveStaticFinalReviewStatus,
+  type DiscoveredSkillSummary,
+} from "../shared/ui-contracts.js";
 import {
   CAPTAIN_ENABLED_ROLES_METADATA_KEY,
   CatalogProfileSchema,
@@ -74,6 +79,7 @@ import {
   orchWorkspaceTeamSaveRpc,
   type CatalogProfile,
   type CatalogMcpStatus,
+  type DiscoveredSkill as RpcDiscoveredSkill,
   type OrchTeamsAssistApplyOutput,
   type OrchTeamsAssistMode,
   type OrchTeamsAssistOutput,
@@ -625,6 +631,11 @@ function summarizeRun(state: RunState) {
     displayName: state.displayName ?? state.teamName,
     customDisplayName: state.customDisplayName ?? false,
     mode: state.mode,
+    modeLocked: state.modeLocked ?? true,
+    enabledRoles: [...(state.enabledRoles ?? [])],
+    ...(state.enabledRolesBounded !== undefined
+      ? { enabledRolesBounded: state.enabledRolesBounded }
+      : {}),
     gate: state.gate,
     mergeStrategy: state.mergeStrategy,
     status: state.status,
@@ -1433,68 +1444,68 @@ export function registerOrchestratorRpcHandlers(
       (!requestedTeamName ? defaultTeam : undefined);
     let normalizedEnabledRoles: string[] | undefined;
     if (input.enabledRoles !== undefined) {
-      const cleaned = [
-        ...new Set(
-          input.enabledRoles
-            .map((role) => role.trim())
-            .filter((role) => role.length > 0),
-        ),
-      ];
-      if (mode === "none") {
-        if (cleaned.length > 0) {
-          throw rpcError(
-            "ERR_CONTRACT_VIOLATION",
-            `Launch enabledRoles cannot be non-empty in mode "${mode}"`,
-          );
+      if (resolvedTopologyForMask) {
+        const resolvedRoles = resolveLaunchEnabledRoles(
+          resolvedTopologyForMask,
+          mode,
+          input.enabledRoles,
+        );
+        if (!resolvedRoles.ok) {
+          throw rpcError(resolvedRoles.error.code, resolvedRoles.error.message);
         }
-        normalizedEnabledRoles = [];
+        normalizedEnabledRoles = resolvedRoles.value;
       } else {
-        if (cleaned.length === 0) {
-          throw rpcError(
-            "ERR_CONTRACT_VIOLATION",
-            `Launch enabledRoles must contain at least one role in mode "${mode}"`,
-          );
-        }
-        if (resolvedTopologyForMask) {
-          const topologyRoleIds = new Set(
-            resolvedTopologyForMask.roles.map((role) => role.id),
-          );
-          const unsupportedRoles = cleaned.filter(
-            (roleId) => !topologyRoleIds.has(roleId),
-          );
-          if (unsupportedRoles.length > 0) {
+        const cleaned = [
+          ...new Set(
+            input.enabledRoles
+              .map((role) => role.trim())
+              .filter((role) => role.length > 0),
+          ),
+        ];
+        if (mode === "none") {
+          if (cleaned.length > 0) {
             throw rpcError(
               "ERR_CONTRACT_VIOLATION",
-              `Launch enabledRoles are outside the selected team topology: ${unsupportedRoles.join(", ")}`,
+              `Launch enabledRoles cannot be non-empty in mode "${mode}"`,
             );
           }
-          if (
-            (mode === "team" || mode === "contract") &&
-            effectiveReviewPolicy
-          ) {
-            const policyIssues = validateReviewPolicyForTopology(
-              resolveEffectiveReviewPolicy(
-                effectiveReviewPolicy,
-                resolvedTopologyForMask.roles,
-              ),
-              resolvedTopologyForMask,
-              { modes: [mode], enabledRolesMask: cleaned },
+          normalizedEnabledRoles = [];
+        } else {
+          if (cleaned.length === 0) {
+            throw rpcError(
+              "ERR_CONTRACT_VIOLATION",
+              `Launch enabledRoles must contain at least one role in mode "${mode}"`,
             );
-            if (policyIssues.length > 0) {
-              const describeIssue = (
-                item: (typeof policyIssues)[number],
-              ): string =>
-                item.code === "allowed_roles_empty"
-                  ? `${item.gate} requires at least one allowed review role when quorum=${item.required}`
-                  : `${item.gate} requires total review concurrency >= ${item.required} in mode "${item.mode}" (available: ${item.available})`;
-              throw rpcError(
-                "ERR_CONTRACT_VIOLATION",
-                `Invalid enabledRoles for reviewPolicy (${mode}): ${policyIssues.map(describeIssue).join("; ")}`,
-              );
-            }
           }
+          normalizedEnabledRoles = cleaned;
         }
-        normalizedEnabledRoles = cleaned;
+      }
+      if (
+        resolvedTopologyForMask &&
+        (mode === "team" || mode === "contract") &&
+        effectiveReviewPolicy &&
+        normalizedEnabledRoles !== undefined
+      ) {
+        const policyIssues = validateReviewPolicyForTopology(
+          resolveEffectiveReviewPolicy(
+            effectiveReviewPolicy,
+            resolvedTopologyForMask.roles,
+          ),
+          resolvedTopologyForMask,
+          { modes: [mode], enabledRolesMask: normalizedEnabledRoles },
+        );
+        if (policyIssues.length > 0) {
+          const describeIssue = (
+            item: (typeof policyIssues)[number],
+          ): string =>
+            item.code === "allowed_roles_empty"
+              ? `${item.gate} requires at least one allowed review role when quorum=${item.required}`
+              : `${item.gate} requires total review concurrency >= ${item.required} in mode "${item.mode}" (available: ${item.available})`;
+          throw rpcError(
+            "ERR_CONTRACT_VIOLATION",
+            `Invalid enabledRoles for reviewPolicy (${mode}): ${policyIssues.map(describeIssue).join("; ")}`,
+          );
+        }
       }
     }
     let title = input.title?.trim() || "";
@@ -2723,7 +2734,11 @@ export function registerOrchestratorRpcHandlers(
     // Phase 1 minimal compilable stub; Phase 2 resolves workspace repoRoot and
     // calls `discoverSkills({ repoRoot, configDir, homeDir })`, mapping via
     // `toPublicSkillSummary` to `{ id, name, description, scope, files }` (no absolute paths).
-    return { skills: [] };
+    const coreSkills: PublicSkillSummary[] = [];
+    const uiSkills: DiscoveredSkillSummary[] = coreSkills;
+    const rpcSkills: RpcDiscoveredSkill[] = uiSkills;
+    const roundTripCore: PublicSkillSummary[] = rpcSkills;
+    return { skills: roundTripCore };
   });
 
   server.handle(orchRunEventsSubscription, (input, context) => {

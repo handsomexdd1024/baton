@@ -190,9 +190,19 @@ export const RunStateSchema = z.object({
   customDisplayName: z.boolean().default(false),
   teamTopology: TeamTopologySchema.optional(),
   mode: RunModeSchema,
-  /** Launch-time immutable mode and role-family mask. Empty means legacy snapshots. */
+  /** Launch-time immutable mode and role-family mask. */
   modeLocked: z.boolean().default(true),
+  /**
+   * Launch-time frozen role-family allowlist mask.
+   * - When `enabledRolesBounded === true` (all v1.5+ runs created by engine),
+   *   `enabledRoles` is a strict bounded allowlist (`[]` means 0 roles, e.g. L0 `none`,
+   *   NEVER failing open to all roles).
+   * - When `enabledRolesBounded` is omitted/false (legacy pre-v1.5 snapshots only),
+   *   `[]` preserves legacy unbounded opt-out semantics in non-`none` modes.
+   */
   enabledRoles: z.array(z.string().min(1)).default([]),
+  /** Explicit discriminator set to `true` on v1.5+ runs with a frozen bounded `enabledRoles` mask. */
+  enabledRolesBounded: z.boolean().optional(),
   /**
    * Launch-time frozen role-to-skill allowlist mask (keyed by role family id;
    * values are canonical skill directory `id`s).
