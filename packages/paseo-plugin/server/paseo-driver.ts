@@ -391,6 +391,22 @@ function attemptIdFromSpec(spec: SpawnAgentSpec): string | undefined {
   return undefined;
 }
 
+/**
+ * Copies spawn env entries verbatim, preserving empty-string values (for
+ * example `BATON_SKILL_MASK: ""` which intentionally disables skill mounting).
+ * Never filters entries by truthiness.
+ */
+function passthroughSpawnEnv(
+  env: Readonly<Record<string, string>> | undefined,
+): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!env) return out;
+  for (const [key, value] of Object.entries(env)) {
+    if (typeof value === "string") out[key] = value;
+  }
+  return out;
+}
+
 function buildAgentLabels(
   spec: SpawnAgentSpec,
   attemptId: string | undefined,
@@ -1142,7 +1158,7 @@ export class PaseoHostDriver implements HostDriver {
     const baseOptions = {
       config,
       title,
-      env: spec.env,
+      env: passthroughSpawnEnv(spec.env),
       ...(spec.initialPrompt.length > 0 ? { prompt: spec.initialPrompt } : {}),
       labels: buildAgentLabels(spec, attemptId, {
         promptInjectedByConfig: !profileHookAppend && spec.systemPrompt.trim().length > 0,

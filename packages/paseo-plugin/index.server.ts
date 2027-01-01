@@ -6,6 +6,7 @@ import {
   clearTeamsMigrationReport,
   FsStore,
   loadTeamsConfig,
+  migrateLegacyOrchestratorDirs,
   readTeamsMigrationStatus,
   resolveTeamsConfigDir,
   TeamsFileSchema,
@@ -109,6 +110,36 @@ async function readFileStamp(filePath: string): Promise<string | null> {
   } catch {
     return null;
   }
+}
+
+/**
+ * Collects active worktree paths for every active/paused run so legacy
+ * `.orchestrator` migration never relocates a directory backing a live lease.
+ */
+async function collectActiveWorktreePathsForMigration(
+  store: FsStore,
+): Promise<string[]> {
+  const paths = new Set<string>();
+  const runIds = await store.listRunIds();
+  for (const runId of runIds) {
+    let state;
+    try {
+      state = await store.loadSnapshot(runId);
+    } catch {
+      continue;
+    }
+    if (!state) continue;
+    if (state.status !== "active" && state.status !== "paused") continue;
+    for (const lease of Object.values(state.leases ?? {})) {
+      if (
+        typeof lease.worktreePath === "string" &&
+        lease.worktreePath.trim().length > 0
+      ) {
+        paths.add(lease.worktreePath);
+      }
+    }
+  }
+  return [...paths];
 }
 
 function indexTeams(teams: readonly TeamTopology[]): Record<string, TeamTopology> {
@@ -277,6 +308,46 @@ export default function contribute(server: PluginServerContext) {
     process.env.ORCH_RUNS_DIR?.trim() || path.join(configDir, "runs");
   const store = new FsStore(runsDir);
   const git = new GitExec();
+
+  // Legacy `.orchestrator` -> `.baton` migration runs best-effort at plugin
+  // boot. Every failure is caught and only logged; startup is never blocked.
+  const runLegacyDirMigration = async (): Promise<void> => {
+    try {
+      const activeWorktreePaths =
+        await collectActiveWorktreePathsForMigration(store);
+      const result = await migrateLegacyOrchestratorDirs({
+        repoRoot,
+        activeWorktreePaths,
+        gitExec: git,
+        logger,
+      });
+      logger.info("plugin", "legacy_dir_migration", "Legacy directory migration completed", {
+        details: {
+          ok: result.ok,
+          migrated: result.migrated,
+          itemCount: result.items.length,
+          skippedCount: result.skippedPaths.length,
+          warningCount: result.warnings.length,
+          errorCount: result.errors.length,
+        },
+      });
+      for (const message of result.warnings) {
+        logger.warn("plugin", "legacy_dir_migration_warning", message);
+      }
+      for (const message of result.errors) {
+        logger.error("plugin", "legacy_dir_migration_error", message);
+      }
+      if (!result.ok) {
+        logger.warn("plugin", "legacy_dir_migration_failed", "Legacy directory migration reported errors", {
+          details: { errors: result.errors },
+        });
+      }
+    } catch (error) {
+      warn("legacy directory migration failed; continuing startup", error);
+    }
+  };
+  void runLegacyDirMigration();
+
   const worktrees = new WorktreeManager(git, repoRoot);
   const verifier = new KernelVerifier(git);
   const mergeQueue = new MergeQueue(git, worktrees, repoRoot);
@@ -499,6 +570,7 @@ export default function contribute(server: PluginServerContext) {
   rpcHandle = registerOrchestratorRpcHandlers(server, {
     engine,
     logger,
+    defaultRepoRoot: repoRoot,
     logStore: logger,
     teamsSettings: teamsSettingsHandle as unknown as PluginSettings<typeof TeamsSettingsSchema>,
     loadSavedTeams,

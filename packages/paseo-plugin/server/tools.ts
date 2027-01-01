@@ -20,6 +20,7 @@ import {
   type AgentToolResult,
 } from "@getpaseo/plugin/server";
 import { z } from "zod";
+import { CAPTAIN_ENABLED_ROLES_METADATA_KEY } from "../shared/rpc.js";
 
 export {
   CAPTAIN_TOOL_METADATA,
@@ -332,24 +333,39 @@ export function createCaptainAgentTools(
           name === "orch_run" &&
           rawInput &&
           typeof rawInput === "object" &&
-          (rawInput as Record<string, unknown>).action === "create" &&
-          (rawInput as Record<string, unknown>).reviewPolicy === undefined
+          (rawInput as Record<string, unknown>).action === "create"
         ) {
           const meta = context.agent.metadata as
             | Record<string, unknown>
             | undefined;
-          const parsedPolicy = ReviewPolicySchema.safeParse(
-            meta?.["orchestrator.reviewPolicy"],
-          );
-          if (parsedPolicy.success) {
-            return router.callCaptainTool(
-              name,
-              {
-                ...(rawInput as Record<string, unknown>),
-                reviewPolicy: parsedPolicy.data,
-              },
-              callerRef,
+          const inputRecord = rawInput as Record<string, unknown>;
+          const nextInput: Record<string, unknown> = { ...inputRecord };
+          let changed = false;
+          if (nextInput.reviewPolicy === undefined) {
+            const parsedPolicy = ReviewPolicySchema.safeParse(
+              meta?.["orchestrator.reviewPolicy"],
             );
+            if (parsedPolicy.success) {
+              nextInput.reviewPolicy = parsedPolicy.data;
+              changed = true;
+            }
+          }
+          if (nextInput.enabledRoles === undefined) {
+            const rawRoles = meta?.[CAPTAIN_ENABLED_ROLES_METADATA_KEY];
+            if (Array.isArray(rawRoles)) {
+              nextInput.enabledRoles = [
+                ...new Set(
+                  rawRoles
+                    .filter((role): role is string => typeof role === "string")
+                    .map((role) => role.trim())
+                    .filter((role) => role.length > 0),
+                ),
+              ];
+              changed = true;
+            }
+          }
+          if (changed) {
+            return router.callCaptainTool(name, nextInput, callerRef);
           }
         }
         return router.callCaptainTool(name, rawInput, callerRef);

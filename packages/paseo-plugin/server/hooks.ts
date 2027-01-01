@@ -48,6 +48,9 @@ import {
 import { z } from "zod";
 import { capturing, type PaseoApi } from "./live-paseo.js";
 import {
+  CAPTAIN_ENABLED_ROLES_METADATA_KEY,
+} from "../shared/rpc.js";
+import {
   parseWorkspaceTeamMetadata,
 } from "../shared/settings.js";
 import {
@@ -202,7 +205,9 @@ function classifyAgentKind(
   const raw = labels["orchestrator"]?.trim().toLowerCase();
   if (raw === SIDECAR_LABEL_VALUE || isSidecarAgent({ metadata })) return null;
   if (raw === "team-designer") return "team-designer";
-  if (raw === "lead" || raw === "captain") return "captain";
+  if (raw === "lead" || raw === "captain" || raw === "conductor") {
+    return "captain";
+  }
   if (raw === "member") return "member";
   if (metadata?.["orchestrator.team-designer"] === true) return "team-designer";
   if (
@@ -246,13 +251,29 @@ export function buildSessionBindingNote(
       reviewPolicy = workspaceTeam.topology.reviewPolicy;
     }
   }
-  if (!team && !mode && !gate && !reviewPolicy) return null;
+  const rawEnabledRoles = metadata[CAPTAIN_ENABLED_ROLES_METADATA_KEY];
+  const enabledRoles: string[] = Array.isArray(rawEnabledRoles)
+    ? [
+        ...new Set(
+          rawEnabledRoles
+            .filter((role): role is string => typeof role === "string")
+            .map((role) => role.trim())
+            .filter((role) => role.length > 0),
+        ),
+      ]
+    : [];
+  if (!team && !mode && !gate && !reviewPolicy && enabledRoles.length === 0) {
+    return null;
+  }
 
   const exampleArgs = [
     'action="create"',
     ...(team ? [`teamName=${JSON.stringify(team)}`] : []),
     ...(mode ? [`mode=${JSON.stringify(mode)}`] : []),
     ...(gate ? [`gate=${JSON.stringify(gate)}`] : []),
+    ...(enabledRoles.length > 0
+      ? [`enabledRoles=${JSON.stringify(enabledRoles)}`]
+      : []),
   ].join(", ");
 
   const policySummaryLine = reviewPolicy
@@ -269,24 +290,30 @@ export function buildSessionBindingNote(
 
   if (lang === "zh") {
     const lines = [
-      "[会话预设绑定]",
-      "用户在发起本会话时已在输入框明确选择以下默认编排配置：",
+      "[Conductor 指挥 · 会话预设绑定]",
+      "用户在发起本 Conductor（指挥）会话时已在输入框明确选择以下默认编排配置：",
       ...(team ? [`- 团队模板 (teamName): "${team}"`] : []),
       ...(mode ? [`- 协作策略 (mode): "${mode}"`] : []),
       ...(gate ? [`- 验收门禁 (gate): "${gate}"`] : []),
+      ...(enabledRoles.length > 0
+        ? [`- 启用角色 (enabledRoles): ${JSON.stringify(enabledRoles)}`]
+        : []),
       ...(policySummaryLine ? [policySummaryLine] : []),
-      `调用 \`orch_run(${exampleArgs})\` 建队时，除非用户在对话中明确改口，否则必须直接使用上述参数。`,
+      `作为 Conductor（指挥），调用 \`orch_run(${exampleArgs})\` 建队时，除非用户在对话中明确改口，否则必须直接使用上述参数。`,
     ];
     return lines.join("\n");
   }
   const lines = [
-    "[Session Preset Binding]",
-    "The user selected these orchestration defaults in the composer for this session:",
+    "[Conductor Session Preset Binding]",
+    "The user selected these orchestration defaults in the composer for this Conductor session:",
     ...(team ? [`- teamName: "${team}"`] : []),
     ...(mode ? [`- mode: "${mode}"`] : []),
     ...(gate ? [`- gate: "${gate}"`] : []),
+    ...(enabledRoles.length > 0
+      ? [`- enabledRoles: ${JSON.stringify(enabledRoles)}`]
+      : []),
     ...(policySummaryLine ? [policySummaryLine] : []),
-    `When calling \`orch_run(${exampleArgs})\`, use these exact parameters unless the user overrides them in conversation.`,
+    `As the Conductor, when calling \`orch_run(${exampleArgs})\`, use these exact parameters unless the user overrides them in conversation.`,
   ];
   return lines.join("\n");
 }

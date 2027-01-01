@@ -5,7 +5,9 @@ import type {
 } from "@getpaseo/plugin/server";
 import {
   buildRecipePatchOps,
+  discoverSkills,
   resolveLaunchEnabledRoles,
+  toPublicSkillSummary,
   type OrchestratorLogStore,
   type OrchestratorLogger,
   type PublicSkillSummary,
@@ -111,6 +113,8 @@ export interface OrchestratorRpcDeps {
   engine: OrchestratorEngine;
   /** Optional structured logger for RPC diagnostics. */
   logger?: OrchestratorLogger;
+  /** Default repository root used when a request omits `workspaceId`. */
+  defaultRepoRoot?: string;
   /** Optional readable ring-buffer log store backing `orch.logs.list` / `orch.logs.clear`. */
   logStore?: OrchestratorLogStore;
   /**
@@ -223,12 +227,13 @@ export interface ExistingCaptainLike {
 }
 
 /**
- * Build a compact, tab-distinguishable Captain session title with tier and
+ * Build a compact, tab-distinguishable Conductor session title with tier and
  * sequence placed before the team name so Paseo's ~16-17 char tab truncation
  * window keeps them visible:
- * - Single session: `Captain <L1|L2|L3> · <teamId>` (or `Captain <L1|L2|L3>`)
- * - Duplicate active/standby Captain for the same team in the workspace (or
- *   when the base title is already taken): `Captain <L1|L2|L3> #<n> · <teamId>`
+ * - Single session: `Conductor <L1|L2|L3> · <teamId>` (or `Conductor <L1|L2|L3>`)
+ * - Duplicate active/standby Conductor for the same team in the workspace (or
+ *   when the base title is already taken): `Conductor <L1|L2|L3> #<n> · <teamId>`
+ * Legacy `Captain ...` titles are recognized and normalized during dedup scans.
  */
 export function formatCaptainSessionTitle(input: {
   readonly teamName?: string;
@@ -241,10 +246,24 @@ export function formatCaptainSessionTitle(input: {
   const targetWorkspaceId =
     typeof input.workspaceId === "string" ? input.workspaceId.trim() : "";
   const formatWithSeq = (seq?: number) => {
-    const head = seq !== undefined ? `Captain ${tierCode} #${seq}` : `Captain ${tierCode}`;
+    const head =
+      seq !== undefined ? `Conductor ${tierCode} #${seq}` : `Conductor ${tierCode}`;
     return team ? `${head} · ${team}` : head;
   };
   const base = formatWithSeq();
+
+  const normalizeTitle = (rawTitle: string): string | null => {
+    const trimmed = rawTitle.trim();
+    if (trimmed.startsWith("Captain ")) {
+      return `Conductor ${trimmed.slice("Captain ".length)}`;
+    }
+    if (trimmed.startsWith("Conductor ")) return trimmed;
+    return null;
+  };
+  const teamFromTitle = (normalized: string): string => {
+    const marker = normalized.lastIndexOf(" · ");
+    return marker >= 0 ? normalized.slice(marker + 3).trim() : "";
+  };
 
   const usedTitles = new Set<string>();
   let sameTeamCount = 0;
@@ -276,18 +295,23 @@ export function formatCaptainSessionTitle(input: {
       candidate.metadata && typeof candidate.metadata === "object"
         ? (candidate.metadata as Record<string, unknown>)
         : null;
-    if (meta?.["orchestrator.captain"] !== true) continue;
-    if (
-      typeof candidate.title === "string" &&
-      candidate.title.trim().length > 0
-    ) {
-      usedTitles.add(candidate.title.trim());
+    const rawTitle =
+      typeof candidate.title === "string" ? candidate.title.trim() : "";
+    const normalizedTitle = rawTitle ? normalizeTitle(rawTitle) : null;
+    const isCaptainMetadata = meta?.["orchestrator.captain"] === true;
+    // Recognize both legacy `Captain ...` and new `Conductor ...` titles even
+    // when an older session snapshot lacks the metadata marker.
+    if (!isCaptainMetadata && normalizedTitle === null) continue;
+    if (rawTitle.length > 0) {
+      usedTitles.add(rawTitle);
+      if (normalizedTitle !== null) usedTitles.add(normalizedTitle);
     }
-    const existingTeam =
-      typeof meta["orchestrator.team"] === "string"
-        ? meta["orchestrator.team"].trim()
+    const metaTeam =
+      typeof meta?.["orchestrator.team"] === "string"
+        ? (meta["orchestrator.team"] as string).trim()
         : "";
-    if (existingTeam === team) {
+    const titleTeam = normalizedTitle !== null ? teamFromTitle(normalizedTitle) : "";
+    if (metaTeam === team || (team.length > 0 && titleTeam === team)) {
       sameTeamCount += 1;
     }
   }
@@ -366,6 +390,52 @@ async function readWorkspaceMetadataForRpc(
     // No authoritative metadata available.
   }
   return { available: false, metadata: null };
+}
+
+async function resolveWorkspaceDirectoryForRpc(
+  paseo: PaseoApi | undefined,
+  workspaceId: string,
+): Promise<string | null> {
+  const wsApi = paseo?.workspaces;
+  if (!wsApi) return null;
+  try {
+    if (typeof wsApi.ref === "function") {
+      const handle = wsApi.ref(workspaceId);
+      if (handle) {
+        let snapshot =
+          typeof handle.current === "function" ? handle.current() : null;
+        if (typeof handle.refresh === "function") {
+          try {
+            const refreshed = await handle.refresh();
+            if (refreshed) snapshot = refreshed;
+          } catch {
+            // Fall back to the cached snapshot / list below.
+          }
+        }
+        const directory = snapshot?.workspaceDirectory;
+        if (typeof directory === "string" && directory.trim().length > 0) {
+          return directory.trim();
+        }
+      }
+    }
+  } catch {
+    // Fall through to list.
+  }
+  try {
+    if (typeof wsApi.list === "function") {
+      const listed = await wsApi.list();
+      const entry = (listed.entries ?? []).find(
+        (workspace) => workspace.id === workspaceId,
+      );
+      const directory = entry?.workspaceDirectory;
+      if (typeof directory === "string" && directory.trim().length > 0) {
+        return directory.trim();
+      }
+    }
+  } catch {
+    // Unavailable workspace directory; caller falls back to default repoRoot.
+  }
+  return null;
 }
 
 async function readWorkspaceConfigForRpc(
@@ -1539,7 +1609,7 @@ export function registerOrchestratorRpcHandlers(
       title,
       ...(prompt ? { prompt } : {}),
       labels: {
-        "orchestrator": "captain",
+        "orchestrator": "conductor",
         ...(teamName ? { "orchestrator.team": teamName } : {}),
         "orchestrator.mode": mode,
         "orchestrator.gate": gate,
@@ -2729,16 +2799,34 @@ export function registerOrchestratorRpcHandlers(
     return result;
   });
 
-  server.handle(orchSkillsListRpc, async (_input, context) => {
+  server.handle(orchSkillsListRpc, async (input, context) => {
     capturing(context);
-    // Phase 1 minimal compilable stub; Phase 2 resolves workspace repoRoot and
-    // calls `discoverSkills({ repoRoot, configDir, homeDir })`, mapping via
-    // `toPublicSkillSummary` to `{ id, name, description, scope, files }` (no absolute paths).
-    const coreSkills: PublicSkillSummary[] = [];
-    const uiSkills: DiscoveredSkillSummary[] = coreSkills;
-    const rpcSkills: RpcDiscoveredSkill[] = uiSkills;
-    const roundTripCore: PublicSkillSummary[] = rpcSkills;
-    return { skills: roundTripCore };
+    const paseo = context.paseo ?? tryLivePaseo() ?? undefined;
+    const fallbackRepoRoot =
+      deps.defaultRepoRoot?.trim() ||
+      engine.deps.worktrees?.repoRoot ||
+      process.cwd();
+    let repoRoot = fallbackRepoRoot;
+    const workspaceId = input.workspaceId?.trim();
+    if (workspaceId) {
+      const workspaceDirectory = await resolveWorkspaceDirectoryForRpc(
+        paseo,
+        workspaceId,
+      );
+      if (workspaceDirectory) repoRoot = workspaceDirectory;
+    }
+    try {
+      const discovered = await discoverSkills({ repoRoot });
+      const coreSkills: PublicSkillSummary[] = discovered.map((skill) =>
+        toPublicSkillSummary(skill),
+      );
+      const uiSkills: DiscoveredSkillSummary[] = coreSkills;
+      const rpcSkills: RpcDiscoveredSkill[] = uiSkills;
+      return { skills: rpcSkills };
+    } catch (error) {
+      logWarn("skills_list_failed", "skill discovery failed", error);
+      rethrowAsRpcError(error);
+    }
   });
 
   server.handle(orchRunEventsSubscription, (input, context) => {
