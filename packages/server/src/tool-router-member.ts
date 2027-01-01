@@ -36,6 +36,7 @@ import {
   assertReleasableLease,
   checkBudgetGuard,
   completeLease,
+  discoverSkills,
   drainMemberPendingDeliveries,
   enqueueCaptainOutbox,
   hasIndependentReviewPass,
@@ -60,6 +61,7 @@ import {
   resolveRoleFamily,
   resolveTeamRole,
   ROLE_UNRESOLVED_REASON,
+  toPublicSkillSummary,
   type PublicSkillSummary,
   type ReadAuthorizedSkillFileResult,
 } from "@baton/core";
@@ -3256,12 +3258,29 @@ async function handleSkill(
   const allowedSkills = intersectTaskSkills(roleAllowed, activeTask?.skills);
 
   if (input.action === "list") {
-    // Phase 2 populates discovered skill summaries (`toPublicSkillSummary`)
-    // strictly filtered to `allowedSkills` by `skill.id` (no dirPath/skillFilePath).
+    // Zero-trust listing: only skills explicitly authorized for this member's
+    // role (and narrowed by the active task's skills subset) are returned, and
+    // every entry is projected through `toPublicSkillSummary` (no dirPath /
+    // skillFilePath / host filesystem paths).
+    const allowedSet = new Set(allowedSkills);
+    const discovered = await discoverSkills({ repoRoot: state.repoRoot }).catch(
+      () => null,
+    );
+    if (!discovered) {
+      return fail(
+        "ERR_PERMISSION_DENIED",
+        "Skill access denied: unable to enumerate authorized skills.",
+        { runId: input.runId, role: caller.role },
+      );
+    }
+    const skills: PublicSkillSummary[] = discovered
+      .filter((skill) => allowedSet.has(skill.id))
+      .map((skill) => toPublicSkillSummary(skill))
+      .sort((a, b) => a.id.localeCompare(b.id));
     const payload: MemberSkillListResult = {
       runId: input.runId,
       role: caller.role,
-      skills: [],
+      skills,
     };
     return success(payload);
   }
@@ -3273,6 +3292,23 @@ async function handleSkill(
     discoverOptions: { repoRoot: state.repoRoot },
   });
   if (!readRes.ok) {
+    if (readRes.error.code === "ERR_SKILL_MASKED") {
+      // Never leak the unauthorized skill name/id or any host path at the
+      // member tool boundary: cross-role reads are indistinguishable from
+      // other authorization denials.
+      return fail(
+        "ERR_PERMISSION_DENIED",
+        "Skill access denied: requested skill is not authorized for your role or active task.",
+        { runId: input.runId, role: caller.role },
+      );
+    }
+    if (readRes.error.code === "ERR_PERMISSION_DENIED") {
+      return fail(
+        "ERR_PERMISSION_DENIED",
+        "Skill access denied: requested file path is outside the authorized skill directory.",
+        { runId: input.runId, role: caller.role },
+      );
+    }
     return fail(readRes.error.code, readRes.error.message, readRes.error.details);
   }
 

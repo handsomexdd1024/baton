@@ -19,8 +19,10 @@ import {
   isMergeQueueEntryReady,
   isNonTerminalLeaseStatus,
   markLeaseHostOffline,
+  migrateLegacyOrchestratorDirs,
   noopLogger,
   normalizeCustomDisplayName,
+  normalizeRoleSkillMask,
   reconcileColdBoot,
   recordCommLog,
   resetInflightCaptainOutbox,
@@ -353,6 +355,7 @@ export interface CreateRunInput {
   reviewPolicy?: ReviewPolicy;
   integrationSmokeCommands?: string[];
   enabledRoles?: string[];
+  roleSkillMask?: RunState["roleSkillMask"];
   testAuthorExempt?: boolean;
 }
 
@@ -1993,6 +1996,82 @@ export class OrchestratorEngine {
     return { ok: true };
   }
 
+  /**
+   * Fault-isolated legacy `.orchestrator` -> `.baton` migration invoked at
+   * engine startup and run/workspace initialization. Active worktree paths from
+   * active/paused runs are always passed so live worktrees are never relocated.
+   * Any failure is logged and never blocks startup or run creation.
+   */
+  private async migrateLegacyRepoDirsSafe(repoRoot: string): Promise<void> {
+    try {
+      const runIds = await this.deps.store.listRunIds().catch(() => [] as string[]);
+      const activeWorktreePaths = new Set<string>();
+      for (const runId of runIds) {
+        const state = await this.deps.store.loadSnapshot(runId).catch(() => null);
+        if (!state) continue;
+        if (state.status !== "active" && state.status !== "paused") continue;
+        for (const lease of Object.values(state.leases)) {
+          if (!lease.worktreePath) continue;
+          if (
+            lease.status === "active" ||
+            lease.status === "waiting_dependency" ||
+            lease.status === "stalled" ||
+            lease.status === "host_offline"
+          ) {
+            activeWorktreePaths.add(lease.worktreePath);
+          }
+        }
+      }
+      const legacyRunsDir = path.resolve(repoRoot, ".orchestrator", "runs");
+      const storeBaseDir = path.resolve(this.deps.store.baseDir);
+      if (storeBaseDir === legacyRunsDir && runIds.length > 0) {
+        // Never relocate the runs directory out from under an attached legacy store.
+        this.logger.debug(
+          "engine",
+          "legacy_dir_migration_skipped",
+          `Skipped legacy dir migration for "${repoRoot}" because the engine store uses the legacy runs directory`,
+          { details: { repoRoot, activeWorktreePaths: [...activeWorktreePaths] } },
+        );
+        return;
+      }
+      const result = await migrateLegacyOrchestratorDirs({
+        repoRoot,
+        activeWorktreePaths,
+        logger: this.logger,
+      });
+      if (result.warnings.length > 0 || result.errors.length > 0) {
+        this.logger.warn(
+          "engine",
+          "legacy_dir_migration",
+          `Legacy dir migration completed with warnings/errors for "${repoRoot}"`,
+          {
+            details: {
+              migrated: result.migrated,
+              warnings: result.warnings,
+              errors: result.errors,
+            },
+          },
+        );
+      } else if (result.migrated) {
+        this.logger.info(
+          "engine",
+          "legacy_dir_migration",
+          `Migrated legacy .orchestrator directories for "${repoRoot}"`,
+          { details: { repoRoot } },
+        );
+      }
+    } catch (error) {
+      this.logger.warn(
+        "engine",
+        "legacy_dir_migration_failed",
+        `Legacy dir migration failed for "${repoRoot}" (non-fatal): ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+        { details: { repoRoot } },
+      );
+    }
+  }
+
   start(): Promise<void> {
     if (this.startPromise) return this.startPromise;
     if (this.started) return Promise.resolve();
@@ -2013,6 +2092,9 @@ export class OrchestratorEngine {
     });
 
     const runIds = await this.deps.store.listRunIds();
+    if (this.deps.worktrees?.repoRoot) {
+      await this.migrateLegacyRepoDirsSafe(this.deps.worktrees.repoRoot);
+    }
     const ts = this.now();
     for (const runId of runIds) {
       let coldBootInfo: {
@@ -2230,6 +2312,7 @@ export class OrchestratorEngine {
     const ts = this.now();
     const runId = input.runId ?? `run-${ts}-${randomBytes(3).toString("hex")}`;
     const wt = this.worktreesFor(input.repoRoot);
+    await this.migrateLegacyRepoDirsSafe(input.repoRoot);
     const baseBranch = await this.resolveDefaultBaseBranch(wt, input.baseBranch);
     const effectiveMode = input.mode ?? input.teamTopology?.defaultMode ?? "team";
     const modePolicy = MODE_POLICY_TABLE[effectiveMode];
@@ -2279,6 +2362,10 @@ export class OrchestratorEngine {
       );
     }
     const enabledRoles = resolvedRolesResult.value;
+    const roleSkillMask = normalizeRoleSkillMask(
+      input.roleSkillMask,
+      resolvedTopology,
+    );
     const runBase = effectiveMode === "team"
       ? await captureRunBaseSnapshot({ git: wt.git, repoRoot: input.repoRoot, runId })
       : { head: null, snapshotCommit: null, dirty: {} };
@@ -2344,6 +2431,7 @@ export class OrchestratorEngine {
       modeLocked: true,
       enabledRoles,
       enabledRolesBounded: true,
+      roleSkillMask,
       reviewPolicy: effectiveReviewPolicy,
       ...(input.testAuthorExempt !== undefined
         ? { testAuthorExempt: input.testAuthorExempt }

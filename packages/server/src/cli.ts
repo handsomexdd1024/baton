@@ -8,7 +8,7 @@ import { homedir } from "node:os";
 import path from "node:path";
 import { isTerminalRunStatus } from "@baton/protocol";
 import { fileURLToPath } from "node:url";
-import { FsStore, loadTeamsConfig, resumePausedRun } from "@baton/core";
+import { FsStore, loadTeamsConfig, migrateLegacyOrchestratorDirs, resumePausedRun } from "@baton/core";
 import { teamKey, type RunState, type TeamTopology } from "@baton/protocol";
 import { GitExec, KernelVerifier, MergeQueue, WorktreeManager } from "@baton/isolation";
 import { AcpHostDriver } from "./drivers/acp-driver.js";
@@ -223,6 +223,60 @@ const resumeOffline = async (store: FsStore, runId: string): Promise<{ ok: true;
   });
 };
 
+const activeWorktreeLeaseStatuses = new Set([
+  "active",
+  "waiting_dependency",
+  "stalled",
+  "host_offline",
+]);
+
+/**
+ * Best-effort legacy `.orchestrator` -> `.baton` migration on CLI startup.
+ * Fault-isolated: any migration error (or snapshot read failure) is swallowed
+ * so CLI startup never blocks.
+ */
+const migrateLegacyDirsOnCliStartup = async (repoRoot: string): Promise<void> => {
+  const cliMigrationLogger = {
+    debug: () => undefined,
+    info: () => undefined,
+    warn: () => undefined,
+    error: () => undefined,
+  };
+  try {
+    const activeWorktreePaths = new Set<string>();
+    for (const runsDir of [
+      path.join(repoRoot, ".baton", "runs"),
+      path.join(repoRoot, ".orchestrator", "runs"),
+    ]) {
+      if (!existsSync(runsDir)) continue;
+      try {
+        const existingStore = new FsStore(runsDir);
+        for (const id of await existingStore.listRunIds()) {
+          const run = await existingStore.loadSnapshot(id);
+          if (!run || (run.status !== "active" && run.status !== "paused")) continue;
+          for (const lease of Object.values(run.leases)) {
+            if (
+              lease.worktreePath &&
+              activeWorktreeLeaseStatuses.has(lease.status)
+            ) {
+              activeWorktreePaths.add(lease.worktreePath);
+            }
+          }
+        }
+      } catch {
+        // A malformed/unreadable legacy store must never block migration or CLI startup.
+      }
+    }
+    await migrateLegacyOrchestratorDirs({
+      repoRoot,
+      logger: cliMigrationLogger,
+      activeWorktreePaths,
+    });
+  } catch {
+    // Legacy directory migration is best-effort; never block CLI startup.
+  }
+};
+
 const serveCommand = async (opts: CliOptions, repoRoot: string): Promise<number> => {
   const store = new FsStore(resolveRunsDir(repoRoot));
   const git = new GitExec();
@@ -362,6 +416,7 @@ export async function runCli(argv: readonly string[]): Promise<number> {
     writeErr(`unknown command: ${command}`); process.stderr.write(USAGE); return 2;
   }
   const repoRoot = resolveRepoRoot(opts.repo);
+  await migrateLegacyDirsOnCliStartup(repoRoot);
   const store = new FsStore(resolveRunsDir(repoRoot));
   const targets = candidateTargets(opts.ipc);
   try {

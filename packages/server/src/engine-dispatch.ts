@@ -12,8 +12,10 @@ import {
   checkBudgetGuard,
   completeLease,
   computeReadyTaskIds,
+  discoverSkills,
   drainMemberPendingDeliveries,
   hasIndependentReviewPass,
+  intersectTaskSkills,
   isFullRepoScope,
   isMergeQueueEntryReady,
   isRoleEnabledForRun,
@@ -23,14 +25,18 @@ import {
   isWorkspaceWriterKind,
   issueLease,
   negotiateCapabilities,
+  normalizeSkillIds,
+  resolveRoleAllowedSkills,
   resolveRoleFamily,
   resolveRolePresetPrompt,
   ROLE_UNRESOLVED_REASON,
   resolveTeamRole,
+  toPublicSkillSummary,
   resolveEffectiveMaxConcurrentWriters,
   resolveEffectiveReviewQuorum,
   resolveFinalReviewQuorum,
   type RoleRouteEndpoint,
+  type PublicSkillSummary,
   revokeActiveLease,
   scopesOverlap,
   shouldMergeSuccessWakeCaptain,
@@ -78,6 +84,120 @@ const DEFAULT_TOKEN_TTL_MS = 30 * 60_000;
 const DIRECT_MCP_TRANSPORT = "direct-mcp" as const;
 export const HOT_DIRTY_FILE_WINDOW_MS = 60_000;
 export const MAX_DEBUGGER_VERIFY_ATTEMPTS = 4;
+
+type SkillMaskIntersectionWarning = {
+  code: "WARN_SKILL_MASK_INTERSECTION";
+  message: string;
+  taskId: string;
+  fromRole: string;
+  targetRole: string;
+  roleFamily: string;
+  droppedSkills: string[];
+  retainedSkills: string[];
+  allowedSkills: string[];
+  source: string;
+};
+
+/**
+ * Reassignment/takeover to debugger must NEVER deadlock on skills: retain the
+ * intersection of the prior task skills with the debugger's frozen allowlist
+ * and report any dropped skills as a structured warning.
+ */
+function intersectSkillsForDebuggerTakeover(params: {
+  state: RunState;
+  taskId: string;
+  fromRole: string;
+  taskSkills: readonly string[] | undefined;
+  source: string;
+}): { skills: string[] | undefined; warning: SkillMaskIntersectionWarning | null } {
+  const { taskSkills, state } = params;
+  if (taskSkills === undefined) return { skills: undefined, warning: null };
+  const allowedSkills = resolveRoleAllowedSkills({
+    role: "debugger",
+    roleSkillMask: state.roleSkillMask,
+    topology: state.teamTopology,
+  });
+  const retainedSkills = intersectTaskSkills(allowedSkills, taskSkills);
+  const retainedSet = new Set(retainedSkills);
+  const droppedSkills = normalizeSkillIds(taskSkills).filter((id) => !retainedSet.has(id));
+  if (droppedSkills.length === 0) {
+    return { skills: retainedSkills, warning: null };
+  }
+  const roleFamily = resolveRoleFamily("debugger", state.teamTopology);
+  return {
+    skills: retainedSkills,
+    warning: {
+      code: "WARN_SKILL_MASK_INTERSECTION",
+      message: `Task "${params.taskId}" handed to role "debugger" (from role "${params.fromRole}"): dropped skill(s) not mounted for debugger: ${droppedSkills.join(", ")}; retained: ${retainedSkills.length === 0 ? "none (0 skills)" : retainedSkills.join(", ")}`,
+      taskId: params.taskId,
+      fromRole: params.fromRole,
+      targetRole: "debugger",
+      roleFamily,
+      droppedSkills,
+      retainedSkills,
+      allowedSkills: [...allowedSkills],
+      source: params.source,
+    },
+  };
+}
+
+async function loadRoleAuthorizedSkillSummaries(
+  engine: OrchestratorEngine,
+  repoRoot: string,
+  role: string,
+  maskContext: {
+    runId: string;
+    roleSkillMask?: RunState["roleSkillMask"];
+    topology?: RunState["teamTopology"];
+  },
+): Promise<{ roleAllowedSkills: string[]; skills: PublicSkillSummary[] }> {
+  const roleAllowedSkills = resolveRoleAllowedSkills({
+    role,
+    ...(maskContext.roleSkillMask !== undefined
+      ? { roleSkillMask: maskContext.roleSkillMask }
+      : {}),
+    ...(maskContext.topology !== undefined
+      ? { topology: maskContext.topology }
+      : {}),
+  });
+  if (roleAllowedSkills.length === 0) return { roleAllowedSkills, skills: [] };
+  try {
+    const allowedSet = new Set(roleAllowedSkills);
+    const discovered = await discoverSkills({ repoRoot });
+    const skills = discovered
+      .filter((skill) => allowedSet.has(skill.id))
+      .map((skill) => toPublicSkillSummary(skill))
+      .sort((a, b) => a.id.localeCompare(b.id));
+    return { roleAllowedSkills, skills };
+  } catch (error) {
+    engine.logger.warn(
+      "dispatch",
+      "skill_discovery_failed",
+      `Authorized skill discovery failed for role "${role}" (non-fatal): ${error instanceof Error ? error.message : String(error)}`,
+      { runId: maskContext.runId, role },
+    );
+    return { roleAllowedSkills, skills: [] };
+  }
+}
+
+function renderMemberSkillPromptSection(
+  skills: readonly PublicSkillSummary[],
+  params: { runId: string; role: string },
+): string {
+  const header = `\n\n## Authorized Skills (role "${params.role}")\n`;
+  if (skills.length === 0) {
+    return `${header}This role has 0 skills mounted; no skills are authorized. Do not attempt to read skills via member_skill.\n`;
+  }
+  const lines = skills.map((skill) => {
+    const files = skill.files.length > 0 ? skill.files.join(", ") : "(none)";
+    return `- ${skill.id} (name: ${skill.name}; scope: ${skill.scope}; files: ${files}): ${skill.description}`;
+  });
+  return (
+    `${header}Only the following authorized skills are readable for this role/task mask:\n` +
+    `${lines.join("\n")}\n` +
+    `Use member_skill(action="list", runId="${params.runId}") to list authorized skills and member_skill(action="read", runId="${params.runId}", id="<skill id>", file="<relative file>") to read one.\n`
+  );
+}
 const MAX_ATTESTATION_DIFF_CHARS = 6_000;
 
 function escapeXml(value: unknown): string {
@@ -3242,13 +3362,38 @@ export async function dispatchReadyTasks(
         resolvedRole.role,
         preProvisionTask,
       );
-      const systemPrompt = buildMemberSystemPrompt(
+      // Role-only allowlist (never narrowed by task.skills) keeps the Member
+      // Turn 0 prompt byte-identical for same-role hot reuse (prefix cache).
+      const roleSkills = await loadRoleAuthorizedSkillSummaries(
+        engine,
+        snapshot.repoRoot,
         concreteRole,
-        effectiveRole,
-        resolveRolePresetPrompt(effectiveRole),
-        snapshot.language,
-        snapshot.teamName,
+        {
+          runId,
+          ...(snapshot.roleSkillMask !== undefined
+            ? { roleSkillMask: snapshot.roleSkillMask }
+            : {}),
+          ...(snapshot.teamTopology !== undefined
+            ? { topology: snapshot.teamTopology }
+            : {}),
+        },
       );
+      const systemPrompt =
+        buildMemberSystemPrompt(
+          concreteRole,
+          effectiveRole,
+          resolveRolePresetPrompt(effectiveRole),
+          snapshot.language,
+          snapshot.teamName,
+        ) +
+        renderMemberSkillPromptSection(roleSkills.skills, {
+          runId,
+          role: concreteRole,
+        });
+      const batonSkillMaskEnv: Record<string, string> = {
+        ...(ws.env ?? {}),
+        BATON_SKILL_MASK: roleSkills.roleAllowedSkills.join(","),
+      };
       const initialPrompt = await buildTaskPacketWithExecutionEvidence(
         engine,
         snapshot,
@@ -3282,7 +3427,7 @@ export async function dispatchReadyTasks(
           endpoint,
           systemPrompt,
           initialPrompt,
-          env: ws.env,
+          env: batonSkillMaskEnv,
           labels: {
             runId,
             taskId: task.id,
@@ -3905,6 +4050,7 @@ export async function verifyAndCompleteTask(
         dispatchDebugger: boolean;
       }
     | null = null;
+  const debuggerSkillWarnings: SkillMaskIntersectionWarning[] = [];
 
   const stderrTailFor = (failed: VerificationEvidence): string =>
     failed.kind === "git-diff"
@@ -4045,6 +4191,27 @@ export async function verifyAndCompleteTask(
             events.push(...revoked.value.events);
             const revokedTask = nextState.tasks[taskId] ?? countedTask;
             const nextRevision = revokedTask.contractRevision + 1;
+            const takeoverSkills = intersectSkillsForDebuggerTakeover({
+              state: nextState,
+              taskId,
+              fromRole: revokedTask.role,
+              taskSkills: revokedTask.skills ?? countedTask.skills,
+              source: "verify_failure_debugger_takeover",
+            });
+            if (takeoverSkills.warning) {
+              debuggerSkillWarnings.push(takeoverSkills.warning);
+              engine.logger.warn(
+                "dispatch",
+                "skill_mask_intersection",
+                takeoverSkills.warning.message,
+                {
+                  runId,
+                  taskId,
+                  role: "debugger",
+                  details: { ...takeoverSkills.warning },
+                },
+              );
+            }
             const amended = appendSystemEvent(
               nextState,
               {
@@ -4064,6 +4231,9 @@ export async function verifyAndCompleteTask(
                   status: "todo",
                   activeAttemptId: null,
                   contractRevision: nextRevision,
+                  ...(takeoverSkills.skills !== undefined
+                    ? { skills: takeoverSkills.skills }
+                    : {}),
                   preDebuggerRef: checkpoint.ref,
                   updatedAt: now,
                 },
@@ -4160,6 +4330,9 @@ export async function verifyAndCompleteTask(
           ...standardFailure({
             debuggerTakeover: true,
             preDebuggerRef: transition.state.tasks[taskId]?.preDebuggerRef,
+            ...(debuggerSkillWarnings.length > 0
+              ? { warnings: [...debuggerSkillWarnings] }
+              : {}),
           }),
           hint: "This engineer attempt has been revoked; stop writing. A debugger is taking over the preserved worktree.",
           nextSteps: [
@@ -4683,12 +4856,25 @@ function reopenMergeFailureUnderDebugger(params: {
   verifyCommands: readonly string[];
   preparationNote?: string;
   now: number;
-}): { state: RunState; events: OrchEvent[] } {
+}): {
+  state: RunState;
+  events: OrchEvent[];
+  warnings?: SkillMaskIntersectionWarning[];
+} {
   const { state, entry, reason, now } = params;
   const original = state.tasks[entry.taskId];
   if (!original) return { state, events: [] };
   const contractRevision = original.contractRevision + 1;
   const repairRound = original.repairRound + 1;
+  const takeoverSkills = intersectSkillsForDebuggerTakeover({
+    state,
+    taskId: original.id,
+    fromRole: original.role,
+    taskSkills: original.skills,
+    source: "merge_failure_debugger_reopen",
+  });
+  // The structured skill-mask warning is returned to the caller and attached
+  // to the Conductor notice / structured log once the transition commits.
   const amended = appendSystemEvent(
     state,
     { type: "task.amended", taskId: original.id, contractRevision },
@@ -4697,6 +4883,9 @@ function reopenMergeFailureUnderDebugger(params: {
   const previousEvidence = original.evidence;
   const recovered: TaskContract = {
     ...original,
+    ...(takeoverSkills.skills !== undefined
+      ? { skills: takeoverSkills.skills }
+      : {}),
     role: "debugger",
     kind: "repair",
     title: `Debug integrated ${original.id} (round ${repairRound})`,
@@ -4823,6 +5012,7 @@ function reopenMergeFailureUnderDebugger(params: {
       updatedAt: now,
     },
     events,
+    ...(takeoverSkills.warning ? { warnings: [takeoverSkills.warning] } : {}),
   };
 }
 
@@ -4999,9 +5189,22 @@ export async function processMergeQueueForRun(
       });
       nextState = recovered.state;
       events.push(...recovered.events);
+      const recoveredSkillWarnings = recovered.warnings ?? [];
+      for (const warning of recoveredSkillWarnings) {
+        engine.logger.warn("dispatch", "skill_mask_intersection", warning.message, {
+          runId,
+          taskId: warning.taskId,
+          role: "debugger",
+          details: { ...warning },
+        });
+      }
       addedFixTask = nextState.tasks[entry.taskId]?.role === "debugger";
+      const conflictSkillNotice =
+        recoveredSkillWarnings.length > 0
+          ? ` Skill mask notice: ${recoveredSkillWarnings.map((w) => w.message).join(" ")}`
+          : "";
       captainNotice = {
-        message: `[merge_conflict] Task "${updated.taskId}" hit merge conflict on [${outcome.conflictFiles.join(", ")}]: ${outcome.summary}. Aborted ${updated.id}; debugger will continue ${updated.taskId} in its existing lineage.`,
+        message: `[merge_conflict] Task "${updated.taskId}" hit merge conflict on [${outcome.conflictFiles.join(", ")}]: ${outcome.summary}. Aborted ${updated.id}; debugger will continue ${updated.taskId} in its existing lineage.${conflictSkillNotice}`,
         dedupKey: `merge_conflict:${updated.id}:${updated.taskId}:${normalizeDedupSegment([...outcome.conflictFiles].sort().join(","))}`,
         kind: "merge_conflict",
         wakeRequired: true,
@@ -5043,9 +5246,22 @@ export async function processMergeQueueForRun(
       });
       nextState = recovered.state;
       events.push(...recovered.events);
+      const recoveredSkillWarnings = recovered.warnings ?? [];
+      for (const warning of recoveredSkillWarnings) {
+        engine.logger.warn("dispatch", "skill_mask_intersection", warning.message, {
+          runId,
+          taskId: warning.taskId,
+          role: "debugger",
+          details: { ...warning },
+        });
+      }
       addedFixTask = nextState.tasks[entry.taskId]?.role === "debugger";
+      const smokeSkillNotice =
+        recoveredSkillWarnings.length > 0
+          ? ` Skill mask notice: ${recoveredSkillWarnings.map((w) => w.message).join(" ")}`
+          : "";
       captainNotice = {
-        message: `[merge_smoke_failed] Task "${updated.taskId}" failed integration smoke checks: ${updated.error}. Aborted ${updated.id}; debugger will continue ${updated.taskId} in its existing lineage.`,
+        message: `[merge_smoke_failed] Task "${updated.taskId}" failed integration smoke checks: ${updated.error}. Aborted ${updated.id}; debugger will continue ${updated.taskId} in its existing lineage.${smokeSkillNotice}`,
         dedupKey: `merge_smoke_failed:${updated.id}:${updated.taskId}:${normalizeDedupSegment(updated.error ?? "smoke_failed")}`,
         kind: "merge_smoke_failed",
         wakeRequired: true,

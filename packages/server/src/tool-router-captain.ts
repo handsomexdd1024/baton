@@ -11,12 +11,14 @@ import {
   finalizeNonTerminalLeases,
   hasAnyVerifyCommands,
   hasIndependentReviewPass,
+  intersectTaskSkills,
   isRoleAllowedForReview,
   isRoleEnabledForRun,
   isMergeableTaskKind,
   isWorkspaceWriterKind,
   loadVerifyConfig,
   negotiateCapabilities,
+  normalizeSkillIds,
   parkActiveLease,
   promoteTaskToContract,
   recordCommLog,
@@ -28,6 +30,7 @@ import {
   resolveDefaultIsolation,
   resolveEffectiveReviewQuorum,
   resolveFinalReviewQuorum,
+  resolveRoleAllowedSkills,
   resolveTaskVerifyCommands,
   resolveRoleFamily,
   resolveTeamRole,
@@ -254,6 +257,101 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+type SkillMaskWarning = {
+  code: "WARN_SKILL_MASK_INTERSECTION";
+  message: string;
+  taskId: string;
+  fromRole: string;
+  targetRole: string;
+  roleFamily: string;
+  droppedSkills: string[];
+  retainedSkills: string[];
+  allowedSkills: string[];
+};
+
+/**
+ * Zero-trust role-skill mask validation for orch_tasks(add|amend): any
+ * non-empty task `skills` must be a subset of the target role's frozen
+ * allowlist. Empty/omitted skills inherit the role allowlist and are allowed.
+ */
+function validateTaskSkillsForRole(
+  state: RunState,
+  role: string,
+  skills: readonly string[] | undefined,
+  extraDetails?: Record<string, unknown>,
+): ToolError | null {
+  if (!skills || skills.length === 0) return null;
+  const requested = normalizeSkillIds(skills);
+  if (requested.length === 0) return null;
+  const allowedSkills = resolveRoleAllowedSkills({
+    role,
+    roleSkillMask: state.roleSkillMask,
+    topology: state.teamTopology,
+  });
+  const allowedSet = new Set(allowedSkills);
+  const unauthorizedSkills = requested.filter((id) => !allowedSet.has(id));
+  if (unauthorizedSkills.length === 0) return null;
+  const roleFamily = resolveRoleFamily(role, state.teamTopology);
+  const allowedHint =
+    allowedSkills.length === 0
+      ? `Role "${role}" (roleFamily "${roleFamily}") has 0 skills mounted; no skills are allowed.`
+      : `Allowed skills for role "${role}" (roleFamily "${roleFamily}"): ${allowedSkills.join(", ")}.`;
+  return {
+    code: "ERR_SKILL_MASKED",
+    message: `Role "${role}" is not authorized to use skill(s): ${unauthorizedSkills.join(", ")}`,
+    details: {
+      runId: state.runId,
+      role,
+      roleFamily,
+      unauthorizedSkills,
+      allowedSkills,
+      ...(extraDetails ?? {}),
+    },
+    hint: allowedHint,
+    nextSteps: [
+      "Call orch_status(runId) to inspect the run's frozen roleSkillMask.",
+      allowedSkills.length === 0
+        ? "Omit skills on this task or create a run that mounts skills for this role (this role has 0 skills mounted)."
+        : `Retry with skills drawn only from the role's allowed list: ${allowedSkills.join(", ")}.`,
+      "Do not retry the same unauthorized skill list unchanged.",
+    ],
+  };
+}
+
+function intersectReassignTaskSkills(params: {
+  taskId: string;
+  fromRole: string;
+  targetRole: string;
+  roleFamily: string;
+  targetAllowed: string[];
+  taskSkills: readonly string[] | undefined;
+}): { skills: string[] | undefined; warning: SkillMaskWarning | null } {
+  const { taskSkills, targetAllowed } = params;
+  if (taskSkills === undefined) return { skills: undefined, warning: null };
+  const retainedSkills = intersectTaskSkills(targetAllowed, taskSkills);
+  const retainedSet = new Set(retainedSkills);
+  const droppedSkills = normalizeSkillIds(taskSkills).filter(
+    (id) => !retainedSet.has(id),
+  );
+  if (droppedSkills.length === 0) {
+    return { skills: retainedSkills, warning: null };
+  }
+  return {
+    skills: retainedSkills,
+    warning: {
+      code: "WARN_SKILL_MASK_INTERSECTION",
+      message: `Task "${params.taskId}" reassigned from role "${params.fromRole}" to role "${params.targetRole}": dropped skill(s) not mounted for the target role: ${droppedSkills.join(", ")}; retained: ${retainedSkills.length === 0 ? "none (0 skills)" : retainedSkills.join(", ")}`,
+      taskId: params.taskId,
+      fromRole: params.fromRole,
+      targetRole: params.targetRole,
+      roleFamily: params.roleFamily,
+      droppedSkills,
+      retainedSkills,
+      allowedSkills: [...targetAllowed],
+    },
+  };
+}
+
 function schemaIssues(error: { issues: readonly { path: readonly PropertyKey[]; message: string }[] }): string[] {
   return error.issues.map((issue) => {
     const path = issue.path.map((part) => String(part)).join(".");
@@ -351,6 +449,9 @@ function summarizeRun(state: RunState): Record<string, unknown> {
     mode: state.mode,
     modeLocked: state.modeLocked,
     enabledRoles: [...state.enabledRoles],
+    ...(state.roleSkillMask !== undefined
+      ? { roleSkillMask: { ...state.roleSkillMask } }
+      : {}),
     gate: state.gate,
     mergeStrategy: state.mergeStrategy,
     tierPolicy: summarizeTierPolicy(state.mode),
@@ -435,6 +536,9 @@ async function handleRun(engine: OrchestratorEngine, input: OrchRunInput, caller
         ...(input.reviewPolicy !== undefined ? { reviewPolicy: input.reviewPolicy } : {}),
         integrationSmokeCommands: input.integrationSmokeCommands,
         enabledRoles: input.enabledRoles,
+        ...(input.roleSkillMask !== undefined
+          ? { roleSkillMask: input.roleSkillMask }
+          : {}),
         testAuthorExempt: input.testAuthorExempt,
       });
       let runTailProtocol: string | undefined;
@@ -820,6 +924,13 @@ async function handleTasks(
         details: { runId: pre.runId, status: pre.status },
       });
     }
+    for (const candidate of input.tasks as NewTaskInput[]) {
+      const violation = validateTaskSkillsForRole(pre, candidate.role, candidate.skills, {
+        taskTitle: candidate.title,
+        ...(candidate.id !== undefined ? { taskId: candidate.id } : {}),
+      });
+      if (violation) return failResult(violation);
+    }
     const addCtx = undefined;
     const loadedVerify = await loadVerifyConfig(pre.repoRoot);
     const hasAvailableVerify = hasAnyVerifyCommands(loadedVerify.config);
@@ -906,6 +1017,13 @@ async function handleTasks(
     }
     let branchTarget: { repoRoot: string; runId: string; baseBranch: string; integrationBranch: string; addedIds: string[] } | null = null;
     const addRes = await mutate(engine, input.runId, callerRef, async (state, now) => {
+      for (const candidate of input.tasks as NewTaskInput[]) {
+        const violation = validateTaskSkillsForRole(state, candidate.role, candidate.skills, {
+          taskTitle: candidate.title,
+          ...(candidate.id !== undefined ? { taskId: candidate.id } : {}),
+        });
+        if (violation) return { error: violation };
+      }
       const prepared = await prepareFinalReviewTaskInputs(engine, state, input.tasks as NewTaskInput[]);
       if (!prepared.ok) return { error: prepared.error };
       const verified = resolveVerifyForTasks(state.mode, prepared.tasks);
@@ -981,6 +1099,17 @@ async function handleTasks(
         amendedTaskId = undefined;
         shouldAdvance = false;
         const { action: _ignored, ...patch } = input;
+        const existingTask = state.tasks[input.taskId];
+        const effectiveAmendRole = patch.role ?? existingTask?.role;
+        if (effectiveAmendRole !== undefined && patch.skills !== undefined) {
+          const violation = validateTaskSkillsForRole(
+            state,
+            effectiveAmendRole,
+            patch.skills,
+            { taskId: input.taskId },
+          );
+          if (violation) return { error: violation };
+        }
         const amended = amendTaskInRun(state, patch, now, amendCtx);
         if (!amended.ok) return { error: amended.error };
         let next = amended.value.state;
@@ -1530,6 +1659,7 @@ async function handleTasks(
   let revokedAt: number | null = null;
   let shouldAdvance = false;
   let cancelReviewCleanup: { repoRoot: string; taskId: string } | null = null;
+  const reassignSkillWarnings: SkillMaskWarning[] = [];
   const res = await engine.runWithAbortBarrier(input.runId, async () => {
     const mutRes = await mutate(engine, input.runId, callerRef, (state, now) => {
       revokedAgentRef = null;
@@ -1537,6 +1667,7 @@ async function handleTasks(
       revokedAt = null;
       shouldAdvance = false;
       cancelReviewCleanup = null;
+      reassignSkillWarnings.length = 0;
       const task = state.tasks[input.taskId];
       if (!task) return { error: { code: "ERR_NOT_FOUND", message: `Task "${input.taskId}" not found` } };
       if (action === "cancel" && (task.status === "done" || task.status === "cancelled")) {
@@ -1600,7 +1731,44 @@ async function handleTasks(
           current.status === "pending"
             ? (depsDone ? "todo" : "pending")
             : current.status;
-        updated = { ...current, role: input.targetRole, status, contractRevision: current.contractRevision + 1, updatedAt: now };
+        const targetAllowed = resolveRoleAllowedSkills({
+          role: input.targetRole,
+          roleSkillMask: state.roleSkillMask,
+          topology: state.teamTopology,
+        });
+        const roleFamily = resolveRoleFamily(input.targetRole, state.teamTopology);
+        const intersected = intersectReassignTaskSkills({
+          taskId: input.taskId,
+          fromRole: current.role,
+          targetRole: input.targetRole,
+          roleFamily,
+          targetAllowed,
+          taskSkills: current.skills,
+        });
+        if (intersected.warning) {
+          reassignSkillWarnings.push(intersected.warning);
+          engine.logger.warn(
+            "captain-tool",
+            "skill_mask_intersection",
+            intersected.warning.message,
+            {
+              runId: state.runId,
+              taskId: input.taskId,
+              role: input.targetRole,
+              details: { ...intersected.warning },
+            },
+          );
+        }
+        updated = {
+          ...current,
+          role: input.targetRole,
+          status,
+          ...(current.skills !== undefined
+            ? { skills: intersected.skills ?? [] }
+            : {}),
+          contractRevision: current.contractRevision + 1,
+          updatedAt: now,
+        };
       }
       const evt = appendEvent(next, now, { type: "task.amended", taskId: updated.id, contractRevision: updated.contractRevision });
       events.push(evt.event);
@@ -1613,7 +1781,17 @@ async function handleTasks(
         state: next, events, advance: false,
         data: action === "cancel"
           ? { runId: state.runId, taskId: input.taskId, task: updated, status: "cancelled", reason: input.reason }
-          : { runId: state.runId, taskId: input.taskId, task: updated, fromRole: task.role, targetRole: input.targetRole, reason: input.reason },
+          : {
+              runId: state.runId,
+              taskId: input.taskId,
+              task: updated,
+              fromRole: task.role,
+              targetRole: input.targetRole,
+              reason: input.reason,
+              ...(reassignSkillWarnings.length > 0
+                ? { warnings: [...reassignSkillWarnings] }
+                : {}),
+            },
       };
     });
     if (!mutRes.isError) {

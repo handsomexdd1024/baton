@@ -33,6 +33,12 @@ export interface RemediationResult {
   nextSteps: string[];
   message?: string;
   details?: Record<string, unknown>;
+  /**
+   * When set, overrides the default code-based redaction decision in
+   * `applyRemediation`: `true` strips restricted/sensitive detail keys, `false`
+   * preserves them (e.g. captain `ERR_SKILL_MASKED` keeps `allowedSkills`).
+   */
+  restrictedDetails?: boolean;
 }
 
 const MAX_CONTEXT_IDS = 8;
@@ -41,6 +47,7 @@ const ALL_MEMBER_TOOLS = [...MEMBER_TOOL_NAMES].join(", ");
 const AUTHORIZATION_BOUNDARY_CODES = new Set([
   "ERR_PERMISSION_DENIED",
   "ERR_LEASE_REVOKED",
+  "ERR_SKILL_MASKED",
 ]);
 
 function isAuthorizationBoundaryCode(code: string): boolean {
@@ -178,7 +185,12 @@ function remediationForRole(
   const fallback = getDefaultRemediation(error.code);
   const details = error.details ?? {};
   const message = error.message;
-  const restricted = isAuthorizationBoundaryCode(error.code);
+  const boundaryCode = isAuthorizationBoundaryCode(error.code);
+  // ERR_SKILL_MASKED is redacted for member callers, while the captain
+  // (Conductor) orch_tasks(add|amend) mask violation retains its allowedSkills
+  // list and actionable hint.
+  const restricted =
+    boundaryCode && !(role === "captain" && error.code === "ERR_SKILL_MASKED");
   const taskId =
     detailsString(details, "taskId") ??
     info.taskId ??
@@ -212,15 +224,74 @@ function remediationForRole(
   const extra: Record<string, unknown> = {};
   if (context) extra.context = context;
   const markExtra = (updated: RemediationResult): RemediationResult => {
-    if (Object.keys(extra).length === 0) return updated;
-    return {
-      ...updated,
-      details: { ...(updated.details ?? {}), ...extra },
-    };
+    const withDetails =
+      Object.keys(extra).length === 0
+        ? updated
+        : {
+            ...updated,
+            details: { ...(updated.details ?? {}), ...extra },
+          };
+    if (!boundaryCode) return withDetails;
+    return { ...withDetails, restrictedDetails: restricted };
   };
 
   if (typeof details.nextHint === "string" && details.nextHint.trim().length > 0) {
     result.hint = details.nextHint;
+  }
+
+  if (error.code === "ERR_SKILL_MASKED") {
+    if (role === "captain") {
+      const allowed = Array.isArray(details.allowedSkills)
+        ? details.allowedSkills.filter((entry): entry is string => typeof entry === "string")
+        : [];
+      const targetRole = detailsString(details, "role") ?? roleName ?? "role";
+      const family = detailsString(details, "roleFamily") ?? targetRole;
+      const allowedHint =
+        allowed.length === 0
+          ? `Role "${targetRole}" (roleFamily "${family}") has 0 skills mounted; no skills are allowed.`
+          : `Allowed skills for role "${targetRole}" (roleFamily "${family}"): ${allowed.join(", ")}.`;
+      result = {
+        message: error.message,
+        hint:
+          typeof error.hint === "string" && error.hint.trim().length > 0
+            ? error.hint
+            : allowedHint,
+        nextSteps: [
+          "Call orch_status(runId) to inspect the run's frozen roleSkillMask.",
+          allowed.length === 0
+            ? "Either omit skills on this task or create a run that mounts skills for this role."
+            : `Retry with skills drawn only from: ${allowed.join(", ")}.`,
+          "Do not retry the same unauthorized skill list unchanged.",
+        ],
+      };
+      return markExtra(result);
+    }
+    result = {
+      message:
+        "Skill access denied: requested skill is not authorized for your role or active task.",
+      hint:
+        "Requested skill is not authorized for your current role or task mask (unset/empty enabledSkills means 0 skills allowed). 请求的 Skill 未对当前角色或任务授权（未配置或空数组均表示 0 个 Skill）。",
+      nextSteps: [
+        "Call member_skill(action=\"list\", runId) to see only the skills authorized for your role/task.",
+        "Do not retry or attempt to read any skill outside that list.",
+        "Report a question or blocker to the Conductor via member_report if you believe the mask is wrong.",
+      ],
+    };
+    return markExtra(result);
+  }
+
+  if (error.code === "ERR_PERMISSION_DENIED" && role === "member" && tool === "member_skill") {
+    result = {
+      message: "Skill access denied: requested skill or file path is not authorized.",
+      hint:
+        "Only skills authorized by your role/task mask are readable, and file paths must stay inside the skill directory. 仅可读取角色/任务遮罩授权的 Skill，且文件路径不得离开技能目录。",
+      nextSteps: [
+        "Call member_skill(action=\"list\", runId) to inspect authorized skills.",
+        "Retry only an authorized skill id with a safe relative file path.",
+        "Report a question or blocker to the Conductor via member_report if access is still needed.",
+      ],
+    };
+    return markExtra(result);
   }
 
   if (error.code === "ERR_NOT_FOUND") {
@@ -307,7 +378,7 @@ function remediationForRole(
               nextSteps: [
                 "Use the runId bound to your lease/member prompt; verify via member_task(action=\"show\").",
                 "Do not call actions with a guessed runId.",
-                "Report a blocker to the Captain if your bound run is missing.",
+                "Report a blocker to the Conductor if your bound run is missing.",
               ],
             };
     } else if (/Task\b/i.test(message) && /not found/i.test(message)) {
@@ -328,7 +399,7 @@ function remediationForRole(
               hint: "Use a task id you own or directly depend on; do not retry the missing id.",
               nextSteps: [
                 "Call member_task(action=\"show\", runId, taskId) with an id from your binding or deps.",
-                "Ask the Captain to add or assign the task to your role if it is missing.",
+                "Ask the Conductor to add or assign the task to your role if it is missing.",
                 "Report a blocker if the id came from your binding.",
               ],
             };
@@ -350,11 +421,11 @@ function remediationForRole(
     const toolName = detailsString(details, "tool") ?? tool;
     if (/not captain/i.test(message) || /Only Captain owning/i.test(message)) {
       result = {
-        message: `Only Captain owning run "${runId ?? "unknown"}" may control it.`,
-        hint: "This caller is not the Captain of the run; control actions require the owning Captain identity.",
+        message: `Only Conductor owning run "${runId ?? "unknown"}" may control it.`,
+        hint: "This caller is not the Conductor of the run; control actions require the owning Conductor identity.",
         nextSteps: [
           "Use the agent identity matching the run's captainRef and agent metadata.",
-          "Call orch_status to confirm the run and owning Captain.",
+          "Call orch_status to confirm the run and owning Conductor.",
           "Report a blocker if the caller identity mapping is wrong; do not retry unchanged.",
         ],
       };
@@ -364,7 +435,7 @@ function remediationForRole(
         hint: "Your identity is not bound to this run's roster; retrying unchanged repeats the denial.",
         nextSteps: [
           "Use the agent/role identity bound to the run or inspect bindings with member_task(action=\"show\").",
-          "Ask the Captain to confirm your spawn/binding if this call is expected to work.",
+          "Ask the Conductor to confirm your spawn/binding if this call is expected to work.",
           "Report a blocker if your lease identity is stale.",
         ],
       };
@@ -388,7 +459,7 @@ function remediationForRole(
         hint: "This task/plan is outside your role's inspection scope; use your own task or direct dependency ids.",
         nextSteps: [
           "Call member_task(action=\"show\") only for tasks owned by your role or direct dependencies.",
-          "Ask the Captain for access or a scope change if you need another task.",
+          "Ask the Conductor for access or a scope change if you need another task.",
           "Report a blocker if the required task is not visible to you.",
         ],
       };
@@ -475,7 +546,7 @@ function remediationForRole(
       message: `Role "${roleName ?? "member"}" cannot claim review task "${taskId ?? "unknown"}"; self-review forbidden.`,
       hint: "You cannot review your own work; an independent role must claim the review task.",
       nextSteps: [
-        "Report to the Captain via member_report and request an independent reviewer.",
+        "Report to the Conductor via member_report and request an independent reviewer.",
         "Do not claim the review task or call member_verdict for your own work.",
         "Wait for reassignment to a different member.",
       ],
@@ -515,7 +586,7 @@ function remediationForRole(
         hint: "Flat role concurrency cap reached; retrying task/spawn immediately repeats the failure.",
         nextSteps: [
           "Finish or release an active task to free a role slot, then wait.",
-          "Ask the Captain via member_report(blocker) to reassign the task to an available flat role.",
+          "Ask the Conductor via member_report(blocker) to reassign the task to an available flat role.",
           "Do not loop claim/spawn retries while the role cap is full.",
         ],
       };
@@ -534,9 +605,9 @@ function remediationForRole(
         hint: `L3 (contract) requires a heterogeneous independent review(pass) before enqueueing "${taskId ?? "task"}" into MergeQueue.`,
         nextSteps: isMember
           ? [
-              "Report to the Captain via member_report that an independent review task is required before merging.",
+              "Report to the Conductor via member_report that an independent review task is required before merging.",
               "Do not retry the blocked action or review your own task.",
-              "Wait for Captain confirmation or review completion.",
+              "Wait for Conductor confirmation or review completion.",
             ]
           : [
               `Add an independent review task targeting "${taskId ?? "<taskId>"}" via orch_tasks(action="add", kind="review", reviewedTaskId="${taskId ?? "<taskId>"}").`,
@@ -550,7 +621,7 @@ function remediationForRole(
         hint: `Run mode (${mode}) and frozen enabledRoles are launch-locked. ${fallback.hint}`,
         nextSteps: isMember
           ? [
-              "Report the restricted operation to the Captain via member_report(kind=\"blocker\"); do not retry it unchanged.",
+              "Report the restricted operation to the Conductor via member_report(kind=\"blocker\"); do not retry it unchanged.",
               "Stay inside the current role's isolation and task contract, or stop and wait for reassignment.",
             ]
           : [
@@ -607,7 +678,7 @@ function remediationForRole(
                 ]
               : [
                   "Stop writing and do not retry this action while the run is paused.",
-                  "Report a blocker/question to the Captain via member_report and end the turn.",
+                  "Report a blocker/question to the Conductor via member_report and end the turn.",
                   "Wait for resume confirmation or a fresh message before continuing.",
                 ],
         };
@@ -624,7 +695,7 @@ function remediationForRole(
                 ]
               : [
                   "Stop writing; the run is closed and accepts no actions.",
-                  "Report a blocker to the Captain with files written and remaining work.",
+                  "Report a blocker to the Conductor with files written and remaining work.",
                   "Do not retry this call.",
                 ],
         };
@@ -641,7 +712,7 @@ function remediationForRole(
                 ]
               : [
                   "The run is not active yet; do not claim or write and do not retry.",
-                  "Report a blocker to the Captain and end the turn.",
+                  "Report a blocker to the Conductor and end the turn.",
                   "Wait for an active run notification before continuing.",
                 ],
         };
@@ -679,7 +750,7 @@ function remediationForRole(
         "missing";
       result = {
         message: `Task "${taskId ?? "unknown"}" requires an approved plan before completion (planStatus="${planStatus}").`,
-        hint: "Submit the plan via member_plan and wait for Captain approval before calling member_task(done).",
+        hint: "Submit the plan via member_plan and wait for Conductor approval before calling member_task(done).",
         nextSteps: [
           "Call member_plan(action=\"submit\", runId, taskId, attemptId, planText) if no plan exists.",
           "Wait for plan approval; check status with member_plan(action=\"status\", runId, taskId).",
@@ -735,7 +806,7 @@ function remediationForRole(
           nextSteps: [
             "Inspect dependencies with member_task(action=\"show\"); every dependency must be done.",
             "Wait for dependency tasks to finish; do not loop claim retries.",
-            "Ask the Captain to reassign or unblock if dependencies are stalled.",
+            "Ask the Conductor to reassign or unblock if dependencies are stalled.",
           ],
         };
       } else {
@@ -1021,17 +1092,35 @@ const RESTRICTED_DETAIL_KEYS = [
   "taskStatus",
   "planStatus",
   "unfinishedDependencies",
+  // Defense-in-depth for ERR_SKILL_MASKED / skill authorization boundaries:
+  // never expose unauthorized skill names or host filesystem paths.
+  "skill",
+  "dirPath",
+  "skillFilePath",
+  "path",
+  "allowedSkills",
 ] as const;
+
+function stripRestrictedKeysDeep(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(stripRestrictedKeysDeep);
+  if (value && typeof value === "object") {
+    const cleaned: Record<string, unknown> = { ...(value as Record<string, unknown>) };
+    for (const key of RESTRICTED_DETAIL_KEYS) {
+      delete cleaned[key];
+    }
+    for (const [key, entry] of Object.entries(cleaned)) {
+      cleaned[key] = stripRestrictedKeysDeep(entry);
+    }
+    return cleaned;
+  }
+  return value;
+}
 
 function stripRestrictedDetails(
   details: Record<string, unknown> | undefined,
 ): Record<string, unknown> | undefined {
   if (!details) return undefined;
-  const cleaned: Record<string, unknown> = { ...details };
-  for (const key of RESTRICTED_DETAIL_KEYS) {
-    delete cleaned[key];
-  }
-  return cleaned;
+  return stripRestrictedKeysDeep({ ...details }) as Record<string, unknown>;
 }
 
 export function applyRemediation(
@@ -1055,7 +1144,9 @@ export function applyRemediation(
       ? { ...(payload.details ?? {}), ...(remediation.details ?? {}) }
       : undefined;
   const sanitizedDetails = sanitizeRemediationDetails(rawDetails);
-  const mergedDetails = isAuthorizationBoundaryCode(payload.code)
+  const shouldStripDetails =
+    remediation.restrictedDetails ?? isAuthorizationBoundaryCode(payload.code);
+  const mergedDetails = shouldStripDetails
     ? stripRestrictedDetails(sanitizedDetails)
     : sanitizedDetails;
   let sanitized = sanitizeRemediation({
