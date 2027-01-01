@@ -33,11 +33,14 @@ import {
   orchTeamsAssistStatusRpc,
   orchTeamsReadRpc,
   orchTeamsSaveRpc,
+  orchSkillsListRpc,
+  type DiscoveredSkill,
 } from "../../shared/rpc.js";
 import {
   REASONING_EFFORTS,
   ReviewPolicySchema,
   TEAM_NAME_MAX_LENGTH,
+  resetTeamInListToStandard,
   resolveEffectiveReviewPolicy,
   teamKey,
   validateReviewPolicyForTopology,
@@ -51,7 +54,7 @@ import {
   type TeamTopology,
 } from "../../shared/contracts.js";
 import { DEFAULT_LOGICAL_TEAMS } from "../../shared/settings.js";
-import { catalogKey, teamsKey } from "../query-keys.js";
+import { catalogKey, skillsKey, teamsKey } from "../query-keys.js";
 
 const AUTOSAVE_DEBOUNCE_MS = 450;
 const ASSIST_POLL_MS = 500;
@@ -234,6 +237,43 @@ function asArray(value: unknown): unknown[] {
   return Array.isArray(value) ? value : [];
 }
 
+/** Canonical skill id allowlist normalization. `undefined` and `[]` both mean
+ *  0 skills mounted; non-string entries are ignored and duplicates collapsed. */
+export function normalizeSkillIdList(raw: unknown): string[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const ids: string[] = [];
+  for (const entry of raw) {
+    if (typeof entry !== "string") continue;
+    const id = entry.trim();
+    if (id.length > 0 && !ids.includes(id)) ids.push(id);
+  }
+  return ids;
+}
+
+/** Normalize the redacted `orch.skills.list` response for the role skills picker. */
+export function normalizeDiscoveredSkills(raw: unknown): DiscoveredSkill[] {
+  const obj = asObject(raw);
+  const skills: DiscoveredSkill[] = [];
+  for (const entry of asArray(obj.skills)) {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+    const src = asObject(entry);
+    const id = asString(src.id).trim();
+    if (id.length === 0) continue;
+    const name = asString(src.name).trim() || id;
+    const files = asArray(src.files)
+      .filter((file): file is string => typeof file === "string" && file.trim().length > 0)
+      .map((file) => file.trim());
+    skills.push({
+      id,
+      name,
+      description: asString(src.description).trim(),
+      scope: src.scope === "global" ? "global" : "repo",
+      files,
+    });
+  }
+  return skills;
+}
+
 /**
  * Normalizes loaded or locally edited team templates into the flat
  * `TeamTopology` shape. Invalid values are preserved as far as possible so the
@@ -280,6 +320,7 @@ export function normalizeWorkbenchTeams(raw: unknown): TeamTopology[] {
           src.permissions === "write" ? ("write" as const) : ("read-only" as const);
         const allowBash =
           typeof src.allowBash === "boolean" ? src.allowBash : undefined;
+        const enabledSkills = normalizeSkillIdList(src.enabledSkills);
         const common = {
           id: asString(src.id),
           permissions,
@@ -290,6 +331,7 @@ export function normalizeWorkbenchTeams(raw: unknown): TeamTopology[] {
           ...(typeof src.rolePrompt === "string"
             ? { rolePrompt: src.rolePrompt }
             : {}),
+          ...(enabledSkills !== undefined ? { enabledSkills } : {}),
         };
         if (typeof src.profileId === "string") {
           return {
@@ -712,6 +754,7 @@ export function createCustomRole(
     model,
     whenToUse: "",
     rolePrompt: "",
+    enabledSkills: [],
   };
 }
 
@@ -1039,6 +1082,7 @@ export function TeamsScreen({ theme, layout }: PluginScreenProps) {
   const readTeams = useRpc(orchTeamsReadRpc);
   const saveTeamsRpc = useRpc(orchTeamsSaveRpc);
   const readCatalog = useRpc(orchCatalogRpc);
+  const readSkills = useRpc(orchSkillsListRpc);
   const assistRpc = useRpc(orchTeamsAssistRpc);
   const assistStatusRpc = useRpc(orchTeamsAssistStatusRpc);
   const assistApplyRpc = useRpc(orchTeamsAssistApplyRpc);
@@ -1110,6 +1154,10 @@ export function TeamsScreen({ theme, layout }: PluginScreenProps) {
     queryKey: catalogKey(),
     queryFn: () => readCatalog({ refresh: true }),
   });
+  const skillsQuery = useQuery({
+    queryKey: skillsKey(),
+    queryFn: () => readSkills({}),
+  });
 
   const catalog = normalizeCatalog(catalogQuery.data);
   const catalogIsReady = !catalogQuery.isError && isCatalogReady(catalog);
@@ -1122,6 +1170,15 @@ export function TeamsScreen({ theme, layout }: PluginScreenProps) {
     teamsDraft !== null ? (teams[selectedTeamIndex] ?? null) : null;
   const selectedRole: TeamRole | null =
     currentTeam !== null ? (currentTeam.roles[selectedRoleIndex] ?? null) : null;
+  const skillsLoaded = !skillsQuery.isPending && !skillsQuery.isError;
+  const discoveredSkills = skillsLoaded
+    ? normalizeDiscoveredSkills(skillsQuery.data)
+    : [];
+  const discoveredSkillIds = new Set(discoveredSkills.map((skill) => skill.id));
+  const selectedSkillIds = selectedRole?.enabledSkills ?? [];
+  const missingSkillIds = skillsLoaded
+    ? selectedSkillIds.filter((skillId) => !discoveredSkillIds.has(skillId))
+    : [];
   selectionRef.current = {
     teamId: currentTeam?.id ?? null,
     roleId: selectedRole?.id ?? null,
@@ -1321,6 +1378,16 @@ export function TeamsScreen({ theme, layout }: PluginScreenProps) {
     });
   };
 
+  const toggleRoleSkill = (skillId: string) => {
+    updateRole((role) => {
+      const current = role.enabledSkills ?? [];
+      const next = current.includes(skillId)
+        ? current.filter((id) => id !== skillId)
+        : [...current, skillId];
+      return { ...role, enabledSkills: next };
+    });
+  };
+
   const updateCurrentTeam = (patch: Partial<TeamTopology>) => {
     setTeamsDraft((previous) => {
       if (previous === null) return previous;
@@ -1355,6 +1422,9 @@ export function TeamsScreen({ theme, layout }: PluginScreenProps) {
       ...(role.allowBash !== undefined ? { allowBash: role.allowBash } : {}),
       maxConcurrency: role.maxConcurrency,
       enabledInModes: [...role.enabledInModes],
+      ...(role.enabledSkills !== undefined
+        ? { enabledSkills: [...role.enabledSkills] }
+        : {}),
       ...(role.host ? { host: role.host } : {}),
       profileId: preferredProfileId,
       whenToUse: role.whenToUse,
@@ -1383,6 +1453,9 @@ export function TeamsScreen({ theme, layout }: PluginScreenProps) {
       ...(role.allowBash !== undefined ? { allowBash: role.allowBash } : {}),
       maxConcurrency: role.maxConcurrency,
       enabledInModes: [...role.enabledInModes],
+      ...(role.enabledSkills !== undefined
+        ? { enabledSkills: [...role.enabledSkills] }
+        : {}),
       ...(host ? { host } : {}),
       provider: provider?.provider ?? "",
       model: provider?.models[0]?.id ?? "",
@@ -1485,6 +1558,9 @@ export function TeamsScreen({ theme, layout }: PluginScreenProps) {
       roles: base.roles.map((role) => ({
         ...role,
         enabledInModes: [...role.enabledInModes],
+        ...(role.enabledSkills !== undefined
+          ? { enabledSkills: [...role.enabledSkills] }
+          : {}),
       })),
     };
     const next = [...teams, nextTeam];
@@ -1515,6 +1591,9 @@ export function TeamsScreen({ theme, layout }: PluginScreenProps) {
       roles: currentTeam.roles.map((role) => ({
         ...role,
         enabledInModes: [...role.enabledInModes],
+        ...(role.enabledSkills !== undefined
+          ? { enabledSkills: [...role.enabledSkills] }
+          : {}),
       })),
     };
     const next = [...teams, cloned];
@@ -1566,13 +1645,23 @@ export function TeamsScreen({ theme, layout }: PluginScreenProps) {
 
   const handleResetDefaults = () => {
     cancelPendingSave();
-    const nativeTeams = normalizeWorkbenchTeams(DEFAULT_LOGICAL_TEAMS);
-    // Keep the current revision for optimistic concurrency, and make the native
-    // templates differ from the saved baseline so the debounced autosave persists
-    // the reset instead of treating it as a no-op.
-    lastSavedRef.current = JSON.stringify(teamsDraft ?? []);
-    setTeamsDraft(nativeTeams);
-    setSelectedTeamIndex(0);
+    const currentTeams = teamsDraft ?? [];
+    if (
+      currentTeams.length === 0 ||
+      selectedTeamIndex < 0 ||
+      selectedTeamIndex >= currentTeams.length
+    ) {
+      setConfirmState(null);
+      return;
+    }
+    const nextTeams = resetTeamInListToStandard(currentTeams, selectedTeamIndex);
+    // Keep the current revision for optimistic concurrency, and make the reset
+    // result differ from the pre-reset draft baseline so the debounced autosave
+    // persists it instead of treating it as a no-op.
+    lastSavedRef.current = JSON.stringify(currentTeams);
+    setTeamsDraft(nextTeams);
+    // Stay on the team being reset; only the selected role resets to the first
+    // role of the rebuilt default role list.
     setSelectedRoleIndex(0);
     setCustomModelOpen(false);
     setAutoSaveStatus({ kind: "idle" });
@@ -1782,6 +1871,11 @@ export function TeamsScreen({ theme, layout }: PluginScreenProps) {
   const dangerTextOnSurface2 = resolveReadableTextOnSurface(
     theme.colors.statusDanger,
     theme.colors.surface2,
+  );
+  const warningText = resolveReadableTextOnSurface(
+    theme.colors.statusWarning,
+    theme.colors.surface1,
+    { fallback: theme.colors.foreground },
   );
   const teamDefaultsSelected = activeDetailView === "team";
   const teamDefaultsForeground = teamDefaultsSelected
@@ -2310,7 +2404,9 @@ export function TeamsScreen({ theme, layout }: PluginScreenProps) {
     if (confirmState.kind === "reset") {
       return {
         title: t("teamWorkbench.resetConfirmTitle"),
-        message: t("teamWorkbench.resetConfirmMessage"),
+        message: t("teamWorkbench.resetConfirmMessage", {
+          name: currentTeam?.name?.trim() || currentTeam?.id || "",
+        }),
         confirmLabel: t("teamWorkbench.resetConfirmBtn"),
         tone: "warning" as const,
       };
@@ -3774,6 +3870,285 @@ export function TeamsScreen({ theme, layout }: PluginScreenProps) {
                       >
                         {t("teamWorkbench.rolePromptHint")}
                       </Text>
+                    </>
+                  )}
+                </View>
+
+                <View
+                  testID="teams-role-skills-section"
+                  accessibilityLabel={t("teamWorkbench.skillsA11y")}
+                  style={fieldBlockStyle}
+                >
+                  <View
+                    style={{
+                      flexDirection: "row",
+                      flexWrap: "wrap",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 8,
+                      minWidth: 0,
+                    }}
+                  >
+                    <Text style={fieldLabelStyle}>
+                      {t("teamWorkbench.skillsLabel")}
+                    </Text>
+                    <Text
+                      testID="teams-role-skills-count"
+                      style={{
+                        color: mutedText,
+                        fontSize: smallFont,
+                        lineHeight: smallFont * 1.35,
+                      }}
+                    >
+                      {t("teamWorkbench.skillsSelectedCount", {
+                        count: selectedSkillIds.length,
+                      })}
+                    </Text>
+                  </View>
+
+                  {selectedSkillIds.length === 0 ? (
+                    <Text
+                      testID="teams-role-skills-empty"
+                      style={{
+                        color: mutedText,
+                        fontSize: smallFont,
+                        lineHeight: smallFont * 1.35,
+                        flexShrink: 1,
+                      }}
+                    >
+                      {t("teamWorkbench.skillsEmptyHint")}
+                    </Text>
+                  ) : null}
+
+                  {skillsQuery.isPending ? (
+                    <Text
+                      testID="teams-role-skills-loading"
+                      style={{
+                        color: mutedText,
+                        fontSize: smallFont,
+                        lineHeight: smallFont * 1.35,
+                      }}
+                    >
+                      {t("teamWorkbench.skillsLoading")}
+                    </Text>
+                  ) : skillsQuery.isError ? (
+                    <Text
+                      testID="teams-role-skills-error"
+                      style={{
+                        color: dangerText,
+                        fontSize: smallFont,
+                        lineHeight: smallFont * 1.35,
+                        flexShrink: 1,
+                      }}
+                    >
+                      {t("teamWorkbench.skillsLoadError", {
+                        error:
+                          workbenchErrorText(skillsQuery.error) ||
+                          t("teamWorkbench.unknownError"),
+                      })}
+                    </Text>
+                  ) : (
+                    <>
+                      {discoveredSkills.length === 0 ? (
+                        <Text
+                          testID="teams-role-skills-none"
+                          style={{
+                            color: mutedText,
+                            fontSize: smallFont,
+                            lineHeight: smallFont * 1.35,
+                            flexShrink: 1,
+                          }}
+                        >
+                          {t("teamWorkbench.skillsNoAvailable")}
+                        </Text>
+                      ) : (
+                        <View
+                          testID="teams-role-skills-list"
+                          style={chipRowStyle}
+                        >
+                          {discoveredSkills.map((skill) => {
+                            const selected = selectedSkillIds.includes(skill.id);
+                            const scopeLabel =
+                              skill.scope === "global"
+                                ? t("teamWorkbench.skillsScopeGlobal")
+                                : t("teamWorkbench.skillsScopeRepo");
+                            const skillForeground = resolveReadableTextOnSurface(
+                              selected
+                                ? theme.colors.accent
+                                : theme.colors.foreground,
+                              selected
+                                ? theme.colors.surface2
+                                : theme.colors.surface0,
+                              { fallback: theme.colors.foreground },
+                            );
+                            return (
+                              <Pressable
+                                key={skill.id}
+                                testID={`teams-role-skill-${skill.id}`}
+                                accessibilityRole="checkbox"
+                                accessibilityLabel={t(
+                                  "teamWorkbench.skillsToggleA11y",
+                                  { name: skill.name, id: skill.id },
+                                )}
+                                accessibilityState={{ checked: selected }}
+                                onPress={() => toggleRoleSkill(skill.id)}
+                                style={{
+                                  minHeight: compact ? 44 : 36,
+                                  maxWidth: "100%",
+                                  minWidth: 0,
+                                  flexShrink: 1,
+                                  gap: 3,
+                                  paddingHorizontal: 10,
+                                  paddingVertical: 6,
+                                  borderRadius: 10,
+                                  borderWidth: 1,
+                                  borderColor: selected
+                                    ? theme.colors.accent
+                                    : theme.colors.border,
+                                  backgroundColor: selected
+                                    ? theme.colors.surface2
+                                    : theme.colors.surface0,
+                                }}
+                              >
+                                <View
+                                  style={{
+                                    flexDirection: "row",
+                                    flexWrap: "wrap",
+                                    alignItems: "center",
+                                    gap: 5,
+                                    minWidth: 0,
+                                  }}
+                                >
+                                  <Text
+                                    style={{
+                                      color: skillForeground,
+                                      fontSize: smallFont,
+                                      fontWeight: "700",
+                                      flexShrink: 1,
+                                    }}
+                                  >
+                                    {`${selected ? "✓ " : ""}${skill.name}`}
+                                  </Text>
+                                  {skill.name !== skill.id ? (
+                                    <Text
+                                      style={{
+                                        color: mutedText,
+                                        fontSize: smallFont,
+                                        flexShrink: 1,
+                                      }}
+                                    >
+                                      {`(${skill.id})`}
+                                    </Text>
+                                  ) : null}
+                                  <View
+                                    testID={`teams-role-skill-scope-${skill.id}`}
+                                    style={{
+                                      paddingHorizontal: 6,
+                                      paddingVertical: 1,
+                                      borderRadius: 999,
+                                      borderWidth: 1,
+                                      borderColor: theme.colors.border,
+                                      backgroundColor: theme.colors.surface1,
+                                    }}
+                                  >
+                                    <Text
+                                      style={{
+                                        color: mutedText,
+                                        fontSize: smallFont,
+                                        fontWeight: "600",
+                                      }}
+                                    >
+                                      {scopeLabel}
+                                    </Text>
+                                  </View>
+                                  {skill.files.length > 0 ? (
+                                    <Text
+                                      testID={`teams-role-skill-files-${skill.id}`}
+                                      style={{
+                                        color: mutedText,
+                                        fontSize: smallFont,
+                                      }}
+                                    >
+                                      {t("teamWorkbench.skillsFilesCount", {
+                                        count: skill.files.length,
+                                      })}
+                                    </Text>
+                                  ) : null}
+                                </View>
+                                {skill.description.length > 0 ? (
+                                  <Text
+                                    style={{
+                                      color: mutedText,
+                                      fontSize: smallFont,
+                                      lineHeight: smallFont * 1.35,
+                                      flexShrink: 1,
+                                    }}
+                                  >
+                                    {skill.description}
+                                  </Text>
+                                ) : null}
+                              </Pressable>
+                            );
+                          })}
+                        </View>
+                      )}
+                      {missingSkillIds.length > 0 ? (
+                        <View
+                          testID="teams-role-skills-missing"
+                          style={{ gap: 4, minWidth: 0 }}
+                        >
+                          <Text
+                            testID="teams-role-skills-missing-hint"
+                            style={{
+                              color: warningText,
+                              fontSize: smallFont,
+                              lineHeight: smallFont * 1.35,
+                              flexShrink: 1,
+                            }}
+                          >
+                            {t("teamWorkbench.skillsMissingHint")}
+                          </Text>
+                          <View style={chipRowStyle}>
+                            {missingSkillIds.map((skillId) => (
+                              <Pressable
+                                key={skillId}
+                                testID={`teams-role-skill-missing-${skillId}`}
+                                accessibilityRole="button"
+                                accessibilityLabel={t(
+                                  "teamWorkbench.skillsMissingA11y",
+                                  { id: skillId },
+                                )}
+                                onPress={() => toggleRoleSkill(skillId)}
+                                style={{
+                                  minHeight: compact ? 44 : 36,
+                                  maxWidth: "100%",
+                                  flexShrink: 1,
+                                  flexDirection: "row",
+                                  alignItems: "center",
+                                  gap: 4,
+                                  paddingHorizontal: 10,
+                                  paddingVertical: 4,
+                                  borderRadius: 999,
+                                  borderWidth: 1,
+                                  borderColor: theme.colors.statusWarning,
+                                  backgroundColor: theme.colors.surface1,
+                                }}
+                              >
+                                <Text
+                                  style={{
+                                    color: warningText,
+                                    fontSize: smallFont,
+                                    fontWeight: "700",
+                                    flexShrink: 1,
+                                  }}
+                                >
+                                  {`⚠ ${skillId} · ${t("teamWorkbench.skillsMissingBadge")} · ×`}
+                                </Text>
+                              </Pressable>
+                            ))}
+                          </View>
+                        </View>
+                      ) : null}
                     </>
                   )}
                 </View>

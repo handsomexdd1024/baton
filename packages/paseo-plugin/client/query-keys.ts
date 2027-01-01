@@ -47,6 +47,10 @@ export function catalogKey() {
   return [QUERY_SCOPE, "catalog"] as const;
 }
 
+export function skillsKey(workspaceId?: string) {
+  return [QUERY_SCOPE, "skills", workspaceId ?? null] as const;
+}
+
 export function logsKey(params?: {
   level?: string;
   scope?: string;
