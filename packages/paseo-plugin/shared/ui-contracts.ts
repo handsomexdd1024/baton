@@ -68,6 +68,7 @@ export type NextActionCommand =
       readonly teamId: string;
       readonly mode: SelectableEscalatorMode;
       readonly gate?: HumanGate;
+      readonly enabledRoles?: ReadonlyArray<string>;
     }
   | { readonly type: "kickoff_run"; readonly runId: string }
   | { readonly type: "set_gate"; readonly runId: string; readonly gate: HumanGate }
@@ -106,6 +107,15 @@ export interface LogicalTeamSummary {
   readonly roleIds: ReadonlyArray<string>;
   /** Actual flat role definitions; no profile or tier projection. */
   readonly roles: ReadonlyArray<TeamRole>;
+}
+
+export type SkillScopeSummary = "repo" | "global";
+
+export interface DiscoveredSkillSummary {
+  readonly name: string;
+  readonly description: string;
+  readonly scope: SkillScopeSummary;
+  readonly source: string;
 }
 
 export interface HostAgentProfileSummary {
@@ -148,6 +158,7 @@ export interface StandbyCaptainInfo {
   readonly agentId: string;
   readonly teamName?: string;
   readonly mode?: SelectableEscalatorMode;
+  readonly enabledRoles?: ReadonlyArray<string>;
   readonly title?: string | null;
   readonly status?: "initializing" | "idle" | "running" | "error";
 }
@@ -266,6 +277,8 @@ export interface RunSnapshotSummary {
   readonly mode: RunMode;
   /** Optional here so older tests and externally supplied snapshots remain renderable. */
   readonly modeLocked?: boolean;
+  readonly enabledRoles?: ReadonlyArray<string>;
+  readonly roleSkillMask?: Readonly<Record<string, ReadonlyArray<string>>>;
   readonly gate: HumanGate;
   readonly status: RunStatus;
   readonly repoRoot: string;

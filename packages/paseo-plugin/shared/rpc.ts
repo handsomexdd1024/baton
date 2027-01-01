@@ -629,6 +629,8 @@ export const OrchCaptainCreateInputSchema = z.object({
   mode: RunModeSchema.optional(),
   gate: HumanGateSchema.optional(),
   reviewPolicy: ReviewPolicySchema.optional(),
+  /** Optional launch-time role-family mask forwarded to session preset binding & orch_run(create). */
+  enabledRoles: z.array(z.string().min(1)).optional(),
   profileId: z.string().min(1).optional(),
   provider: z.string().min(1).optional(),
   model: z.string().min(1).optional(),
@@ -741,6 +743,31 @@ export const orchLogsClearRpc = defineRpc({
   output: OrchLogsClearOutputSchema,
 });
 
+// orch.skills.list — discover repo/global skills for role skill masking
+
+export const SkillScopeSchema = z.enum(["repo", "global"]);
+export type SkillScope = z.infer<typeof SkillScopeSchema>;
+
+export const DiscoveredSkillSchema = z.object({
+  name: z.string().min(1),
+  description: z.string().default(""),
+  scope: SkillScopeSchema,
+  source: z.string().min(1),
+});
+export type DiscoveredSkill = z.infer<typeof DiscoveredSkillSchema>;
+
+export const OrchSkillsListInputSchema = z.object({
+  workspaceId: z.string().min(1).optional(),
+});
+export const OrchSkillsListOutputSchema = z.object({
+  skills: z.array(DiscoveredSkillSchema),
+});
+export const orchSkillsListRpc = defineRpc({
+  name: "orch.skills.list",
+  input: OrchSkillsListInputSchema,
+  output: OrchSkillsListOutputSchema,
+});
+
 // orch.run.events — live run event subscription
 
 export const OrchRunEventsInputSchema = z.object({ runId: RunIdSchema });
@@ -773,6 +800,7 @@ export const ORCH_RPCS = {
   "orch.workspace-team.save": orchWorkspaceTeamSaveRpc,
   "orch.logs.list": orchLogsListRpc,
   "orch.logs.clear": orchLogsClearRpc,
+  "orch.skills.list": orchSkillsListRpc,
 } as const;
 
 export const ORCH_SUBSCRIPTIONS = {

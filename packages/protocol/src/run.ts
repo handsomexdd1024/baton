@@ -7,6 +7,7 @@ import {
   PromptLanguageSchema,
   ReasoningEffortSchema,
   ReviewPolicySchema,
+  RoleSkillMaskSchema,
   RunModeSchema,
   RunOverlaySchema,
   TeamTopologySchema,
@@ -192,6 +193,11 @@ export const RunStateSchema = z.object({
   /** Launch-time immutable mode and role-family mask. Empty means legacy snapshots. */
   modeLocked: z.boolean().default(true),
   enabledRoles: z.array(z.string().min(1)).default([]),
+  /**
+   * Launch-time frozen role-to-skill allowlist mask (keyed by role family id).
+   * Missing role key or empty array `[]` means 0 skills mounted; never allow-all.
+   */
+  roleSkillMask: RoleSkillMaskSchema.optional(),
   testAuthorExempt: z.boolean().default(false).optional(),
   runBaseHead: z.string().min(1).nullable().default(null).optional(),
   runBaseSnapshotCommit: z.string().min(1).nullable().default(null).optional(),

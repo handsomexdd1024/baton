@@ -58,6 +58,7 @@ import {
   orchRunDetailRpc,
   orchRunEventsSubscription,
   orchRunsListRpc,
+  orchSkillsListRpc,
   orchTaskActionRpc,
   orchTeamsAssistApplyRpc,
   orchTeamsAssistRpc,
@@ -2639,6 +2640,13 @@ export function registerOrchestratorRpcHandlers(
       details: { cleared: result.cleared, logFilePath: result.logFilePath },
     });
     return result;
+  });
+
+  server.handle(orchSkillsListRpc, async (_input, context) => {
+    capturing(context);
+    // Phase 1 minimal compilable stub; Phase 2 resolves workspace repoRoot and
+    // calls `discoverSkills({ repoRoot, homeDir })`, projecting safe summaries.
+    return { skills: [] };
   });
 
   server.handle(orchRunEventsSubscription, (input, context) => {

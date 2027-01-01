@@ -19,6 +19,7 @@ export const OrchErrorCodeSchema = z.enum([
   "ERR_CONTRACT_VIOLATION",
   "ERR_REVIEW_GATE_PENDING",
   "ERR_ROLE_NOT_ALLOWED_FOR_REVIEW",
+  "ERR_SKILL_MASKED",
   "ERR_NOT_FOUND",
 ]);
 export type OrchErrorCode = z.infer<typeof OrchErrorCodeSchema>;
@@ -213,6 +214,14 @@ const DEFAULT_ERROR_REMEDIATION_TABLE: Record<
       "Choose a role listed in details.allowedRoles that is enabled in this run.",
       "Do not retry assigning or reassigning the review task to a disallowed role.",
       "If another role should review, ask the human to add it to allowedRoles via ReviewPolicy.",
+    ],
+  },
+  ERR_SKILL_MASKED: {
+    hint: "Requested skill is not authorized for your current role or task mask (unset/empty enabledSkills means 0 skills allowed). 请求的 Skill 未对当前角色或任务授权（未配置或空数组均表示 0 个 Skill）。",
+    nextSteps: [
+      "Call member_skill(action=\"list\", runId) to inspect the skills authorized for your current role/task.",
+      "Do not retry reading unmounted skills or read skill directories directly outside member_skill.",
+      "Report via member_report(question|blocker) if this task genuinely requires another skill.",
     ],
   },
   ERR_NOT_FOUND: {

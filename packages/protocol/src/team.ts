@@ -123,6 +123,16 @@ export function validateTeamName(raw: string): TeamNameValidationResult {
 export const RolePermissionsSchema = z.enum(["read-only", "write"]);
 export type RolePermissions = z.infer<typeof RolePermissionsSchema>;
 
+/**
+ * Per-role skill allowlist map keyed by role id (or role family id).
+ * Missing role key or empty array `[]` both mean 0 skills mounted; never allow-all.
+ */
+export const RoleSkillMaskSchema = z.record(
+  z.string(),
+  z.array(z.string().min(1)),
+);
+export type RoleSkillMask = z.infer<typeof RoleSkillMaskSchema>;
+
 export const ReviewQuorumPolicySchema = z.union([
   z.literal(0),
   z.literal(1),
@@ -385,6 +395,13 @@ export const TeamRoleSchema = z
     thinking: ReasoningEffortSchema.optional(),
     whenToUse: z.string(),
     rolePrompt: z.string().optional(),
+    /**
+     * Explicit skill allowlist mounted for this role.
+     * IMPORTANT: Both unset (`undefined`) and empty array (`[]`) mean 0 skills
+     * mounted — NEVER interpret omitted or empty as allow-all.
+     * 未设置或空数组 [] 均代表挂载 0 个 Skill，严禁解释为全部放行。
+     */
+    enabledSkills: z.array(z.string().min(1)).optional(),
   })
   .strict()
   .superRefine((role, ctx) => {
@@ -642,3 +659,58 @@ export const DEFAULT_STANDARD_TEAM: TeamTopology = TeamTopologySchema.parse({
 
 /** Only one built-in logical team: the flat standard team. */
 export const DEFAULT_LOGICAL_TEAMS: TeamTopology[] = [DEFAULT_STANDARD_TEAM];
+
+/**
+ * Pure helper: reset ONLY the selected team in `teams` to `DEFAULT_STANDARD_TEAM`,
+ * leaving all other teams intact in their original order.
+ *
+ * - Numeric `targetTeamIdOrIndex` selects by 0-based index.
+ * - String `targetTeamIdOrIndex` matches `teamKey(team)` first, then `team.name`.
+ * - Non-`standard-team` targets preserve their original `id` and `name` while
+ *   resetting all topology settings and roles to `DEFAULT_STANDARD_TEAM`.
+ */
+export function resetTeamInListToStandard(
+  teams: readonly TeamTopology[],
+  targetTeamIdOrIndex: string | number,
+): TeamTopology[] {
+  let targetIndex = -1;
+  if (typeof targetTeamIdOrIndex === "number") {
+    if (
+      !Number.isInteger(targetTeamIdOrIndex) ||
+      targetTeamIdOrIndex < 0 ||
+      targetTeamIdOrIndex >= teams.length
+    ) {
+      throw new Error(
+        `ERR_NOT_FOUND: Team index ${targetTeamIdOrIndex} is out of range (teams length: ${teams.length})`,
+      );
+    }
+    targetIndex = targetTeamIdOrIndex;
+  } else {
+    const query = targetTeamIdOrIndex.trim();
+    if (query.length === 0) {
+      throw new Error("ERR_NOT_FOUND: Target team id must not be empty");
+    }
+    targetIndex = teams.findIndex((team) => teamKey(team) === query);
+    if (targetIndex < 0) {
+      targetIndex = teams.findIndex((team) => team.name === query);
+    }
+    if (targetIndex < 0) {
+      throw new Error(`ERR_NOT_FOUND: Team "${targetTeamIdOrIndex}" not found`);
+    }
+  }
+
+  const target = teams[targetIndex]!;
+  const standardClone = TeamTopologySchema.parse(DEFAULT_STANDARD_TEAM);
+  const isStandardTeam = teamKey(target) === teamKey(DEFAULT_STANDARD_TEAM);
+  const replacement: TeamTopology = isStandardTeam
+    ? standardClone
+    : {
+        ...standardClone,
+        id: target.id,
+        name: target.name,
+      };
+
+  return teams.map((team, idx) =>
+    idx === targetIndex ? replacement : TeamTopologySchema.parse(team),
+  );
+}

@@ -4,6 +4,7 @@ import {
   MergeStrategySchema,
   PromptLanguageSchema,
   ReviewPolicySchema,
+  RoleSkillMaskSchema,
   RunModeSchema,
   RunOverlaySchema,
   TaskIsolationSchema,
@@ -33,6 +34,8 @@ export const NewTaskInputSchema = z
     outOfScope: z.array(z.string()).default([]),
     acceptance: z.array(z.string()).default([]),
     verifyCommands: z.array(z.string()).default([]),
+    /** Optional per-task skill narrow-down subset (intersects with role allowed skills). */
+    skills: z.array(z.string().min(1)).optional(),
     isolation: TaskIsolationSchema.optional(),
     reviewedTaskId: z.string().optional(),
     reviewQuorum: ReviewQuorumSchema.optional(),
@@ -66,6 +69,7 @@ export const TaskAmendInputSchema = z.object({
   outOfScope: z.array(z.string()).optional(),
   acceptance: z.array(z.string()).optional(),
   verifyCommands: z.array(z.string()).optional(),
+  skills: z.array(z.string().min(1)).optional(),
   objective: z.string().min(1).optional(),
   after: z.array(z.string()).optional(),
   role: z.string().min(1).optional(),
@@ -91,24 +95,29 @@ export const OrchStatusInputSchema = z.object({
 });
 export type OrchStatusInput = z.infer<typeof OrchStatusInputSchema>;
 
+export const OrchRunCreateInputSchema = z.object({
+  action: z.literal("create"),
+  teamName: z.string().min(1),
+  displayName: z.string().min(1).optional(),
+  mode: RunModeSchema,
+  gate: HumanGateSchema.optional(),
+  reviewPolicy: ReviewPolicySchema.optional(),
+  mergeStrategy: MergeStrategySchema.optional(),
+  language: PromptLanguageSchema.optional(),
+  repoRoot: z.string().min(1).optional(),
+  baseBranch: z.string().min(1).optional(),
+  budget: BudgetLimitsSchema.optional(),
+  runOverlay: RunOverlaySchema.optional(),
+  integrationSmokeCommands: z.array(z.string()).optional(),
+  enabledRoles: z.array(z.string().min(1)).optional(),
+  /** Optional launch-time role-to-skill allowlist mask override; empty/omitted means 0 skills. */
+  roleSkillMask: RoleSkillMaskSchema.optional(),
+  testAuthorExempt: z.boolean().optional(),
+});
+export type OrchRunCreateInput = z.infer<typeof OrchRunCreateInputSchema>;
+
 export const OrchRunInputSchema = z.discriminatedUnion("action", [
-  z.object({
-    action: z.literal("create"),
-    teamName: z.string().min(1),
-    displayName: z.string().min(1).optional(),
-    mode: RunModeSchema,
-    gate: HumanGateSchema.optional(),
-    reviewPolicy: ReviewPolicySchema.optional(),
-    mergeStrategy: MergeStrategySchema.optional(),
-    language: PromptLanguageSchema.optional(),
-    repoRoot: z.string().min(1).optional(),
-    baseBranch: z.string().min(1).optional(),
-    budget: BudgetLimitsSchema.optional(),
-    runOverlay: RunOverlaySchema.optional(),
-    integrationSmokeCommands: z.array(z.string()).optional(),
-    enabledRoles: z.array(z.string().min(1)).optional(),
-    testAuthorExempt: z.boolean().optional(),
-  }),
+  OrchRunCreateInputSchema,
   z.object({
     action: z.literal("brief"),
     runId: z.string().min(1),

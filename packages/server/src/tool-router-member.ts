@@ -17,6 +17,7 @@ import {
   type MemberPlanInput,
   type MemberRecord,
   type MemberReportInput,
+  type MemberSkillInput,
   type MemberTaskInput,
   type MemberVerdictInput,
   type MergeQueueEntry,
@@ -38,6 +39,7 @@ import {
   enqueueCaptainOutbox,
   hasIndependentReviewPass,
   hasRunnableOrInFlightMerge,
+  intersectTaskSkills,
   isMergeQueueEntryReady,
   isPhase2WriteKind,
   isRoleAllowedForReview,
@@ -52,6 +54,7 @@ import {
   resolveEffectiveMaxConcurrentWriters,
   resolveEffectiveReviewQuorum,
   resolveFinalReviewQuorum,
+  resolveRoleAllowedSkills,
   resolveRoleFamily,
   resolveTeamRole,
   ROLE_UNRESOLVED_REASON,
@@ -3186,7 +3189,82 @@ const MEMBER_ACTION_SIGNATURES: Readonly<
   member_verdict: {
     default: '{ runId, taskId, attemptId, verdict:"pass"|"needs_revision"|"reject", summary, findings? }',
   },
+  member_skill: {
+    list: '{ action:"list", runId }',
+    read: '{ action:"read", runId, name, file? }',
+  },
 };
+
+/**
+ * Phase 1 minimal compilable stub for `member_skill` (list | read).
+ * Phase 2 wires `discoverSkills` and zero-trust `readAuthorizedSkillFile`
+ * realpath sandbox enforcement using the run's repoRoot & active task intersection.
+ */
+async function handleSkill(
+  engine: OrchestratorEngine,
+  input: MemberSkillInput,
+  callerRef: AgentRef,
+): Promise<ToolCallResult> {
+  const state = await engine.getRun(input.runId);
+  if (!state) {
+    return fail("ERR_NOT_FOUND", `Run "${input.runId}" not found`, {
+      runId: input.runId,
+    });
+  }
+  const caller = resolveCaller(state, callerRef);
+  if (!caller) {
+    return fail(
+      "ERR_PERMISSION_DENIED",
+      `Caller is not a registered member of run "${input.runId}"`,
+      { runId: input.runId },
+    );
+  }
+  const activeTask = caller.member.activeTaskId
+    ? state.tasks[caller.member.activeTaskId]
+    : undefined;
+  const roleAllowed = resolveRoleAllowedSkills({
+    role: caller.role,
+    roleSkillMask: state.roleSkillMask,
+    topology: state.teamTopology,
+  });
+  const allowedSkills = intersectTaskSkills(roleAllowed, activeTask?.skills);
+
+  if (input.action === "list") {
+    // Phase 2 populates discovered skill metadata (name/description/scope/source)
+    // strictly filtered to `allowedSkills`.
+    return success({
+      runId: input.runId,
+      role: caller.role,
+      skills: [],
+      allowedSkills,
+    });
+  }
+
+  const requestedName = input.name.trim();
+  if (!allowedSkills.includes(requestedName)) {
+    return fail(
+      "ERR_SKILL_MASKED",
+      `Skill "${input.name}" is not authorized for role "${caller.role}"`,
+      {
+        runId: input.runId,
+        role: caller.role,
+        skill: input.name,
+        allowedSkills,
+      },
+    );
+  }
+
+  return fail(
+    "ERR_NOT_FOUND",
+    `Skill "${requestedName}" sandbox reader is not wired yet (Phase 1 stub)`,
+    {
+      runId: input.runId,
+      role: caller.role,
+      skill: requestedName,
+      ...(input.file ? { file: input.file } : {}),
+    },
+  );
+}
 
 function buildMemberSchemaViolation(
   name: string,
@@ -3291,10 +3369,13 @@ export async function routeMemberTool(
     case "member_verdict":
       result = await handleVerdict(engine, parsed.data as MemberVerdictInput, callerRef);
       break;
+    case "member_skill":
+      result = await handleSkill(engine, parsed.data as MemberSkillInput, callerRef);
+      break;
     default:
       return fail("ERR_PERMISSION_DENIED", `Tool "${name}" is not a member tool`);
   }
-  const inp = parsed.data as { runId?: string; action?: string; taskId?: string; attemptId?: string; kind?: string; key?: string };
+  const inp = parsed.data as { runId?: string; action?: string; taskId?: string; attemptId?: string; kind?: string; key?: string; name?: string; file?: string };
   if (result.isError) {
     const errorPayload = result.data as {
       code: string;

@@ -26,7 +26,7 @@ export const CAPTAIN_TOOL_METADATA: Readonly<
   orch_run: {
     title: "Orchestrator Run Control / 运行控制",
     description:
-      "Create, submit/confirm brief, change merge strategy, pause, resume, resume_wake, set integration smoke commands, complete, or close an orchestrator run (mode and enabled roles are immutable after creation; keep the run active and reuse team members by default). 创建运行、提交/确认 Brief、修改合并策略、暂停、恢复、恢复自动唤醒、设置集成冒烟命令、正常完结或关闭运行（创建后模式与启用角色不可变更）。Actions: create{teamName,mode,gate?,reviewPolicy?,mergeStrategy?,enabledRoles?,testAuthorExempt?} | brief{runId,title,goal,acceptance[]} | kickoff{runId} | pause|resume|resume_wake{runId,reason?} | set_merge_strategy{runId,mergeStrategy} | set_integration_smoke_commands{runId,integrationSmokeCommands[]} | complete{runId,reason?} | close{runId,confirmDisband?,reason?}.",
+      "Create, submit/confirm brief, change merge strategy, pause, resume, resume_wake, set integration smoke commands, complete, or close an orchestrator run (mode and enabled roles are immutable after creation; keep the run active and reuse team members by default). 创建运行、提交/确认 Brief、修改合并策略、暂停、恢复、恢复自动唤醒、设置集成冒烟命令、正常完结或关闭运行（创建后模式与启用角色不可变更）。Actions: create{teamName,mode,gate?,reviewPolicy?,mergeStrategy?,enabledRoles?,roleSkillMask?,testAuthorExempt?} | brief{runId,title,goal,acceptance[]} | kickoff{runId} | pause|resume|resume_wake{runId,reason?} | set_merge_strategy{runId,mergeStrategy} | set_integration_smoke_commands{runId,integrationSmokeCommands[]} | complete{runId,reason?} | close{runId,confirmDisband?,reason?}.",
   },
   orch_tasks: {
     title: "Orchestrator Task DAG / 任务编排",
@@ -82,5 +82,10 @@ export const MEMBER_TOOL_METADATA: Readonly<
     title: "Member Review Verdict / 独立审查裁决",
     description:
       "Submit an independent review verdict bound to the candidate tree hash. 提交绑定候选树哈希的独立审查或验收裁决。 Params: { runId, taskId, attemptId, verdict:\"pass\"|\"needs_revision\"|\"reject\", summary, findings? }.",
+  },
+  member_skill: {
+    title: "Member Skills / 授权技能读取",
+    description:
+      "List skills authorized for your current role/task or read an authorized skill's SKILL.md or companion file inside its sandboxed directory. 列出当前角色/任务获授权的 Skill 或在沙盒内读取已授权 Skill 的 SKILL.md 及附属文件。 Actions: list{runId} | read{runId,name,file?}.",
   },
 };

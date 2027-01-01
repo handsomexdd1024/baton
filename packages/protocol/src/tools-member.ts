@@ -103,12 +103,27 @@ export const MemberVerdictInputSchema = z.object({
 });
 export type MemberVerdictInput = z.infer<typeof MemberVerdictInputSchema>;
 
+export const MemberSkillInputSchema = z.discriminatedUnion("action", [
+  z.object({
+    action: z.literal("list"),
+    runId: z.string().min(1),
+  }),
+  z.object({
+    action: z.literal("read"),
+    runId: z.string().min(1),
+    name: z.string().min(1),
+    file: z.string().min(1).optional(),
+  }),
+]);
+export type MemberSkillInput = z.infer<typeof MemberSkillInputSchema>;
+
 export const MEMBER_TOOL_NAMES = [
   "member_task",
   "member_report",
   "member_note",
   "member_plan",
   "member_verdict",
+  "member_skill",
 ] as const;
 export type MemberToolName = (typeof MEMBER_TOOL_NAMES)[number];
 
@@ -118,4 +133,5 @@ export const MEMBER_TOOL_SCHEMAS = {
   member_note: MemberNoteInputSchema,
   member_plan: MemberPlanInputSchema,
   member_verdict: MemberVerdictInputSchema,
+  member_skill: MemberSkillInputSchema,
 } as const;

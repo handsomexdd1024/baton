@@ -6,6 +6,7 @@ import path from "node:path";
 import { parse as parseYaml } from "yaml";
 import { z } from "zod";
 import {
+  resetTeamInListToStandard,
   TeamTopologySchema,
   type TeamTopology,
 } from "@baton/protocol";
@@ -19,7 +20,7 @@ import {
   type TeamMigrationIssue,
 } from "./team-migration.js";
 
-export { DEFAULT_LOGICAL_TEAMS, DEFAULT_STANDARD_TEAM };
+export { DEFAULT_LOGICAL_TEAMS, DEFAULT_STANDARD_TEAM, resetTeamInListToStandard };
 export type { LegacyMigrationReport, TeamMigrationIssue };
 export { LegacyMigrationReportSchema, TeamMigrationIssueSchema };
 
@@ -668,6 +669,26 @@ export async function saveTeamsConfig(
   const saved = await writeTeamsFileAtomic(teams, options);
   await rm(paths.migrationReportPath, { force: true });
   return saved;
+}
+
+export interface ResetTeamToStandardOptions extends SaveTeamsOptions {}
+
+/**
+ * Reset ONLY the selected team in `<configDir>/teams.json` to
+ * `DEFAULT_STANDARD_TEAM` (preserving non-`standard-team` `id` and `name`,
+ * and keeping all other teams intact), then persist atomically via
+ * `saveTeamsConfig` (supporting optional `expectedRevision` OCC).
+ */
+export async function resetTeamToStandard(
+  targetTeamIdOrIndex: string | number,
+  options: ResetTeamToStandardOptions = {},
+): Promise<SavedTeamsResult> {
+  const loaded = await loadTeamsConfig({ ...options, autoMigrate: false });
+  const nextTeams = resetTeamInListToStandard(
+    loaded.teams,
+    targetTeamIdOrIndex,
+  );
+  return saveTeamsConfig(nextTeams, options);
 }
 
 /**
