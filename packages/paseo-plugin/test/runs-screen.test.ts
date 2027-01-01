@@ -667,8 +667,8 @@ describe("RunsScreen regressions extracted from contracts.test.ts", () => {
     }
 
     // New i18n keys exist in both en and zh
-    expect(tKey("en", "runs.createCaptainAction")).toBe("Start Captain");
-    expect(tKey("zh", "runs.createCaptainAction")).toBe("启动 Captain");
+    expect(tKey("en", "runs.createCaptainAction")).toBe("Start Conductor");
+    expect(tKey("zh", "runs.createCaptainAction")).toBe("启动指挥");
   });
 
   it("Wave 3C: ConfirmModal guards global GC, Close, and closed-run GC; localizes taskSummary/GC/MergeQueue; highlights & toggles details; renders gcFeedback banner", () => {

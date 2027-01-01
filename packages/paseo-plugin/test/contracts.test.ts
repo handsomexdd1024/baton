@@ -3851,11 +3851,11 @@ describe("closed run visibility and rebuild entry regressions (Slices A, B & C)"
 
     // 2) P2-5: formatCaptainSessionTitle places tier and #n before team name for 16-char tab truncation visibility
     const singleL2Title = formatCaptainSessionTitle({ teamName: "mixed-team", mode: "team" });
-    expect(singleL2Title).toBe("Captain L2 · mixed-team");
-    expect(singleL2Title.slice(0, 16)).toBe("Captain L2 · mix");
+    expect(singleL2Title).toBe("Conductor L2 · mixed-team");
+    expect(singleL2Title.slice(0, 16)).toBe("Conductor L2 · m");
 
     const singleL1Title = formatCaptainSessionTitle({ teamName: "mixed-team", mode: "delegation" });
-    expect(singleL1Title).toBe("Captain L1 · mixed-team");
+    expect(singleL1Title).toBe("Conductor L1 · mixed-team");
     expect(singleL1Title.slice(0, 16)).toContain("L1");
 
     const secondL2Title = formatCaptainSessionTitle({
@@ -3869,8 +3869,8 @@ describe("closed run visibility and rebuild entry regressions (Slices A, B & C)"
         },
       ],
     });
-    expect(secondL2Title).toBe("Captain L2 #2 · mixed-team");
-    expect(secondL2Title.slice(0, 16)).toBe("Captain L2 #2 · ");
+    expect(secondL2Title).toBe("Conductor L2 #2 · mixed-team");
+    expect(secondL2Title.slice(0, 16)).toBe("Conductor L2 #2 ");
     expect(secondL2Title.slice(0, 16)).toContain("L2");
     expect(secondL2Title.slice(0, 16)).toContain("#2");
 
@@ -3891,7 +3891,7 @@ describe("closed run visibility and rebuild entry regressions (Slices A, B & C)"
           },
         ],
       }),
-    ).toBe("Captain L2 #3 · mixed-team");
+    ).toBe("Conductor L2 #3 · mixed-team");
     // Cross-workspace filtering ignores active captains belonging to another workspace
     expect(
       formatCaptainSessionTitle({
@@ -3915,7 +3915,7 @@ describe("closed run visibility and rebuild entry regressions (Slices A, B & C)"
           } as never,
         ],
       }),
-    ).toBe("Captain L2 · mixed-team");
+    ).toBe("Conductor L2 · mixed-team");
     expect(
       formatCaptainSessionTitle({
         teamName: "mixed-team",
@@ -3936,7 +3936,7 @@ describe("closed run visibility and rebuild entry regressions (Slices A, B & C)"
           },
         ],
       }),
-    ).toBe("Captain L2 #2 · mixed-team");
+    ).toBe("Conductor L2 #2 · mixed-team");
     expect(
       formatCaptainSessionTitle({
         teamName: "mixed-team",
@@ -3949,7 +3949,7 @@ describe("closed run visibility and rebuild entry regressions (Slices A, B & C)"
           },
         ],
       }),
-    ).toBe("Captain L3 · mixed-team");
+    ).toBe("Conductor L3 · mixed-team");
     // Different tier for same team in same workspace still bumps sequence and shows tier + #n in first 16 chars
     const mixedTierSecond = formatCaptainSessionTitle({
       teamName: "mixed-team",
@@ -3962,10 +3962,10 @@ describe("closed run visibility and rebuild entry regressions (Slices A, B & C)"
         },
       ],
     });
-    expect(mixedTierSecond).toBe("Captain L3 #2 · mixed-team");
+    expect(mixedTierSecond).toBe("Conductor L3 #2 · mixed-team");
     expect(mixedTierSecond.slice(0, 16)).toContain("L3 #2");
     // Unnamed team still puts tier and sequence up front
-    expect(formatCaptainSessionTitle({ mode: "team" })).toBe("Captain L2");
+    expect(formatCaptainSessionTitle({ mode: "team" })).toBe("Conductor L2");
     expect(
       formatCaptainSessionTitle({
         mode: "team",
@@ -3977,7 +3977,7 @@ describe("closed run visibility and rebuild entry regressions (Slices A, B & C)"
           },
         ],
       }),
-    ).toBe("Captain L2 #2");
+    ).toBe("Conductor L2 #2");
 
     // 3) P1-2 / P1-3 / P2-6: TabBar, TierChip, OrchestratorPanel, ActivityView ARIA props
     const theme = {

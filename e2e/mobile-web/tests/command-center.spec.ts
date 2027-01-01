@@ -17,7 +17,10 @@ const M2_ORCHESTRATOR_COMMANDS = [
 ];
 
 const DEPRECATED_PRE_M2_COMMANDS = [
+  // Legacy Captain wording is retired; neither the old nor the Conductor
+  // wording should surface as a separate command outside the 3 M2 actions.
   "Baton: New Captain Session",
+  "Baton: New Conductor Session",
   "Baton: Open Runs",
   "Baton: Open Workspace Team Tab",
   "Baton: Open DAG Tasks",

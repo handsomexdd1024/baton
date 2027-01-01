@@ -37,7 +37,7 @@ test.describe("Wave 3 zh-CN mobile 390x844 localization, touch targets, and cont
     await expect(deck.getByTestId("orch-header-more-menu")).toBeVisible();
     await expectAccessibleButton(
       deck.getByTestId("orch-header-open-captain-btn"),
-      "zh header open captain",
+      "zh header open conductor",
     );
     await expectAccessibleButton(
       deck.getByTestId("orch-header-close-btn"),
@@ -106,7 +106,7 @@ test.describe("Wave 3 zh-CN mobile 390x844 localization, touch targets, and cont
     ).toBeVisible({ timeout: 10_000 });
     await expectAccessibleButton(
       page.getByTestId("runs-new-captain-toggle"),
-      "zh runs new captain toggle",
+      "zh runs new conductor toggle",
     );
     await expectAccessibleButton(
       page.getByTestId("runs-global-gc-btn"),

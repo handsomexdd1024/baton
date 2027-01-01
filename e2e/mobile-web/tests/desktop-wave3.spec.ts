@@ -169,6 +169,14 @@ test.describe("Wave 3 desktop 1280x800 light verification", () => {
     await expectThemeReadable(page, resetModal, "light", {
       label: "Teams reset ConfirmModal",
     });
+    // Single-team reset uses the v1.5.0 scoped confirmation copy and keeps
+    // sibling teams untouched.
+    await expect(resetModal).toContainText(
+      /Reset current team to defaults\?|确认重置当前团队？/,
+    );
+    await expect(resetModal).toContainText(
+      /Only “.*” will be reset|仅将当前选中的「.*」恢复/,
+    );
     await expectAccessibleButton(
       page.getByTestId("orch-confirm-modal-cancel"),
       "Reset defaults cancel",

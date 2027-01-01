@@ -376,7 +376,7 @@ describe("McpSettingsScreen host settings UI", () => {
       expect(text).toContain("Listen port");
       expect(text).toContain("Shared note max bytes");
       expect(text).toContain("1024–1048576");
-      expect(text).toContain("Captain keepalive interval (seconds)");
+      expect(text).toContain("Conductor keepalive interval (seconds)");
       expect(text).toContain("0–3600");
       expect(text).toContain("Set 0 to disable keepalive.");
       expect(text).toContain("Save");

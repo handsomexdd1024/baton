@@ -386,12 +386,12 @@ describe("Paseo plugin bridge, hooks, RPCs, manifest & boundary audits", () => {
     // 2 settings documents
     expect([...mock.settings.keys()].sort()).toEqual(["mcp", "teams"]);
 
-    // Flat registry: 20 RPCs (flat teams + workspace-team + global logs; no routes/profile RPCs) + 1 subscription
+    // Flat registry: 21 RPCs (flat teams + workspace-team + global logs + skills discovery; no routes/profile RPCs) + 1 subscription
     const expectedHandlers = [
       ...Object.keys(ORCH_RPCS),
       ...Object.keys(ORCH_SUBSCRIPTIONS),
     ].sort();
-    expect(Object.keys(ORCH_RPCS)).toHaveLength(20);
+    expect(Object.keys(ORCH_RPCS)).toHaveLength(21);
     expect(Object.keys(ORCH_SUBSCRIPTIONS)).toHaveLength(1);
     expect([...mock.handlers.keys()].sort()).toEqual(expectedHandlers);
     for (const name of [...Object.keys(ORCH_RPCS), ...Object.keys(ORCH_SUBSCRIPTIONS)]) {
@@ -2089,7 +2089,7 @@ describe("Paseo plugin bridge, hooks, RPCs, manifest & boundary audits", () => {
     expect(created.workspaceId).toBe("ws-main");
     expect(createdCalls).toHaveLength(1);
     expect(createdCalls[0]?.options.labels).toMatchObject({
-      "orchestrator": "captain",
+      "orchestrator": "conductor",
       "orchestrator.team": "default-dev",
     });
     expect(createdCalls[0]?.options.metadata).toMatchObject({
@@ -2510,7 +2510,7 @@ describe("Paseo plugin bridge, hooks, RPCs, manifest & boundary audits", () => {
       expect(tool.description).toBe(meta.description);
     }
 
-    expect(memberTools).toHaveLength(5);
+    expect(memberTools).toHaveLength(6);
     expect(memberTools.map((t) => t.name)).toEqual([...MEMBER_TOOL_NAMES]);
     expect(memberTools.map((t) => t.name)).toEqual([
       "member_task",
@@ -2518,6 +2518,7 @@ describe("Paseo plugin bridge, hooks, RPCs, manifest & boundary audits", () => {
       "member_note",
       "member_plan",
       "member_verdict",
+      "member_skill",
     ]);
     for (const tool of memberTools) {
       const meta = PROTOCOL_MEMBER_TOOL_METADATA[tool.name as keyof typeof PROTOCOL_MEMBER_TOOL_METADATA];
@@ -3144,7 +3145,7 @@ describe("Paseo plugin bridge, hooks, RPCs, manifest & boundary audits", () => {
         provider: "antigravity/gemini-4-neon",
       },
       labels: {
-        orchestrator: "captain",
+        orchestrator: "conductor",
         "orchestrator.team": "ws-team-alpha",
         "orchestrator.mode": "contract",
         "orchestrator.gate": "auto",
@@ -3261,7 +3262,7 @@ describe("Paseo plugin bridge, hooks, RPCs, manifest & boundary audits", () => {
     });
     const profileOptions = createdCalls[beforeProfileCaptain]?.options as Record<string, unknown>;
     expect(profileOptions.labels).toMatchObject({
-      orchestrator: "captain",
+      orchestrator: "conductor",
       "orchestrator.team": "ws-team-alpha",
       "orchestrator.teamConfigId": "wst-cap-profile",
       "orchestrator.captainProfileId": "prof-cap-1",
@@ -4413,6 +4414,7 @@ describe("Paseo plugin bridge, hooks, RPCs, manifest & boundary audits", () => {
       "orch.run.control",
       "orch.run.detail",
       "orch.runs.list",
+      "orch.skills.list",
       "orch.task.action",
       "orch.teams.assist",
       "orch.teams.assist.apply",
@@ -4515,7 +4517,7 @@ describe("Paseo plugin bridge, hooks, RPCs, manifest & boundary audits", () => {
       { paseo },
     )) as { ok: boolean; title?: string };
     expect(first.ok).toBe(true);
-    expect(createdCalls[0]?.options.title).toBe("Captain L2 · default-dev");
+    expect(createdCalls[0]?.options.title).toBe("Conductor L2 · default-dev");
 
     // Add a same-workspace Captain -> next creation increments to #2
     listedAgents.push({
@@ -4530,7 +4532,7 @@ describe("Paseo plugin bridge, hooks, RPCs, manifest & boundary audits", () => {
       { paseo },
     )) as { ok: boolean };
     expect(second.ok).toBe(true);
-    expect(createdCalls[1]?.options.title).toBe("Captain L2 #2 · default-dev");
+    expect(createdCalls[1]?.options.title).toBe("Conductor L2 #2 · default-dev");
 
     await engine.stop();
   });

@@ -282,7 +282,7 @@ test.describe("M2 unified OrchestratorPanel at 390x844 (light/dark dual theme)",
       label: "Seeded active L3 OrchestratorPanel",
     });
 
-    // Secondary header actions live in the [⋯] menu; Open Captain is accessible
+    // Secondary header actions live in the [⋯] menu; Open Conductor is accessible
     // and the removed per-role Profile rebind drawer is not mounted anywhere.
     const moreBtn = activeDeck.getByTestId("orch-header-more-btn");
     await expectAccessibleButton(moreBtn, "Header more actions button");
@@ -290,7 +290,7 @@ test.describe("M2 unified OrchestratorPanel at 390x844 (light/dark dual theme)",
     await expect(activeDeck.getByTestId("orch-header-more-menu")).toBeVisible();
     await expectAccessibleButton(
       activeDeck.getByTestId("orch-header-open-captain-btn"),
-      "Header open Captain button",
+      "Header open Conductor button",
     );
     await moreBtn.click();
     await expect(activeDeck.getByTestId("orch-header-more-menu")).toHaveCount(0);

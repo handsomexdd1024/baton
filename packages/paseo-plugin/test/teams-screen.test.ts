@@ -1464,7 +1464,7 @@ describe("TeamsScreen validation, autosave and catalog states", () => {
     }
   });
 
-  it("resets to native default teams, deletes roles/teams via confirmation, and keeps native team entry", async () => {
+  it("resets only the selected team to native defaults, deletes roles/teams via confirmation, and keeps native team entry", async () => {
     vi.useFakeTimers();
     const save = defaultSaveHandler();
     const app = mount();
@@ -1517,16 +1517,21 @@ describe("TeamsScreen validation, autosave and catalog states", () => {
       for (const role of nativeRoles) {
         expect(findOne(app.tree, `teams-role-option-${role.id}`)).toBeDefined();
       }
-      expect(findOne(app.tree, "teams-team-option-standard-team")).toBeDefined();
+      // Single-team reset preserves the selected team's id/name (team-beta)
+      // instead of replacing all teams with standard-team defaults.
+      expect(findOne(app.tree, "teams-team-option-team-beta")).toBeDefined();
+      expect(findAll(app.tree, "teams-team-option-standard-team")).toHaveLength(0);
       app.render();
       await vi.advanceTimersByTimeAsync(460);
       await flushPromises();
       expect(save).toHaveBeenCalled();
       const lastInput = save.mock.calls[save.mock.calls.length - 1]![0] as {
-        teams: Array<{ id: string }>;
+        teams: Array<{ id: string; name: string }>;
         revision?: string | null;
       };
-      expect(lastInput.teams[0]!.id).toBe("standard-team");
+      expect(lastInput.teams).toHaveLength(1);
+      expect(lastInput.teams[0]!.id).toBe("team-beta");
+      expect(lastInput.teams[0]!.name).toBe("Beta Team");
     } finally {
       app.dispose();
     }

@@ -2016,7 +2016,7 @@ describe("M2 command-center skeleton component contracts", () => {
 
     // Accurate teams.scopeHint (no outdated topology deep-edit claim)
     expect(tKey("zh", "teams.scopeHint")).not.toContain("拓扑深度编辑");
-    expect(tKey("en", "teams.scopeHint")).toContain("Captain Profile binding");
+    expect(tKey("en", "teams.scopeHint")).toContain("Conductor Profile binding");
 
     // Stage 2 pre-seeded symmetric keys
     expect(tKey("en", "teamsScreen.backToRuns")).toBe("Back to runs");

@@ -698,8 +698,8 @@ describe("RunPill & CaptainToggle a11y, i18n, and navigation (M2-Slice-A)", () =
     const standbyWrapper = findByTestId(pillTree, "orch-captain-standby-pill")[0]!;
     expect(standbyWrapper).toBeDefined();
     const pill = collectElements(standbyWrapper, (el) => el.type === "ComposerPill")[0]!;
-    expect(String(pill.props.label)).toBe("Captain · L3 待命");
-    expect(String(pill.props.title)).toContain("Captain · core-dev · 契约工程 · 待输入目标");
+    expect(String(pill.props.label)).toBe("指挥 · L3 待命");
+    expect(String(pill.props.title)).toContain("指挥 · core-dev · 契约工程 · 待输入目标");
     (pill.props.onPress as () => void)();
     expect(openOrchestratorPanel).toHaveBeenCalledWith("ws-1", { tab: "tasks" });
 
@@ -716,7 +716,7 @@ describe("RunPill & CaptainToggle a11y, i18n, and navigation (M2-Slice-A)", () =
       BoundPill({ workspaceId: "ws-1", agentId: "cap-standby-9", openPopover: vi.fn() } as never),
     );
     const enPill = collectElements(findByTestId(enPillTree, "orch-captain-standby-pill")[0]!, (el) => el.type === "ComposerPill")[0]!;
-    expect(String(enPill.props.label)).toBe("Captain · L2 Standby");
+    expect(String(enPill.props.label)).toBe("Conductor · L2 Standby");
     expect(String(enPill.props.title)).toContain("mixed-team");
     mockLocale = "zh";
     setStandbyCaptainCache("ws-1", {
@@ -740,7 +740,7 @@ describe("RunPill & CaptainToggle a11y, i18n, and navigation (M2-Slice-A)", () =
     );
     const footer = findByTestId(footerTree, "orch-captain-standby-footer")[0]!;
     expect(footer).toBeDefined();
-    expect(collectText(footer)).toContain("Captain · core-dev · 契约工程 · 待输入目标");
+    expect(collectText(footer)).toContain("指挥 · core-dev · 契约工程 · 待输入目标");
     const footerOpenBtn = findByTestId(footer, "orch-standby-footer-open-btn")[0]!;
     (footerOpenBtn.props.onPress as () => void)();
     expect(openOrchestratorPanel).toHaveBeenCalledWith("ws-1", { tab: "tasks" });
@@ -952,7 +952,7 @@ describe("RunPill & CaptainToggle a11y, i18n, and navigation (M2-Slice-A)", () =
       const cap2Standby = findByTestId(cap2Tree, "orch-captain-standby-pill");
       expect(cap2Standby).toHaveLength(1);
       const pill = collectElements(cap2Standby[0]!, (el) => el.type === "ComposerPill")[0]!;
-      expect(String(pill.props.label)).toBe("Captain · L2 Standby");
+      expect(String(pill.props.label)).toBe("Conductor · L2 Standby");
       expect(String(pill.props.title)).toContain("beta");
 
       // Non-Captain tab with prior closed run still shows regular run pill (NOT standby pill)
