@@ -649,4 +649,165 @@ describe("Workspace team snapshot propagation across engine and tool routers", (
     const otherWsData = otherWsRes.data as { runId: string };
     expect((await engine.getRun(otherWsData.runId))!.teamTopology).toEqual(globalTeam);
   });
+
+  it("injects trimmed direct rolePrompt, falls back to noInstructions when unset/blank, and ignores rolePrompt for profile-bound roles", async () => {
+    const snap = makeTopology({
+      name: "ws-role-prompt",
+      language: "en",
+      roles: [
+        makeTeamRole({
+          id: "prompt-direct",
+          permissions: "write",
+          allowBash: true,
+          maxConcurrency: 1,
+          enabledInModes: ["contract"],
+          provider: "byr",
+          model: "deepseek-flash",
+          thinking: "high",
+          whenToUse: "Direct prompt role",
+          rolePrompt: "  Keep contracts minimal.  ",
+        }),
+        makeTeamRole({
+          id: "prompt-blank",
+          permissions: "write",
+          allowBash: true,
+          maxConcurrency: 1,
+          enabledInModes: ["contract"],
+          provider: "byr",
+          model: "deepseek-flash",
+          thinking: "high",
+          whenToUse: "Blank prompt role",
+          rolePrompt: "   ",
+        }),
+        makeTeamRole({
+          id: "prompt-unset",
+          permissions: "write",
+          allowBash: true,
+          maxConcurrency: 1,
+          enabledInModes: ["contract"],
+          provider: "byr",
+          model: "deepseek-flash",
+          thinking: "high",
+          whenToUse: "Unset prompt role",
+        }),
+        makeTeamRole({
+          id: "prompt-profile",
+          permissions: "write",
+          allowBash: true,
+          maxConcurrency: 1,
+          enabledInModes: ["contract"],
+          profileId: "native-profile-1",
+          provider: undefined,
+          model: undefined,
+          thinking: undefined,
+          whenToUse: "Profile prompt role",
+          rolePrompt: "SHOULD_NOT_REACH_PROMPT",
+        }),
+      ],
+    });
+
+    const { repoRoot, store, driver, engine } = await setupEngine({
+      loadTeams: async () => ({ "ws-role-prompt": snap }),
+    });
+    driver.resolveAgentProfile = async (hostId: string, profileId: string) => ({
+      id: profileId,
+      hostId,
+      provider: "byr",
+      model: "deepseek-native",
+      launch: {
+        provider: "byr/deepseek-native",
+        systemPrompt: "NATIVE PROFILE PROMPT",
+      },
+    });
+
+    const run = await engine.createRun({
+      runId: "run-role-prompt-dispatch",
+      repoRoot,
+      teamName: "ws-role-prompt",
+      teamTopology: snap,
+      mode: "contract",
+      gate: "auto",
+      language: "en",
+      captainRef: CAPTAIN_REF,
+    });
+
+    await store.withRunLock(run.runId, async () => {
+      const latest = (await store.loadSnapshot(run.runId))!;
+      const added = addTasksToRun(
+        { ...latest, status: "active" },
+        [
+          makeTaskInput({
+            id: "t-prompt-direct",
+            title: "Direct role prompt",
+            kind: "research",
+            role: "prompt-direct",
+            isolation: "read-only",
+            inScope: [],
+            verifyCommands: [],
+          }),
+          makeTaskInput({
+            id: "t-prompt-blank",
+            title: "Blank role prompt",
+            kind: "research",
+            role: "prompt-blank",
+            isolation: "read-only",
+            inScope: [],
+            verifyCommands: [],
+          }),
+          makeTaskInput({
+            id: "t-prompt-unset",
+            title: "Unset role prompt",
+            kind: "research",
+            role: "prompt-unset",
+            isolation: "read-only",
+            inScope: [],
+            verifyCommands: [],
+          }),
+          makeTaskInput({
+            id: "t-prompt-profile",
+            title: "Profile-bound role prompt ignored",
+            kind: "research",
+            role: "prompt-profile",
+            isolation: "read-only",
+            inScope: [],
+            verifyCommands: [],
+          }),
+        ],
+        engine.now(),
+      );
+      if (!added.ok) throw new Error(added.error.message);
+      await engine.persistAndEmit(added.value.state, added.value.events);
+    });
+
+    await engine.advanceRun(run.runId);
+
+    const spawnSpecFor = (role: string) => {
+      const call = driver.calls.find(
+        (entry) => entry.method === "spawnAgent" && entry.spec.role === role,
+      );
+      expect(call, `spawnAgent missing for role ${role}`).toBeDefined();
+      return call?.method === "spawnAgent" ? call.spec : undefined;
+    };
+
+    const directSpec = spawnSpecFor("prompt-direct");
+    expect(directSpec?.systemPrompt).toContain(
+      "Role instructions:\nKeep contracts minimal.",
+    );
+    expect(directSpec?.systemPrompt).not.toContain("  Keep contracts minimal.  ");
+
+    for (const role of ["prompt-blank", "prompt-unset"]) {
+      const spec = spawnSpecFor(role);
+      expect(spec?.systemPrompt).toContain("(no extra role instructions)");
+      expect(spec?.systemPrompt).not.toContain("Role instructions:");
+    }
+
+    const profileSpec = spawnSpecFor("prompt-profile");
+    expect(profileSpec?.systemPrompt).toContain("(no extra role instructions)");
+    expect(profileSpec?.systemPrompt).not.toContain("SHOULD_NOT_REACH_PROMPT");
+    expect(profileSpec?.profile?.id).toBe("native-profile-1");
+    expect(profileSpec?.profile?.launch.systemPrompt).toBe(
+      "NATIVE PROFILE PROMPT",
+    );
+    expect(profileSpec?.appendMemberPromptViaHook).toBe(true);
+  });
 });

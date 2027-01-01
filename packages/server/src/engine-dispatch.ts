@@ -24,6 +24,7 @@ import {
   issueLease,
   negotiateCapabilities,
   resolveRoleFamily,
+  resolveRolePresetPrompt,
   ROLE_UNRESOLVED_REASON,
   resolveTeamRole,
   resolveEffectiveMaxConcurrentWriters,
@@ -3244,7 +3245,7 @@ export async function dispatchReadyTasks(
       const systemPrompt = buildMemberSystemPrompt(
         concreteRole,
         effectiveRole,
-        "",
+        resolveRolePresetPrompt(effectiveRole),
         snapshot.language,
         snapshot.teamName,
       );

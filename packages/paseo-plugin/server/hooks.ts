@@ -4,6 +4,7 @@ import {
   buildStaticCaptainSystemPrompt,
   clearCaptainDedupPrefix,
   resolveRole,
+  resolveRolePresetPrompt,
   resolveTeamRole,
   type OrchestratorLogger,
 } from "@baton/core";
@@ -299,7 +300,7 @@ const TEAM_DESIGNER_SYSTEM_PROMPT = [
   "Rules:",
   "- Preserve unrelated teams and roles unless explicitly asked to remove them.",
   "- Use exact host IDs, provider IDs, and model IDs from `orch_config_read`'s catalog whenever possible.",
-  "- Role fields are flat: id, permissions (read-only/write), allowBash, maxConcurrency, enabledInModes, optional host, provider, model, optional thinking, whenToUse.",
+  "- Role fields are flat: id, permissions (read-only/write), allowBash, maxConcurrency, enabledInModes, optional host, provider, model, optional thinking, whenToUse, optional rolePrompt.",
   "- Read-only roles never bypass file write policy; allowBash controls command ability; maxConcurrency 1 uses exact role id, >1 gets role-1..N instances.",
   "- A role's provider/model must be available; if unavailable report a clear error and never substitute a fallback model.",
   "- Reply concisely in the user's language, clearly summarizing what changed.",
@@ -901,7 +902,7 @@ export function registerOrchestratorHooks(
           const memberPrompt = buildMemberSystemPrompt(
             role,
             roleSpec,
-            "",
+            resolveRolePresetPrompt(roleSpec),
             lang,
             state?.teamName,
           );
