@@ -10,6 +10,9 @@ import {
   migrateLegacyOrchestratorDirs,
   readTeamsMigrationStatus,
   TeamsFileSchema,
+  type OrchestratorLogFields,
+  type OrchestratorLogLevel,
+  type OrchestratorLogger,
   type TeamsMigrationStatus,
 } from "@baton/core";
 import {
@@ -50,11 +53,22 @@ import {
 } from "./server/rpc-handlers.js";
 import { createWorkspaceTeamStore } from "./server/workspace-teams.js";
 import {
+  orchApprovalResolveRpc,
+  orchCaptainCreateRpc,
+  orchLogsClearRpc,
+  orchMergeActionRpc,
+  orchNoteReadRpc,
+  orchRunControlRpc,
+  orchRunDetailRpc,
+  orchRunsListRpc,
   orchSkillsListRpc,
+  orchTaskActionRpc,
   orchTeamsAssistApplyRpc,
+  orchTeamsAssistRpc,
   orchTeamsReadRpc,
   orchTeamsRenameRpc,
   orchTeamsSaveRpc,
+  orchWakeRpc,
   orchWorkspaceTeamReadRpc,
   orchWorkspaceTeamSaveRpc,
   type CatalogMcpStatus,
@@ -124,8 +138,8 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-function resolveRepoRoot(): string {
-  const override = process.env.ORCH_REPO_ROOT?.trim();
+function resolveRepoRoot(env: NodeJS.ProcessEnv = process.env): string {
+  const override = env.ORCH_REPO_ROOT?.trim();
   return path.resolve(override || process.cwd());
 }
 
@@ -238,6 +252,65 @@ function createMigrationGatedServer(
   }) as PluginServerContext;
 }
 
+type LogEmitter = Pick<OrchestratorLogger, "debug" | "info" | "warn" | "error">;
+
+interface BufferedMigrationLogEntry {
+  level: OrchestratorLogLevel;
+  scope: string;
+  event: string;
+  message: string;
+  fields?: OrchestratorLogFields;
+}
+
+/**
+ * In-memory logger adapter used while legacy directory migration runs. It
+ * records migration telemetry without touching disk so the real file logger
+ * cannot create `~/.config/baton/logs` concurrently with `mergeChildren` /
+ * `relocatePath` (which would race `fs.rename` and strand legacy log files).
+ */
+function createBufferingMigrationLogger(): {
+  logger: LogEmitter;
+  drain: (target: LogEmitter) => void;
+} {
+  const entries: BufferedMigrationLogEntry[] = [];
+  const enqueue =
+    (level: OrchestratorLogLevel) =>
+    (
+      scope: string,
+      event: string,
+      message: string,
+      fields?: OrchestratorLogFields,
+    ): void => {
+      entries.push({
+        level,
+        scope,
+        event,
+        message,
+        ...(fields ? { fields } : {}),
+      });
+    };
+  const replay = (target: LogEmitter, entry: BufferedMigrationLogEntry): void => {
+    if (entry.fields) {
+      target[entry.level](entry.scope, entry.event, entry.message, entry.fields);
+    } else {
+      target[entry.level](entry.scope, entry.event, entry.message);
+    }
+  };
+  return {
+    logger: {
+      debug: enqueue("debug"),
+      info: enqueue("info"),
+      warn: enqueue("warn"),
+      error: enqueue("error"),
+    },
+    drain(target: LogEmitter): void {
+      for (const entry of entries.splice(0)) {
+        replay(target, entry);
+      }
+    },
+  };
+}
+
 /**
  * Paseo server contribution for Orchestrator.
  *
@@ -253,12 +326,17 @@ export default function contribute(server: PluginServerContext) {
     capturingServer(serverPaseo);
   }
 
-  const repoRoot = resolveRepoRoot();
+  // Snapshot boot-time environment synchronously so migration after awaits
+  // cannot observe later env mutations (e.g. test teardown restoring HOME).
+  const bootEnv: NodeJS.ProcessEnv = { ...process.env };
+  const homeDir = resolvePluginHomeDir(bootEnv);
+  const repoRoot = resolveRepoRoot(bootEnv);
   // Resolve the config directory to the canonical post-migration location
   // unless an explicit override is set, so configDir/savedTeamsPath/runsDir/
   // logger never bind to `~/.config/orchestrator` while migration relocates it.
-  const configDir = resolvePluginConfigDir();
+  const configDir = resolvePluginConfigDir(bootEnv);
   const logger = new FileOrchestratorLogger({ configDir });
+  let disposed = false;
   const warn = (message: string, error?: unknown): void => {
     if (error === undefined) {
       logger.warn("plugin", "warning", message);
@@ -270,71 +348,109 @@ export default function contribute(server: PluginServerContext) {
   };
   const savedTeamsPath = path.join(configDir, "teams.json");
   const runsDir =
-    process.env.ORCH_RUNS_DIR?.trim() || path.join(configDir, "runs");
+    bootEnv.ORCH_RUNS_DIR?.trim() || path.join(configDir, "runs");
   const store = new FsStore(runsDir);
   const git = new GitExec();
 
   // Legacy `.orchestrator` -> `.baton` migration starts as early as possible
   // at plugin boot. Every failure is caught and only logged; the returned
-  // promise never rejects and startup is never blocked.
+  // promise never rejects and startup is never blocked. Logging + disk-backed
+  // log hydration happen only after migration finishes so the logger cannot
+  // create `~/.config/baton/logs` concurrently with migration renames.
   const runLegacyDirMigration = async (): Promise<void> => {
+    const migrationLog = createBufferingMigrationLogger();
+    let result: Awaited<ReturnType<typeof migrateLegacyOrchestratorDirs>> | null =
+      null;
+    let migrationFailure: unknown;
     try {
       const runStores: FsStore[] = [store];
-      if (shouldScanLegacyRunsDir()) {
+      if (shouldScanLegacyRunsDir(bootEnv)) {
         // Before migration the legacy runs dir may still hold live leases;
         // scan it alongside the canonical runs dir so those worktrees are
         // never relocated underneath a running Run.
         runStores.push(
-          new FsStore(
-            path.join(resolvePluginHomeDir(), ".config", "orchestrator", "runs"),
-          ),
+          new FsStore(path.join(homeDir, ".config", "orchestrator", "runs")),
         );
       }
       const activeWorktreePaths =
         await collectActiveWorktreePathsForMigration(runStores);
-      const result = await migrateLegacyOrchestratorDirs({
+      result = await migrateLegacyOrchestratorDirs({
         repoRoot,
+        homeDir,
+        env: bootEnv,
         activeWorktreePaths,
         gitExec: git,
-        logger,
+        logger: migrationLog.logger,
       });
-      logger.info("plugin", "legacy_dir_migration", "Legacy directory migration completed", {
-        details: {
-          ok: result.ok,
-          migrated: result.migrated,
-          itemCount: result.items.length,
-          skippedCount: result.skippedPaths.length,
-          warningCount: result.warnings.length,
-          errorCount: result.errors.length,
-        },
-      });
-      for (const message of result.warnings) {
-        logger.warn("plugin", "legacy_dir_migration_warning", message);
+    } catch (error) {
+      migrationFailure = error;
+    }
+
+    // Migration filesystem work is complete (or failed before starting any
+    // rename); replay buffered migration logs and emit summary/warnings/errors
+    // through the real disk-backed logger only now.
+    try {
+      migrationLog.drain(logger);
+      if (result) {
+        logger.info(
+          "plugin",
+          "legacy_dir_migration",
+          "Legacy directory migration completed",
+          {
+            details: {
+              ok: result.ok,
+              migrated: result.migrated,
+              itemCount: result.items.length,
+              skippedCount: result.skippedPaths.length,
+              warningCount: result.warnings.length,
+              errorCount: result.errors.length,
+            },
+          },
+        );
+        for (const message of result.warnings) {
+          logger.warn("plugin", "legacy_dir_migration_warning", message);
+        }
+        for (const message of result.errors) {
+          logger.error("plugin", "legacy_dir_migration_error", message);
+        }
+        if (!result.ok) {
+          logger.warn(
+            "plugin",
+            "legacy_dir_migration_failed",
+            "Legacy directory migration reported errors",
+            { details: { errors: result.errors } },
+          );
+        }
       }
-      for (const message of result.errors) {
-        logger.error("plugin", "legacy_dir_migration_error", message);
-      }
-      if (!result.ok) {
-        logger.warn("plugin", "legacy_dir_migration_failed", "Legacy directory migration reported errors", {
-          details: { errors: result.errors },
-        });
+      if (migrationFailure !== undefined) {
+        warn(
+          "legacy directory migration failed; continuing startup",
+          migrationFailure,
+        );
       }
     } catch (error) {
-      warn("legacy directory migration failed; continuing startup", error);
+      warn("legacy directory migration logging failed; continuing startup", error);
+    }
+
+    if (disposed) return;
+    // The init entry and hydrated log history are written/read only after the
+    // migration has settled, so historical logs moved into `~/.config/baton`
+    // are hydrated without conflict.
+    try {
+      logger.info("plugin", "init", "Initializing Baton plugin", {
+        details: {
+          repoRoot,
+          configDir,
+          logFilePath: logger.getLogFilePath(),
+          logLevel: logger.getLevel(),
+        },
+      });
+      await logger.hydrateFromDisk();
+    } catch (error) {
+      warn("plugin log initialization failed; continuing startup", error);
     }
   };
   const legacyMigrationReady = runLegacyDirMigration();
-  void legacyMigrationReady
-    .then(() => logger.hydrateFromDisk())
-    .catch(() => undefined);
-  logger.info("plugin", "init", "Initializing Baton plugin", {
-    details: {
-      repoRoot,
-      configDir,
-      logFilePath: logger.getLogFilePath(),
-      logLevel: logger.getLevel(),
-    },
-  });
 
   const teamsSettingsHandle = server.registerSettings(teamsSettings);
   const mcpSettingsHandle = server.registerSettings(mcpSettingsDefinition);
@@ -488,7 +604,6 @@ export default function contribute(server: PluginServerContext) {
   let activeMcpServer: { url: string; close: () => Promise<void> } | null = null;
   let activeMcpKey: string | null = null;
   let mcpLifecycle: Promise<void> = Promise.resolve();
-  let disposed = false;
   let mcpStatus: CatalogMcpStatus = { state: "disabled", address: null };
 
   // Global direct-MCP lifecycle: one HTTP endpoint per host from plugin-level
@@ -675,12 +790,23 @@ export default function contribute(server: PluginServerContext) {
   });
 
   const migrationGatedRpcNames = new Set<string>([
+    orchWakeRpc.name,
+    orchRunsListRpc.name,
+    orchRunDetailRpc.name,
+    orchRunControlRpc.name,
+    orchTaskActionRpc.name,
+    orchMergeActionRpc.name,
+    orchApprovalResolveRpc.name,
     orchTeamsReadRpc.name,
     orchTeamsSaveRpc.name,
     orchTeamsRenameRpc.name,
+    orchTeamsAssistRpc.name,
     orchTeamsAssistApplyRpc.name,
+    orchNoteReadRpc.name,
+    orchCaptainCreateRpc.name,
     orchWorkspaceTeamReadRpc.name,
     orchWorkspaceTeamSaveRpc.name,
+    orchLogsClearRpc.name,
     orchSkillsListRpc.name,
   ]);
   const rpcServer = createMigrationGatedServer(
@@ -730,7 +856,10 @@ export default function contribute(server: PluginServerContext) {
   });
 
   const started = legacyMigrationReady
-    .then(() => engine.start())
+    .then(async () => {
+      if (disposed) return;
+      await engine.start();
+    })
     .then(async () => {
       if (disposed) return;
       const settings = await readMcpHostSettings(
