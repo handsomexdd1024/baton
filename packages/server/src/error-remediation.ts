@@ -52,6 +52,8 @@ const AUTHORIZATION_BOUNDARY_CODES = new Set([
   "ERR_PERMISSION_DENIED",
   "ERR_LEASE_REVOKED",
   "ERR_SKILL_MASKED",
+  "ERR_UNKNOWN_SKILL",
+  "ERR_SKILL_NOT_ALLOWED",
 ]);
 
 function isAuthorizationBoundaryCode(code: string): boolean {
@@ -252,11 +254,18 @@ function remediationForRole(
   const details = error.details ?? {};
   const message = error.message;
   const boundaryCode = isAuthorizationBoundaryCode(error.code);
-  // ERR_SKILL_MASKED is redacted for member callers, while the captain
-  // (Conductor) orch_tasks(add|amend) mask violation retains its allowedSkills
-  // list and actionable hint.
+  // Skill authorization boundary errors are redacted for member callers, while
+  // the captain (Conductor) orch_tasks(add|create|amend|reassign) hard skill
+  // violations retain their structured details (`allowedSkills`,
+  // `unknownSkills`, `disallowedSkills`) and actionable hint.
   const restricted =
-    boundaryCode && !(role === "captain" && error.code === "ERR_SKILL_MASKED");
+    boundaryCode &&
+    !(
+      role === "captain" &&
+      (error.code === "ERR_SKILL_MASKED" ||
+        error.code === "ERR_UNKNOWN_SKILL" ||
+        error.code === "ERR_SKILL_NOT_ALLOWED")
+    );
   const taskId =
     detailsString(details, "taskId") ??
     info.taskId ??
@@ -304,6 +313,66 @@ function remediationForRole(
 
   if (typeof details.nextHint === "string" && details.nextHint.trim().length > 0) {
     result.hint = details.nextHint;
+  }
+
+  if (error.code === "ERR_UNKNOWN_SKILL") {
+    const stringList = (value: unknown): string[] =>
+      Array.isArray(value)
+        ? value.filter((entry): entry is string => typeof entry === "string")
+        : [];
+    const unknown = stringList(details.unknownSkills);
+    const allowed = stringList(details.allowedSkills);
+    const targetRole = detailsString(details, "role") ?? roleName ?? "role";
+    const unknownLabel = unknown.length > 0 ? unknown.join(", ") : "(unknown)";
+    result = {
+      message: error.message,
+      hint:
+        typeof error.hint === "string" && error.hint.trim().length > 0
+          ? error.hint
+          : `Skill id(s) [${unknownLabel}] were not discovered under repo (.baton/skills, .agents/skills), global (<configDir>/skills), or bundled skill roots. Skill ids are canonical skill directory names (case-sensitive); "*" is not a valid task skill id, and task skills must be discovered before use.`,
+      nextSteps: [
+        `Replace or remove the unknown skill id(s) [${unknownLabel}] with discovered skill ids, or omit skills to inherit the role "${targetRole}" allowlist (pass [] to explicitly clear to 0 skills).`,
+        allowed.length > 0
+          ? `Skills currently allowed for role "${targetRole}": ${allowed.join(", ")}; use discovered ids within that list.`
+          : "Discover available skill ids via member_skill(action=\"list\") in a member session or check the repo/global/bundled skill directories before retrying.",
+        "Do not retry the same unknown skill ids unchanged.",
+      ],
+    };
+    return markExtra(result);
+  }
+
+  if (error.code === "ERR_SKILL_NOT_ALLOWED") {
+    const stringList = (value: unknown): string[] =>
+      Array.isArray(value)
+        ? value.filter((entry): entry is string => typeof entry === "string")
+        : [];
+    const allowed = stringList(details.allowedSkills);
+    const disallowed = stringList(
+      details.disallowedSkills ?? details.unauthorizedSkills,
+    );
+    const targetRole = detailsString(details, "role") ?? roleName ?? "role";
+    const family = detailsString(details, "roleFamily") ?? targetRole;
+    const disallowedLabel =
+      disallowed.length > 0 ? disallowed.join(", ") : "(not allowed)";
+    const allowedHint =
+      allowed.length === 0
+        ? `Role "${targetRole}" (roleFamily "${family}") has 0 skills mounted; no skills are allowed. Omit skills to inherit the empty allowlist or pass [] to clear.`
+        : `Role "${targetRole}" (roleFamily "${family}") is only authorized for: ${allowed.join(", ")}.`;
+    result = {
+      message: error.message,
+      hint:
+        typeof error.hint === "string" && error.hint.trim().length > 0
+          ? error.hint
+          : `${allowedHint} Disallowed request(s): ${disallowedLabel}.`,
+      nextSteps: [
+        "Call orch_status(runId) to inspect the run's frozen roleSkillMask.",
+        allowed.length === 0
+          ? `Omit skills on the task or create a run that mounts skills for role "${targetRole}" (the role currently has 0 skills mounted).`
+          : `Retry with skills drawn only from the role's allowed list: ${allowed.join(", ")}.`,
+        "Do not retry the same unauthorized skill list unchanged; reassigning or amending a task never silently intersects or drops skills.",
+      ],
+    };
+    return markExtra(result);
   }
 
   if (error.code === "ERR_SKILL_MASKED") {

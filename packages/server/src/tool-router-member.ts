@@ -8,6 +8,7 @@ import {
   buildErrorPayload,
   err,
   formatAgentRef,
+  isWildcardSkillList,
   resolveMemberSkillReadId,
   type AgentRef,
   type ArtifactEntry,
@@ -3322,9 +3323,12 @@ async function handleSkill(
     // role (and narrowed by the active task's skills subset) are returned, and
     // every entry is projected through `toPublicSkillSummary` (no dirPath /
     // skillFilePath / host filesystem paths).
+    // Wildcard role/task allowlist (["*"]) lists every discovered skill;
+    // an empty allowlist lists none; a concrete list narrows strictly to its ids.
+    const wildcardAllowed = isWildcardSkillList(allowedSkills);
     const allowedSet = new Set(allowedSkills);
     const skills: PublicSkillSummary[] = discovered!
-      .filter((skill) => allowedSet.has(skill.id))
+      .filter((skill) => wildcardAllowed || allowedSet.has(skill.id))
       .map((skill) => toPublicSkillSummary(skill))
       .sort((a, b) => a.id.localeCompare(b.id));
     const payload: MemberSkillListResult = {

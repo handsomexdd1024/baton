@@ -22,8 +22,8 @@ import {
   markLeaseHostOffline,
   migrateLegacyOrchestratorDirs,
   noopLogger,
+  buildRunRoleSkillMask,
   normalizeCustomDisplayName,
-  normalizeRoleSkillMask,
   reconcileColdBoot,
   recordCommLog,
   resetInflightCaptainOutbox,
@@ -70,6 +70,7 @@ import {
   type TaskContract,
   type TeamTopology,
   type ToolCallResult,
+  type WorkspaceRoleSkills,
   type WorkspaceTeamConfig,
 } from "@baton/protocol";
 import { captureRunBaseSnapshot } from "./run-baseline.js";
@@ -323,6 +324,15 @@ export interface EngineDeps {
   /** Host-scoped MCP advertisement settings supplied by the daemon/plugin. */
   getMcpSettings?: () => McpHostSettings | Promise<McpHostSettings>;
   resolveWorkspaceTeam?: (workspaceId: string) => Promise<WorkspaceTeamConfig | null>;
+  /**
+   * Optional workspace-level per-role skill mount resolver used by
+   * `createRun` when `input.workspaceRoleSkills` is not explicitly supplied.
+   */
+  resolveWorkspaceRoleSkills?: (params: {
+    workspaceId?: string;
+    repoRoot: string;
+    teamId: string;
+  }) => Promise<WorkspaceRoleSkills | undefined> | WorkspaceRoleSkills | undefined;
   sweepIntervalMs?: number;
   captainDebounceMs?: number;
   captainMaxWaitMs?: number;
@@ -357,6 +367,11 @@ export interface CreateRunInput {
   integrationSmokeCommands?: string[];
   enabledRoles?: string[];
   roleSkillMask?: RunState["roleSkillMask"];
+  /**
+   * Optional workspace-level additive per-role skill mounts merged (union,
+   * `"*"` absorbing) into the frozen Run role-skill mask at creation.
+   */
+  workspaceRoleSkills?: WorkspaceRoleSkills;
   testAuthorExempt?: boolean;
 }
 
@@ -2383,10 +2398,33 @@ export class OrchestratorEngine {
       );
     }
     const enabledRoles = resolvedRolesResult.value;
-    const roleSkillMask = normalizeRoleSkillMask(
-      input.roleSkillMask,
-      resolvedTopology,
-    );
+    let effectiveWorkspaceRoleSkills = input.workspaceRoleSkills;
+    if (
+      effectiveWorkspaceRoleSkills === undefined &&
+      this.deps.resolveWorkspaceRoleSkills !== undefined
+    ) {
+      try {
+        const resolved = await this.deps.resolveWorkspaceRoleSkills({
+          ...(input.captainRef.workspaceId !== undefined
+            ? { workspaceId: input.captainRef.workspaceId }
+            : {}),
+          repoRoot: input.repoRoot,
+          teamId: input.teamName,
+        });
+        if (resolved !== undefined) effectiveWorkspaceRoleSkills = resolved;
+      } catch {
+        // Workspace binding may be unavailable (e.g. remote workspace not yet
+        // synced); fall back to team-declared skill lists only.
+      }
+    }
+    // Flatten Captain skills for the locked Run mode, union workspace mounts
+    // across every team role and Captain, then freeze the deterministic mask.
+    const roleSkillMask = buildRunRoleSkillMask({
+      mask: input.roleSkillMask,
+      topology: resolvedTopology,
+      mode: effectiveMode,
+      workspaceRoleSkills: effectiveWorkspaceRoleSkills,
+    });
     const runBase = effectiveMode === "team"
       ? await captureRunBaseSnapshot({ git: wt.git, repoRoot: input.repoRoot, runId })
       : { head: null, snapshotCommit: null, dirty: {} };

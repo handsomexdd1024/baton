@@ -47,6 +47,7 @@ import {
   agentRefEquals,
   err,
   isTerminalRunStatus,
+  isWildcardSkillList,
   ok,
   ReasoningEffortSchema,
   resolveStallAlertsEnabled,
@@ -206,11 +207,12 @@ async function loadRoleAuthorizedSkillSummaries(
   if (roleAllowedSkills.length === 0) {
     return { maskEnabled: true, roleAllowedSkills, skills: [] };
   }
+  const wildcardAllowed = isWildcardSkillList(roleAllowedSkills);
   try {
     const allowedSet = new Set(roleAllowedSkills);
     const discovered = await discoverSkills({ repoRoot });
     const skills = discovered
-      .filter((skill) => allowedSet.has(skill.id))
+      .filter((skill) => wildcardAllowed || allowedSet.has(skill.id))
       .map((skill) => toPublicSkillSummary(skill))
       .sort((a, b) => a.id.localeCompare(b.id));
     return { maskEnabled: true, roleAllowedSkills, skills };
@@ -2162,6 +2164,20 @@ async function buildTaskPacketWithExecutionEvidence(
     opts,
   );
   const sections = [initial];
+  // Task-level skill narrowing is conveyed ONLY through the per-task message
+  // (never the Turn 0 system prompt), so hot-reused Member sessions taking
+  // tasks with different TaskContract.skills keep a byte-identical prefix and
+  // runtime member_skill(list|read) enforces the narrowed allowlist.
+  if (task.skills !== undefined && task.skills.length > 0) {
+    const narrowedSkills = normalizeSkillIds(task.skills);
+    if (narrowedSkills.length > 0 && !isWildcardSkillList(narrowedSkills)) {
+      sections.push(
+        state.language === "zh"
+          ? `任务级技能收窄：本任务的 TaskContract.skills 为 [${narrowedSkills.join(", ")}]。运行期 member_skill(list|read) 仅放行其中已发现且通过角色授权校验的技能；该收窄仅通过本次任务消息生效，不会改写你的 Turn 0 系统提示词。`
+          : `Task-level skill narrowing: this task's TaskContract.skills are [${narrowedSkills.join(", ")}]. At runtime member_skill(list|read) only authorizes discovered skill ids in that list that also pass your role mask validation; this narrowing applies through this task message only and never rewrites your Turn 0 system prompt.`,
+      );
+    }
+  }
   const taskRoleSpec = resolveTeamRole(state.teamTopology, task.role);
   if (taskRoleSpec) {
     const effective = resolveEffectiveTaskPermissions(taskRoleSpec, task);
@@ -3420,8 +3436,13 @@ export async function dispatchReadyTasks(
         ...(ws.env ?? {}),
       };
       if (roleSkills.maskEnabled) {
-        batonSkillMaskEnv.BATON_SKILL_MASK =
-          roleSkills.roleAllowedSkills.join(",");
+        // Wildcard role allowlist ["*"] is forwarded verbatim as BATON_SKILL_MASK="*"
+        // so runtime member_skill(list|read) authorizes every discovered skill.
+        batonSkillMaskEnv.BATON_SKILL_MASK = isWildcardSkillList(
+          roleSkills.roleAllowedSkills,
+        )
+          ? "*"
+          : roleSkills.roleAllowedSkills.join(",");
       } else {
         delete batonSkillMaskEnv.BATON_SKILL_MASK;
       }

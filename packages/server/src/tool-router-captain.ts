@@ -7,11 +7,11 @@ import {
   computePiggybackBufferLimit,
   computeReadyTaskIds,
   confirmBriefAndKickoff,
+  discoverSkills,
   enqueueMemberPendingDelivery,
   finalizeNonTerminalLeases,
   hasAnyVerifyCommands,
   hasIndependentReviewPass,
-  intersectTaskSkills,
   isRoleAllowedForReview,
   isRoleEnabledForRun,
   isRoleSkillMaskEnabled,
@@ -53,6 +53,7 @@ import {
   buildErrorPayload,
   formatAgentRef,
   isTerminalRunStatus,
+  isWildcardSkillList,
   type AgentRef,
   type AttemptLease,
   type BusyDeliveryBehavior,
@@ -258,107 +259,116 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-type SkillMaskWarning = {
-  code: "WARN_SKILL_MASK_INTERSECTION";
-  message: string;
-  taskId: string;
-  fromRole: string;
-  targetRole: string;
-  roleFamily: string;
-  droppedSkills: string[];
-  retainedSkills: string[];
-  allowedSkills: string[];
-};
-
 /**
- * Zero-trust role-skill mask validation for orch_tasks(add|amend): any
- * non-empty task `skills` must be a subset of the target role's frozen
- * allowlist. Empty/omitted skills inherit the role allowlist and are allowed.
+ * Zero-trust hard validation for task-level `skills` shared by
+ * orch_tasks(add|create|amend|reassign):
+ * - `skills === undefined`: legal, inherits role allowlist;
+ * - `skills.length === 0` (explicit `[]`): legal, explicit zero-skill clear;
+ * - `skills.length > 0`: every requested id MUST be discovered from the
+ *   standard 3-domain / 5-tier skill roots (`ERR_UNKNOWN_SKILL` otherwise),
+ *   then (when team skill masking is enabled and the target role allowlist is
+ *   not wildcard `["*"]`) every requested id MUST be within the target role's
+ *   frozen allowlist (`ERR_SKILL_NOT_ALLOWED` otherwise).
+ * Never silently intersects or drops requested skills.
  */
-function validateTaskSkillsForRole(
+async function validateTaskSkillsForRole(
   state: RunState,
   role: string,
   skills: readonly string[] | undefined,
   extraDetails?: Record<string, unknown>,
-): ToolError | null {
-  if (!skills || skills.length === 0) return null;
-  if (
-    !isRoleSkillMaskEnabled({
-      role,
-      topology: state.teamTopology,
-    })
-  ) {
-    return null;
-  }
+): Promise<ToolError | null> {
+  if (skills === undefined || skills.length === 0) return null;
   const requested = normalizeSkillIds(skills);
   if (requested.length === 0) return null;
+  const roleFamily = resolveRoleFamily(role, state.teamTopology);
   const allowedSkills = resolveRoleAllowedSkills({
     role,
     roleSkillMask: state.roleSkillMask,
     topology: state.teamTopology,
   });
-  const allowedSet = new Set(allowedSkills);
-  const unauthorizedSkills = requested.filter((id) => !allowedSet.has(id));
-  if (unauthorizedSkills.length === 0) return null;
-  const roleFamily = resolveRoleFamily(role, state.teamTopology);
-  const allowedHint =
-    allowedSkills.length === 0
-      ? `Role "${role}" (roleFamily "${roleFamily}") has 0 skills mounted; no skills are allowed.`
-      : `Allowed skills for role "${role}" (roleFamily "${roleFamily}"): ${allowedSkills.join(", ")}.`;
-  return {
-    code: "ERR_SKILL_MASKED",
-    message: `Role "${role}" is not authorized to use skill(s): ${unauthorizedSkills.join(", ")}`,
-    details: {
-      runId: state.runId,
-      role,
-      roleFamily,
-      unauthorizedSkills,
-      allowedSkills,
-      ...(extraDetails ?? {}),
-    },
-    hint: allowedHint,
-    nextSteps: [
-      "Call orch_status(runId) to inspect the run's frozen roleSkillMask.",
-      allowedSkills.length === 0
-        ? "Omit skills on this task or create a run that mounts skills for this role (this role has 0 skills mounted)."
-        : `Retry with skills drawn only from the role's allowed list: ${allowedSkills.join(", ")}.`,
-      "Do not retry the same unauthorized skill list unchanged.",
-    ],
+  const detailsBase: Record<string, unknown> = {
+    runId: state.runId,
+    role,
+    roleFamily,
+    taskId: null,
+    ...(extraDetails ?? {}),
   };
-}
-
-function intersectReassignTaskSkills(params: {
-  taskId: string;
-  fromRole: string;
-  targetRole: string;
-  roleFamily: string;
-  targetAllowed: string[];
-  taskSkills: readonly string[] | undefined;
-}): { skills: string[] | undefined; warning: SkillMaskWarning | null } {
-  const { taskSkills, targetAllowed } = params;
-  if (taskSkills === undefined) return { skills: undefined, warning: null };
-  const retainedSkills = intersectTaskSkills(targetAllowed, taskSkills);
-  const retainedSet = new Set(retainedSkills);
-  const droppedSkills = normalizeSkillIds(taskSkills).filter(
-    (id) => !retainedSet.has(id),
-  );
-  if (droppedSkills.length === 0) {
-    return { skills: retainedSkills, warning: null };
+  let knownSkillIds: string[];
+  try {
+    const discovered = await discoverSkills({ repoRoot: state.repoRoot });
+    knownSkillIds = discovered.map((skill) => skill.id).sort();
+  } catch (error) {
+    return {
+      code: "ERR_INVALID_STATE",
+      message: `Failed to discover available skills while validating task skills for role "${role}": ${errorMessage(error)}`,
+      details: { ...detailsBase },
+      hint: "Skill discovery failed; task skills cannot be verified without the discovered skill index.",
+      nextSteps: [
+        "Check that the repository skill roots are readable and retry.",
+        "Do not retry the same task skills unchanged without resolving the discovery failure.",
+      ],
+    };
   }
-  return {
-    skills: retainedSkills,
-    warning: {
-      code: "WARN_SKILL_MASK_INTERSECTION",
-      message: `Task "${params.taskId}" reassigned from role "${params.fromRole}" to role "${params.targetRole}": dropped skill(s) not mounted for the target role: ${droppedSkills.join(", ")}; retained: ${retainedSkills.length === 0 ? "none (0 skills)" : retainedSkills.join(", ")}`,
-      taskId: params.taskId,
-      fromRole: params.fromRole,
-      targetRole: params.targetRole,
-      roleFamily: params.roleFamily,
-      droppedSkills,
-      retainedSkills,
-      allowedSkills: [...targetAllowed],
-    },
-  };
+  const knownSet = new Set(knownSkillIds);
+  const unknownSkills = requested.filter((id) => !knownSet.has(id));
+  if (unknownSkills.length > 0) {
+    return {
+      code: "ERR_UNKNOWN_SKILL",
+      message: `Task skills reference unknown skill id(s): ${unknownSkills.join(", ")} (role "${role}")`,
+      details: {
+        ...detailsBase,
+        taskId: (extraDetails?.taskId as string | undefined) ?? null,
+        unknownSkills,
+        allowedSkills,
+      },
+      hint:
+        `Skill id(s) [${unknownSkills.join(", ")}] were not discovered under repo (.baton/skills, .agents/skills), global (<configDir>/skills), or bundled skills; ` +
+        `ids are canonical skill directory names (case-sensitive), and "*" is not a valid task skill id. Discovered ids: ${knownSkillIds.length === 0 ? "(none)" : knownSkillIds.join(", ")}.`,
+      nextSteps: [
+        `Replace the unknown id(s) [${unknownSkills.join(", ")}] with discovered ids (${knownSkillIds.length === 0 ? "none discovered; create a skill directory with SKILL.md first" : knownSkillIds.join(", ")}).`,
+        "Omit task skills (undefined) to inherit the role allowlist, or pass [] to explicitly clear to 0 skills.",
+        "Do not retry the same unknown skill ids unchanged.",
+      ],
+    };
+  }
+  if (
+    isRoleSkillMaskEnabled({
+      role,
+      topology: state.teamTopology,
+    }) &&
+    !isWildcardSkillList(allowedSkills)
+  ) {
+    const allowedSet = new Set(allowedSkills);
+    const disallowedSkills = requested.filter((id) => !allowedSet.has(id));
+    if (disallowedSkills.length > 0) {
+      const allowedHint =
+        allowedSkills.length === 0
+          ? `Role "${role}" (roleFamily "${roleFamily}") has 0 skills mounted; no skills are allowed.`
+          : `Allowed skills for role "${role}" (roleFamily "${roleFamily}"): ${allowedSkills.join(", ")}.`;
+      return {
+        code: "ERR_SKILL_NOT_ALLOWED",
+        message: `Role "${role}" is not authorized to use skill(s): ${disallowedSkills.join(", ")}`,
+        details: {
+          ...detailsBase,
+          taskId: (extraDetails?.taskId as string | undefined) ?? null,
+          role,
+          disallowedSkills,
+          // Compatibility alias: some callers/tests read `unauthorizedSkills`.
+          unauthorizedSkills: disallowedSkills,
+          allowedSkills,
+        },
+        hint: allowedHint,
+        nextSteps: [
+          "Call orch_status(runId) to inspect the run's frozen roleSkillMask.",
+          allowedSkills.length === 0
+            ? "Omit skills on this task or create a run that mounts skills for this role (this role has 0 skills mounted)."
+            : `Retry with skills drawn only from the role's allowed list: ${allowedSkills.join(", ")}.`,
+          "Do not retry the same unauthorized skill list unchanged.",
+        ],
+      };
+    }
+  }
+  return null;
 }
 
 function schemaIssues(error: { issues: readonly { path: readonly PropertyKey[]; message: string }[] }): string[] {
@@ -547,6 +557,9 @@ async function handleRun(engine: OrchestratorEngine, input: OrchRunInput, caller
         enabledRoles: input.enabledRoles,
         ...(input.roleSkillMask !== undefined
           ? { roleSkillMask: input.roleSkillMask }
+          : {}),
+        ...(input.workspaceRoleSkills !== undefined
+          ? { workspaceRoleSkills: input.workspaceRoleSkills }
           : {}),
         testAuthorExempt: input.testAuthorExempt,
       });
@@ -934,7 +947,7 @@ async function handleTasks(
       });
     }
     for (const candidate of input.tasks as NewTaskInput[]) {
-      const violation = validateTaskSkillsForRole(pre, candidate.role, candidate.skills, {
+      const violation = await validateTaskSkillsForRole(pre, candidate.role, candidate.skills, {
         taskTitle: candidate.title,
         ...(candidate.id !== undefined ? { taskId: candidate.id } : {}),
       });
@@ -1027,7 +1040,7 @@ async function handleTasks(
     let branchTarget: { repoRoot: string; runId: string; baseBranch: string; integrationBranch: string; addedIds: string[] } | null = null;
     const addRes = await mutate(engine, input.runId, callerRef, async (state, now) => {
       for (const candidate of input.tasks as NewTaskInput[]) {
-        const violation = validateTaskSkillsForRole(state, candidate.role, candidate.skills, {
+        const violation = await validateTaskSkillsForRole(state, candidate.role, candidate.skills, {
           taskTitle: candidate.title,
           ...(candidate.id !== undefined ? { taskId: candidate.id } : {}),
         });
@@ -1102,7 +1115,7 @@ async function handleTasks(
     let amendedTaskId: string | undefined;
     let shouldAdvance = false;
     const res = await engine.runWithAbortBarrier(input.runId, async () => {
-      const mutRes = await mutate(engine, input.runId, callerRef, (state, now) => {
+      const mutRes = await mutate(engine, input.runId, callerRef, async (state, now) => {
         revokedAgentRef = null;
         revokedAttemptId = undefined;
         amendedTaskId = undefined;
@@ -1118,7 +1131,7 @@ async function handleTasks(
           effectiveAmendSkills !== undefined &&
           effectiveAmendSkills.length > 0
         ) {
-          const violation = validateTaskSkillsForRole(
+          const violation = await validateTaskSkillsForRole(
             state,
             effectiveAmendRole,
             effectiveAmendSkills,
@@ -1668,6 +1681,17 @@ async function handleTasks(
         input.targetRole,
       );
       if (!l3Check.ok) return failResult(l3Check.error);
+      // Reassigning a task that carries non-empty `task.skills` MUST hard-validate
+      // those skills against the NEW target role: never silently intersect or drop.
+      if (reassignedTask.skills !== undefined && reassignedTask.skills.length > 0) {
+        const violation = await validateTaskSkillsForRole(
+          preLoaded.state,
+          input.targetRole,
+          reassignedTask.skills,
+          { taskId: input.taskId },
+        );
+        if (violation) return failResult(violation);
+      }
     }
   }
   let revokedAgentRef: AgentRef | null = null;
@@ -1675,15 +1699,13 @@ async function handleTasks(
   let revokedAt: number | null = null;
   let shouldAdvance = false;
   let cancelReviewCleanup: { repoRoot: string; taskId: string } | null = null;
-  const reassignSkillWarnings: SkillMaskWarning[] = [];
   const res = await engine.runWithAbortBarrier(input.runId, async () => {
-    const mutRes = await mutate(engine, input.runId, callerRef, (state, now) => {
+    const mutRes = await mutate(engine, input.runId, callerRef, async (state, now) => {
       revokedAgentRef = null;
       revokedAttemptId = null;
       revokedAt = null;
       shouldAdvance = false;
       cancelReviewCleanup = null;
-      reassignSkillWarnings.length = 0;
       const task = state.tasks[input.taskId];
       if (!task) return { error: { code: "ERR_NOT_FOUND", message: `Task "${input.taskId}" not found` } };
       if (action === "cancel" && (task.status === "done" || task.status === "cancelled")) {
@@ -1718,6 +1740,13 @@ async function handleTasks(
           input.targetRole,
         );
         if (!l3Check.ok) return { error: l3Check.error };
+        const skillViolation = await validateTaskSkillsForRole(
+          state,
+          input.targetRole,
+          task.skills,
+          { taskId: input.taskId },
+        );
+        if (skillViolation) return { error: skillViolation };
       }
       let next = state;
       const events: OrchEvent[] = [];
@@ -1747,55 +1776,14 @@ async function handleTasks(
           current.status === "pending"
             ? (depsDone ? "todo" : "pending")
             : current.status;
-        const targetMaskEnabled = isRoleSkillMaskEnabled({
-          role: input.targetRole,
-          topology: state.teamTopology,
-        });
-        const targetAllowed = targetMaskEnabled
-          ? resolveRoleAllowedSkills({
-              role: input.targetRole,
-              roleSkillMask: state.roleSkillMask,
-              topology: state.teamTopology,
-            })
-          : [];
-        const roleFamily = resolveRoleFamily(input.targetRole, state.teamTopology);
-        const intersected = targetMaskEnabled
-          ? intersectReassignTaskSkills({
-              taskId: input.taskId,
-              fromRole: current.role,
-              targetRole: input.targetRole,
-              roleFamily,
-              targetAllowed,
-              taskSkills: current.skills,
-            })
-          : {
-              skills:
-                current.skills === undefined
-                  ? undefined
-                  : normalizeSkillIds(current.skills),
-              warning: null,
-            };
-        if (intersected.warning) {
-          reassignSkillWarnings.push(intersected.warning);
-          engine.logger.warn(
-            "captain-tool",
-            "skill_mask_intersection",
-            intersected.warning.message,
-            {
-              runId: state.runId,
-              taskId: input.taskId,
-              role: input.targetRole,
-              details: { ...intersected.warning },
-            },
-          );
-        }
+        // Hard validation above guarantees every non-empty `current.skills`
+        // entry exists and is allowed for the new target role; preserve it
+        // verbatim (never intersect it down to 0 or silently drop skills).
         updated = {
           ...current,
           role: input.targetRole,
           status,
-          ...(current.skills !== undefined
-            ? { skills: intersected.skills ?? [] }
-            : {}),
+          ...(current.skills !== undefined ? { skills: current.skills } : {}),
           contractRevision: current.contractRevision + 1,
           updatedAt: now,
         };
@@ -1818,9 +1806,6 @@ async function handleTasks(
               fromRole: task.role,
               targetRole: input.targetRole,
               reason: input.reason,
-              ...(reassignSkillWarnings.length > 0
-                ? { warnings: [...reassignSkillWarnings] }
-                : {}),
             },
       };
     });
