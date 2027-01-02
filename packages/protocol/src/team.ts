@@ -236,20 +236,10 @@ export function resolveCaptainSkillsForMode(
   }
 }
 
-/**
- * Workspace-level extra role skill mounts (role id or `"captain"` -> skill id list).
- * Rejects non-objects, empty/blank keys, invalid skill arrays, and prototype
- * pollution keys (`__proto__`, `constructor`, `prototype`, including JSON-parsed
- * own `__proto__` properties that `z.record` skips silently).
- */
-export const WorkspaceRoleSkillsSchema = z
-  .custom<Record<string, string[]>>(
-    (val): val is Record<string, string[]> =>
-      val !== null && typeof val === "object" && !Array.isArray(val),
-    { message: "Expected an object mapping role ids to skill id arrays" },
-  )
+const WorkspaceRoleSkillsInnerSchema = z
+  .record(z.string().min(1), z.array(z.string().min(1)))
   .superRefine((raw, ctx) => {
-    for (const [key, value] of Object.entries(raw)) {
+    for (const key of Object.keys(raw)) {
       const trimmed = key.trim();
       if (trimmed.length === 0 || BLOCKED_OBJECT_KEYS.has(trimmed)) {
         ctx.addIssue({
@@ -258,27 +248,44 @@ export const WorkspaceRoleSkillsSchema = z
           message:
             "Role key must be non-empty and not a reserved prototype property",
         });
-        continue;
       }
-      if (!Array.isArray(value)) {
-        ctx.addIssue({
-          code: "custom",
-          path: [key],
-          message: "Role skills must be an array of non-empty skill ids",
-        });
-        continue;
-      }
-      value.forEach((entry, index) => {
-        if (typeof entry !== "string" || entry.length === 0) {
-          ctx.addIssue({
-            code: "custom",
-            path: [key, index],
-            message: "Skill id must be a non-empty string",
-          });
-        }
-      });
     }
   });
+
+function preprocessWorkspaceRoleSkillsInput(
+  raw: Record<string, string[]>,
+  ctx: z.RefinementCtx,
+): unknown {
+  const candidate: unknown = raw;
+  if (
+    candidate !== null &&
+    typeof candidate === "object" &&
+    !Array.isArray(candidate) &&
+    Object.prototype.hasOwnProperty.call(candidate, "__proto__")
+  ) {
+    ctx.addIssue({
+      code: "custom",
+      path: ["__proto__"],
+      message:
+        "Role key must be non-empty and not a reserved prototype property",
+    });
+    return z.NEVER;
+  }
+  return candidate;
+}
+
+/**
+ * Workspace-level extra role skill mounts (role id or `"captain"` -> skill id list).
+ * Uses standard JSON Schema-compatible `z.record(...)` wrapped with a lightweight
+ * `z.preprocess` guard so `z.toJSONSchema()` succeeds while still rejecting
+ * non-objects, empty/blank keys, invalid skill arrays, and prototype pollution
+ * keys (`__proto__`, `constructor`, `prototype`, including JSON-parsed own
+ * `__proto__` properties that `z.record` skips silently).
+ */
+export const WorkspaceRoleSkillsSchema = z.preprocess(
+  preprocessWorkspaceRoleSkillsInput,
+  WorkspaceRoleSkillsInnerSchema,
+);
 export type WorkspaceRoleSkills = z.infer<typeof WorkspaceRoleSkillsSchema>;
 
 /**
@@ -801,10 +808,7 @@ export type TeamTopology = z.infer<typeof TeamTopologySchema>;
  * Existing teams preserve their immutable `id`.
  */
 export const TeamTopologySaveInputSchema = TeamTopologyBaseObjectSchema.extend({
-  id: z
-    .string()
-    .optional()
-    .transform((value) => (typeof value === "string" ? value.trim() : "")),
+  id: z.string().trim().default(""),
 })
   .strict()
   .superRefine(validateUniqueTeamRoles);

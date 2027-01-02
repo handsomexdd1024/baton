@@ -1,8 +1,12 @@
 import { describe, expect, it } from "vitest";
+import { z } from "zod";
+import * as ProtocolExports from "../src/index.js";
 import {
   backfillDefaultRolePrompt,
   buildDefaultReviewPolicy,
   buildErrorPayload,
+  CAPTAIN_TOOL_NAMES,
+  CAPTAIN_TOOL_SCHEMAS,
   CaptainSkillsByModeSchema,
   CaptainSkillsConfigSchema,
   computeReviewGateCapacity,
@@ -27,6 +31,7 @@ import {
   OPAQUE_TEAM_ID_PREFIX,
   OrchErrorCodeSchema,
   OrchRunCreateInputSchema,
+  OrchRunInputSchema,
   resetTeamInListToStandard,
   resolveCaptainSkillsForMode,
   resolveMemberSkillReadId,
@@ -656,10 +661,34 @@ describe("SkillScope, wildcard normalization, mergeSkillLists, captainSkills & w
     const withProto = JSON.parse('{"__proto__":["evil"],"engineer":["ok"]}');
     expect(WorkspaceRoleSkillsSchema.safeParse(withProto).success).toBe(false);
     expect(
+      OrchRunCreateInputSchema.safeParse({
+        action: "create",
+        teamName: "standard-team",
+        mode: "contract",
+        workspaceRoleSkills: withProto,
+      }).success,
+    ).toBe(false);
+    const nullProtoBlocked = Object.create(null) as Record<string, string[]>;
+    nullProtoBlocked.__proto__ = ["evil"];
+    expect(WorkspaceRoleSkillsSchema.safeParse(nullProtoBlocked).success).toBe(
+      false,
+    );
+    const nullProtoValid = Object.create(null) as Record<string, string[]>;
+    nullProtoValid.engineer = ["alpha"];
+    expect(WorkspaceRoleSkillsSchema.parse(nullProtoValid)).toEqual({
+      engineer: ["alpha"],
+    });
+    expect(
+      WorkspaceRoleSkillsSchema.safeParse({ " __proto__ ": ["evil"] }).success,
+    ).toBe(false);
+    expect(
       WorkspaceRoleSkillsSchema.safeParse({ constructor: ["evil"] }).success,
     ).toBe(false);
     expect(
       WorkspaceRoleSkillsSchema.safeParse({ prototype: ["evil"] }).success,
+    ).toBe(false);
+    expect(
+      WorkspaceRoleSkillsSchema.safeParse({ "": ["evil"] }).success,
     ).toBe(false);
     expect(
       WorkspaceRoleSkillsSchema.safeParse({ "   ": ["evil"] }).success,
@@ -667,6 +696,15 @@ describe("SkillScope, wildcard normalization, mergeSkillLists, captainSkills & w
     expect(
       WorkspaceRoleSkillsSchema.safeParse({ engineer: [""] }).success,
     ).toBe(false);
+    expect(
+      WorkspaceRoleSkillsSchema.safeParse({ engineer: "alpha" }).success,
+    ).toBe(false);
+    expect(WorkspaceRoleSkillsSchema.safeParse(null).success).toBe(false);
+    expect(WorkspaceRoleSkillsSchema.safeParse(["alpha"]).success).toBe(false);
+    expect(WorkspaceRoleSkillsSchema.parse({})).toEqual({});
+    expect(WorkspaceRoleSkillsSchema.parse({ engineer: [] })).toEqual({
+      engineer: [],
+    });
 
     const runCreate = OrchRunCreateInputSchema.parse({
       action: "create",
@@ -681,6 +719,69 @@ describe("SkillScope, wildcard normalization, mergeSkillLists, captainSkills & w
       captain: ["wave-decomposition"],
       engineer: ["repo-skill"],
     });
+  });
+
+  it("serializes WorkspaceRoleSkillsSchema, team schemas, and all MCP tool schemas with z.toJSONSchema() without error", () => {
+    const expectedRecordJson = {
+      type: "object",
+      propertyNames: { type: "string", minLength: 1 },
+      additionalProperties: {
+        type: "array",
+        items: { type: "string", minLength: 1 },
+      },
+    };
+    expect(z.toJSONSchema(WorkspaceRoleSkillsSchema)).toMatchObject(
+      expectedRecordJson,
+    );
+    expect(
+      z.toJSONSchema(WorkspaceRoleSkillsSchema, { io: "input" }),
+    ).toMatchObject(expectedRecordJson);
+
+    // Every Captain and Member MCP tool schema must convert cleanly for both
+    // default (MCP server output) and input (Paseo agent tool) JSON Schema modes.
+    for (const name of CAPTAIN_TOOL_NAMES) {
+      const schema = CAPTAIN_TOOL_SCHEMAS[name];
+      expect(() => z.toJSONSchema(schema), `CAPTAIN_TOOL_SCHEMAS.${name}`).not.toThrow();
+      expect(
+        () => z.toJSONSchema(schema, { io: "input" }),
+        `CAPTAIN_TOOL_SCHEMAS.${name} (io: input)`,
+      ).not.toThrow();
+    }
+    for (const name of MEMBER_TOOL_NAMES) {
+      const schema = MEMBER_TOOL_SCHEMAS[name];
+      expect(() => z.toJSONSchema(schema), `MEMBER_TOOL_SCHEMAS.${name}`).not.toThrow();
+      expect(
+        () => z.toJSONSchema(schema, { io: "input" }),
+        `MEMBER_TOOL_SCHEMAS.${name} (io: input)`,
+      ).not.toThrow();
+    }
+
+    // Explicitly verify newly added team/run schemas as well as every exported Zod schema in @baton/protocol.
+    const explicitSchemas = [
+      ["CaptainSkillsByModeSchema", CaptainSkillsByModeSchema],
+      ["CaptainSkillsConfigSchema", CaptainSkillsConfigSchema],
+      ["WorkspaceRoleSkillsSchema", WorkspaceRoleSkillsSchema],
+      ["RoleSkillMaskSchema", RoleSkillMaskSchema],
+      ["TeamRoleSchema", TeamRoleSchema],
+      ["TeamTopologySchema", TeamTopologySchema],
+      ["TeamTopologySaveInputSchema", TeamTopologySaveInputSchema],
+      ["OrchRunCreateInputSchema", OrchRunCreateInputSchema],
+      ["OrchRunInputSchema", OrchRunInputSchema],
+    ] as const;
+    for (const [label, schema] of explicitSchemas) {
+      expect(() => z.toJSONSchema(schema), label).not.toThrow();
+      expect(() => z.toJSONSchema(schema, { io: "input" }), `${label} (io: input)`).not.toThrow();
+    }
+
+    for (const [exportName, value] of Object.entries(ProtocolExports)) {
+      if (value instanceof z.ZodType) {
+        expect(() => z.toJSONSchema(value), exportName).not.toThrow();
+        expect(
+          () => z.toJSONSchema(value, { io: "input" }),
+          `${exportName} (io: input)`,
+        ).not.toThrow();
+      }
+    }
   });
 
   it("DEFAULT_STANDARD_TEAM ships skillMaskEnabled:true, captainSkills, role skills, rolePrompts, and valid review roles", () => {

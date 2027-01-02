@@ -59,14 +59,10 @@ const BLOCKED_METADATA_KEYS: ReadonlySet<string> = new Set([
 export const WORKSPACE_ROLE_SKILL_OVERRIDES_METADATA_KEY =
   "orchestrator.workspaceRoleSkills";
 
-export const WorkspaceRoleSkillOverridesSchema = z
-  .custom<Record<string, WorkspaceRoleSkills>>(
-    (val): val is Record<string, WorkspaceRoleSkills> =>
-      val !== null && typeof val === "object" && !Array.isArray(val),
-    { message: "Expected an object mapping team ids to workspace role skills" },
-  )
+const WorkspaceRoleSkillOverridesInnerSchema = z
+  .record(z.string().min(1), WorkspaceRoleSkillsSchema)
   .superRefine((raw, ctx) => {
-    for (const [teamId, roleMap] of Object.entries(raw)) {
+    for (const teamId of Object.keys(raw)) {
       const trimmed = teamId.trim();
       if (trimmed.length === 0 || BLOCKED_METADATA_KEYS.has(trimmed)) {
         ctx.addIssue({
@@ -75,20 +71,44 @@ export const WorkspaceRoleSkillOverridesSchema = z
           message:
             "Team id key must be non-empty and not a reserved prototype property",
         });
-        continue;
-      }
-      const parsed = WorkspaceRoleSkillsSchema.safeParse(roleMap);
-      if (!parsed.success) {
-        for (const issue of parsed.error.issues) {
-          ctx.addIssue({
-            code: "custom",
-            path: [teamId, ...issue.path],
-            message: issue.message,
-          });
-        }
       }
     }
   });
+
+function preprocessWorkspaceRoleSkillOverridesInput(
+  raw: Record<string, WorkspaceRoleSkills>,
+  ctx: z.RefinementCtx,
+): unknown {
+  const candidate: unknown = raw;
+  if (
+    candidate !== null &&
+    typeof candidate === "object" &&
+    !Array.isArray(candidate) &&
+    Object.prototype.hasOwnProperty.call(candidate, "__proto__")
+  ) {
+    ctx.addIssue({
+      code: "custom",
+      path: ["__proto__"],
+      message:
+        "Team id key must be non-empty and not a reserved prototype property",
+    });
+    return z.NEVER;
+  }
+  return candidate;
+}
+
+/**
+ * Per-team workspace role skill overrides (`teamId -> roleId -> skillIds`).
+ * Uses standard JSON Schema-compatible `z.record(...)` wrapped with a lightweight
+ * `z.preprocess` guard so `z.toJSONSchema()` succeeds while still rejecting
+ * non-objects, empty/blank keys, invalid nested role maps, and prototype pollution
+ * keys (`__proto__`, `constructor`, `prototype`, including JSON-parsed own
+ * `__proto__` properties that `z.record` skips silently).
+ */
+export const WorkspaceRoleSkillOverridesSchema = z.preprocess(
+  preprocessWorkspaceRoleSkillOverridesInput,
+  WorkspaceRoleSkillOverridesInnerSchema,
+);
 export type WorkspaceRoleSkillOverrides = z.infer<
   typeof WorkspaceRoleSkillOverridesSchema
 >;
