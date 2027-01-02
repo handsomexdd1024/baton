@@ -1,28 +1,49 @@
 import { describe, expect, it } from "vitest";
 import {
+  backfillDefaultRolePrompt,
+  buildDefaultReviewPolicy,
   buildErrorPayload,
+  CaptainSkillsByModeSchema,
+  CaptainSkillsConfigSchema,
   computeReviewGateCapacity,
+  ConfigPatchOpSchema,
   DEFAULT_ERROR_REMEDIATION,
   DEFAULT_REVIEW_ALLOWED_ROLES,
+  DEFAULT_ROLE_PROMPTS,
   DEFAULT_STANDARD_TEAM,
   ERROR_HINT_MAX_CHARS,
   ERROR_NEXT_STEPS_MAX,
   ERROR_NEXT_STEP_MAX_CHARS,
   getDefaultRemediation,
+  getDefaultRolePrompt,
+  isOpaqueTeamId,
+  isWildcardSkillList,
   MEMBER_TOOL_METADATA,
   MEMBER_TOOL_NAMES,
   MEMBER_TOOL_SCHEMAS,
   MemberSkillInputSchema,
+  mergeSkillLists,
+  normalizeSkillIdList,
+  OPAQUE_TEAM_ID_PREFIX,
+  OrchErrorCodeSchema,
+  OrchRunCreateInputSchema,
   resetTeamInListToStandard,
+  resolveCaptainSkillsForMode,
   resolveMemberSkillReadId,
   resolveSkillMaskEnabled,
+  RoleFieldPatchSchema,
   RoleSkillMaskSchema,
   RunStateSchema,
   sanitizeRemediation,
+  SKILL_WILDCARD,
+  SkillScopeSchema,
   TaskContractSchema,
+  teamDisplayName,
+  TeamFieldPatchSchema,
   TeamRoleSchema,
+  TeamTopologySaveInputSchema,
   TeamTopologySchema,
-  ConfigPatchOpSchema,
+  WorkspaceRoleSkillsSchema,
   type TeamTopology,
 } from "../src/index.js";
 
@@ -392,31 +413,82 @@ describe("v1.5.0 protocol contracts: resetTeamInListToStandard pure helper", () 
   });
 });
 
-describe("skillMaskEnabled switches and precedence (team > role)", () => {
-  it("resolves team > role > default(true)", () => {
-    expect(resolveSkillMaskEnabled(undefined, undefined)).toBe(true);
-    expect(resolveSkillMaskEnabled(undefined, true)).toBe(true);
-    expect(resolveSkillMaskEnabled(undefined, false)).toBe(false);
-    expect(resolveSkillMaskEnabled(true, undefined)).toBe(true);
-    expect(resolveSkillMaskEnabled(true, true)).toBe(true);
-    expect(resolveSkillMaskEnabled(true, false)).toBe(true);
-    expect(resolveSkillMaskEnabled(false, undefined)).toBe(false);
-    expect(resolveSkillMaskEnabled(false, true)).toBe(false);
-    expect(resolveSkillMaskEnabled(false, false)).toBe(false);
+describe("skillMaskEnabled flattening, wildcard migration, and patch contracts", () => {
+  it("resolveSkillMaskEnabled uses only the team-level master switch (default true)", () => {
+    expect(resolveSkillMaskEnabled(undefined)).toBe(true);
+    expect(resolveSkillMaskEnabled(true)).toBe(true);
+    expect(resolveSkillMaskEnabled(false)).toBe(false);
   });
 
-  it("validates optional boolean skillMaskEnabled on TeamTopology, TeamRole, and ConfigPatchOp", () => {
-    const role = makeRole({ skillMaskEnabled: false });
-    expect(role.skillMaskEnabled).toBe(false);
-    expect(() => makeRole({ skillMaskEnabled: "off" })).toThrow();
+  it("losslessly migrates legacy role.skillMaskEnabled===false to enabledSkills:[\"*\"] and strips legacy field", () => {
+    const fromUnset = makeRole({ skillMaskEnabled: false });
+    expect(fromUnset.enabledSkills).toEqual(["*"]);
+    expect("skillMaskEnabled" in fromUnset).toBe(false);
 
+    const fromEmpty = makeRole({ skillMaskEnabled: false, enabledSkills: [] });
+    expect(fromEmpty.enabledSkills).toEqual(["*"]);
+    expect("skillMaskEnabled" in fromEmpty).toBe(false);
+
+    const fromList = makeRole({
+      skillMaskEnabled: false,
+      enabledSkills: ["alpha", "beta"],
+    });
+    expect(fromList.enabledSkills).toEqual(["*"]);
+    expect("skillMaskEnabled" in fromList).toBe(false);
+
+    const alreadyWildcard = makeRole({
+      skillMaskEnabled: false,
+      enabledSkills: ["*"],
+    });
+    expect(alreadyWildcard.enabledSkills).toEqual(["*"]);
+    expect("skillMaskEnabled" in alreadyWildcard).toBe(false);
+
+    const legacyTrue = makeRole({
+      skillMaskEnabled: true,
+      enabledSkills: ["alpha"],
+    });
+    expect(legacyTrue.enabledSkills).toEqual(["alpha"]);
+    expect("skillMaskEnabled" in legacyTrue).toBe(false);
+
+    const legacyTrueUnset = makeRole({ skillMaskEnabled: true });
+    expect(legacyTrueUnset.enabledSkills).toBeUndefined();
+    expect("skillMaskEnabled" in legacyTrueUnset).toBe(false);
+
+    const legacyUndefined = makeRole({ skillMaskEnabled: undefined });
+    expect(legacyUndefined.enabledSkills).toBeUndefined();
+    expect("skillMaskEnabled" in legacyUndefined).toBe(false);
+
+    // Non-boolean legacy values and unrelated unknown keys are still rejected strictly.
+    expect(() => makeRole({ skillMaskEnabled: "off" })).toThrow();
+    expect(() => makeRole({ skillMaskEnabled: 0 })).toThrow();
+    expect(() => makeRole({ skillMaskEnabled: null })).toThrow();
+    expect(() =>
+      makeRole({ skillMaskEnabled: false, extraUnknownField: "nope" }),
+    ).toThrow();
+    expect(() =>
+      makeRole({ skillMaskEnabled: false, enabledSkills: [""] }),
+    ).toThrow();
+  });
+
+  it("validates TeamTopology.skillMaskEnabled/captainSkills and updated ConfigPatchOp fields", () => {
+    const role = makeRole({ enabledSkills: ["*"] });
     const team = TeamTopologySchema.parse({
       id: "mask-team",
       name: "Mask Team",
       skillMaskEnabled: false,
+      captainSkills: {
+        delegation: ["billion-context-compression"],
+        team: ["*"],
+        contract: ["wave-decomposition", "billion-context-compression"],
+      },
       roles: [role],
     });
     expect(team.skillMaskEnabled).toBe(false);
+    expect(team.captainSkills).toEqual({
+      delegation: ["billion-context-compression"],
+      team: ["*"],
+      contract: ["wave-decomposition", "billion-context-compression"],
+    });
     expect(() =>
       TeamTopologySchema.parse({
         id: "mask-team",
@@ -426,6 +498,7 @@ describe("skillMaskEnabled switches and precedence (team > role)", () => {
       }),
     ).toThrow();
 
+    // Team patch supports skillMaskEnabled and captainSkills (array, by-mode, null).
     expect(
       ConfigPatchOpSchema.parse({
         op: "set_team_field",
@@ -440,19 +513,341 @@ describe("skillMaskEnabled switches and precedence (team > role)", () => {
       value: null,
     });
     expect(
+      TeamFieldPatchSchema.parse({
+        field: "captainSkills",
+        value: ["wave-decomposition"],
+      }),
+    ).toEqual({
+      field: "captainSkills",
+      value: ["wave-decomposition"],
+    });
+    expect(
+      TeamFieldPatchSchema.parse({
+        field: "captainSkills",
+        value: { contract: ["wave-decomposition"] },
+      }),
+    ).toEqual({
+      field: "captainSkills",
+      value: { contract: ["wave-decomposition"] },
+    });
+    expect(
+      TeamFieldPatchSchema.parse({
+        field: "captainSkills",
+        value: null,
+      }),
+    ).toEqual({
+      field: "captainSkills",
+      value: null,
+    });
+
+    // Role patch supports enabledSkills (string[] | null) and rejects removed skillMaskEnabled.
+    expect(
       ConfigPatchOpSchema.parse({
         op: "update_role_field",
         teamId: "mask-team",
         roleId: "engineer",
-        field: "skillMaskEnabled",
-        value: false,
+        field: "enabledSkills",
+        value: ["alpha", "*"],
       }),
     ).toEqual({
       op: "update_role_field",
       teamId: "mask-team",
       roleId: "engineer",
-      field: "skillMaskEnabled",
-      value: false,
+      field: "enabledSkills",
+      value: ["alpha", "*"],
     });
+    expect(
+      RoleFieldPatchSchema.parse({ field: "enabledSkills", value: null }),
+    ).toEqual({ field: "enabledSkills", value: null });
+    expect(
+      RoleFieldPatchSchema.safeParse({
+        field: "skillMaskEnabled",
+        value: false,
+      }).success,
+    ).toBe(false);
+  });
+});
+
+describe("SkillScope, wildcard normalization, mergeSkillLists, captainSkills & workspaceRoleSkills", () => {
+  it("extends SkillScopeSchema to repo | global | bundled", () => {
+    expect(SkillScopeSchema.options).toEqual(["repo", "global", "bundled"]);
+    expect(SkillScopeSchema.parse("bundled")).toBe("bundled");
+    expect(() => SkillScopeSchema.parse("remote")).toThrow();
+  });
+
+  it("handles wildcard detection, normalization absorption, and mergeSkillLists union semantics", () => {
+    expect(SKILL_WILDCARD).toBe("*");
+    expect(isWildcardSkillList(undefined)).toBe(false);
+    expect(isWildcardSkillList([])).toBe(false);
+    expect(isWildcardSkillList(["alpha"])).toBe(false);
+    expect(isWildcardSkillList(["*"])).toBe(true);
+    expect(isWildcardSkillList(["alpha", " * "])).toBe(true);
+
+    expect(normalizeSkillIdList(undefined)).toEqual([]);
+    expect(normalizeSkillIdList([])).toEqual([]);
+    expect(normalizeSkillIdList([" beta ", "alpha", "", "beta"])).toEqual([
+      "alpha",
+      "beta",
+    ]);
+    expect(normalizeSkillIdList(["alpha", "*", "beta"])).toEqual(["*"]);
+
+    expect(mergeSkillLists(["b", "a"], ["c", "a"])).toEqual(["a", "b", "c"]);
+    expect(mergeSkillLists(["*"], ["a"])).toEqual(["*"]);
+    expect(mergeSkillLists(["a"], ["*"])).toEqual(["*"]);
+    expect(mergeSkillLists(undefined, [" b ", "a"])).toEqual(["a", "b"]);
+    expect(mergeSkillLists([], undefined)).toEqual([]);
+  });
+
+  it("validates RunMode-keyed CaptainSkillsConfig and resolves skills per mode", () => {
+    expect(
+      CaptainSkillsByModeSchema.parse({
+        delegation: ["a"],
+        team: ["b"],
+        contract: ["c", "a"],
+      }),
+    ).toEqual({
+      delegation: ["a"],
+      team: ["b"],
+      contract: ["c", "a"],
+    });
+    // Old l1/l2/l3 keys are rejected strictly.
+    expect(
+      CaptainSkillsByModeSchema.safeParse({ l1: ["a"], l2: ["b"], l3: ["c"] })
+        .success,
+    ).toBe(false);
+    expect(
+      CaptainSkillsConfigSchema.safeParse({ l3: ["wave-decomposition"] }).success,
+    ).toBe(false);
+
+    const byMode = {
+      delegation: ["z", "a"],
+      team: ["*"],
+      contract: ["wave-decomposition", "billion-context-compression"],
+    };
+    expect(resolveCaptainSkillsForMode(byMode, "delegation")).toEqual(["a", "z"]);
+    expect(resolveCaptainSkillsForMode(byMode, "team")).toEqual(["*"]);
+    expect(resolveCaptainSkillsForMode(byMode, "contract")).toEqual([
+      "billion-context-compression",
+      "wave-decomposition",
+    ]);
+    expect(resolveCaptainSkillsForMode(byMode, "none")).toEqual([]);
+    expect(resolveCaptainSkillsForMode(undefined, "contract")).toEqual([]);
+
+    // Flat array form normalizes directly (including wildcard absorption).
+    expect(
+      resolveCaptainSkillsForMode(["b", "a", "a"], "delegation"),
+    ).toEqual(["a", "b"]);
+    expect(resolveCaptainSkillsForMode(["b", "a"], "none")).toEqual(["a", "b"]);
+    expect(resolveCaptainSkillsForMode(["a", "*"], "contract")).toEqual(["*"]);
+  });
+
+  it("validates WorkspaceRoleSkillsSchema and blocks prototype pollution keys", () => {
+    const valid = WorkspaceRoleSkillsSchema.parse({
+      captain: ["wave-decomposition"],
+      engineer: ["alpha", "beta"],
+      reviewer: ["*"],
+    });
+    expect(valid).toEqual({
+      captain: ["wave-decomposition"],
+      engineer: ["alpha", "beta"],
+      reviewer: ["*"],
+    });
+
+    const withProto = JSON.parse('{"__proto__":["evil"],"engineer":["ok"]}');
+    expect(WorkspaceRoleSkillsSchema.safeParse(withProto).success).toBe(false);
+    expect(
+      WorkspaceRoleSkillsSchema.safeParse({ constructor: ["evil"] }).success,
+    ).toBe(false);
+    expect(
+      WorkspaceRoleSkillsSchema.safeParse({ prototype: ["evil"] }).success,
+    ).toBe(false);
+    expect(
+      WorkspaceRoleSkillsSchema.safeParse({ "   ": ["evil"] }).success,
+    ).toBe(false);
+    expect(
+      WorkspaceRoleSkillsSchema.safeParse({ engineer: [""] }).success,
+    ).toBe(false);
+
+    const runCreate = OrchRunCreateInputSchema.parse({
+      action: "create",
+      teamName: "standard-team",
+      mode: "contract",
+      workspaceRoleSkills: {
+        captain: ["wave-decomposition"],
+        engineer: ["repo-skill"],
+      },
+    });
+    expect(runCreate.workspaceRoleSkills).toEqual({
+      captain: ["wave-decomposition"],
+      engineer: ["repo-skill"],
+    });
+  });
+
+  it("DEFAULT_STANDARD_TEAM ships skillMaskEnabled:true, captainSkills, role skills, rolePrompts, and valid review roles", () => {
+    expect(DEFAULT_STANDARD_TEAM.skillMaskEnabled).toBe(true);
+    expect(DEFAULT_STANDARD_TEAM.captainSkills).toEqual({
+      delegation: ["billion-context-compression"],
+      team: ["billion-context-compression"],
+      contract: ["wave-decomposition", "billion-context-compression"],
+    });
+
+    const byId = new Map(
+      DEFAULT_STANDARD_TEAM.roles.map((role) => [role.id, role]),
+    );
+    expect(byId.get("researcher")?.enabledSkills).toEqual([
+      "codebase-mapping",
+      "billion-context-compression",
+    ]);
+    expect(byId.get("tech-lead")?.enabledSkills).toEqual([
+      "contract-slicing",
+      "billion-context-compression",
+    ]);
+    expect(byId.get("engineer")?.enabledSkills).toEqual([
+      "billion-context-compression",
+    ]);
+    expect(byId.get("debugger")?.enabledSkills).toEqual([
+      "debugger-triage",
+      "billion-context-compression",
+    ]);
+    expect(byId.get("reviewer")?.enabledSkills).toEqual([
+      "code-review-verdict",
+      "billion-context-compression",
+    ]);
+    expect(byId.get("specialist")?.enabledSkills).toEqual([
+      "escalation-arbitration",
+      "code-review-verdict",
+      "billion-context-compression",
+    ]);
+
+    for (const role of DEFAULT_STANDARD_TEAM.roles) {
+      expect(role.rolePrompt).toBe(DEFAULT_ROLE_PROMPTS[role.id]);
+      expect("skillMaskEnabled" in role).toBe(false);
+    }
+
+    // Review policy defaults only reference real roles in DEFAULT_STANDARD_TEAM.
+    const standardRoleIds = new Set(byId.keys());
+    for (const allowedRole of DEFAULT_REVIEW_ALLOWED_ROLES) {
+      expect(standardRoleIds.has(allowedRole)).toBe(true);
+      expect(allowedRole).not.toBe("hetero-reviewer");
+    }
+    const defaultPolicy = buildDefaultReviewPolicy(DEFAULT_STANDARD_TEAM.roles);
+    for (const roleId of [
+      ...defaultPolicy.l2.finalReview.allowedRoles,
+      ...defaultPolicy.l3.sliceReview.allowedRoles,
+      ...defaultPolicy.l3.finalReview.allowedRoles,
+    ]) {
+      expect(standardRoleIds.has(roleId)).toBe(true);
+    }
+  });
+
+  it("exports 8 DEFAULT_ROLE_PROMPTS with WYSIWYG undefined-only backfill and strict empty-string preservation", () => {
+    const canonicalRoles = [
+      "researcher",
+      "tech-lead",
+      "engineer",
+      "debugger",
+      "reviewer",
+      "specialist",
+      "reviewer-deep",
+      "cua-operator",
+    ] as const;
+    expect(Object.keys(DEFAULT_ROLE_PROMPTS).sort()).toEqual(
+      [...canonicalRoles].sort(),
+    );
+    for (const roleId of canonicalRoles) {
+      const prompt = getDefaultRolePrompt(roleId);
+      expect(prompt).toBe(DEFAULT_ROLE_PROMPTS[roleId]);
+      expect(prompt?.length).toBeGreaterThan(20);
+    }
+    expect(getDefaultRolePrompt("custom-role")).toBeUndefined();
+    expect(getDefaultRolePrompt("__proto__")).toBeUndefined();
+    expect(getDefaultRolePrompt("constructor")).toBeUndefined();
+
+    expect(backfillDefaultRolePrompt("engineer", undefined)).toBe(
+      DEFAULT_ROLE_PROMPTS.engineer,
+    );
+    expect(backfillDefaultRolePrompt("engineer", "")).toBe("");
+    expect(backfillDefaultRolePrompt("engineer", "custom")).toBe("custom");
+    expect(backfillDefaultRolePrompt("custom-role", undefined)).toBeUndefined();
+
+    // TeamRoleSchema auto-backfills built-in roles when undefined, keeps "" strictly, leaves custom roles undefined.
+    const backfilled = makeRole({ id: "reviewer-deep" });
+    expect(backfilled.rolePrompt).toBe(DEFAULT_ROLE_PROMPTS["reviewer-deep"]);
+
+    const explicitlyCleared = makeRole({ id: "engineer", rolePrompt: "" });
+    expect(explicitlyCleared.rolePrompt).toBe("");
+
+    const customUnset = makeRole({ id: "custom-qa" });
+    expect(customUnset.rolePrompt).toBeUndefined();
+  });
+
+  it("supports Plan A team.id stealth contracts (TeamTopologySaveInputSchema, teamDisplayName, opaque ids)", () => {
+    expect(OPAQUE_TEAM_ID_PREFIX).toBe("team-");
+    expect(isOpaqueTeamId("team-1a2b3c4d")).toBe(true);
+    expect(isOpaqueTeamId("standard-team")).toBe(false);
+    expect(isOpaqueTeamId("team-1234")).toBe(false);
+
+    expect(teamDisplayName({ id: "team-1a2b3c4d", name: "  Alpha Squad " })).toBe(
+      "Alpha Squad",
+    );
+    expect(teamDisplayName({ id: "team-1a2b3c4d", name: "   " })).toBe(
+      "team-1a2b3c4d",
+    );
+
+    const draftWithoutId = TeamTopologySaveInputSchema.parse({
+      name: "Custom Squad",
+      roles: [makeRole()],
+    });
+    expect(draftWithoutId.id).toBe("");
+    expect(draftWithoutId.name).toBe("Custom Squad");
+
+    const draftWithId = TeamTopologySaveInputSchema.parse({
+      id: "team-1a2b3c4d",
+      name: "Custom Squad",
+      roles: [makeRole()],
+    });
+    expect(draftWithId.id).toBe("team-1a2b3c4d");
+
+    // Blank team name is rejected on both persisted and save-input schemas.
+    expect(
+      TeamTopologySaveInputSchema.safeParse({
+        name: "   ",
+        roles: [makeRole()],
+      }).success,
+    ).toBe(false);
+    expect(
+      TeamTopologySchema.safeParse({
+        id: "team-1a2b3c4d",
+        name: "   ",
+        roles: [makeRole()],
+      }).success,
+    ).toBe(false);
+  });
+
+  it("registers ERR_UNKNOWN_SKILL and ERR_SKILL_NOT_ALLOWED alongside ERR_SKILL_MASKED with bounded remediation", () => {
+    expect(OrchErrorCodeSchema.options).toContain("ERR_SKILL_MASKED");
+    expect(OrchErrorCodeSchema.options).toContain("ERR_UNKNOWN_SKILL");
+    expect(OrchErrorCodeSchema.options).toContain("ERR_SKILL_NOT_ALLOWED");
+
+    for (const code of ["ERR_UNKNOWN_SKILL", "ERR_SKILL_NOT_ALLOWED"] as const) {
+      const rem = getDefaultRemediation(code);
+      expect(rem).toEqual(DEFAULT_ERROR_REMEDIATION[code]);
+      expect(rem.hint.length).toBeGreaterThan(0);
+      expect(rem.hint.length).toBeLessThanOrEqual(ERROR_HINT_MAX_CHARS);
+      expect(rem.hint).toMatch(/[\u4e00-\u9fff]/u);
+      expect(rem.nextSteps.length).toBeGreaterThan(0);
+      expect(rem.nextSteps.length).toBeLessThanOrEqual(ERROR_NEXT_STEPS_MAX);
+      for (const step of rem.nextSteps) {
+        expect(step.length).toBeLessThanOrEqual(ERROR_NEXT_STEP_MAX_CHARS);
+      }
+
+      const payload = buildErrorPayload({
+        code,
+        message: `Skill check failed (${code})`,
+      });
+      expect(payload.code).toBe(code);
+      expect(payload.hint).toBe(rem.hint);
+      expect(payload.nextSteps).toEqual(rem.nextSteps);
+    }
   });
 });

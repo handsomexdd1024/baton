@@ -14,6 +14,7 @@ import {
   CAPTAIN_TOOL_SCHEMAS,
   CaptainOutboxItemSchema,
   CommLogEntrySchema,
+  DEFAULT_ROLE_PROMPTS,
   err,
   formatAgentRef,
   IsolationStrategySchema,
@@ -121,7 +122,10 @@ describe("AgentRef, flat TeamTopology, and 5-level isolation", () => {
     expect(team.mergeStrategy).toBe("rebase");
     expect(team.language).toBe("zh");
     expect(team.roles).toHaveLength(2);
-    expect(team.roles[0]).toEqual(role);
+    expect(team.roles[0]).toEqual({
+      ...role,
+      rolePrompt: DEFAULT_ROLE_PROMPTS.engineer,
+    });
     expect(
       TeamTopologySchema.parse({
         id: "merge-dev",

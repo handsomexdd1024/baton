@@ -8,6 +8,7 @@ import {
   RunModeSchema,
   RunOverlaySchema,
   TaskIsolationSchema,
+  WorkspaceRoleSkillsSchema,
 } from "./team.js";
 import {
   DifficultySchema,
@@ -112,6 +113,8 @@ export const OrchRunCreateInputSchema = z.object({
   enabledRoles: z.array(z.string().min(1)).optional(),
   /** Optional launch-time role-to-skill id allowlist mask override; empty/omitted means 0 skills. */
   roleSkillMask: RoleSkillMaskSchema.optional(),
+  /** Optional per-workspace additive role skill mounts (merged with team defaults via `mergeSkillLists`). */
+  workspaceRoleSkills: WorkspaceRoleSkillsSchema.optional(),
   testAuthorExempt: z.boolean().optional(),
 });
 export type OrchRunCreateInput = z.infer<typeof OrchRunCreateInputSchema>;

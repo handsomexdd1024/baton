@@ -5,13 +5,17 @@ import {
   DEFAULT_STANDARD_TEAM,
   ReviewPolicySchema,
   TeamTopologySchema,
+  WorkspaceRoleSkillsSchema,
   WorkspaceTeamConfigSchema,
+  normalizeSkillIdList,
   type ReviewPolicy,
   type TeamTopology,
+  type WorkspaceRoleSkills,
   type WorkspaceTeamConfig,
 } from "./contracts.js";
 
-export { DEFAULT_LOGICAL_TEAMS, DEFAULT_STANDARD_TEAM };
+export { DEFAULT_LOGICAL_TEAMS, DEFAULT_STANDARD_TEAM, WorkspaceRoleSkillsSchema };
+export type { WorkspaceRoleSkills };
 
 /**
  * Paseo host settings document `teams` (mirrors `<configDir>/teams.json`).
@@ -45,6 +49,52 @@ export type WorkspaceReviewPolicyOverrides = z.infer<
   typeof WorkspaceReviewPolicyOverridesSchema
 >;
 
+const BLOCKED_METADATA_KEYS: ReadonlySet<string> = new Set([
+  "__proto__",
+  "constructor",
+  "prototype",
+]);
+
+/** Paseo workspace metadata key storing per-team extra role skill mounts (`teamId -> roleId -> skillIds`). */
+export const WORKSPACE_ROLE_SKILL_OVERRIDES_METADATA_KEY =
+  "orchestrator.workspaceRoleSkills";
+
+export const WorkspaceRoleSkillOverridesSchema = z
+  .custom<Record<string, WorkspaceRoleSkills>>(
+    (val): val is Record<string, WorkspaceRoleSkills> =>
+      val !== null && typeof val === "object" && !Array.isArray(val),
+    { message: "Expected an object mapping team ids to workspace role skills" },
+  )
+  .superRefine((raw, ctx) => {
+    for (const [teamId, roleMap] of Object.entries(raw)) {
+      const trimmed = teamId.trim();
+      if (trimmed.length === 0 || BLOCKED_METADATA_KEYS.has(trimmed)) {
+        ctx.addIssue({
+          code: "custom",
+          path: [teamId],
+          message:
+            "Team id key must be non-empty and not a reserved prototype property",
+        });
+        continue;
+      }
+      const parsed = WorkspaceRoleSkillsSchema.safeParse(roleMap);
+      if (!parsed.success) {
+        for (const issue of parsed.error.issues) {
+          ctx.addIssue({
+            code: "custom",
+            path: [teamId, ...issue.path],
+            message: issue.message,
+          });
+        }
+      }
+    }
+  });
+export type WorkspaceRoleSkillOverrides = z.infer<
+  typeof WorkspaceRoleSkillOverridesSchema
+>;
+
+const SkillIdArraySchema = z.array(z.string().min(1));
+
 /** Safely parse per-team ReviewPolicy overrides from Paseo workspace metadata. */
 export function parseWorkspaceReviewPolicyOverridesMetadata(
   metadata: unknown,
@@ -57,10 +107,52 @@ export function parseWorkspaceReviewPolicyOverridesMetadata(
   const out: WorkspaceReviewPolicyOverrides = {};
   for (const [teamId, value] of Object.entries(raw as Record<string, unknown>)) {
     const trimmed = teamId.trim();
-    if (!trimmed) continue;
+    if (!trimmed || BLOCKED_METADATA_KEYS.has(trimmed)) continue;
     const parsed = ReviewPolicySchema.safeParse(value);
     if (parsed.success) {
       out[trimmed] = parsed.data;
+    }
+  }
+  return out;
+}
+
+/**
+ * Safely parse per-team workspace role skill overrides from Paseo workspace metadata.
+ * Filters invalid/blank team keys, invalid/blank role keys, prototype pollution keys
+ * (`__proto__`, `constructor`, `prototype`), and non-array/invalid skill entries.
+ */
+export function parseWorkspaceRoleSkillOverridesMetadata(
+  metadata: unknown,
+): WorkspaceRoleSkillOverrides {
+  if (metadata === null || typeof metadata !== "object" || Array.isArray(metadata)) {
+    return {};
+  }
+  const raw = (metadata as Record<string, unknown>)[
+    WORKSPACE_ROLE_SKILL_OVERRIDES_METADATA_KEY
+  ];
+  if (raw === null || raw === undefined || typeof raw !== "object" || Array.isArray(raw)) {
+    return {};
+  }
+  const out: WorkspaceRoleSkillOverrides = {};
+  for (const [teamId, rawRoles] of Object.entries(raw as Record<string, unknown>)) {
+    const trimmedTeamId = teamId.trim();
+    if (!trimmedTeamId || BLOCKED_METADATA_KEYS.has(trimmedTeamId)) continue;
+    if (rawRoles === null || typeof rawRoles !== "object" || Array.isArray(rawRoles)) {
+      continue;
+    }
+    const roleMap: WorkspaceRoleSkills = {};
+    for (const [roleId, rawSkills] of Object.entries(
+      rawRoles as Record<string, unknown>,
+    )) {
+      const trimmedRoleId = roleId.trim();
+      if (!trimmedRoleId || BLOCKED_METADATA_KEYS.has(trimmedRoleId)) continue;
+      const parsedSkills = SkillIdArraySchema.safeParse(rawSkills);
+      if (parsedSkills.success) {
+        roleMap[trimmedRoleId] = normalizeSkillIdList(parsedSkills.data);
+      }
+    }
+    if (Object.keys(roleMap).length > 0) {
+      out[trimmedTeamId] = roleMap;
     }
   }
   return out;

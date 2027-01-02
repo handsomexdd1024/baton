@@ -20,6 +20,8 @@ export const OrchErrorCodeSchema = z.enum([
   "ERR_REVIEW_GATE_PENDING",
   "ERR_ROLE_NOT_ALLOWED_FOR_REVIEW",
   "ERR_SKILL_MASKED",
+  "ERR_UNKNOWN_SKILL",
+  "ERR_SKILL_NOT_ALLOWED",
   "ERR_NOT_FOUND",
 ]);
 export type OrchErrorCode = z.infer<typeof OrchErrorCodeSchema>;
@@ -222,6 +224,22 @@ const DEFAULT_ERROR_REMEDIATION_TABLE: Record<
       "Call member_skill(action=\"list\", runId) to inspect the skills authorized for your current role/task.",
       "Do not retry reading unmounted skills or read skill directories directly outside member_skill.",
       "Report via member_report(question|blocker) if this task genuinely requires another skill.",
+    ],
+  },
+  ERR_UNKNOWN_SKILL: {
+    hint: "One or more requested skill ids were not found in discovered repo, global, or bundled skill roots. 请求的 Skill ID 不存在于已发现的仓库、全局或内置技能目录中。",
+    nextSteps: [
+      "Check details.unknownSkills and verify exact canonical skill directory ids against discovered skills.",
+      "Remove nonexistent skill ids or install the missing skill under .baton/skills, .agents/skills, or global skills.",
+      "Retry once with valid discovered skill ids; do not repeat the same unknown id unchanged.",
+    ],
+  },
+  ERR_SKILL_NOT_ALLOWED: {
+    hint: "One or more requested skill ids are outside the target role's authorized skill mask for this run. 请求的 Skill ID 不在目标角色本次运行的授权技能白名单内。",
+    nextSteps: [
+      "Inspect details.allowedSkills or call orch_status(runId) to check the frozen roleSkillMask for the target role.",
+      "Retry with only skill ids inside details.allowedSkills (or omit skills to inherit the role's allowlist).",
+      "If the role genuinely needs this skill, ask the human to add it in team or workspace role skills before launching.",
     ],
   },
   ERR_NOT_FOUND: {

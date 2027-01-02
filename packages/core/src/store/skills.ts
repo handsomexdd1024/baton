@@ -3,15 +3,17 @@ import { homedir } from "node:os";
 import path from "node:path";
 import {
   err,
+  normalizeSkillIdList,
   resolveSkillMaskEnabled,
   type KernelResult,
+  type SkillScope,
   type TeamRole,
   type TeamTopology,
 } from "@baton/protocol";
 import { resolveRoleFamily, resolveTeamRole } from "../machine/mode.js";
 import { resolveConfigDir } from "./config-loader.js";
 
-export type SkillScope = "repo" | "global";
+export type { SkillScope };
 
 export const SKILL_ENTRY_FILE = "SKILL.md";
 export const DEFAULT_SKILL_MAX_BYTES = 256 * 1024;
@@ -226,26 +228,18 @@ export interface ResolveRoleAllowedSkillsInput {
     readonly skillMaskEnabled?: boolean;
   };
   /** Optional pre-resolved TeamRole (used when topology is not provided). */
-  readonly roleSpec?: Pick<TeamRole, "id" | "enabledSkills"> & {
-    readonly skillMaskEnabled?: boolean;
-  };
+  readonly roleSpec?: Pick<TeamRole, "id" | "enabledSkills">;
 }
 
 /**
- * Determine whether skill masking is enabled for the given role within the
- * given team topology. Precedence: team template > role template > default (`true`).
+ * Determine whether team-level skill masking is enabled for the given topology.
+ * Defaults to `true` unless `topology.skillMaskEnabled === false`.
+ * Per-role full access is represented via `role.enabledSkills: ["*"]`.
  */
 export function isRoleSkillMaskEnabled(
   input: Pick<ResolveRoleAllowedSkillsInput, "role" | "topology" | "roleSpec">,
 ): boolean {
-  const role = input.role.trim();
-  const teamEnabled = input.topology?.skillMaskEnabled;
-  const roleSpec =
-    input.roleSpec ??
-    (role.length > 0 && !BLOCKED_KEYS.has(role)
-      ? resolveTeamRole(input.topology, role)
-      : undefined);
-  return resolveSkillMaskEnabled(teamEnabled, roleSpec?.skillMaskEnabled);
+  return resolveSkillMaskEnabled(input.topology?.skillMaskEnabled);
 }
 
 export interface ReadAuthorizedSkillFileOptions {
@@ -300,15 +294,7 @@ export interface ReadAuthorizedSkillFileResult {
 export function normalizeSkillIds(
   skills: readonly string[] | undefined,
 ): string[] {
-  if (!skills || skills.length === 0) return [];
-  const seen = new Set<string>();
-  for (const raw of skills) {
-    if (typeof raw !== "string") continue;
-    const trimmed = raw.trim();
-    if (trimmed.length === 0) continue;
-    seen.add(trimmed);
-  }
-  return [...seen].sort(compareLex);
+  return normalizeSkillIdList(skills);
 }
 
 /**
@@ -317,7 +303,7 @@ export function normalizeSkillIds(
  *
  * When `topology` is provided:
  * - Every role in `topology.roles` is seeded with `normalizeSkillIds(role.enabledSkills)`
- *   (so unset or `[]` explicitly becomes `[]` — 0 skills mounted).
+ *   (so unset or `[]` explicitly becomes `[]` — 0 skills mounted; `["*"]` stays `["*"]`).
  * - Any entry in `mask` overrides that role family (resolved via `resolveRoleFamily`),
  *   including explicit `[]` to zero out a role's skills for the run.
  */
@@ -327,13 +313,10 @@ export function normalizeRoleSkillMask(
 ): Record<string, string[]> {
   const acc = new Map<string, string[]>();
 
-  if (topology) {
+  if (topology && resolveSkillMaskEnabled(topology.skillMaskEnabled)) {
     for (const role of topology.roles) {
       const id = role.id.trim();
       if (id.length === 0 || BLOCKED_KEYS.has(id)) continue;
-      if (!resolveSkillMaskEnabled(topology.skillMaskEnabled, role.skillMaskEnabled)) {
-        continue;
-      }
       acc.set(id, normalizeSkillIds(role.enabledSkills));
     }
   }

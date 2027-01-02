@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  DEFAULT_ROLE_PROMPTS,
   TeamRoleSchema,
   TeamTopologySchema,
   WorkspaceTeamConfigSchema,
@@ -60,7 +61,23 @@ describe("flat native Profile roles", () => {
       provider: "reviewer-provider",
       model: "review-model",
     });
-    expect(legacyWithoutPrompt.rolePrompt).toBeUndefined();
+    expect(legacyWithoutPrompt.rolePrompt).toBe(DEFAULT_ROLE_PROMPTS.reviewer);
+
+    const customWithoutPrompt = TeamRoleSchema.parse({
+      ...baseRole,
+      id: "custom-reviewer",
+      provider: "reviewer-provider",
+      model: "review-model",
+    });
+    expect(customWithoutPrompt.rolePrompt).toBeUndefined();
+
+    const explicitlyCleared = TeamRoleSchema.parse({
+      ...baseRole,
+      provider: "reviewer-provider",
+      model: "review-model",
+      rolePrompt: "",
+    });
+    expect(explicitlyCleared.rolePrompt).toBe("");
 
     expect(
       TeamRoleSchema.safeParse({

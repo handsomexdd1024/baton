@@ -4,6 +4,7 @@ import {
   isTerminalRunStatus,
   resolveEffectiveReviewPolicy,
   type ApprovalKind,
+  type CaptainSkillsConfig,
   type HumanGate,
   type MemberState,
   type MergeQueueStatus,
@@ -12,6 +13,7 @@ import {
   type RunMode,
   type RunState,
   type RunStatus,
+  type SkillScope,
   type TaskIsolation,
   type TaskKind,
   type TaskStatus,
@@ -19,9 +21,11 @@ import {
   type TeamTopology,
   type TransportMode,
   type VerificationEvidence,
+  type WorkspaceRoleSkills,
 } from "./contracts.js";
+import type { WorkspaceRoleSkillOverrides } from "./settings.js";
 
-export type { HumanGate };
+export type { HumanGate, WorkspaceRoleSkills, WorkspaceRoleSkillOverrides };
 
 /**
  * M2 unified OrchestratorPanel view models, component Props contracts,
@@ -105,12 +109,13 @@ export interface LogicalTeamSummary {
   readonly reviewPolicy?: ReviewPolicy;
   readonly stallAlertsEnabled?: boolean;
   readonly skillMaskEnabled?: boolean;
+  readonly captainSkills?: CaptainSkillsConfig;
   readonly roleIds: ReadonlyArray<string>;
   /** Actual flat role definitions; no profile or tier projection. */
   readonly roles: ReadonlyArray<TeamRole>;
 }
 
-export type SkillScopeSummary = "repo" | "global";
+export type SkillScopeSummary = SkillScope;
 
 export interface DiscoveredSkillSummary {
   readonly id: string;

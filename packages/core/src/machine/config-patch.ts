@@ -82,7 +82,7 @@ const ROLE_FIELDS: readonly (keyof TeamRole)[] = [
   "thinking",
   "whenToUse",
   "rolePrompt",
-  "skillMaskEnabled",
+  "enabledSkills",
 ];
 
 function roleFieldValue(role: TeamRole, field: keyof TeamRole): unknown {
@@ -133,9 +133,9 @@ function setRoleField(
         role.rolePrompt = String(value);
       }
       break;
-    case "skillMaskEnabled":
-      if (value === null) delete role.skillMaskEnabled;
-      else role.skillMaskEnabled = Boolean(value);
+    case "enabledSkills":
+      if (value === null) delete role.enabledSkills;
+      else role.enabledSkills = value as TeamRole["enabledSkills"];
       break;
     default:
       break;
@@ -162,6 +162,7 @@ function getTeamFieldValue(team: TeamTopology, field: string): unknown {
     case "maxActiveMembers":
     case "stallAlertsEnabled":
     case "skillMaskEnabled":
+    case "captainSkills":
       return team[field];
     default:
       return undefined;
@@ -197,6 +198,10 @@ function applyTeamField(
     case "skillMaskEnabled":
       if (op.value === null) delete team.skillMaskEnabled;
       else team.skillMaskEnabled = op.value;
+      break;
+    case "captainSkills":
+      if (op.value === null) delete team.captainSkills;
+      else team.captainSkills = op.value;
       break;
   }
 }
@@ -430,6 +435,7 @@ export function generateSemanticDiff(
       "maxActiveMembers",
       "stallAlertsEnabled",
       "skillMaskEnabled",
+      "captainSkills",
     ] as const) {
       if (valuesEqual(prev[field], next[field])) continue;
       diff.push({

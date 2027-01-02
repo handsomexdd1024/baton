@@ -16,11 +16,16 @@ import {
   SemanticDiffEntrySchema,
   SharedNoteKeySchema,
   SharedNoteMetaSchema,
+  SkillScopeSchema,
   TaskAmendInputSchema,
+  TeamTopologySaveInputSchema,
   TeamTopologySchema,
   VerifySlotNameSchema,
+  WorkspaceRoleSkillsSchema,
   WorkspaceTeamConfigSchema,
+  type SkillScope,
 } from "./contracts.js";
+import { WorkspaceRoleSkillOverridesSchema } from "./settings.js";
 
 const RunIdSchema = z.string().min(1);
 
@@ -474,7 +479,7 @@ export const orchTeamsReadRpc = defineRpc({
 });
 
 export const OrchTeamsSaveInputSchema = z.object({
-  teams: z.array(TeamTopologySchema),
+  teams: z.array(TeamTopologySaveInputSchema),
   revision: z.string().min(1).nullable().optional(),
 });
 
@@ -635,6 +640,8 @@ export const OrchCaptainCreateInputSchema = z.object({
   reviewPolicy: ReviewPolicySchema.optional(),
   /** Optional launch-time role-family mask validated & stored at `metadata[CAPTAIN_ENABLED_ROLES_METADATA_KEY]`. */
   enabledRoles: z.array(z.string().min(1)).optional(),
+  /** Optional launch-time workspace additive role skill mounts (`roleId | "captain" -> skillIds`). */
+  workspaceRoleSkills: WorkspaceRoleSkillsSchema.optional(),
   profileId: z.string().min(1).optional(),
   provider: z.string().min(1).optional(),
   model: z.string().min(1).optional(),
@@ -667,6 +674,7 @@ export const OrchWorkspaceTeamReadOutputSchema = z.object({
   config: WorkspaceTeamConfigSchema.nullable(),
   revision: z.string().min(1).nullable(),
   reviewPolicyOverrides: z.record(z.string().min(1), ReviewPolicySchema).optional(),
+  workspaceRoleSkillOverrides: WorkspaceRoleSkillOverridesSchema.optional(),
 });
 export const orchWorkspaceTeamReadRpc = defineRpc({
   name: "orch.workspace-team.read",
@@ -679,12 +687,14 @@ export const OrchWorkspaceTeamSaveInputSchema = z.object({
   config: WorkspaceTeamConfigSchema.nullable(),
   revision: z.string().min(1).nullable().optional(),
   reviewPolicyOverrides: z.record(z.string().min(1), ReviewPolicySchema).optional(),
+  workspaceRoleSkillOverrides: WorkspaceRoleSkillOverridesSchema.optional(),
 });
 export const OrchWorkspaceTeamSaveOutputSchema = z.object({
   workspaceId: z.string().min(1),
   config: WorkspaceTeamConfigSchema.nullable(),
   revision: z.string().min(1).nullable(),
   reviewPolicyOverrides: z.record(z.string().min(1), ReviewPolicySchema).optional(),
+  workspaceRoleSkillOverrides: WorkspaceRoleSkillOverridesSchema.optional(),
   saved: z.boolean(),
 });
 export const orchWorkspaceTeamSaveRpc = defineRpc({
@@ -747,10 +757,9 @@ export const orchLogsClearRpc = defineRpc({
   output: OrchLogsClearOutputSchema,
 });
 
-// orch.skills.list — discover repo/global skills for role skill masking
+// orch.skills.list — discover repo/global/bundled skills for role skill masking
 
-export const SkillScopeSchema = z.enum(["repo", "global"]);
-export type SkillScope = z.infer<typeof SkillScopeSchema>;
+export { SkillScopeSchema, type SkillScope };
 
 /**
  * Redacted public skill summary returned by `orch.skills.list`.

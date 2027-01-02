@@ -37,9 +37,12 @@ import {
   type DiscoveredSkill,
 } from "../../shared/rpc.js";
 import {
+  CaptainSkillsConfigSchema,
   REASONING_EFFORTS,
   ReviewPolicySchema,
+  SKILL_WILDCARD,
   TEAM_NAME_MAX_LENGTH,
+  isWildcardSkillList,
   resetTeamInListToStandard,
   resolveEffectiveReviewPolicy,
   resolveSkillMaskEnabled,
@@ -268,7 +271,12 @@ export function normalizeDiscoveredSkills(raw: unknown): DiscoveredSkill[] {
       id,
       name,
       description: asString(src.description).trim(),
-      scope: src.scope === "global" ? "global" : "repo",
+      scope:
+        src.scope === "global"
+          ? "global"
+          : src.scope === "bundled"
+            ? "bundled"
+            : "repo",
       files,
     });
   }
@@ -321,11 +329,12 @@ export function normalizeWorkbenchTeams(raw: unknown): TeamTopology[] {
           src.permissions === "write" ? ("write" as const) : ("read-only" as const);
         const allowBash =
           typeof src.allowBash === "boolean" ? src.allowBash : undefined;
-        const skillMaskEnabled =
-          typeof src.skillMaskEnabled === "boolean"
-            ? src.skillMaskEnabled
-            : undefined;
-        const enabledSkills = normalizeSkillIdList(src.enabledSkills);
+        const legacyRoleSkillMaskDisabled = src.skillMaskEnabled === false;
+        const parsedEnabledSkills = normalizeSkillIdList(src.enabledSkills);
+        const enabledSkills =
+          legacyRoleSkillMaskDisabled && !isWildcardSkillList(parsedEnabledSkills)
+            ? [SKILL_WILDCARD]
+            : parsedEnabledSkills;
         const common = {
           id: asString(src.id),
           permissions,
@@ -337,7 +346,6 @@ export function normalizeWorkbenchTeams(raw: unknown): TeamTopology[] {
             ? { rolePrompt: src.rolePrompt }
             : {}),
           ...(enabledSkills !== undefined ? { enabledSkills } : {}),
-          ...(skillMaskEnabled !== undefined ? { skillMaskEnabled } : {}),
         };
         if (typeof src.profileId === "string") {
           return {
@@ -354,6 +362,7 @@ export function normalizeWorkbenchTeams(raw: unknown): TeamTopology[] {
         };
       });
     const parsedReviewPolicy = ReviewPolicySchema.safeParse(obj.reviewPolicy);
+    const parsedCaptainSkills = CaptainSkillsConfigSchema.safeParse(obj.captainSkills);
     out.push({
       id,
       name,
@@ -374,6 +383,9 @@ export function normalizeWorkbenchTeams(raw: unknown): TeamTopology[] {
         : {}),
       ...(typeof obj.skillMaskEnabled === "boolean"
         ? { skillMaskEnabled: obj.skillMaskEnabled }
+        : {}),
+      ...(parsedCaptainSkills.success
+        ? { captainSkills: parsedCaptainSkills.data }
         : {}),
       roles,
     });
@@ -1198,11 +1210,12 @@ export function TeamsScreen({ theme, layout }: PluginScreenProps) {
   const selectedBulkSkillIds = skillsLoaded
     ? bulkSkillIds.filter((skillId) => discoveredSkillIds.has(skillId))
     : [];
+  const roleHasWildcardSkills = selectedRole
+    ? isWildcardSkillList(selectedRole.enabledSkills)
+    : false;
   const effectiveRoleSkillMaskEnabled = selectedRole
-    ? resolveSkillMaskEnabled(
-        currentTeam?.skillMaskEnabled,
-        selectedRole.skillMaskEnabled,
-      )
+    ? resolveSkillMaskEnabled(currentTeam?.skillMaskEnabled) &&
+      !roleHasWildcardSkills
     : true;
   selectionRef.current = {
     teamId: currentTeam?.id ?? null,
@@ -1501,9 +1514,6 @@ export function TeamsScreen({ theme, layout }: PluginScreenProps) {
       ...(role.enabledSkills !== undefined
         ? { enabledSkills: [...role.enabledSkills] }
         : {}),
-      ...(role.skillMaskEnabled !== undefined
-        ? { skillMaskEnabled: role.skillMaskEnabled }
-        : {}),
       ...(role.host ? { host: role.host } : {}),
       profileId: preferredProfileId,
       whenToUse: role.whenToUse,
@@ -1536,9 +1546,6 @@ export function TeamsScreen({ theme, layout }: PluginScreenProps) {
         ? { enabledSkills: [...role.enabledSkills] }
         : {}),
       ...(host ? { host } : {}),
-      ...(role.skillMaskEnabled !== undefined
-        ? { skillMaskEnabled: role.skillMaskEnabled }
-        : {}),
       provider: provider?.provider ?? "",
       model: provider?.models[0]?.id ?? "",
       whenToUse: role.whenToUse,
@@ -4376,8 +4383,15 @@ export function TeamsScreen({ theme, layout }: PluginScreenProps) {
                         layout={layout}
                         testID="teams-role-skill-mask-on"
                         label={t("teamWorkbench.skillMaskRoleOn")}
-                        selected={selectedRole.skillMaskEnabled !== false}
-                        onPress={() => updateRole({ skillMaskEnabled: true })}
+                        selected={!roleHasWildcardSkills}
+                        onPress={() =>
+                          updateRole((role) => ({
+                            ...role,
+                            enabledSkills: isWildcardSkillList(role.enabledSkills)
+                              ? []
+                              : role.enabledSkills,
+                          }))
+                        }
                         style={chipStyle}
                       />
                       <TierChip
@@ -4385,8 +4399,10 @@ export function TeamsScreen({ theme, layout }: PluginScreenProps) {
                         layout={layout}
                         testID="teams-role-skill-mask-off"
                         label={t("teamWorkbench.skillMaskRoleOff")}
-                        selected={selectedRole.skillMaskEnabled === false}
-                        onPress={() => updateRole({ skillMaskEnabled: false })}
+                        selected={roleHasWildcardSkills}
+                        onPress={() =>
+                          updateRole({ enabledSkills: [SKILL_WILDCARD] })
+                        }
                         style={chipStyle}
                       />
                     </View>

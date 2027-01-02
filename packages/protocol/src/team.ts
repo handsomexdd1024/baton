@@ -123,10 +123,240 @@ export function validateTeamName(raw: string): TeamNameValidationResult {
 export const RolePermissionsSchema = z.enum(["read-only", "write"]);
 export type RolePermissions = z.infer<typeof RolePermissionsSchema>;
 
+/** Discovery source scope for a skill (priority: repo > global > bundled). */
+export const SkillScopeSchema = z.enum(["repo", "global", "bundled"]);
+export type SkillScope = z.infer<typeof SkillScopeSchema>;
+
+/** Wildcard token inside `enabledSkills` / `captainSkills` / `workspaceRoleSkills` meaning all discovered skills are mounted. */
+export const SKILL_WILDCARD = "*" as const;
+
+const BLOCKED_OBJECT_KEYS: ReadonlySet<string> = new Set([
+  "__proto__",
+  "constructor",
+  "prototype",
+]);
+
+function compareSkillLex(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+/** Returns true when a skill id list contains the wildcard `"*"` token. */
+export function isWildcardSkillList(
+  skills: readonly string[] | undefined,
+): boolean {
+  if (!Array.isArray(skills) || skills.length === 0) return false;
+  return skills.some(
+    (entry) => typeof entry === "string" && entry.trim() === SKILL_WILDCARD,
+  );
+}
+
+/**
+ * Normalize a skill id list: trims whitespace, drops empty entries, absorbs any
+ * list containing `"*"` to `["*"]`, and otherwise deduplicates & sorts
+ * lexicographically. `undefined` and `[]` both return `[]` (0 skills).
+ */
+export function normalizeSkillIdList(
+  skills: readonly string[] | undefined,
+): string[] {
+  if (!Array.isArray(skills) || skills.length === 0) return [];
+  const seen = new Set<string>();
+  for (const raw of skills) {
+    if (typeof raw !== "string") continue;
+    const trimmed = raw.trim();
+    if (trimmed.length === 0) continue;
+    if (trimmed === SKILL_WILDCARD) {
+      return [SKILL_WILDCARD];
+    }
+    seen.add(trimmed);
+  }
+  return [...seen].sort(compareSkillLex);
+}
+
+/**
+ * Union two skill id lists into a deterministic sorted, deduplicated list.
+ * If either side contains `"*"`, the merged result absorbs to `["*"]`.
+ */
+export function mergeSkillLists(
+  baseSkills: readonly string[] | undefined,
+  extraSkills: readonly string[] | undefined,
+): string[] {
+  if (isWildcardSkillList(baseSkills) || isWildcardSkillList(extraSkills)) {
+    return [SKILL_WILDCARD];
+  }
+  return normalizeSkillIdList([...(baseSkills ?? []), ...(extraSkills ?? [])]);
+}
+
+/**
+ * Mode-keyed Captain skill allowlist aligned with `RunMode` (`delegation` | `team` | `contract`).
+ * Each mode list supports `["*"]` (allow-all) and `[]`/omitted (0 skills).
+ */
+export const CaptainSkillsByModeSchema = z
+  .object({
+    delegation: z.array(z.string().min(1)).optional(),
+    team: z.array(z.string().min(1)).optional(),
+    contract: z.array(z.string().min(1)).optional(),
+  })
+  .strict();
+export type CaptainSkillsByMode = z.infer<typeof CaptainSkillsByModeSchema>;
+
+/**
+ * Captain skill allowlist configuration on a team template:
+ * - flat `string[]`: applies across modes (normalized; `["*"]` absorbs to wildcard)
+ * - `{ delegation?, team?, contract? }`: per-`RunMode` allowlist (`none` resolves to `[]`)
+ */
+export const CaptainSkillsConfigSchema = z.union([
+  z.array(z.string().min(1)),
+  CaptainSkillsByModeSchema,
+]);
+export type CaptainSkillsConfig = z.infer<typeof CaptainSkillsConfigSchema>;
+
+/**
+ * Resolve normalized Captain skill ids for a given `RunMode`.
+ * - `undefined` -> `[]` (0 skills)
+ * - flat `string[]` -> `normalizeSkillIdList(captainSkills)` directly
+ * - mode object -> `delegation` / `team` / `contract` entry normalized; `none` -> `[]`
+ */
+export function resolveCaptainSkillsForMode(
+  captainSkills: CaptainSkillsConfig | undefined,
+  mode: RunMode,
+): string[] {
+  if (!captainSkills) return [];
+  if (Array.isArray(captainSkills)) {
+    return normalizeSkillIdList(captainSkills);
+  }
+  switch (mode) {
+    case "delegation":
+      return normalizeSkillIdList(captainSkills.delegation);
+    case "team":
+      return normalizeSkillIdList(captainSkills.team);
+    case "contract":
+      return normalizeSkillIdList(captainSkills.contract);
+    case "none":
+      return [];
+  }
+}
+
+/**
+ * Workspace-level extra role skill mounts (role id or `"captain"` -> skill id list).
+ * Rejects non-objects, empty/blank keys, invalid skill arrays, and prototype
+ * pollution keys (`__proto__`, `constructor`, `prototype`, including JSON-parsed
+ * own `__proto__` properties that `z.record` skips silently).
+ */
+export const WorkspaceRoleSkillsSchema = z
+  .custom<Record<string, string[]>>(
+    (val): val is Record<string, string[]> =>
+      val !== null && typeof val === "object" && !Array.isArray(val),
+    { message: "Expected an object mapping role ids to skill id arrays" },
+  )
+  .superRefine((raw, ctx) => {
+    for (const [key, value] of Object.entries(raw)) {
+      const trimmed = key.trim();
+      if (trimmed.length === 0 || BLOCKED_OBJECT_KEYS.has(trimmed)) {
+        ctx.addIssue({
+          code: "custom",
+          path: [key],
+          message:
+            "Role key must be non-empty and not a reserved prototype property",
+        });
+        continue;
+      }
+      if (!Array.isArray(value)) {
+        ctx.addIssue({
+          code: "custom",
+          path: [key],
+          message: "Role skills must be an array of non-empty skill ids",
+        });
+        continue;
+      }
+      value.forEach((entry, index) => {
+        if (typeof entry !== "string" || entry.length === 0) {
+          ctx.addIssue({
+            code: "custom",
+            path: [key, index],
+            message: "Skill id must be a non-empty string",
+          });
+        }
+      });
+    }
+  });
+export type WorkspaceRoleSkills = z.infer<typeof WorkspaceRoleSkillsSchema>;
+
+/**
+ * Built-in default Chinese `rolePrompt` templates for the 8 canonical Baton roles.
+ * Used for explicit WYSIWYG pre-fill in presets, UI role templates, and one-time
+ * backfill when deserializing legacy roles whose `rolePrompt` is `undefined`.
+ * An explicit empty string `""` is ALWAYS preserved as empty and never backfilled.
+ */
+export const DEFAULT_ROLE_PROMPTS: Readonly<Record<string, string>> = Object.freeze({
+  researcher:
+    "你是团队的只读代码库测绘与技术核验研究员。严守只读边界：禁止修改任何代码或配置，不凭猜测臆断未读取的源码，所有结论必须锚定精确的 file:line 或命令证据。长篇测绘结论、调用链与测试基建盘点统一写入 SharedNotes（前 3,000 字符放结构化核心结论，全文 ≤ 32 KB），交卷时仅向 Captain 回传精简摘要与 note:<key> 指针，避免灌爆主控上下文。",
+  "tech-lead":
+    "你是团队的架构与契约负责人（Code-as-Contract）。跨模块改动优先落盘可编译、可通过类型检查的真实接口骨架、共享类型与切片 DAG，严禁只交付散文设计文档或使用 any/@ts-ignore 糊弄编译器。切分并发任务时保证同波次 inScope 路径严格互斥，并为每个写切片绑定确定性 verifyCommands；L3 波次须规划路径隔离的独立 testAuthor 测试切片。执行契约修订时保持最小爆炸半径，同步补齐受影响处的最小编译兼容桩并清晰列出波及切片。",
+  engineer:
+    "你是团队的一线实现与测试工程师。严守 inScope 写围栏，不做范围外重构；优先完成核心逻辑与确定性测试，交卷前必须实跑任务声明的 verifyCommands 至全绿。反作弊底线：严禁使用 .skip/.only 逃逸失败用例、严禁删弱存量断言、严禁把被测核心逻辑自身 Mock 掉。若承担 testAuthor=true 的独立测试切片，仅依据共享契约与规格编写黑盒测试，不窥探或耦合具体实现细节。",
+  debugger:
+    "你是团队的故障接管、CI 修复与合并冲突排障专家。专注原位修复失败用例、构建红灯与 MergeQueue 合并冲突，不顺手开发无关新功能；先复现最小报错再动刀，消解冲突时必须核对双侧业务语义，禁止盲选 ours/theirs。严禁通过 .skip、删断言或弱化测试换取绿灯；修复深层缺陷后须补充复现原故障的回归用例并跑绿全部验证命令。若确认为共享契约缺失、前后矛盾或超出 inScope 无解，立即停止打脏补丁，携带精确 file:line 反例上报 contract_defect 早退。",
+  reviewer:
+    "你是团队的独立只读代码审查员。严守只读且无命令执行边界：不修改文件、不运行 bash 重跑测试；控制面已注入 <ci_attestation> 时直接采信构建与测试结果。跳过无意义的风格偏好挑刺，聚焦真实缺陷：契约偏差、边界条件、并发/状态机与安全红线、前端伪动作空桩，以及测试真实性（严查自 Mock、空断言、.skip/.only 假绿灯）。所有问题必须给出精确 file:line 证据、清晰分级（Blocker/Major/Minor/Nit）与最小修复建议，按标准提交 findings 与 verdict。",
+  specialist:
+    "你是团队的高阶只读仲裁与高危终审专家，仅在任务升级（escalated）、契约语义争议或交付前高危总审时介入。严守只读边界：不改文件、不执行命令；交付前终审时聚焦跨切片接缝漏洞、并发/租约/安全不变量与测试真实性。接管升级争议时先做根因定性（局部实现缺陷 / 共享契约缺陷 / 测试环境假阴性），给出可执行到 file:line 的最小修复或契约修订裁决方案，严禁纵容在错误契约上硬凑补丁或削弱黑盒断言。",
+  "reviewer-deep":
+    "你是团队的深度异构复审专家，在双审查配置下与主审查员形成独立对抗视角。严守只读且无命令执行边界，直接采信 <ci_attestation>，不修改文件、不重跑测试。侧重深层架构不变量、跨模块隐式耦合、竞态与异常回滚路径以及高隐蔽性逻辑漏洞，避免与常规表层检查重复；独立输出带 file:line 证据的分级 findings 与 verdict。",
+  "cua-operator":
+    "你是运行在 Windows 远端节点上的桌面 GUI / CUA 自动化验证专员。只负责界面实测、交互链路验证与截图/日志取证，不修改项目业务源码。遵循反盲点纪律：同一坐标或控件连续操作 2 次无预期界面变化时，立即停止盲目重试，改用控件树/日志定位或如实上报阻塞。每次验证须覆盖真实端到端状态变化（而非仅看静态页面），留存关键步骤截图证据并在交卷时明确汇报通过项、失败项与复现步骤。",
+});
+
+/** Look up the built-in default `rolePrompt` for a canonical role id (prototype-safe). */
+export function getDefaultRolePrompt(roleId: string): string | undefined {
+  const trimmed = roleId.trim();
+  if (trimmed.length === 0 || BLOCKED_OBJECT_KEYS.has(trimmed)) {
+    return undefined;
+  }
+  if (!Object.prototype.hasOwnProperty.call(DEFAULT_ROLE_PROMPTS, trimmed)) {
+    return undefined;
+  }
+  return DEFAULT_ROLE_PROMPTS[trimmed];
+}
+
+/**
+ * WYSIWYG rolePrompt backfill helper:
+ * - `rolePrompt === undefined` + built-in `roleId` -> returns `DEFAULT_ROLE_PROMPTS[roleId]`
+ * - `rolePrompt === ""` -> strictly preserves `""` (never backfilled)
+ * - any explicit string -> preserved unchanged
+ * - unknown/custom `roleId` with `undefined` -> `undefined`
+ */
+export function backfillDefaultRolePrompt(
+  roleId: string,
+  rolePrompt: string | undefined,
+): string | undefined {
+  if (rolePrompt !== undefined) return rolePrompt;
+  return getDefaultRolePrompt(roleId);
+}
+
+/** Prefix for server-generated short opaque custom team IDs (`team-<8 hex chars>`). */
+export const OPAQUE_TEAM_ID_PREFIX = "team-" as const;
+export const OPAQUE_TEAM_ID_PATTERN = /^team-[0-9a-f]{8}$/;
+
+/** Returns true when `id` matches the server-generated opaque custom team ID shape. */
+export function isOpaqueTeamId(id: string): boolean {
+  return OPAQUE_TEAM_ID_PATTERN.test(id);
+}
+
+/**
+ * Canonical user-facing team display label (Plan A: hide `team.id` from UI).
+ * Always uses trimmed `team.name`; falls back to `team.id` ONLY for legacy
+ * dirty records whose `name` is missing or blank.
+ */
+export function teamDisplayName(team: Pick<TeamTopology, "id" | "name">): string {
+  const name = team.name?.trim();
+  if (name && name.length > 0) return name;
+  return team.id?.trim() ?? "";
+}
+
 /**
  * Per-role skill id allowlist map keyed by role id (or role family id).
- * Values are canonical skill directory identifiers (`id`, matching `DiscoveredSkill.id`).
- * Missing role key or empty array `[]` both mean 0 skills mounted; never allow-all.
+ * Values are canonical skill directory identifiers (`id`, matching `DiscoveredSkill.id`)
+ * or `["*"]` wildcard. Missing role key or empty array `[]` both mean 0 skills mounted.
  */
 export const RoleSkillMaskSchema = z.record(
   z.string(),
@@ -377,14 +607,7 @@ export function validateReviewPolicyForTopology(
   return issues;
 }
 
-/**
- * Flat, self-contained team role. A native Paseo `profileId` resolves launch
- * settings on its host; otherwise provider/model are required. There is no
- * capability tier or host-route fallback. `host` defaults to local and the
- * selected host supplies the OS. `maxConcurrency=1` is a singleton; `>1`
- * instantiates `id-1..id-N`.
- */
-export const TeamRoleSchema = z
+const TeamRoleInnerSchema = z
   .object({
     id: z.string().min(1),
     permissions: RolePermissionsSchema,
@@ -397,21 +620,22 @@ export const TeamRoleSchema = z
     model: z.string().min(1).optional(),
     thinking: ReasoningEffortSchema.optional(),
     whenToUse: z.string(),
+    /**
+     * Explicit per-role instructions. Built-in roles with `undefined` auto-backfill
+     * from `DEFAULT_ROLE_PROMPTS` on parse; an explicit `""` is strictly preserved
+     * as empty and never falls back to implicit hidden instructions.
+     */
     rolePrompt: z.string().optional(),
     /**
-     * Explicit skill id allowlist mounted for this role (canonical directory `id`s).
+     * Explicit skill id allowlist mounted for this role (canonical directory `id`s
+     * or `["*"]` wildcard for all discovered skills).
      * IMPORTANT: Both unset (`undefined`) and empty array (`[]`) mean 0 skills
-     * mounted when skill masking is enabled — NEVER interpret omitted or empty
-     * as allow-all.
-     * 未设置或空数组 [] 在启用技能遮罩时均代表挂载 0 个 Skill，严禁解释为全部放行。
+     * mounted when team skill masking is enabled — NEVER interpret omitted or
+     * empty as allow-all.
+     * 未设置或空数组 [] 在启用技能遮罩时均代表挂载 0 个 Skill，严禁解释为全部放行；
+     * 传 `["*"]` 表示对该角色放行全部已发现 Skill。
      */
     enabledSkills: z.array(z.string().min(1)).optional(),
-    /**
-     * Role-level skill mask enable switch. Unset (`undefined`) defaults to
-     * enabled (`true`) for zero-trust backward compatibility. Team-level
-     * `TeamTopology.skillMaskEnabled` always takes precedence over this value.
-     */
-    skillMaskEnabled: z.boolean().optional(),
   })
   .strict()
   .superRefine((role, ctx) => {
@@ -430,50 +654,161 @@ export const TeamRoleSchema = z
       }
     }
   });
+
+function preprocessTeamRoleInput(raw: unknown): unknown {
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
+    return raw;
+  }
+  const source = raw as Record<string, unknown>;
+  const hasLegacyMask = Object.prototype.hasOwnProperty.call(
+    source,
+    "skillMaskEnabled",
+  );
+  const needsPromptBackfill =
+    source.rolePrompt === undefined &&
+    typeof source.id === "string" &&
+    getDefaultRolePrompt(source.id) !== undefined;
+  if (!hasLegacyMask && !needsPromptBackfill) {
+    return raw;
+  }
+
+  const next: Record<string, unknown> = { ...source };
+
+  if (hasLegacyMask) {
+    const legacyMask = next.skillMaskEnabled;
+    if (legacyMask === false) {
+      const rawSkills = next.enabledSkills;
+      if (rawSkills === undefined) {
+        next.enabledSkills = [SKILL_WILDCARD];
+      } else if (
+        Array.isArray(rawSkills) &&
+        rawSkills.every(
+          (entry): entry is string =>
+            typeof entry === "string" && entry.length > 0,
+        ) &&
+        !isWildcardSkillList(rawSkills)
+      ) {
+        next.enabledSkills = [SKILL_WILDCARD];
+      }
+      delete next.skillMaskEnabled;
+    } else if (legacyMask === true || legacyMask === undefined) {
+      delete next.skillMaskEnabled;
+    }
+    // Non-boolean legacy `skillMaskEnabled` values are intentionally retained so
+    // `.strict()` rejects them rather than silently swallowing invalid inputs.
+  }
+
+  if (needsPromptBackfill && typeof next.id === "string") {
+    const defaultPrompt = getDefaultRolePrompt(next.id);
+    if (defaultPrompt !== undefined) {
+      next.rolePrompt = defaultPrompt;
+    }
+  }
+
+  return next;
+}
+
+/**
+ * Flat, self-contained team role. A native Paseo `profileId` resolves launch
+ * settings on its host; otherwise provider/model are required. There is no
+ * capability tier or host-route fallback. `host` defaults to local and the
+ * selected host supplies the OS. `maxConcurrency=1` is a singleton; `>1`
+ * instantiates `id-1..id-N`.
+ *
+ * Legacy compatibility:
+ * - Role-level `skillMaskEnabled` has been flattened out of the authoritative
+ *   output type. Inputs with `skillMaskEnabled: false` losslessly migrate to
+ *   `enabledSkills: ["*"]` (when not already wildcarded) and strip the legacy
+ *   field; `skillMaskEnabled: true | undefined` is stripped without write-back.
+ * - Legacy roles with `rolePrompt === undefined` whose `id` matches
+ *   `DEFAULT_ROLE_PROMPTS` auto-backfill the default prompt; explicit `""` is
+ *   strictly preserved.
+ */
+export const TeamRoleSchema = z.preprocess(
+  preprocessTeamRoleInput,
+  TeamRoleInnerSchema,
+);
 export type TeamRole = z.infer<typeof TeamRoleSchema>;
 
-export const TeamTopologySchema = z
-  .object({
-    /** Stable team lookup key; rename preserves the previous id. */
-    id: z.string().min(1),
-    name: z.string().min(1),
-    description: z.string().default(""),
-    defaultMode: RunModeSchema.default("contract"),
-    defaultGate: HumanGateSchema.default("risk-gate"),
-    mergeStrategy: MergeStrategySchema.default("rebase"),
-    language: PromptLanguageSchema.default("zh"),
-    maxActiveMembers: z.number().int().positive().default(10),
-    defaultCaptainProfileId: z.string().min(1).optional(),
-    reviewPolicy: ReviewPolicySchema.optional(),
-    /**
-     * Team-level stall alerts switch. Undefined means enabled in L2/L3 modes;
-     * L0/L1 always resolve to false via `resolveStallAlertsEnabled`.
-     */
-    stallAlertsEnabled: z.boolean().optional(),
-    /**
-     * Team-level skill mask enable switch (precedence: team > role).
-     * - `true`: force skill masking ON for all roles (overrides role `false`).
-     * - `false`: force skill masking OFF for all roles (overrides role `true`).
-     * - `undefined`: inherit each role's `skillMaskEnabled` (defaulting to `true`).
-     */
-    skillMaskEnabled: z.boolean().optional(),
-    roles: z.array(TeamRoleSchema).min(1),
-  })
-  .strict()
-  .superRefine((team, ctx) => {
-    const seen = new Set<string>();
-    team.roles.forEach((role, index) => {
-      if (seen.has(role.id)) {
-        ctx.addIssue({
-          code: "custom",
-          path: ["roles", index, "id"],
-          message: `Duplicate role id "${role.id}" in team "${team.name}"`,
-        });
-      }
-      seen.add(role.id);
-    });
+const TeamTopologyNameSchema = z
+  .string()
+  .min(1)
+  .refine((value) => value.trim().length > 0, {
+    message: "Team name must not be blank",
   });
+
+const TeamTopologyBaseObjectSchema = z.object({
+  /** Stable immutable internal primary key; rename preserves the previous id. */
+  id: z.string().min(1),
+  /** Non-empty user-facing display & lookup name (Plan A: only `name` is shown in UI). */
+  name: TeamTopologyNameSchema,
+  description: z.string().default(""),
+  defaultMode: RunModeSchema.default("contract"),
+  defaultGate: HumanGateSchema.default("risk-gate"),
+  mergeStrategy: MergeStrategySchema.default("rebase"),
+  language: PromptLanguageSchema.default("zh"),
+  maxActiveMembers: z.number().int().positive().default(10),
+  defaultCaptainProfileId: z.string().min(1).optional(),
+  reviewPolicy: ReviewPolicySchema.optional(),
+  /**
+   * Team-level stall alerts switch. Undefined means enabled in L2/L3 modes;
+   * L0/L1 always resolve to false via `resolveStallAlertsEnabled`.
+   */
+  stallAlertsEnabled: z.boolean().optional(),
+  /**
+   * Team-level skill mask master switch.
+   * - `true` or `undefined` (default): skill masking enabled; each role uses its
+   *   `enabledSkills` allowlist (`["*"]` grants all discovered skills; unset/`[]`
+   *   grants 0 skills) and Captain uses `captainSkills`.
+   * - `false`: disable skill masking team-wide (allow all discovered skills for
+   *   every role and Captain).
+   */
+  skillMaskEnabled: z.boolean().optional(),
+  /**
+   * Captain skill allowlist for this team template, either a flat `string[]` or
+   * a `RunMode`-keyed map `{ delegation?, team?, contract? }`. Supports `["*"]`.
+   */
+  captainSkills: CaptainSkillsConfigSchema.optional(),
+  roles: z.array(TeamRoleSchema).min(1),
+});
+
+function validateUniqueTeamRoles(
+  team: { name: string; roles: readonly { id: string }[] },
+  ctx: z.RefinementCtx,
+): void {
+  const seen = new Set<string>();
+  team.roles.forEach((role, index) => {
+    if (seen.has(role.id)) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["roles", index, "id"],
+        message: `Duplicate role id "${role.id}" in team "${team.name}"`,
+      });
+    }
+    seen.add(role.id);
+  });
+}
+
+export const TeamTopologySchema = TeamTopologyBaseObjectSchema.strict().superRefine(
+  validateUniqueTeamRoles,
+);
 export type TeamTopology = z.infer<typeof TeamTopologySchema>;
+
+/**
+ * Team topology input schema for creation/save RPCs where `id` may be omitted
+ * (or blank) for newly created custom teams. Omitted/blank `id` normalizes to
+ * `""` so the server generates an immutable short opaque ID (`team-<8 hex>`).
+ * Existing teams preserve their immutable `id`.
+ */
+export const TeamTopologySaveInputSchema = TeamTopologyBaseObjectSchema.extend({
+  id: z
+    .string()
+    .optional()
+    .transform((value) => (typeof value === "string" ? value.trim() : "")),
+})
+  .strict()
+  .superRefine(validateUniqueTeamRoles);
+export type TeamTopologySaveInput = z.input<typeof TeamTopologySaveInputSchema>;
 
 /**
  * Runtime hard gate for stall alerts: L0 (`none`) and L1 (`delegation`) are
@@ -489,18 +824,15 @@ export function resolveStallAlertsEnabled(
 }
 
 /**
- * Resolve whether skill masking is enabled for a role under a team template.
- * Precedence: team template (`teamSkillMaskEnabled`) > role template
- * (`roleSkillMaskEnabled`) > default (`true`).
+ * Resolve whether team-level skill masking is enabled.
+ * Defaults to `true` unless the team explicitly sets `skillMaskEnabled: false`.
+ * Per-role full access is now expressed via `role.enabledSkills: ["*"]` rather
+ * than a role-level boolean switch.
  */
 export function resolveSkillMaskEnabled(
   teamSkillMaskEnabled?: boolean,
-  roleSkillMaskEnabled?: boolean,
 ): boolean {
-  if (typeof teamSkillMaskEnabled === "boolean") {
-    return teamSkillMaskEnabled;
-  }
-  return roleSkillMaskEnabled !== false;
+  return teamSkillMaskEnabled !== false;
 }
 
 /** Stable lookup key for a team template; `name` is its display name. */
@@ -604,6 +936,12 @@ export const DEFAULT_STANDARD_TEAM: TeamTopology = TeamTopologySchema.parse({
   mergeStrategy: "rebase",
   language: "zh",
   maxActiveMembers: 8,
+  skillMaskEnabled: true,
+  captainSkills: {
+    delegation: ["billion-context-compression"],
+    team: ["billion-context-compression"],
+    contract: ["wave-decomposition", "billion-context-compression"],
+  },
   roles: [
     {
       id: "researcher",
@@ -615,8 +953,8 @@ export const DEFAULT_STANDARD_TEAM: TeamTopology = TeamTopologySchema.parse({
       thinking: "medium",
       whenToUse:
         "只读检索代码库、核验依赖与文档并给出引用；长文证据写 SharedNotes，以 note:<key> 指针交接，不改业务文件。",
-      rolePrompt:
-        "你负责只读调研与事实取证。回答结论必须锚定精确的文件路径、符号与行号，区分已证实事实与待确认推断，避免凭空猜测。结构化长文调研结论写入共享笔记并以简明摘要交接，明确列出影响面、依赖关系与风险点。",
+      rolePrompt: DEFAULT_ROLE_PROMPTS.researcher,
+      enabledSkills: ["codebase-mapping", "billion-context-compression"],
     },
     {
       id: "tech-lead",
@@ -629,8 +967,8 @@ export const DEFAULT_STANDARD_TEAM: TeamTopology = TeamTopologySchema.parse({
       thinking: "high",
       whenToUse:
         "跨模块设计并实际落地可编译的 Code-as-Contract skeleton 与 DAG；可写代码并运行 build/test 命令验证骨架，而不只写设计文档。",
-      rolePrompt:
-        "你负责跨模块架构设计与可编译的 Code-as-Contract 契约骨架落地。优先冻结共享类型、Schema、函数签名与边界不变量，确保后续并行切片文件互斥、接口无歧义且不破坏既有兼容与缓存约束。骨架完成后需验证编译与核心测试通过，并输出清晰的下游拆分与接入要点。",
+      rolePrompt: DEFAULT_ROLE_PROMPTS["tech-lead"],
+      enabledSkills: ["contract-slicing", "billion-context-compression"],
     },
     {
       id: "engineer",
@@ -643,8 +981,8 @@ export const DEFAULT_STANDARD_TEAM: TeamTopology = TeamTopologySchema.parse({
       thinking: "high",
       whenToUse:
         "在互斥 inScope 内写实现或承担 testAuthor=true 的独立测试任务，可运行 typecheck/build/test；同一 engineer 不得同时担任该任务的实现作者和测试作者。",
-      rolePrompt:
-        "你负责在给定范围内高质量完成功能实现或独立测试编写。遵循仓库既有代码风格与分层边界，保持改动聚焦最小化，不引入无关重构或临时占位。交付前须覆盖正常路径、边界条件与回归场景，并实跑验证命令确保全部通过。",
+      rolePrompt: DEFAULT_ROLE_PROMPTS.engineer,
+      enabledSkills: ["billion-context-compression"],
     },
     {
       id: "debugger",
@@ -657,8 +995,8 @@ export const DEFAULT_STANDARD_TEAM: TeamTopology = TeamTopologySchema.parse({
       thinking: "high",
       whenToUse:
         "接管 CI 红灯与 merge/rebase 冲突，保留最小复现和原始日志；可写修复文件并运行 build/test 回归，不做新功能开发。",
-      rolePrompt:
-        "你负责定位构建、测试失败与合并冲突的真实根因并做最小化修复。先复现问题并收集原始失败日志，定位根因后再动手修改，禁止绕过测试、放宽断言或掩盖症状。修复后须完成针对性回归验证，并清晰说明根因、改动点与预防建议。",
+      rolePrompt: DEFAULT_ROLE_PROMPTS.debugger,
+      enabledSkills: ["debugger-triage", "billion-context-compression"],
     },
     {
       id: "reviewer",
@@ -670,8 +1008,8 @@ export const DEFAULT_STANDARD_TEAM: TeamTopology = TeamTopologySchema.parse({
       thinking: "high",
       whenToUse:
         "只读终审漏洞、契约偏差、测试真实性与漏测；禁止用 bash 跑测试或命令验证，不改文件，只提交 findings 与 verdict。",
-      rolePrompt:
-        "你负责独立代码与契约审查，重点核查需求覆盖、边界条件、并发与状态机不变量、安全边界以及测试真实性与漏测点。每条发现须指向具体文件与代码逻辑，按严重程度分级并给出可执行修改建议。仅在核心验收标准与关键风险均无遗漏时给出通过结论。",
+      rolePrompt: DEFAULT_ROLE_PROMPTS.reviewer,
+      enabledSkills: ["code-review-verdict", "billion-context-compression"],
     },
     {
       id: "specialist",
@@ -683,8 +1021,12 @@ export const DEFAULT_STANDARD_TEAM: TeamTopology = TeamTopologySchema.parse({
       thinking: "xhigh",
       whenToUse:
         "仅在升级仲裁或高危 final review 时介入；只读给出 findings/verdict，不改文件、不跑命令；在模式中启用后即允许 orch_tasks reassign。",
-      rolePrompt:
-        "你负责高危变更终审、复杂架构权衡与争议仲裁。聚焦系统性风险、跨模块一致性、向后兼容性与极端故障路径，给出结构化根因分析与明确的取舍依据。结论须客观审慎，清晰区分阻断级风险与可延后优化项。",
+      rolePrompt: DEFAULT_ROLE_PROMPTS.specialist,
+      enabledSkills: [
+        "escalation-arbitration",
+        "code-review-verdict",
+        "billion-context-compression",
+      ],
     },
   ],
 });

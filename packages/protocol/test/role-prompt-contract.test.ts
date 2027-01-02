@@ -4,6 +4,7 @@ import {
   RoleFieldPatchSchema,
 } from "../src/config-patch.js";
 import {
+  DEFAULT_ROLE_PROMPTS,
   DEFAULT_STANDARD_TEAM,
   TeamRoleSchema,
   TeamTopologySchema,
@@ -25,13 +26,31 @@ const directRoleWithPrompt = {
 };
 
 describe("TeamRoleSchema.rolePrompt contract", () => {
-  it("keeps rolePrompt optional: legacy direct roles without it still parse", () => {
-    const legacy = TeamRoleSchema.safeParse(directRole);
-    expect(legacy.success).toBe(true);
-    if (legacy.success) {
-      expect(legacy.data.rolePrompt).toBeUndefined();
-      expect(legacy.data.provider).toBe("reviewer-provider");
-      expect(legacy.data.model).toBe("review-model");
+  it("auto-backfills built-in roles when rolePrompt is omitted, keeps custom roles undefined, and preserves explicit empty string", () => {
+    const builtInLegacy = TeamRoleSchema.safeParse(directRole);
+    expect(builtInLegacy.success).toBe(true);
+    if (builtInLegacy.success) {
+      expect(builtInLegacy.data.rolePrompt).toBe(DEFAULT_ROLE_PROMPTS.reviewer);
+      expect(builtInLegacy.data.provider).toBe("reviewer-provider");
+      expect(builtInLegacy.data.model).toBe("review-model");
+    }
+
+    const customLegacy = TeamRoleSchema.safeParse({
+      ...directRole,
+      id: "custom-auditor",
+    });
+    expect(customLegacy.success).toBe(true);
+    if (customLegacy.success) {
+      expect(customLegacy.data.rolePrompt).toBeUndefined();
+    }
+
+    const clearedBuiltIn = TeamRoleSchema.safeParse({
+      ...directRole,
+      rolePrompt: "",
+    });
+    expect(clearedBuiltIn.success).toBe(true);
+    if (clearedBuiltIn.success) {
+      expect(clearedBuiltIn.data.rolePrompt).toBe("");
     }
   });
 
@@ -118,7 +137,7 @@ describe("TeamRoleSchema.rolePrompt contract", () => {
     expect(parsed.model).toBeUndefined();
     expect(parsed.thinking).toBeUndefined();
 
-    // Legacy profile role without rolePrompt remains valid.
+    // Legacy profile role without rolePrompt auto-backfills for built-in ids and stays undefined for custom ids.
     const legacyProfile = TeamRoleSchema.safeParse({
       id: "reviewer",
       permissions: "read-only",
@@ -129,7 +148,20 @@ describe("TeamRoleSchema.rolePrompt contract", () => {
     });
     expect(legacyProfile.success).toBe(true);
     if (legacyProfile.success) {
-      expect(legacyProfile.data.rolePrompt).toBeUndefined();
+      expect(legacyProfile.data.rolePrompt).toBe(DEFAULT_ROLE_PROMPTS.reviewer);
+    }
+
+    const customProfile = TeamRoleSchema.safeParse({
+      id: "custom-reviewer",
+      permissions: "read-only",
+      maxConcurrency: 1,
+      enabledInModes: ["contract"],
+      whenToUse: "Independent final review",
+      profileId: "native-reviewer",
+    });
+    expect(customProfile.success).toBe(true);
+    if (customProfile.success) {
+      expect(customProfile.data.rolePrompt).toBeUndefined();
     }
 
     // Profile roles still cannot override provider/model/thinking.

@@ -247,6 +247,9 @@ describe("config-patch.ts schemas", () => {
       { field: "whenToUse", value: "Handles escalations" },
       { field: "rolePrompt", value: "Focus on contract safety." },
       { field: "rolePrompt", value: null },
+      { field: "enabledSkills", value: ["billion-context-compression"] },
+      { field: "enabledSkills", value: ["*"] },
+      { field: "enabledSkills", value: null },
     ];
     for (const p of rolePatches) {
       expect(
@@ -266,6 +269,18 @@ describe("config-patch.ts schemas", () => {
       { field: "mergeStrategy", value: "merge" },
       { field: "language", value: "en" },
       { field: "maxActiveMembers", value: 8 },
+      { field: "skillMaskEnabled", value: true },
+      { field: "skillMaskEnabled", value: null },
+      { field: "captainSkills", value: ["billion-context-compression"] },
+      {
+        field: "captainSkills",
+        value: {
+          delegation: ["billion-context-compression"],
+          team: ["billion-context-compression"],
+          contract: ["wave-decomposition", "billion-context-compression"],
+        },
+      },
+      { field: "captainSkills", value: null },
     ];
     for (const p of teamPatches) {
       expect(TeamFieldPatchSchema.parse(p)).toEqual(p);
