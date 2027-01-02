@@ -12,7 +12,7 @@
   "types": "./dist/index.d.ts",
   "scripts": {
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "build": "tsc -p tsconfig.json"
+    "build": "tsc -p tsconfig.json && node ../../scripts/copy-bundled-skills.mjs"
   },
   "dependencies": {
     "@baton/protocol": "workspace:*",
