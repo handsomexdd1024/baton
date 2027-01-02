@@ -50,6 +50,8 @@ export function resolveConfigDir(options: {
   const home = options.homeDir ?? homedir();
   const batonOverride = env.BATON_CONFIG_DIR?.trim();
   if (batonOverride) return path.resolve(expandHome(batonOverride, home));
+  const orchOverride = env.ORCH_CONFIG_DIR?.trim();
+  if (orchOverride) return path.resolve(expandHome(orchOverride, home));
   const batonDir = path.join(home, BATON_CONFIG_SUBDIR);
   if (existsSync(batonDir)) return path.resolve(batonDir);
   return path.resolve(batonDir);

@@ -127,9 +127,11 @@ function setRoleField(
       role.whenToUse = String(value);
       break;
     case "rolePrompt":
-      if (value === null || (typeof value === "string" && value.trim().length === 0)) {
+      if (value === null) {
         delete role.rolePrompt;
       } else {
+        // Explicit empty string "" is preserved verbatim (never deleted) so
+        // schema backfill cannot inject a hidden default prompt.
         role.rolePrompt = String(value);
       }
       break;
@@ -146,7 +148,9 @@ function roleFieldPatchValue(
   op: Extract<ConfigPatchOp, { op: "update_role_field" }>,
 ): unknown {
   if (op.field === "rolePrompt") {
-    if (op.value === null || op.value.trim().length === 0) return null;
+    // Only explicit null clears the field (triggering default backfill on parse);
+    // explicit empty string "" is preserved verbatim.
+    if (op.value === null) return null;
     return op.value;
   }
   return op.value;

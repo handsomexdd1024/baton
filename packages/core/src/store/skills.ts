@@ -1,14 +1,23 @@
+import { existsSync } from "node:fs";
 import * as fs from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import {
   err,
+  isWildcardSkillList,
+  mergeSkillLists,
   normalizeSkillIdList,
+  resolveCaptainSkillsForMode,
   resolveSkillMaskEnabled,
+  SKILL_WILDCARD,
+  type CaptainSkillsConfig,
   type KernelResult,
+  type RunMode,
   type SkillScope,
   type TeamRole,
   type TeamTopology,
+  type WorkspaceRoleSkills,
 } from "@baton/protocol";
 import { resolveRoleFamily, resolveTeamRole } from "../machine/mode.js";
 import { resolveConfigDir } from "./config-loader.js";
@@ -18,6 +27,28 @@ export type { SkillScope };
 export const SKILL_ENTRY_FILE = "SKILL.md";
 export const DEFAULT_SKILL_MAX_BYTES = 256 * 1024;
 export const DEFAULT_GLOBAL_SKILLS_SUBDIR = "skills";
+export const DEFAULT_BUNDLED_SKILLS_DIR_NAME = "bundled-skills";
+
+/**
+ * Resolve the default bundled skill root, compatible with both compiled
+ * (`dist/store/skills.js`) and Vitest source (`src/store/skills.ts`) layouts:
+ * 1. `../bundled-skills/` (compiled: `packages/core/dist/bundled-skills/`)
+ * 2. `../../bundled-skills/` (source: `packages/core/bundled-skills/`)
+ * 3. fallback `../../../../bundled-skills/` (repository root `bundled-skills/`)
+ */
+export function resolveDefaultBundledSkillsDir(): string {
+  const candidates = [
+    new URL("../bundled-skills/", import.meta.url),
+    new URL("../../bundled-skills/", import.meta.url),
+  ];
+  for (const candidate of candidates) {
+    const candidatePath = path.resolve(fileURLToPath(candidate));
+    if (existsSync(candidatePath)) return candidatePath;
+  }
+  return path.resolve(
+    fileURLToPath(new URL("../../../../bundled-skills/", import.meta.url)),
+  );
+}
 
 /**
  * Default repository-relative skill roots scanned in strict priority order:
@@ -150,8 +181,14 @@ export interface DiscoverSkillsOptions {
   readonly env?: NodeJS.ProcessEnv;
   /** Optional extra repo-scoped skill roots scanned after `.baton/skills` and `.agents/skills`. */
   readonly extraRepoDirs?: readonly string[];
-  /** Optional extra global skill roots scanned after `<configDir>/skills`. */
+  /** Optional extra global skill roots scanned after `<configDir>/skills` and `<homeDir>/.agents/skills`. */
   readonly extraGlobalDirs?: readonly string[];
+  /** Explicit bundled skill directory override (highest bundled priority). */
+  readonly bundledDir?: string;
+  /** Alias for `bundledDir`. */
+  readonly bundledSkillsDir?: string;
+  /** Include the bundled skill root unless explicitly `false` (default true). */
+  readonly includeBundled?: boolean;
 }
 
 export interface SkillDiscoveryRoot {
@@ -165,8 +202,12 @@ export interface SkillDiscoveryRoot {
  * 2. `<repoRoot>/.agents/skills` (`repo`)
  * 3. `extraRepoDirs` (`repo`, if supplied)
  * 4. `<configDir>/skills` (`global`, where `configDir` prefers explicit `options.configDir`
- *    over `resolveConfigDir({ env, homeDir })`)
- * 5. `extraGlobalDirs` (`global`, if supplied)
+ *    over `BATON_CONFIG_DIR` > `ORCH_CONFIG_DIR` > `<homeDir>/.config/baton`)
+ * 5. `<homeDir>/.agents/skills` (`global`)
+ * 6. `extraGlobalDirs` (`global`, if supplied)
+ * 7. bundled skills root (`bundled`, lowest priority; included unless `includeBundled === false`):
+ *    explicit `options.bundledDir` (or alias `bundledSkillsDir`) wins, otherwise
+ *    `resolveDefaultBundledSkillsDir()`.
  */
 export function resolveSkillDiscoveryRoots(
   options: DiscoverSkillsOptions = {},
@@ -204,6 +245,7 @@ export function resolveSkillDiscoveryRoots(
     ? path.resolve(expandHomePath(options.configDir.trim(), home))
     : resolveConfigDir({ env: options.env, homeDir: home });
   pushRoot(path.join(resolvedConfigDir, DEFAULT_GLOBAL_SKILLS_SUBDIR), "global");
+  pushRoot(path.join(home, ".agents", "skills"), "global");
 
   for (const extra of options.extraGlobalDirs ?? []) {
     const trimmed = extra.trim();
@@ -213,6 +255,14 @@ export function resolveSkillDiscoveryRoots(
       path.isAbsolute(expanded) ? expanded : path.join(home, expanded),
       "global",
     );
+  }
+
+  if (options.includeBundled !== false) {
+    const explicitBundled = options.bundledDir?.trim() || options.bundledSkillsDir?.trim();
+    const bundledPath = explicitBundled
+      ? path.resolve(expandHomePath(explicitBundled, home))
+      : resolveDefaultBundledSkillsDir();
+    pushRoot(bundledPath, "bundled");
   }
 
   return roots;
@@ -297,28 +347,70 @@ export function normalizeSkillIds(
   return normalizeSkillIdList(skills);
 }
 
+/** Topology subset required to seed a run role-skill mask. */
+export type RoleSkillMaskTopology = Pick<TeamTopology, "roles"> & {
+  readonly skillMaskEnabled?: boolean;
+  readonly captainSkills?: CaptainSkillsConfig;
+  readonly defaultMode?: RunMode;
+};
+
+/** Optional context for `normalizeRoleSkillMask` (Captain flatten + workspace overrides). */
+export interface NormalizeRoleSkillMaskOptions {
+  /** Effective Run mode used to flatten Captain skills (falls back to topology.defaultMode then "contract"). */
+  readonly mode?: RunMode;
+  /** Workspace-level per-role skill overrides unioned with team role lists (and Captain list). */
+  readonly workspaceRoleSkills?: WorkspaceRoleSkills;
+}
+
+function ownSkillList(
+  record: Readonly<Record<string, readonly string[]>> | undefined,
+  key: string,
+): readonly string[] | undefined {
+  if (!record || key.length === 0 || BLOCKED_KEYS.has(key)) return undefined;
+  if (!Object.prototype.hasOwnProperty.call(record, key)) return undefined;
+  const value = record[key];
+  return Array.isArray(value) ? value : undefined;
+}
+
 /**
  * Normalize a role-to-skill-id allowlist mask into a deterministic, prototype-safe
  * record with sorted role keys and sorted deduplicated skill `id` arrays.
  *
- * When `topology` is provided:
- * - Every role in `topology.roles` is seeded with `normalizeSkillIds(role.enabledSkills)`
- *   (so unset or `[]` explicitly becomes `[]` — 0 skills mounted; `["*"]` stays `["*"]`).
+ * When `topology` is provided and the team skill-mask gate is enabled
+ * (`resolveSkillMaskEnabled(topology.skillMaskEnabled)`):
+ * - Every role in `topology.roles` is seeded with
+ *   `mergeSkillLists(role.enabledSkills, workspaceRoleSkills?.[role.id])`
+ *   (union, dedup; `"*"` on either side absorbs to `["*"]`).
+ * - Captain is seeded at `mask["captain"]` with
+ *   `mergeSkillLists(resolveCaptainSkillsForMode(topology.captainSkills, mode ?? topology.defaultMode ?? "contract"), workspaceRoleSkills?.captain)`.
  * - Any entry in `mask` overrides that role family (resolved via `resolveRoleFamily`),
  *   including explicit `[]` to zero out a role's skills for the run.
  */
 export function normalizeRoleSkillMask(
   mask: Readonly<Record<string, readonly string[]>> | undefined,
-  topology?: Pick<TeamTopology, "roles"> & { readonly skillMaskEnabled?: boolean },
+  topology?: RoleSkillMaskTopology,
+  options: NormalizeRoleSkillMaskOptions = {},
 ): Record<string, string[]> {
   const acc = new Map<string, string[]>();
+  const workspaceRoleSkills = options.workspaceRoleSkills;
 
   if (topology && resolveSkillMaskEnabled(topology.skillMaskEnabled)) {
     for (const role of topology.roles) {
       const id = role.id.trim();
       if (id.length === 0 || BLOCKED_KEYS.has(id)) continue;
-      acc.set(id, normalizeSkillIds(role.enabledSkills));
+      acc.set(
+        id,
+        mergeSkillLists(role.enabledSkills, ownSkillList(workspaceRoleSkills, id)),
+      );
     }
+    const captainMode = options.mode ?? topology.defaultMode ?? "contract";
+    acc.set(
+      "captain",
+      mergeSkillLists(
+        resolveCaptainSkillsForMode(topology.captainSkills, captainMode),
+        ownSkillList(workspaceRoleSkills, "captain"),
+      ),
+    );
   }
 
   if (mask) {
@@ -340,6 +432,57 @@ export function normalizeRoleSkillMask(
   return out;
 }
 
+/** Options-object input accepted by the `buildRunRoleSkillMask` convenience overload. */
+export interface BuildRunRoleSkillMaskInput {
+  readonly mask?: Readonly<Record<string, readonly string[]>>;
+  readonly topology?: RoleSkillMaskTopology;
+  readonly mode?: RunMode;
+  readonly workspaceRoleSkills?: WorkspaceRoleSkills;
+}
+
+/**
+ * Convenience builder for a Run-level frozen role skill mask. Accepts either
+ * the options-object form `{ mask?, topology?, mode?, workspaceRoleSkills? }`
+ * or the positional `(mask, topology, options)` form of `normalizeRoleSkillMask`.
+ */
+export function buildRunRoleSkillMask(
+  input: BuildRunRoleSkillMaskInput,
+): Record<string, string[]>;
+export function buildRunRoleSkillMask(
+  mask: Readonly<Record<string, readonly string[]>> | undefined,
+  topology?: RoleSkillMaskTopology,
+  options?: NormalizeRoleSkillMaskOptions,
+): Record<string, string[]>;
+export function buildRunRoleSkillMask(
+  maskOrInput:
+    | Readonly<Record<string, readonly string[]>>
+    | BuildRunRoleSkillMaskInput
+    | undefined,
+  topology?: RoleSkillMaskTopology,
+  options?: NormalizeRoleSkillMaskOptions,
+): Record<string, string[]> {
+  if (
+    maskOrInput !== undefined &&
+    typeof maskOrInput === "object" &&
+    !Array.isArray(maskOrInput) &&
+    ("topology" in maskOrInput ||
+      "mode" in maskOrInput ||
+      "workspaceRoleSkills" in maskOrInput ||
+      "mask" in maskOrInput)
+  ) {
+    const input = maskOrInput as BuildRunRoleSkillMaskInput;
+    return normalizeRoleSkillMask(input.mask, input.topology, {
+      mode: input.mode,
+      workspaceRoleSkills: input.workspaceRoleSkills,
+    });
+  }
+  return normalizeRoleSkillMask(
+    maskOrInput as Readonly<Record<string, readonly string[]>> | undefined,
+    topology,
+    options,
+  );
+}
+
 /**
  * Resolve the exact sorted, deduplicated skill `id` allowlist for a role (or role instance).
  *
@@ -358,6 +501,11 @@ export function resolveRoleAllowedSkills(
 ): string[] {
   const role = input.role.trim();
   if (role.length === 0 || BLOCKED_KEYS.has(role)) return [];
+  if (role === "captain" && input.roleSkillMask) {
+    if (Object.prototype.hasOwnProperty.call(input.roleSkillMask, "captain")) {
+      return normalizeSkillIds(input.roleSkillMask["captain"]);
+    }
+  }
 
   const family = resolveRoleFamily(role, input.topology);
   const mask = input.roleSkillMask;
@@ -389,6 +537,10 @@ export function resolveRoleAllowedSkills(
  * - Task `skills` may ONLY NARROW the role's allowed skill `id`s; it can NEVER expand
  *   access to a skill `id` not present in `roleAllowedSkills`.
  * - If `roleAllowedSkills` is empty, returns `[]`.
+ * - If `roleAllowedSkills` is wildcard `["*"]`:
+ *   - `taskSkills === undefined` -> `["*"]` (inherit wildcard);
+ *   - `taskSkills === []` -> `[]` (narrow to zero);
+ *   - non-empty `taskSkills` -> normalized task ids without `"*"`.
  * - If `taskSkills` is `undefined`, inherits normalized `roleAllowedSkills`.
  * - If `taskSkills` is `[]`, narrows to `[]` (0 skills for this task).
  */
@@ -398,6 +550,11 @@ export function intersectTaskSkills(
 ): string[] {
   const allowed = normalizeSkillIds(roleAllowedSkills);
   if (allowed.length === 0) return [];
+  if (isWildcardSkillList(allowed)) {
+    if (taskSkills === undefined) return [SKILL_WILDCARD];
+    const requested = normalizeSkillIdList(taskSkills);
+    return requested.filter((skillId) => skillId !== SKILL_WILDCARD);
+  }
   if (taskSkills === undefined) return allowed;
   const requested = normalizeSkillIds(taskSkills);
   if (requested.length === 0) return [];
@@ -757,7 +914,8 @@ export async function readAuthorizedSkillFile(
 ): Promise<KernelResult<ReadAuthorizedSkillFileResult>> {
   const skillId = options.id.trim();
   const allowed = normalizeSkillIds(options.allowedSkills);
-  if (skillId.length === 0 || !allowed.includes(skillId)) {
+  const wildcardAllowed = isWildcardSkillList(allowed);
+  if (skillId.length === 0 || (!wildcardAllowed && !allowed.includes(skillId))) {
     return err(
       "ERR_SKILL_MASKED",
       "Requested skill is not authorized for this role/task",

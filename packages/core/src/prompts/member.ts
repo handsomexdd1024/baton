@@ -1,9 +1,10 @@
-import type {
-  AttemptLease,
-  MemberPendingDelivery,
-  PromptLanguage,
-  TaskContract,
-  TeamRole,
+import {
+  getDefaultRolePrompt,
+  type AttemptLease,
+  type MemberPendingDelivery,
+  type PromptLanguage,
+  type TaskContract,
+  type TeamRole,
 } from "@baton/protocol";
 import { isReadOnlyTaskKind } from "../machine/mode.js";
 import { normalizeSkillIds, type PublicSkillSummary } from "../store/skills.js";
@@ -44,16 +45,29 @@ function bulletList(values: readonly string[], none: string): string {
 /**
  * Resolves a role's preset system prompt instructions for member dispatch/hooks.
  * When `profileId` is set (reusing a native Paseo agent profile), returns `""`
- * so the native profile supplies its own system prompt; otherwise returns the
- * trimmed `rolePrompt` (or `""` if unset/blank).
+ * so the native profile supplies its own system prompt.
+ *
+ * Explicit emptiness semantics:
+ * - `rolePrompt === ""` (user explicitly cleared the prompt) MUST return `""`;
+ *   never fall back to hidden default text.
+ * - `rolePrompt === undefined` falls back to `getDefaultRolePrompt(roleSpec.id)`
+ *   (or `""` when id is absent/unknown).
+ * - Any other non-empty string is used trimmed verbatim.
  */
 export function resolveRolePresetPrompt(
-  roleSpec: Pick<TeamRole, "profileId" | "rolePrompt">,
+  roleSpec: Pick<TeamRole, "profileId" | "rolePrompt"> &
+    Partial<Pick<TeamRole, "id">>,
 ): string {
   if (typeof roleSpec.profileId === "string" && roleSpec.profileId.trim().length > 0) {
     return "";
   }
-  return (roleSpec.rolePrompt ?? "").trim();
+  if (roleSpec.rolePrompt === undefined) {
+    const id = typeof roleSpec.id === "string" ? roleSpec.id.trim() : "";
+    if (id.length === 0) return "";
+    return (getDefaultRolePrompt(id) ?? "").trim();
+  }
+  if (roleSpec.rolePrompt === "") return "";
+  return roleSpec.rolePrompt.trim();
 }
 
 function compareSkillIds(a: PublicSkillSummary, b: PublicSkillSummary): number {

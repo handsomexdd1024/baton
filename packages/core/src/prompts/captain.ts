@@ -1,8 +1,10 @@
-import type {
-  PromptLanguage,
-  RunMode,
-  RunState,
-  TeamTopology,
+import {
+  isWildcardSkillList,
+  normalizeSkillIdList,
+  type PromptLanguage,
+  type RunMode,
+  type RunState,
+  type TeamTopology,
 } from "@baton/protocol";
 import { resolveRunVisibleRoles } from "../machine/mode.js";
 import {
@@ -13,6 +15,14 @@ import { t } from "./i18n.js";
 
 function compareStrings(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
+}
+
+/** Concise unified skill summary: `skills: [*]`, `skills: [a, b]` or `skills: []`. */
+function formatSkillSummary(skills: readonly string[]): string {
+  const normalized = normalizeSkillIdList(skills);
+  if (normalized.length === 0) return "skills: []";
+  if (isWildcardSkillList(normalized)) return "skills: [*]";
+  return `skills: [${normalized.join(", ")}]`;
 }
 
 /**
@@ -150,19 +160,16 @@ export function buildRunTailInjection(
       topology,
       roleSpec: role,
     });
-    const skillList = maskEnabled
-      ? (() => {
-          const authorizedSkills = resolveRoleAllowedSkills({
+    const skillSummary = maskEnabled
+      ? formatSkillSummary(
+          resolveRoleAllowedSkills({
             role: role.id,
             roleSkillMask: state.roleSkillMask,
             topology,
             roleSpec: role,
-          });
-          return authorizedSkills.length > 0
-            ? authorizedSkills.join(", ")
-            : none;
-        })()
-      : t(lang, "run.tail.skillsUnmasked");
+          }),
+        )
+      : formatSkillSummary(["*"]);
     return (
       t(lang, "run.tail.roleLine", {
         role: role.id,
@@ -174,10 +181,26 @@ export function buildRunTailInjection(
         maxConcurrency: role.maxConcurrency,
         whenToUse: role.whenToUse,
         host: role.host ?? "local",
-      }) + t(lang, "run.tail.roleSkills", { skills: skillList })
+      }) + t(lang, "run.tail.roleSkills", { skills: skillSummary })
     );
   });
-  const roleSection: string[] = [t(lang, "run.tail.roles")];
+  const captainMaskEnabled = isRoleSkillMaskEnabled({
+    role: "captain",
+    topology,
+  });
+  const captainSkillSummary = captainMaskEnabled
+    ? formatSkillSummary(
+        resolveRoleAllowedSkills({
+          role: "captain",
+          roleSkillMask: state.roleSkillMask,
+          topology,
+        }),
+      )
+    : formatSkillSummary(["*"]);
+  const roleSection: string[] = [
+    t(lang, "run.tail.roles"),
+    t(lang, "run.tail.captainSkills", { skills: captainSkillSummary }),
+  ];
   if (roleLines.length === 0) {
     roleSection.push(t(lang, "run.tail.rolesEmpty"));
   } else {

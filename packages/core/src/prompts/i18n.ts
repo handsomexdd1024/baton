@@ -67,8 +67,9 @@ const zh: PromptDictionary = {
   "run.tail.rolesEmpty": "（拓扑未声明当前模式启用的角色）",
   "run.tail.roleLine":
     "- 角色 {role}：模型 {provider}/{model}；思考 {thinking}；文件权限 {permissions}；命令能力 {bash}；并发上限 {maxConcurrency}；适用场景：{whenToUse}",
-  "run.tail.roleSkills": "；已授权技能：{skills}",
+  "run.tail.roleSkills": "；{skills}",
   "run.tail.skillsUnmasked": "全部（未启用技能遮罩）",
+  "run.tail.captainSkills": "指挥（captain）本次 Run 授权技能：{skills}",
   "run.tail.roleDirective":
     "升级或高风险任务：直接通过 orch_tasks(add|reassign) 指向合适角色（如 debugger 处理 CI/合并故障，或启用后的 specialist 承接高风险终审）；L3 重派必须复用原任务 lineage 的物理 worktree 与分支 epoch，不切换档位、不在原位更换模型。",
   "run.tail.yes": "是",
@@ -260,8 +261,9 @@ const en: PromptDictionary = {
   "run.tail.rolesEmpty": "(topology declares no roles enabled for the current mode)",
   "run.tail.roleLine":
     "- Role {role}: model {provider}/{model}; thinking {thinking}; file permission {permissions}; command ability {bash}; max concurrency {maxConcurrency}; when to use: {whenToUse}",
-  "run.tail.roleSkills": "; authorized skills: {skills}",
+  "run.tail.roleSkills": "; {skills}",
   "run.tail.skillsUnmasked": "all (skill mask disabled)",
+  "run.tail.captainSkills": "Conductor (captain) authorized skills for this run: {skills}",
   "run.tail.roleDirective":
     "Escalated or high-risk tasks: use orch_tasks(add|reassign) to target the appropriate role directly (for example debugger for CI/merge failures, or an enabled specialist for high-risk final review); in L3 reassignments must reuse the original task lineage's physical worktree and branch epoch — no tier switching and no in-place model replacement.",
   "run.tail.yes": "yes",
