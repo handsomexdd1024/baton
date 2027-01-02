@@ -4,16 +4,21 @@ import { useTranslation } from "@getpaseo/plugin/client";
 import { ScrollView } from "@getpaseo/plugin/client/ui";
 import {
   resolveEffectiveReviewPolicy,
+  teamDisplayName,
+  teamKey,
   validateReviewPolicyForTopology,
   type ReviewPolicy,
 } from "../../shared/contracts.js";
 import type {
   ClosedRunDigest,
+  DiscoveredSkillSummary,
   HostAgentProfileSummary,
   HumanGate,
   LogicalTeamSummary,
   SelectableEscalatorMode,
   StandbyCaptainInfo,
+  WorkspaceRoleSkillOverrides,
+  WorkspaceRoleSkills,
 } from "../../shared/ui-contracts.js";
 import { messages } from "../i18n.js";
 import { resolveLaunchRolePreset, ROLE_PRESET_MODES } from "../role-presets.js";
@@ -31,9 +36,32 @@ import {
 } from "../ui-kit.js";
 
 const workspaceReviewPolicyMemoryCache = new Map<string, ReviewPolicy>();
+const workspaceRoleSkillMemoryCache = new Map<string, WorkspaceRoleSkills>();
 
 function reviewPolicyStorageKey(workspaceId: string, teamId: string): string {
   return `${workspaceId}::${teamId}`;
+}
+
+function readLocalWorkspaceRoleSkills(
+  workspaceId: string | undefined,
+  teamId: string,
+): WorkspaceRoleSkills | null {
+  if (!workspaceId || !teamId) return null;
+  return workspaceRoleSkillMemoryCache.get(reviewPolicyStorageKey(workspaceId, teamId)) ?? null;
+}
+
+function writeLocalWorkspaceRoleSkills(
+  workspaceId: string | undefined,
+  teamId: string,
+  roleSkills: WorkspaceRoleSkills | null,
+): void {
+  if (!workspaceId || !teamId) return;
+  const key = reviewPolicyStorageKey(workspaceId, teamId);
+  if (roleSkills === null) {
+    workspaceRoleSkillMemoryCache.delete(key);
+  } else {
+    workspaceRoleSkillMemoryCache.set(key, roleSkills);
+  }
 }
 
 function readLocalWorkspaceReviewPolicy(
@@ -83,6 +111,8 @@ export interface LaunchWizardCardProps {
   readonly initialTeamId?: string;
   readonly initialMode?: SelectableEscalatorMode;
   readonly workspaceReviewPolicyOverrides?: Readonly<Record<string, ReviewPolicy>>;
+  readonly workspaceRepoSkills?: ReadonlyArray<DiscoveredSkillSummary>;
+  readonly workspaceRoleSkillOverrides?: Readonly<WorkspaceRoleSkillOverrides>;
   readonly recentClosedRuns?: ReadonlyArray<ClosedRunDigest>;
   readonly launching?: boolean;
   readonly errorMessage?: string | null;
@@ -93,10 +123,15 @@ export interface LaunchWizardCardProps {
     enabledRoles?: ReadonlyArray<string>;
     captainProfileId?: string;
     reviewPolicy?: ReviewPolicy;
+    workspaceRoleSkills?: WorkspaceRoleSkills;
   }) => void | Promise<unknown>;
   readonly onSaveWorkspaceReviewPolicyOverride?: (
     teamId: string,
     policy: ReviewPolicy | null,
+  ) => void | Promise<unknown>;
+  readonly onSaveWorkspaceRoleSkillOverride?: (
+    teamId: string,
+    roleSkills: WorkspaceRoleSkills | null,
   ) => void | Promise<unknown>;
   readonly onOpenStandbyCaptain?: (agentId: string) => void;
   readonly onOpenGlobalTeams?: () => void;
@@ -113,11 +148,14 @@ export function LaunchWizardCard({
   initialTeamId,
   initialMode,
   workspaceReviewPolicyOverrides,
+  workspaceRepoSkills = [],
+  workspaceRoleSkillOverrides,
   recentClosedRuns = [],
   launching = false,
   errorMessage = null,
   onLaunch,
   onSaveWorkspaceReviewPolicyOverride,
+  onSaveWorkspaceRoleSkillOverride,
   onOpenStandbyCaptain,
   onOpenGlobalTeams,
   onOpenClosedRun,
@@ -144,8 +182,12 @@ export function LaunchWizardCard({
   );
   const [gateTouched, setGateTouched] = useState(false);
   const [reviewPolicyExpanded, setReviewPolicyExpanded] = useState(false);
+  const [repoSkillsOpen, setRepoSkillsOpen] = useState(false);
   const [localReviewPolicyOverrides, setLocalReviewPolicyOverrides] = useState<
     Record<string, ReviewPolicy | null>
+  >({});
+  const [localRoleSkillOverrides, setLocalRoleSkillOverrides] = useState<
+    Record<string, WorkspaceRoleSkills | null>
   >({});
   const stackTiers = compact || (containerWidth !== null && containerWidth < 520);
 
@@ -319,6 +361,69 @@ export function LaunchWizardCard({
     writeLocalWorkspaceReviewPolicy(workspaceId, effectiveTeamId, null);
     void onSaveWorkspaceReviewPolicyOverride?.(effectiveTeamId, null);
   };
+  const storedWorkspaceRoleSkills = useMemo<WorkspaceRoleSkills>(() => {
+    if (!effectiveTeamId) return {};
+    if (
+      Object.prototype.hasOwnProperty.call(
+        localRoleSkillOverrides,
+        effectiveTeamId,
+      )
+    ) {
+      return localRoleSkillOverrides[effectiveTeamId] ?? {};
+    }
+    const serverOverride = workspaceRoleSkillOverrides?.[effectiveTeamId];
+    if (serverOverride) return serverOverride;
+    return readLocalWorkspaceRoleSkills(workspaceId, effectiveTeamId) ?? {};
+  }, [
+    effectiveTeamId,
+    localRoleSkillOverrides,
+    workspaceRoleSkillOverrides,
+    workspaceId,
+  ]);
+  const hasWorkspaceRoleSkillOverride = useMemo(
+    () =>
+      Object.values(storedWorkspaceRoleSkills).some(
+        (skillIds) => Array.isArray(skillIds) && skillIds.length > 0,
+      ),
+    [storedWorkspaceRoleSkills],
+  );
+  const handleToggleWorkspaceRoleSkill = (
+    roleKey: string,
+    skillId: string,
+  ) => {
+    if (!effectiveTeamId) return;
+    const next: WorkspaceRoleSkills = { ...storedWorkspaceRoleSkills };
+    const current = Array.isArray(next[roleKey]) ? [...next[roleKey]] : [];
+    const nextList = current.includes(skillId)
+      ? current.filter((id) => id !== skillId)
+      : [...current, skillId];
+    if (nextList.length > 0) {
+      next[roleKey] = nextList;
+    } else {
+      delete next[roleKey];
+    }
+    const overrideValue =
+      Object.keys(next).length > 0 ? next : null;
+    setLocalRoleSkillOverrides((prev) => ({
+      ...prev,
+      [effectiveTeamId]: overrideValue,
+    }));
+    writeLocalWorkspaceRoleSkills(workspaceId, effectiveTeamId, overrideValue);
+    void onSaveWorkspaceRoleSkillOverride?.(effectiveTeamId, overrideValue);
+  };
+  const handleResetWorkspaceRoleSkills = () => {
+    if (!effectiveTeamId) return;
+    setLocalRoleSkillOverrides((prev) => ({
+      ...prev,
+      [effectiveTeamId]: null,
+    }));
+    writeLocalWorkspaceRoleSkills(workspaceId, effectiveTeamId, null);
+    void onSaveWorkspaceRoleSkillOverride?.(effectiveTeamId, null);
+  };
+  const repoSkillRoles: Array<{ readonly key: string; readonly label: string }> = [
+    { key: "captain", label: t("wizard.repoSkillsCaptain") },
+    ...selectedTeamRoles.map((role) => ({ key: role.id, label: role.id })),
+  ];
   const selectedProfile =
     selectedProfileId.length > 0
       ? (profiles.find((profile) => profile.id === selectedProfileId) ?? null)
@@ -430,9 +535,16 @@ export function LaunchWizardCard({
     ) : null;
 
   if (standbyCaptain && !showWizardOverride) {
+    const rawStandbyTeam = standbyCaptain.teamName?.trim() ?? "";
+    const matchedStandbyTeam = rawStandbyTeam
+      ? teams.find(
+          (team) =>
+            teamKey(team) === rawStandbyTeam || team.name === rawStandbyTeam,
+        )
+      : undefined;
     const standbyTeamName =
-      standbyCaptain.teamName ||
-      selectedTeam?.name ||
+      (matchedStandbyTeam ? teamDisplayName(matchedStandbyTeam) : rawStandbyTeam) ||
+      (selectedTeam ? teamDisplayName(selectedTeam) : "") ||
       t("wizard.standbyDefaultTeam");
     const standbyMode: SelectableEscalatorMode =
       standbyCaptain.mode ?? selectedMode;
@@ -736,7 +848,7 @@ export function LaunchWizardCard({
               fontWeight: "500",
             }}
           >
-            {selectedTeam ? selectedTeam.name : t("wizard.noTeams")}
+            {selectedTeam ? teamDisplayName(selectedTeam) : t("wizard.noTeams")}
           </Text>
           <Text style={{ color: mutedOnSurface2, fontSize: theme.fontSize?.sm ?? 12 }}>
             {teamPickerOpen ? t("common.collapse") : t("common.expand")}
@@ -757,7 +869,7 @@ export function LaunchWizardCard({
                   key={team.id}
                   testID={`orch-wizard-team-option-${team.id}`}
                   accessibilityRole="button"
-                  accessibilityLabel={team.name}
+                  accessibilityLabel={teamDisplayName(team)}
                   accessibilityState={{ selected: active }}
                   aria-pressed={active}
                   onPress={() => {
@@ -799,7 +911,7 @@ export function LaunchWizardCard({
                       fontWeight: active ? "700" : "500",
                     }}
                   >
-                    {team.name}
+                    {teamDisplayName(team)}
                   </Text>
                   {team.description ? (
                     <Text
@@ -1421,6 +1533,207 @@ export function LaunchWizardCard({
         </View>
       ) : null}
 
+      {workspaceRepoSkills.length > 0 ? (
+        <View
+          testID="orch-wizard-repo-skills"
+          style={{
+            gap: 8,
+            padding: 10,
+            borderRadius: 8,
+            borderWidth: 1,
+            borderColor: theme.colors.border,
+            backgroundColor: theme.colors.surface2,
+          }}
+        >
+          <View
+            style={{
+              flexDirection: "row",
+              flexWrap: "wrap",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 6,
+            }}
+          >
+            <Pressable
+              testID="orch-wizard-repo-skills-toggle"
+              accessibilityRole="button"
+              accessibilityLabel={t("wizard.repoSkillsToggleA11y")}
+              accessibilityState={{ expanded: repoSkillsOpen }}
+              onPress={() => setRepoSkillsOpen((open) => !open)}
+              style={{
+                minHeight: 36,
+                flex: 1,
+                minWidth: 0,
+                flexDirection: "row",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: 6,
+              }}
+            >
+              <Text
+                style={{
+                  color: theme.colors.foreground,
+                  fontSize: theme.fontSize?.sm ?? 12,
+                  fontWeight: "600",
+                  flexShrink: 1,
+                }}
+              >
+                {t("wizard.repoSkillsToggle", {
+                  count: workspaceRepoSkills.length,
+                })}
+              </Text>
+              <Text
+                style={{
+                  color: mutedOnSurface2,
+                  fontSize: theme.fontSize?.sm ?? 12,
+                }}
+              >
+                {repoSkillsOpen ? t("common.collapse") : t("common.expand")}
+              </Text>
+            </Pressable>
+            {hasWorkspaceRoleSkillOverride ? (
+              <Pressable
+                testID="orch-wizard-repo-skills-reset"
+                accessibilityRole="button"
+                accessibilityLabel={t("wizard.repoSkillsResetA11y")}
+                onPress={handleResetWorkspaceRoleSkills}
+                style={({ pressed }) => ({
+                  minHeight: 36,
+                  paddingHorizontal: 8,
+                  paddingVertical: 4,
+                  borderRadius: 6,
+                  borderWidth: 1,
+                  borderColor: theme.colors.border,
+                  backgroundColor: theme.colors.surface1,
+                  justifyContent: "center",
+                  opacity: pressed ? 0.8 : 1,
+                })}
+              >
+                <Text
+                  style={{
+                    color: mutedOnSurface2,
+                    fontSize: theme.fontSize?.sm ?? 12,
+                    fontWeight: "600",
+                  }}
+                >
+                  {t("wizard.repoSkillsReset")}
+                </Text>
+              </Pressable>
+            ) : null}
+          </View>
+          {repoSkillsOpen ? (
+            <View testID="orch-wizard-repo-skills-panel" style={{ gap: 8, minWidth: 0 }}>
+              <Text
+                style={{
+                  color: mutedOnSurface2,
+                  fontSize: theme.fontSize?.sm ?? 12,
+                  lineHeight: (theme.fontSize?.sm ?? 12) * 1.35,
+                  flexShrink: 1,
+                }}
+              >
+                {t("wizard.repoSkillsHint")}
+              </Text>
+              {repoSkillRoles.map(({ key, label }) => {
+                const mounted = storedWorkspaceRoleSkills[key] ?? [];
+                return (
+                  <View
+                    key={key}
+                    testID={`orch-wizard-repo-skills-role-${key}`}
+                    style={{ gap: 4, minWidth: 0 }}
+                  >
+                    <Text
+                      style={{
+                        color: theme.colors.foreground,
+                        fontSize: theme.fontSize?.sm ?? 12,
+                        fontWeight: "600",
+                        flexShrink: 1,
+                      }}
+                    >
+                      {label}
+                    </Text>
+                    <View
+                      style={{
+                        flexDirection: "row",
+                        flexWrap: "wrap",
+                        gap: 6,
+                        minWidth: 0,
+                      }}
+                    >
+                      {workspaceRepoSkills.map((skill) => {
+                        const active = mounted.includes(skill.id);
+                        const foreground = resolveReadableTextOnSurface(
+                          active
+                            ? theme.colors.accent
+                            : theme.colors.foreground,
+                          active
+                            ? theme.colors.surface2
+                            : theme.colors.surface0,
+                          { fallback: theme.colors.foreground },
+                        );
+                        return (
+                          <Pressable
+                            key={skill.id}
+                            testID={`orch-wizard-repo-skill-${key}-${skill.id}`}
+                            accessibilityRole="checkbox"
+                            accessibilityLabel={t(
+                              "wizard.repoSkillsSkillA11y",
+                              { role: label, name: skill.name },
+                            )}
+                            accessibilityState={{ checked: active }}
+                            onPress={() =>
+                              handleToggleWorkspaceRoleSkill(key, skill.id)
+                            }
+                            style={({ pressed }) => ({
+                              minHeight: 36,
+                              maxWidth: "100%",
+                              minWidth: 0,
+                              flexShrink: 1,
+                              flexDirection: "row",
+                              alignItems: "center",
+                              gap: 4,
+                              paddingHorizontal: 8,
+                              paddingVertical: 4,
+                              borderRadius: 999,
+                              borderWidth: 1,
+                              borderColor: active
+                                ? theme.colors.accent
+                                : theme.colors.border,
+                              backgroundColor: active
+                                ? theme.colors.surface2
+                                : theme.colors.surface0,
+                              opacity: pressed ? 0.8 : 1,
+                            })}
+                          >
+                            <Text
+                              style={{
+                                color: foreground,
+                                fontSize: theme.fontSize?.sm ?? 12,
+                                fontWeight: active ? "700" : "500",
+                                flexShrink: 1,
+                              }}
+                            >
+                              {`${active ? "✓ " : ""}${skill.name}`}
+                            </Text>
+                            <Text
+                              style={{
+                                color: mutedOnSurface2,
+                                fontSize: theme.fontSize?.sm ?? 12,
+                              }}
+                            >
+                              {t("teamWorkbench.skillsScopeRepo")}
+                            </Text>
+                          </Pressable>
+                        );
+                      })}
+                    </View>
+                  </View>
+                );
+              })}
+            </View>
+          ) : null}
+        </View>
+      ) : null}
+
       <View
         style={{
           flexDirection: compact ? "column" : "row",
@@ -1444,6 +1757,7 @@ export function LaunchWizardCard({
               ...(effectiveProfileId
                 ? { captainProfileId: effectiveProfileId }
                 : {}),
+              workspaceRoleSkills: storedWorkspaceRoleSkills,
             });
           }}
           style={({ pressed }) => ({

@@ -26,6 +26,7 @@ import {
   validateTeamName,
   type HumanGate,
   type RunMode,
+  teamDisplayName,
   type TeamNameValidationError,
   type TeamTopology,
 } from "../../shared/contracts.js";
@@ -297,7 +298,9 @@ export function CaptainTeamSelect({ theme }: PluginComposerItemProps) {
           ? teamKey(teams[0])
           : OFF_VALUE
     : OFF_VALUE;
-  const currentDisplayName = currentTeam?.name ?? currentValue;
+  const currentDisplayName = currentTeam
+    ? teamDisplayName(currentTeam)
+    : currentValue;
 
   const clearEditing = () => {
     editingKeyRef.current = null;
@@ -319,7 +322,7 @@ export function CaptainTeamSelect({ theme }: PluginComposerItemProps) {
     }
     cancelOnBlurRef.current = false;
     setRenameError(null);
-    setDraftName(team.name);
+    setDraftName(teamDisplayName(team));
     editingKeyRef.current = key;
     setEditingKey(key);
   };
@@ -616,10 +619,10 @@ export function CaptainTeamSelect({ theme }: PluginComposerItemProps) {
                 <ChoiceRow
                   key={key}
                   theme={theme}
-                  label={team.name}
+                  label={teamDisplayName(team)}
                   description={`${modeShort(team.defaultMode)} · ${gateShort(team.defaultGate)}${team.description ? ` · ${team.description.slice(0, 60)}` : ""}${usingDefaultTemplates ? ` · ${t("composer.defaultTemplates")}` : ""}`}
                   selected={enabled && currentValue === key}
-                  testID={`captain-team-${team.name}`}
+                  testID={`captain-team-${teamDisplayName(team)}`}
                   editable={!templatesReadOnly}
                   editing={isEditing}
                   renameHint={

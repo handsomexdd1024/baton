@@ -1,13 +1,18 @@
 import { useState } from "react";
+import { useQuery } from "@tanstack/react-query";
 import { Pressable, Text, View } from "react-native";
 import { Modal } from "@getpaseo/plugin/client/ui";
-import { useTranslation } from "@getpaseo/plugin/client";
+import { useRpc, useTranslation } from "@getpaseo/plugin/client";
 import {
   isTerminalRunStatus,
   resolveEffectiveReviewPolicy,
+  teamDisplayName,
+  teamKey,
   validateReviewPolicyForTopology,
   type ReviewPolicy,
 } from "../../shared/contracts.js";
+import { orchTeamsReadRpc } from "../../shared/rpc.js";
+import { teamsKey } from "../query-keys.js";
 import type { CompactTeamHeaderProps } from "../../shared/ui-contracts.js";
 import { ConfirmModal } from "../components/ConfirmModal.js";
 import { ReviewPolicyEditor } from "./ReviewPolicyEditor.js";
@@ -63,6 +68,12 @@ export function CompactTeamHeader({
   aheadCommits = 0,
 }: CompactTeamHeaderViewProps) {
   const { t } = useTranslation(messages);
+  const readTeams = useRpc(orchTeamsReadRpc);
+  const teamsQuery = useQuery({
+    queryKey: teamsKey(),
+    queryFn: () => readTeams({}),
+    staleTime: 30_000,
+  });
   const compact = layout.compact;
   const [menuOpen, setMenuOpen] = useState(false);
   const [closeConfirmOpen, setCloseConfirmOpen] = useState(false);
@@ -97,6 +108,16 @@ export function CompactTeamHeader({
     platform:
       (layout as { platform?: "ios" | "android" | "web" }).platform ?? "web",
   } as const;
+  const resolveTeamDisplay = (rawName: string): string => {
+    const match = (teamsQuery.data?.teams ?? []).find(
+      (team) => teamKey(team) === rawName || team.name === rawName,
+    );
+    return match ? teamDisplayName(match) : rawName;
+  };
+  const headerDisplayName =
+    activeRun.displayName && activeRun.displayName !== activeRun.teamName
+      ? activeRun.displayName
+      : (resolveTeamDisplay(activeRun.teamName) ?? activeRun.teamName);
   const runIsTerminal = isTerminalRunStatus(activeRun.status);
   const showClose = !runIsTerminal && onCloseRun !== undefined;
   const supportsReviewPolicy =
@@ -224,7 +245,7 @@ export function CompactTeamHeader({
             fontWeight: "700",
           }}
         >
-          {activeRun.displayName || activeRun.teamName}
+          {headerDisplayName}
         </Text>
         <Text
           testID="orch-header-progress-count"
@@ -463,7 +484,7 @@ export function CompactTeamHeader({
               : t("header.closeRunConfirmMessage")
           }
           detailLines={[
-            `${activeRun.displayName || activeRun.teamName} (${activeRun.runId})`,
+            `${headerDisplayName} (${activeRun.runId})`,
             ...(activeTaskCount > 0
               ? [t("header.closeInFlightWarning", { count: activeTaskCount })]
               : []),

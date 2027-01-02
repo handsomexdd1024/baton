@@ -47,7 +47,7 @@ import {
 import { ActivityView } from "../command-center/ActivityView.js";
 import { formatOrchEvent } from "../hooks/useOrchestratorState.js";
 import type { ActivitySeverity, ActivityTimelineItem } from "../../shared/ui-contracts.js";
-import { teamKey, type HumanGate, type OrchEvent, type RunMode } from "../../shared/contracts.js";
+import { teamDisplayName, teamKey, type HumanGate, type OrchEvent, type RunMode } from "../../shared/contracts.js";
 
 type FilterId = "all" | "active" | "paused" | "review" | "closed";
 
@@ -305,6 +305,18 @@ export function RunsScreen({ theme, layout, params, navigation }: PluginScreenPr
   const selectedTeam = teams.find(
     (team) => effectiveTeamName !== null && teamMatches(team, effectiveTeamName),
   );
+  const resolveTeamDisplayName = (rawName: string): string => {
+    const match = teams.find((team) => teamMatches(team, rawName));
+    return match ? teamDisplayName(match) : rawName;
+  };
+  const resolveRunTeamName = (run: RunSummary): string =>
+    resolveTeamDisplayName(run.teamName);
+  const resolveRunDisplayName = (run: RunSummary): string => {
+    if (run.displayName && run.displayName !== run.teamName) {
+      return run.displayName;
+    }
+    return resolveRunTeamName(run);
+  };
   const effectiveMode = captainModeOverride ?? selectedTeam?.defaultMode ?? "contract";
   const effectiveGate = captainGateOverride ?? selectedTeam?.defaultGate ?? "brief-confirm";
   const captainInput = (): CaptainCreateInput => ({
@@ -598,14 +610,14 @@ export function RunsScreen({ theme, layout, params, navigation }: PluginScreenPr
                 key={teamKey(team)}
                 theme={theme}
                 layout={layout}
-                label={team.name}
+                label={teamDisplayName(team)}
                 selected={teamKey(team) === effectiveTeamName}
                 onPress={() => {
                   setCaptainTeamName(teamKey(team));
                   setCaptainModeOverride(null);
                   setCaptainGateOverride(null);
                 }}
-                testID={`captain-team-${team.name}`}
+                testID={`captain-team-${teamDisplayName(team)}`}
               />
             ))}
           </View>
@@ -751,11 +763,11 @@ export function RunsScreen({ theme, layout, params, navigation }: PluginScreenPr
             <View style={rowBetween}>
               <View style={fill}>
                 <Text style={title} testID={`run-title-${run.runId}`}>
-                  {run.displayName || run.teamName}
+                  {resolveRunDisplayName(run)}
                 </Text>
                 <Text style={small}>
-                  {run.displayName && run.displayName !== run.teamName
-                    ? `${run.teamName} · ${run.runId}`
+                  {resolveRunDisplayName(run) !== resolveRunTeamName(run)
+                    ? `${resolveRunTeamName(run)} · ${run.runId}`
                     : run.runId}
                 </Text>
               </View>
@@ -1053,17 +1065,17 @@ export function RunsScreen({ theme, layout, params, navigation }: PluginScreenPr
             confirmAction.kind === "close"
               ? confirmAction.force
                 ? [
-                    `${confirmAction.run.displayName || confirmAction.run.teamName} (${confirmAction.run.runId})`,
+                    `${resolveRunDisplayName(confirmAction.run)} (${confirmAction.run.runId})`,
                     t("runsScreen.confirmForceCloseWarningDetail"),
                     `${t("runs.labelMembers")}: ${t("runs.membersValue", { active: confirmAction.run.activeMemberCount, pending: confirmAction.run.pendingApprovalCount })}`,
                   ]
                 : [
-                    `${confirmAction.run.displayName || confirmAction.run.teamName} (${confirmAction.run.runId})`,
+                    `${resolveRunDisplayName(confirmAction.run)} (${confirmAction.run.runId})`,
                     `${t("runs.labelMembers")}: ${t("runs.membersValue", { active: confirmAction.run.activeMemberCount, pending: confirmAction.run.pendingApprovalCount })}`,
                   ]
               : confirmAction.kind === "gc_run"
                 ? [
-                    `${confirmAction.run.displayName || confirmAction.run.teamName} (${confirmAction.run.runId})`,
+                    `${resolveRunDisplayName(confirmAction.run)} (${confirmAction.run.runId})`,
                   ]
                 : undefined
           }

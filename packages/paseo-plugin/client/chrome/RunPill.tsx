@@ -18,8 +18,10 @@ import {
   orchRunControlRpc,
   orchRunDetailRpc,
   orchRunsListRpc,
+  orchTeamsReadRpc,
   RunSummarySchema,
 } from "../../shared/rpc.js";
+import { teamDisplayName, teamKey } from "../../shared/contracts.js";
 import type {
   ApprovalKind,
   ApprovalRequest,
@@ -57,6 +59,7 @@ import {
   runDetailKey,
   runsListKey,
   selectPreferredWorkspaceRun,
+  teamsKey,
   useWorkspaceRoots,
 } from "../query-keys.js";
 
@@ -299,6 +302,23 @@ function useWorkspaceStandbyCaptain(
   return resolution.captain;
 }
 
+function useTeamDisplayResolver(): (rawName: string | undefined) => string | undefined {
+  const readTeams = useRpc(orchTeamsReadRpc);
+  const teamsQuery = useQuery({
+    queryKey: teamsKey(),
+    queryFn: () => readTeams({}),
+    staleTime: 30_000,
+  });
+  const teams = teamsQuery.data?.teams ?? [];
+  return (rawName) => {
+    if (!rawName) return rawName;
+    const match = teams.find(
+      (team) => teamKey(team) === rawName || team.name === rawName,
+    );
+    return match ? teamDisplayName(match) : rawName;
+  };
+}
+
 function RunPillView({
   workspaceId,
   agentId,
@@ -307,6 +327,7 @@ function RunPillView({
   popover,
 }: RunPillViewProps) {
   const { t } = useTranslation(messages);
+  const resolveTeamDisplay = useTeamDisplayResolver();
   const { run } = useWorkspaceRun(workspaceId);
   const hasActiveRun =
     run !== undefined && run.status !== "closed" && run.status !== "aborted";
@@ -341,8 +362,9 @@ function RunPillView({
             ? "L3"
             : "L0";
     const standbyLabel = t("standby.pillCompact", { tier: tierCode });
-    const standbyTitle = standbyCaptain.teamName
-      ? t("standby.pillLabel", { team: standbyCaptain.teamName, tier: standbyTier })
+    const standbyTeamDisplay = resolveTeamDisplay(standbyCaptain.teamName);
+    const standbyTitle = standbyTeamDisplay
+      ? t("standby.pillLabel", { team: standbyTeamDisplay, tier: standbyTier })
       : t("standby.pillLabelNoTeam", { tier: standbyTier });
     const popoverComponent: ComponentType<PluginComposerPillPopoverProps> =
       popover ??
@@ -412,7 +434,8 @@ function RunPillView({
     );
   }
   const label = `${attention ? "● " : ""}${parts.join(" · ")}`;
-  const title = `${t("pills.runLabel", { status: currentStatusLabel })} · ${run.runId} · ${run.teamName} · ${lockedModeLabel} · ${strategyLabel}`;
+  const runTeamDisplay = resolveTeamDisplay(run.teamName) ?? run.teamName;
+  const title = `${t("pills.runLabel", { status: currentStatusLabel })} · ${run.runId} · ${runTeamDisplay} · ${lockedModeLabel} · ${strategyLabel}`;
   const a11yLabel = `${t("pills.runA11y", { status: currentStatusLabel })} · ${lockedModeLabel}`;
 
   const popoverComponent: ComponentType<PluginComposerPillPopoverProps> =
@@ -534,6 +557,7 @@ export function CaptainStandbyFooterView({
   workspaceIdOverride,
 }: CaptainStandbyFooterViewProps) {
   const { t } = useTranslation(messages);
+  const resolveTeamDisplay = useTeamDisplayResolver();
   const readRuns = useRpc(orchRunsListRpc);
   const [cachedMatchState, setCachedMatchState] = useState(() =>
     findStandbyCaptainByAgentId(agentId),
@@ -703,7 +727,9 @@ export function CaptainStandbyFooterView({
 
   const compact = layout.compact;
   const tier = modeLabel(t, (effectiveCaptain.mode ?? "contract") as SelectableEscalatorMode);
-  const team = effectiveCaptain.teamName ?? t("wizard.standbyDefaultTeam");
+  const team =
+    resolveTeamDisplay(effectiveCaptain.teamName) ??
+    t("wizard.standbyDefaultTeam");
   const titleText = t("standby.footerTitle", { team, tier });
   const accentText = resolveReadableTextOnSurface(theme.colors.accent, theme.colors.surface1);
   const openBtnFg = resolveSolidButtonForeground(
@@ -844,6 +870,7 @@ export function RunPillPopover({
   actions,
 }: PluginComposerPillPopoverProps & { actions?: RunPillActions }) {
   const { t } = useTranslation(messages);
+  const resolveTeamDisplay = useTeamDisplayResolver();
   const tr = t as unknown as (
     key: string,
     vars?: Readonly<Record<string, string | number>>,
@@ -881,8 +908,15 @@ export function RunPillPopover({
   const closed = status === "closed" || status === "aborted";
   const mode = detail?.mode ?? run?.mode ?? "none";
   const tierCode = tierCodeForMode(mode);
+  const rawPopoverTeamName = detail?.teamName ?? run?.teamName;
+  const resolvedPopoverTeamName =
+    resolveTeamDisplay(rawPopoverTeamName) ?? rawPopoverTeamName;
+  const rawPopoverDisplayName = detail?.displayName || run?.displayName;
   const displayTitle =
-    detail?.displayName || run?.displayName || run?.teamName || t("pill.run");
+    rawPopoverDisplayName &&
+    rawPopoverDisplayName !== rawPopoverTeamName
+      ? rawPopoverDisplayName
+      : resolvedPopoverTeamName || t("pill.run");
   const wakePaused = detail?.captainWakePaused === true;
   const tasksList = detail ? Object.values(detail.tasks) : [];
 

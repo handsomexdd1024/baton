@@ -222,6 +222,8 @@ export function OrchestratorPanel({
             initialTeamId={vm.workspaceTeam?.logicalTeamId}
             initialMode={vm.workspaceTeam?.defaultMode}
             workspaceReviewPolicyOverrides={state.workspaceReviewPolicyOverrides}
+            workspaceRepoSkills={state.workspaceRepoSkills}
+            workspaceRoleSkillOverrides={state.workspaceRoleSkillOverrides}
             recentClosedRuns={vm.recentClosedRuns}
             launching={state.launching}
             errorMessage={state.actionError?.scope === "wizard" ? state.actionError.message : null}
@@ -232,6 +234,7 @@ export function OrchestratorPanel({
               }
             }}
             onSaveWorkspaceReviewPolicyOverride={state.saveWorkspaceReviewPolicyOverride}
+            onSaveWorkspaceRoleSkillOverride={state.saveWorkspaceRoleSkillOverride}
             onOpenStandbyCaptain={
               navigation
                 ? (agentId) => {

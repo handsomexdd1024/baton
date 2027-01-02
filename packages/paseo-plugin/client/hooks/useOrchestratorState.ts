@@ -8,6 +8,7 @@ import {
 import type { PluginWorkspaceSnapshot } from "@getpaseo/plugin";
 import {
   isTerminalRunStatus,
+  teamDisplayName,
   teamKey,
   type HumanGate,
   type MergeQueueEntry,
@@ -29,6 +30,7 @@ import {
   orchRunControlRpc,
   orchRunDetailRpc,
   orchRunsListRpc,
+  orchSkillsListRpc,
   orchTaskActionRpc,
   orchTeamsReadRpc,
   orchWorkspaceTeamReadRpc,
@@ -48,6 +50,7 @@ import {
   type CloseRunOutcome,
   type ClosedRunDigest,
   type DeliverErrorState,
+  type DiscoveredSkillSummary,
   type HostAgentProfileSummary,
   type LogicalTeamSummary,
   type MemberCardItem,
@@ -67,6 +70,8 @@ import {
   type TaskCardItem,
   type UpdateReviewPolicyOutcome,
   type WorkspaceBindingDraft,
+  type WorkspaceRoleSkillOverrides,
+  type WorkspaceRoleSkills,
 } from "../../shared/ui-contracts.js";
 import { messages, resolveUiLocale, tKey } from "../i18n.js";
 import {
@@ -78,6 +83,7 @@ import {
   runsListKey,
   selectPreferredWorkspaceRun,
   sharedNoteKey,
+  skillsKey,
   teamsKey,
   useRunEventsLive,
   useWorkspaceRoots,
@@ -656,7 +662,7 @@ function buildTeamSummary(topology: TeamTopology): LogicalTeamSummary {
   const roleIds = topology.roles.map((role) => role.id);
   return {
     id: teamKey(topology),
-    name: topology.name,
+    name: teamDisplayName(topology),
     description: topology.description,
     defaultMode: toSelectableEscalatorMode(topology.defaultMode),
     defaultGate: topology.defaultGate,
@@ -667,6 +673,7 @@ function buildTeamSummary(topology: TeamTopology): LogicalTeamSummary {
     ...(typeof topology.skillMaskEnabled === "boolean"
       ? { skillMaskEnabled: topology.skillMaskEnabled }
       : {}),
+    ...(topology.captainSkills ? { captainSkills: topology.captainSkills } : {}),
     roleIds,
     // Pass through flat TeamRole values untouched (no legacy tier/profile reshaping).
     roles: topology.roles,
@@ -1237,11 +1244,18 @@ export interface UseOrchestratorStateResult {
     enabledRoles?: ReadonlyArray<string>;
     captainProfileId?: string;
     reviewPolicy?: ReviewPolicy;
+    workspaceRoleSkills?: WorkspaceRoleSkills;
   }) => Promise<string | null>;
   readonly workspaceReviewPolicyOverrides: Readonly<Record<string, ReviewPolicy>>;
   readonly saveWorkspaceReviewPolicyOverride: (
     teamId: string,
     policy: ReviewPolicy | null,
+  ) => Promise<void>;
+  readonly workspaceRepoSkills: ReadonlyArray<DiscoveredSkillSummary>;
+  readonly workspaceRoleSkillOverrides: Readonly<WorkspaceRoleSkillOverrides>;
+  readonly saveWorkspaceRoleSkillOverride: (
+    teamId: string,
+    roleSkills: WorkspaceRoleSkills | null,
   ) => Promise<void>;
   readonly setReviewPolicy: (
     reviewPolicy: ReviewPolicy,
@@ -1323,6 +1337,7 @@ export function useOrchestratorState({
   const readTeams = useRpc(orchTeamsReadRpc);
   const readCatalog = useRpc(orchCatalogRpc);
   const readLogs = useRpc(orchLogsListRpc);
+  const readSkills = useRpc(orchSkillsListRpc);
   const createCaptain = useRpc(orchCaptainCreateRpc);
   const controlRun = useRpc(orchRunControlRpc);
   const taskAction = useRpc(orchTaskActionRpc);
@@ -1381,6 +1396,20 @@ export function useOrchestratorState({
     queryFn: () => readWorkspaceTeam({ workspaceId }),
     enabled: workspaceId.length > 0,
   });
+
+  const workspaceSkillsQuery = useQuery({
+    queryKey: skillsKey(workspaceId),
+    queryFn: () => readSkills({ workspaceId }),
+    enabled: workspaceId.length > 0,
+  });
+
+  const workspaceRepoSkills = useMemo<ReadonlyArray<DiscoveredSkillSummary>>(
+    () =>
+      (workspaceSkillsQuery.data?.skills ?? []).filter(
+        (skill) => skill.scope === "repo",
+      ),
+    [workspaceSkillsQuery.data?.skills],
+  );
 
   const workspaceRuns = useMemo(() => {
     const all = runsQuery.data?.runs ?? [];
@@ -1532,24 +1561,34 @@ export function useOrchestratorState({
     [runState],
   );
 
-  const recentClosedRuns: ReadonlyArray<ClosedRunDigest> = useMemo(
-    () =>
-      workspaceRuns
-        .filter((r) => isTerminalRunStatus(r.status))
-        .sort((a, b) => b.updatedAt - a.updatedAt)
-        .slice(0, 5)
-        .map((r) => ({
+  const recentClosedRuns: ReadonlyArray<ClosedRunDigest> = useMemo(() => {
+    const resolveDisplayTeamName = (rawName: string): string => {
+      const match = rawTopologies.find(
+        (team) => teamKey(team) === rawName || team.name === rawName,
+      );
+      return match ? teamDisplayName(match) : rawName;
+    };
+    return workspaceRuns
+      .filter((r) => isTerminalRunStatus(r.status))
+      .sort((a, b) => b.updatedAt - a.updatedAt)
+      .slice(0, 5)
+      .map((r) => {
+        const teamDisplay = resolveDisplayTeamName(r.teamName);
+        return {
           runId: r.runId,
-          teamName: r.teamName,
-          displayName: r.displayName ?? r.teamName,
+          teamName: teamDisplay,
+          displayName:
+            r.displayName && r.displayName !== r.teamName
+              ? r.displayName
+              : teamDisplay,
           mode: toSelectableEscalatorMode(r.mode),
           gate: r.gate,
           completedTasks: Math.max(0, r.taskCount - r.activeTaskCount),
           totalTasks: r.taskCount,
           updatedAt: r.updatedAt,
-        })),
-    [workspaceRuns],
-  );
+        };
+      });
+  }, [workspaceRuns, rawTopologies]);
 
   const taskGroups = useMemo<OrchestratorPanelViewModel["taskGroups"]>(() => {
     if (!runState) {
@@ -1856,6 +1895,41 @@ export function useOrchestratorState({
     [workspaceTeamQuery.data?.reviewPolicyOverrides],
   );
 
+  const workspaceRoleSkillOverrides = useMemo<
+    Readonly<WorkspaceRoleSkillOverrides>
+  >(
+    () => workspaceTeamQuery.data?.workspaceRoleSkillOverrides ?? {},
+    [workspaceTeamQuery.data?.workspaceRoleSkillOverrides],
+  );
+
+  const saveWorkspaceRoleSkillOverride = useCallback(
+    async (teamId: string, roleSkills: WorkspaceRoleSkills | null) => {
+      if (!workspaceId || !teamId) return;
+      const nextOverrides: Record<string, WorkspaceRoleSkills> = {
+        ...(workspaceTeamQuery.data?.workspaceRoleSkillOverrides ?? {}),
+      };
+      if (roleSkills === null) {
+        delete nextOverrides[teamId];
+      } else {
+        nextOverrides[teamId] = roleSkills;
+      }
+      try {
+        await saveWorkspaceTeam({
+          workspaceId,
+          config: workspaceTeamQuery.data?.config ?? null,
+          revision: workspaceTeamQuery.data?.revision ?? null,
+          workspaceRoleSkillOverrides: nextOverrides,
+        });
+        await queryClient.invalidateQueries({
+          queryKey: workspaceTeamKey(workspaceId),
+        });
+      } catch {
+        // Local persistence in LaunchWizardCard still keeps the preference alive.
+      }
+    },
+    [workspaceId, workspaceTeamQuery.data, saveWorkspaceTeam, queryClient],
+  );
+
   const saveWorkspaceReviewPolicyOverride = useCallback(
     async (teamId: string, policy: ReviewPolicy | null) => {
       if (!workspaceId || !teamId) return;
@@ -1892,6 +1966,7 @@ export function useOrchestratorState({
       enabledRoles?: ReadonlyArray<string>;
       captainProfileId?: string;
       reviewPolicy?: ReviewPolicy;
+      workspaceRoleSkills?: WorkspaceRoleSkills;
     }) => {
       const selectedTeam = availableTeams.find((t) => t.id === input.teamId);
       const gate: HumanGate =
@@ -1908,6 +1983,9 @@ export function useOrchestratorState({
           : {}),
         ...(input.reviewPolicy ? { reviewPolicy: input.reviewPolicy } : {}),
         ...(input.captainProfileId ? { profileId: input.captainProfileId } : {}),
+        ...(input.workspaceRoleSkills
+          ? { workspaceRoleSkills: input.workspaceRoleSkills }
+          : {}),
       });
       const cachedStandby: StandbyCaptainInfo = {
         agentId: created.agentId,
@@ -1939,6 +2017,7 @@ export function useOrchestratorState({
       enabledRoles?: ReadonlyArray<string>;
       captainProfileId?: string;
       reviewPolicy?: ReviewPolicy;
+      workspaceRoleSkills?: WorkspaceRoleSkills;
     }): Promise<string | null> => {
       setActionError(null);
       try {
@@ -2480,6 +2559,9 @@ export function useOrchestratorState({
     readNote,
     workspaceReviewPolicyOverrides,
     saveWorkspaceReviewPolicyOverride,
+    workspaceRepoSkills,
+    workspaceRoleSkillOverrides,
+    saveWorkspaceRoleSkillOverride,
     startCaptain,
     executeNextAction,
     pauseRun,
