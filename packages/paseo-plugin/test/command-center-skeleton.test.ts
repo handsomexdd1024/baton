@@ -2727,3 +2727,214 @@ describe("M2 command-center skeleton component contracts", () => {
     expect(findByTestId(normalTree, "orch-header-close-confirm-modal")).toHaveLength(0);
   });
 });
+
+
+describe("Spec v2 orchestrator panel and hook wiring", () => {
+  it("wires workspaceRepoSkills, workspaceRoleSkillOverrides, save/reset callback, and launch workspaceRoleSkills from OrchestratorPanel into LaunchWizardCard", async () => {
+    const baseInput = makeBaseInput();
+    const delegationTeam = {
+      ...baseInput.availableTeams[0]!,
+      defaultMode: "delegation" as const,
+      defaultGate: "auto" as const,
+    };
+    const viewModel = makeViewModel({
+      activeRun: null,
+      availableTeams: [delegationTeam],
+      workspaceTeam: {
+        ...baseInput.workspaceTeam,
+        defaultMode: "delegation",
+      },
+    });
+    const startCaptain = vi.fn(async () => "cap-agent-1");
+    const saveRoleSkill = vi.fn(async () => undefined);
+    const navigationOpenAgent = vi.fn();
+    const panelProps = {
+      theme,
+      layout: compactLayout,
+      workspaceId: "ws-1",
+      params: {},
+      revision: 1,
+      openScreen: vi.fn(),
+      navigation: { openAgent: navigationOpenAgent },
+    } as never;
+    const baseState = {
+      liveStatus: "connected",
+      liveSubscriber: null,
+      focusedTaskId: null,
+      pendingTaskId: null,
+      pendingMergeItemId: null,
+      launching: false,
+      savingBinding: false,
+      delivering: false,
+      actionError: null,
+      setActiveTab: vi.fn(),
+      setActivityFilter: vi.fn(),
+      inspectActivityForTask: vi.fn(),
+      clearTaskFocus: vi.fn(),
+      clearActionError: vi.fn(),
+      refreshAll: vi.fn(),
+      reloadWorkspaceTeam: vi.fn(),
+      readNote: vi.fn(async () => "note body"),
+      startCaptain,
+      rebindRoleProfile: vi.fn(),
+      executeNextAction: vi.fn(),
+      approveTaskPlan: vi.fn(),
+      resolvePendingApproval: vi.fn(),
+      retryOrUpgradeTask: vi.fn(),
+      reassignTask: vi.fn(async () => undefined),
+      roleOptions: [],
+      cancelTask: vi.fn(),
+      retryMergeItem: vi.fn(),
+      resolveConflictWithIntegrator: vi.fn(),
+      deliverToTargetBranch: vi.fn(),
+      saveWorkspaceReviewPolicyOverride: vi.fn(async () => undefined),
+      saveWorkspaceRoleSkillOverride: saveRoleSkill,
+      workspaceReviewPolicyOverrides: {},
+      workspaceRepoSkills: [],
+      workspaceRoleSkillOverrides: {},
+    };
+
+    // 1) No repo skills -> LaunchWizardCard receives an empty repo skill list (zero noise) and the save callback.
+    mockOrchestratorState = { ...baseState, vm: viewModel };
+    let tree = renderStateful(() => OrchestratorPanel(panelProps));
+    let wizardEl = collectElements(tree, (el) => el.type === LaunchWizardCard)[0]!;
+    expect(wizardEl).toBeDefined();
+    expect(wizardEl.props.workspaceRepoSkills).toEqual([]);
+    expect(wizardEl.props.workspaceRoleSkillOverrides).toEqual({});
+    expect(wizardEl.props.onSaveWorkspaceRoleSkillOverride).toBe(saveRoleSkill);
+
+    // 2) Repo skills present -> props carry the repo skills + persisted override, and onLaunch forwards workspaceRoleSkills.
+    const repoSkills = [
+      {
+        id: "repo-a",
+        name: "Repo A",
+        description: "Repo skill A",
+        scope: "repo" as const,
+        files: ["SKILL.md"],
+      },
+      {
+        id: "repo-b",
+        name: "Repo B",
+        description: "Repo skill B",
+        scope: "repo" as const,
+        files: ["SKILL.md"],
+      },
+    ];
+    const overrides = { "default-dev": { engineer: ["repo-b"] } };
+    mockOrchestratorState = {
+      ...baseState,
+      vm: viewModel,
+      workspaceRepoSkills: repoSkills,
+      workspaceRoleSkillOverrides: overrides,
+    };
+    tree = renderStateful(() => OrchestratorPanel(panelProps));
+    wizardEl = collectElements(tree, (el) => el.type === LaunchWizardCard)[0]!;
+    expect(wizardEl.props.workspaceRepoSkills).toEqual(repoSkills);
+    expect(wizardEl.props.workspaceRoleSkillOverrides).toEqual(overrides);
+    expect(wizardEl.props.onSaveWorkspaceRoleSkillOverride).toBe(saveRoleSkill);
+
+    await (
+      wizardEl.props.onLaunch as (input: Record<string, unknown>) => Promise<void>
+    )({
+      teamId: "default-dev",
+      mode: "delegation",
+      workspaceRoleSkills: { captain: ["repo-a"] },
+    });
+    expect(startCaptain).toHaveBeenCalledWith(
+      expect.objectContaining({
+        teamId: "default-dev",
+        mode: "delegation",
+        workspaceRoleSkills: { captain: ["repo-a"] },
+      }),
+    );
+    expect(navigationOpenAgent).toHaveBeenCalledWith({ agentId: "cap-agent-1" });
+  });
+
+  it("filters workspaceRepoSkills to scope=repo and exposes workspaceRoleSkillOverrides from workspace-team data", async () => {
+    const actualHook = await vi.importActual<
+      typeof import("../client/hooks/useOrchestratorState.js")
+    >("../client/hooks/useOrchestratorState.js");
+    const prevQueryImpl = mockQueryImpl.getMockImplementation();
+    mockUseWorkspaceImpl.mockImplementation((_workspaceId, selector) =>
+      selector({
+        projectRootPath: "/repo",
+        directory: "/repo",
+        diffStat: null,
+      }),
+    );
+    const queryBase = {
+      isLoading: false,
+      isPending: false,
+      isError: false,
+      error: null,
+      refetch: async () => undefined,
+    };
+    let skills = [
+      {
+        id: "repo-a",
+        name: "Repo A",
+        description: "Repo skill",
+        scope: "repo",
+        files: ["SKILL.md"],
+      },
+      {
+        id: "global-b",
+        name: "Global B",
+        description: "Global skill",
+        scope: "global",
+        files: [],
+      },
+      {
+        id: "bundled-c",
+        name: "Bundled C",
+        description: "Bundled skill",
+        scope: "bundled",
+        files: [],
+      },
+    ];
+    const workspaceTeamData = {
+      config: null,
+      revision: "rev-7",
+      workspaceRoleSkillOverrides: {
+        "default-dev": { captain: ["repo-a"], engineer: ["repo-b"] },
+      },
+    };
+    mockQueryImpl.mockImplementation((opts) => {
+      const key = opts.queryKey;
+      if (key[1] === "skills" && key[2] === "ws-1") {
+        return { ...queryBase, data: { skills } };
+      }
+      if (key[1] === "workspace-team" && key[2] === "ws-1") {
+        return { ...queryBase, data: workspaceTeamData };
+      }
+      return { ...queryBase, data: undefined };
+    });
+    try {
+      clearHooks();
+      let state = renderStateful(() =>
+        actualHook.useOrchestratorState({ workspaceId: "ws-1", compact: true }),
+      );
+      expect(state.workspaceRepoSkills.map((skill) => skill.id)).toEqual([
+        "repo-a",
+      ]);
+      expect(state.workspaceRepoSkills.every((skill) => skill.scope === "repo")).toBe(
+        true,
+      );
+      expect(state.workspaceRoleSkillOverrides).toEqual(
+        workspaceTeamData.workspaceRoleSkillOverrides,
+      );
+      expect(typeof state.saveWorkspaceRoleSkillOverride).toBe("function");
+
+      // Only global + bundled skills -> repo skill list stays empty (zero visual noise).
+      skills = skills.filter((skill) => skill.scope !== "repo");
+      state = renderStateful(() =>
+        actualHook.useOrchestratorState({ workspaceId: "ws-1", compact: true }),
+      );
+      expect(state.workspaceRepoSkills).toEqual([]);
+    } finally {
+      if (prevQueryImpl) {
+        mockQueryImpl.mockImplementation(prevQueryImpl);
+      }
+    }
+  });
+});

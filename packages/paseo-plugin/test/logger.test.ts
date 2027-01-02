@@ -169,7 +169,7 @@ describe("core logger helpers", () => {
 });
 
 describe("FileOrchestratorLogger", () => {
-  it("resolves log dir from explicit logDir, ORCH_LOG_DIR, or BATON_CONFIG_DIR without ORCH_CONFIG_DIR/legacy fallback", async () => {
+  it("resolves log dir from explicit logDir, ORCH_LOG_DIR, or config dir precedence (BATON_CONFIG_DIR > legacy ORCH_CONFIG_DIR > ~/.config/baton)", async () => {
     expect(resolveLogDir({ logDir: "/tmp/custom-logs", env: {} })).toBe(
       path.resolve("/tmp/custom-logs"),
     );
@@ -191,7 +191,7 @@ describe("FileOrchestratorLogger", () => {
       resolveLogDir({
         env: { ORCH_CONFIG_DIR: "/tmp/env-cfg" },
       }),
-    ).toBe(path.join(homedir(), ".config", "baton", "logs"));
+    ).toBe(path.join(path.resolve("/tmp/env-cfg"), "logs"));
 
     // Filesystem fallback with isolated fake home
     const fakeHome = await makeTempDir("baton-logger-home-");

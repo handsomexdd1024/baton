@@ -3323,6 +3323,34 @@ describe("closed run visibility and rebuild entry regressions (Slices A, B & C)"
   });
 
   it("v1.1: renders displayName (with custom/auto naming labels) and waiting_dependency badges across CompactTeamHeader & RunsScreen with fallback to teamName and WCAG AA contrast under real Paseo 0.22.4 dark & light themes", () => {
+    mockUseQuery.mockImplementation((opts) => {
+      const key = opts.queryKey as readonly unknown[];
+      if (key[1] === "teams") {
+        return {
+          data: { teams: [], revision: "rev-1", source: "settings" },
+          isPending: false,
+          isError: false,
+          error: null,
+          refetch: async () => undefined,
+        };
+      }
+      if (key[1] === "catalog") {
+        return {
+          data: { hosts: [], providers: [], workspaces: [] },
+          isPending: false,
+          isError: false,
+          error: null,
+          refetch: async () => undefined,
+        };
+      }
+      return {
+        data: undefined,
+        isPending: false,
+        isError: false,
+        error: null,
+        refetch: async () => undefined,
+      };
+    });
     const styleColor = (el: ReactElement<Record<string, unknown>>): string => {
       const style = el.props.style;
       const flat = Array.isArray(style)

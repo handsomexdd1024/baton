@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   ActivityIndicator,
@@ -1068,6 +1068,32 @@ function clampMultilineHeight(
   return Math.min(Math.max(measured, minHeight), maxHeight);
 }
 
+/**
+ * RNW reports scrollHeight without the 1px border, so a border-box height
+ * feeds back 2px smaller than the measured content. Ignoring differences up
+ * to this tolerance prevents a render -> measure -> shrink -> render loop.
+ */
+const MULTILINE_HEIGHT_STABILITY_TOLERANCE_PX = 4;
+
+/** Returns the next clamped height only when it meaningfully differs. */
+function resolveMultilineHeightUpdate(
+  event: unknown,
+  minHeight: number,
+  maxHeight: number,
+  current: number | null,
+): number | null {
+  const measured = readContentSizeHeight(event);
+  if (measured === null) return null;
+  const clamped = clampMultilineHeight(measured, minHeight, maxHeight);
+  if (
+    current !== null &&
+    Math.abs(clamped - current) <= MULTILINE_HEIGHT_STABILITY_TOLERANCE_PX
+  ) {
+    return null;
+  }
+  return clamped;
+}
+
 export function TeamsScreen({ theme, layout }: PluginScreenProps) {
   const { t, locale: rawLocale } = useTranslation(messages);
   const locale = resolveUiLocale(rawLocale);
@@ -1213,9 +1239,49 @@ export function TeamsScreen({ theme, layout }: PluginScreenProps) {
   // reports content size on mount and on edits.
   const [whenToUseHeight, setWhenToUseHeight] = useState<number | null>(null);
   const [rolePromptHeight, setRolePromptHeight] = useState<number | null>(null);
-  const resetMultilineHeights = () => {
+  const whenToUseHeightRef = useRef<number | null>(null);
+  const rolePromptHeightRef = useRef<number | null>(null);
+  const resetWhenToUseHeight = () => {
+    whenToUseHeightRef.current = null;
     setWhenToUseHeight(null);
+  };
+  const resetRolePromptHeight = () => {
+    rolePromptHeightRef.current = null;
     setRolePromptHeight(null);
+  };
+  // Stable callbacks keep the RNW TextInput ref from being re-attached on
+  // every render, which previously triggered React error #185 update loops.
+  const handleWhenToUseContentSizeChange = useCallback(
+    (event: unknown) => {
+      const next = resolveMultilineHeightUpdate(
+        event,
+        whenToUseMinHeight,
+        whenToUseMaxHeight,
+        whenToUseHeightRef.current,
+      );
+      if (next === null) return;
+      whenToUseHeightRef.current = next;
+      setWhenToUseHeight(next);
+    },
+    [whenToUseMinHeight, whenToUseMaxHeight],
+  );
+  const handleRolePromptContentSizeChange = useCallback(
+    (event: unknown) => {
+      const next = resolveMultilineHeightUpdate(
+        event,
+        rolePromptMinHeight,
+        rolePromptMaxHeight,
+        rolePromptHeightRef.current,
+      );
+      if (next === null) return;
+      rolePromptHeightRef.current = next;
+      setRolePromptHeight(next);
+    },
+    [rolePromptMinHeight, rolePromptMaxHeight],
+  );
+  const resetMultilineHeights = () => {
+    resetWhenToUseHeight();
+    resetRolePromptHeight();
   };
 
   const lastSavedRef = useRef<string | null>(null);
@@ -1628,7 +1694,7 @@ export function TeamsScreen({ theme, layout }: PluginScreenProps) {
       rolePrompt: role.rolePrompt ?? "",
     }));
     setCustomModelOpen(false);
-    setRolePromptHeight(null);
+    resetRolePromptHeight();
   };
 
   const switchRoleToDirect = () => {
@@ -1660,7 +1726,7 @@ export function TeamsScreen({ theme, layout }: PluginScreenProps) {
       rolePrompt: role.rolePrompt ?? "",
     }));
     setCustomModelOpen(false);
-    setRolePromptHeight(null);
+    resetRolePromptHeight();
   };
 
   const selectTeam = (index: number) => {
@@ -4776,13 +4842,7 @@ export function TeamsScreen({ theme, layout }: PluginScreenProps) {
                     }
                     placeholder={t("teamWorkbench.whenToUsePlaceholder")}
                     multiline
-                    onContentSizeChange={(event) => {
-                      const measured = readContentSizeHeight(event);
-                      if (measured === null) return;
-                      setWhenToUseHeight((previous) =>
-                        previous === measured ? previous : measured,
-                      );
-                    }}
+                    onContentSizeChange={handleWhenToUseContentSizeChange}
                     style={{
                       ...inputStyle,
                       height: clampMultilineHeight(
@@ -4878,13 +4938,7 @@ export function TeamsScreen({ theme, layout }: PluginScreenProps) {
                         }
                         placeholder={t("teamWorkbench.rolePromptPlaceholder")}
                         multiline
-                        onContentSizeChange={(event) => {
-                          const measured = readContentSizeHeight(event);
-                          if (measured === null) return;
-                          setRolePromptHeight((previous) =>
-                            previous === measured ? previous : measured,
-                          );
-                        }}
+                        onContentSizeChange={handleRolePromptContentSizeChange}
                         style={{
                           ...inputStyle,
                           height: clampMultilineHeight(

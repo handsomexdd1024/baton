@@ -884,8 +884,11 @@ describe("TeamsScreen workbench layout and role list", () => {
 
       findOne(app.tree, "teams-clone-team-btn").props.onPress();
       app.render();
-      expect(findOne(app.tree, "teams-team-option-team-beta-copy")).toBeDefined();
-      expect(findOne(app.tree, "teams-team-option-team-beta-copy").props.accessibilityState).toEqual({ selected: true });
+      const clonedOption = findOne(app.tree, "teams-team-option-Beta Team copy");
+      expect(clonedOption).toBeDefined();
+      expect(textOf(clonedOption)).toBe("Beta Team copy");
+      expect(clonedOption.props.accessibilityState).toEqual({ selected: true });
+      expect(findAll(app.tree, "teams-team-id-input")).toHaveLength(0);
       expect(findOne(app.tree, "teams-role-option-planner")).toBeDefined();
     } finally {
       app.dispose();
@@ -1982,39 +1985,66 @@ describe("TeamsScreen helpers and i18n", () => {
     }
   });
 
-  it("normalizes boolean skillMaskEnabled on teams and roles and drops non-booleans", () => {
+  it("normalizes team skillMaskEnabled booleans and migrates legacy role skillMaskEnabled fields out of roles", () => {
     const fixture = createTeamsFixture();
     const normalized = normalizeWorkbenchTeams([
       {
         ...fixture[0],
         skillMaskEnabled: false,
         roles: fixture[0]!.roles.map((role, idx) =>
-          idx === 0 ? { ...role, skillMaskEnabled: true } : { ...role, skillMaskEnabled: "bad" },
+          idx === 0
+            ? { ...role, skillMaskEnabled: true }
+            : idx === 1
+              ? { ...role, skillMaskEnabled: "bad" }
+              : { ...role, skillMaskEnabled: false, enabledSkills: ["alpha"] },
         ),
       },
       { ...fixture[1], skillMaskEnabled: "invalid" },
     ]);
     expect(normalized[0]!.skillMaskEnabled).toBe(false);
-    expect(normalized[0]!.roles[0]!.skillMaskEnabled).toBe(true);
+    expect(normalized[0]!.roles[0]).not.toHaveProperty("skillMaskEnabled");
     expect(normalized[0]!.roles[1]).not.toHaveProperty("skillMaskEnabled");
+    expect(normalized[0]!.roles[2]).not.toHaveProperty("skillMaskEnabled");
+    expect(normalized[0]!.roles[2]!.enabledSkills).toEqual(["*"]);
     expect(normalized[1]).not.toHaveProperty("skillMaskEnabled");
   });
 
-  it("renders team/role skill mask switches with team override notice and autosaves changes", async () => {
+  it("renders one team-level skill mask master toggle, no role-level mask switches, and autosaves the toggle with unmasked notices", async () => {
     vi.useFakeTimers();
     const save = defaultSaveHandler();
     const app = mount();
     try {
       findOne(app.tree, "teams-team-defaults-entry").props.onPress();
       app.render();
-      expect(findOne(app.tree, "teams-skill-mask-inherit").props.selected).toBe(true);
-      expect(findOne(app.tree, "teams-skill-mask-on").props.selected).toBe(false);
-      expect(findOne(app.tree, "teams-skill-mask-off").props.selected).toBe(false);
+      expect(findAll(app.tree, "teams-skill-mask-toggle")).toHaveLength(1);
+      expect(findAll(app.tree, "teams-skill-mask-toggle")[0]!.props.accessibilityState).toEqual({
+        checked: true,
+      });
+      expect(textOf(findOne(app.tree, "teams-skill-mask-toggle-state"))).toBe(
+        tKey("en", "teamWorkbench.skillMaskToggleOn"),
+      );
+      for (const removedID of [
+        "teams-skill-mask-inherit",
+        "teams-skill-mask-on",
+        "teams-skill-mask-off",
+        "teams-role-skill-mask-on",
+        "teams-role-skill-mask-off",
+        "teams-role-skill-mask-inherit",
+        "teams-role-skill-mask-override-note",
+      ]) {
+        expect(findAll(app.tree, removedID)).toHaveLength(0);
+      }
 
-      // Force team mask OFF and verify autosave + role override notice.
-      findOne(app.tree, "teams-skill-mask-off").props.onPress();
+      // Turn team masking OFF: single toggle flips, state text updates, autosave persists false.
+      findOne(app.tree, "teams-skill-mask-toggle").props.onPress();
       app.render();
-      expect(findOne(app.tree, "teams-skill-mask-off").props.selected).toBe(true);
+      expect(findOne(app.tree, "teams-skill-mask-toggle").props.accessibilityState).toEqual({
+        checked: false,
+      });
+      expect(textOf(findOne(app.tree, "teams-skill-mask-toggle-state"))).toBe(
+        tKey("en", "teamWorkbench.skillMaskToggleOff"),
+      );
+      expect(findAll(app.tree, "teams-skill-mask-hint")).toHaveLength(1);
       await vi.advanceTimersByTimeAsync(500);
       await flushPromises();
       expect(save).toHaveBeenCalledTimes(1);
@@ -2023,36 +2053,36 @@ describe("TeamsScreen helpers and i18n", () => {
           .skillMaskEnabled,
       ).toBe(false);
 
-      // Switch to role editor and verify override + unmasked notices appear.
+      // Role editor shows the unmasked notice and still has no per-role mask switches.
       findOne(app.tree, "teams-role-option-researcher").props.onPress();
       app.render();
-      expect(findOne(app.tree, "teams-role-skill-mask-override-note")).toBeDefined();
       expect(findOne(app.tree, "teams-role-skills-unmasked-note")).toBeDefined();
+      for (const removedID of [
+        "teams-role-skill-mask-on",
+        "teams-role-skill-mask-off",
+        "teams-role-skill-mask-inherit",
+        "teams-role-skill-mask-override-note",
+      ]) {
+        expect(findAll(app.tree, removedID)).toHaveLength(0);
+      }
 
-      // Switch team back to inherit and toggle role mask OFF.
+      // Turn team masking back ON via the master toggle: explicit true persists.
       findOne(app.tree, "teams-team-defaults-entry").props.onPress();
       app.render();
-      findOne(app.tree, "teams-skill-mask-inherit").props.onPress();
+      findOne(app.tree, "teams-skill-mask-toggle").props.onPress();
       app.render();
+      expect(textOf(findOne(app.tree, "teams-skill-mask-toggle-state"))).toBe(
+        tKey("en", "teamWorkbench.skillMaskToggleOn"),
+      );
       await vi.advanceTimersByTimeAsync(500);
       await flushPromises();
       expect(
-        (save.mock.calls[1]![0] as { teams: Array<{ skillMaskEnabled?: boolean }> }).teams[0]!,
-      ).not.toHaveProperty("skillMaskEnabled");
-
+        (save.mock.calls[1]![0] as { teams: Array<{ skillMaskEnabled?: boolean }> }).teams[0]!
+          .skillMaskEnabled,
+      ).toBe(true);
       findOne(app.tree, "teams-role-option-researcher").props.onPress();
       app.render();
-      expect(findAll(app.tree, "teams-role-skill-mask-override-note")).toHaveLength(0);
-      findOne(app.tree, "teams-role-skill-mask-off").props.onPress();
-      app.render();
-      expect(findOne(app.tree, "teams-role-skills-unmasked-note")).toBeDefined();
-      await vi.advanceTimersByTimeAsync(500);
-      await flushPromises();
-      expect(
-        (save.mock.calls[2]![0] as {
-          teams: Array<{ roles: Array<{ skillMaskEnabled?: boolean }> }>;
-        }).teams[0]!.roles[0]!.skillMaskEnabled,
-      ).toBe(false);
+      expect(findAll(app.tree, "teams-role-skills-unmasked-note")).toHaveLength(0);
     } finally {
       app.dispose();
       vi.useRealTimers();
