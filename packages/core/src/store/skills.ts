@@ -21,6 +21,7 @@ import {
 } from "@baton/protocol";
 import { resolveRoleFamily, resolveTeamRole } from "../machine/mode.js";
 import { resolveConfigDir } from "./config-loader.js";
+import { BUNDLED_SKILLS_ARCHIVE } from "./bundled-skills.generated.js";
 
 export type { SkillScope };
 
@@ -30,24 +31,98 @@ export const DEFAULT_GLOBAL_SKILLS_SUBDIR = "skills";
 export const DEFAULT_BUNDLED_SKILLS_DIR_NAME = "bundled-skills";
 
 /**
- * Resolve the default bundled skill root, compatible with both compiled
- * (`dist/store/skills.js`) and Vitest source (`src/store/skills.ts`) layouts:
- * 1. `../bundled-skills/` (compiled: `packages/core/dist/bundled-skills/`)
- * 2. `../../bundled-skills/` (source: `packages/core/bundled-skills/`)
- * 3. fallback `../../../../bundled-skills/` (repository root `bundled-skills/`)
+ * Resolve the default bundled skill root safely across all runtime layouts:
+ * - ESM compiled (`packages/core/dist/store/skills.js`) and Vitest source
+ *   (`packages/core/src/store/skills.ts`) via `import.meta.url` (when `file:`).
+ * - Single-file esbuild CJS bundles (`import.meta.url` is undefined or a shim
+ *   object) via `__dirname`.
+ * - Arbitrary hosts where only `process.cwd()`-relative directories exist.
+ *
+ * Never calls `new URL(...)` on a missing/invalid base and NEVER throws.
+ * Candidate lookup order when `moduleDir` is available:
+ *   `bundled-skills`, `../bundled-skills`, `../../bundled-skills`,
+ *   `../../../bundled-skills`, `../../../../bundled-skills`.
+ * Then `<cwd>/bundled-skills` and `<cwd>/packages/core/dist/bundled-skills`.
+ * If none exist, returns `moduleDir ? resolve(moduleDir, "../bundled-skills")
+ * : resolve(cwd, "bundled-skills")`.
  */
 export function resolveDefaultBundledSkillsDir(): string {
-  const candidates = [
-    new URL("../bundled-skills/", import.meta.url),
-    new URL("../../bundled-skills/", import.meta.url),
-  ];
-  for (const candidate of candidates) {
-    const candidatePath = path.resolve(fileURLToPath(candidate));
+  let moduleDir: string | undefined;
+  try {
+    if (
+      typeof import.meta?.url === "string" &&
+      import.meta.url.startsWith("file:")
+    ) {
+      moduleDir = path.dirname(fileURLToPath(import.meta.url));
+    }
+  } catch {
+    moduleDir = undefined;
+  }
+  if (!moduleDir) {
+    try {
+      if (typeof __dirname === "string" && __dirname.length > 0) {
+        moduleDir = __dirname;
+      }
+    } catch {
+      moduleDir = undefined;
+    }
+  }
+
+  const candidateDirs: string[] = [];
+  if (moduleDir) {
+    for (const rel of [
+      "bundled-skills",
+      "../bundled-skills",
+      "../../bundled-skills",
+      "../../../bundled-skills",
+      "../../../../bundled-skills",
+    ]) {
+      candidateDirs.push(path.resolve(moduleDir, rel));
+    }
+  }
+  candidateDirs.push(
+    path.resolve(process.cwd(), "bundled-skills"),
+    path.resolve(process.cwd(), "packages", "core", "dist", "bundled-skills"),
+  );
+
+  for (const candidatePath of candidateDirs) {
     if (existsSync(candidatePath)) return candidatePath;
   }
-  return path.resolve(
-    fileURLToPath(new URL("../../../../bundled-skills/", import.meta.url)),
+  return moduleDir
+    ? path.resolve(moduleDir, "../bundled-skills")
+    : path.resolve(process.cwd(), "bundled-skills");
+}
+
+/** Virtual directory prefix identifying skills materialized from the embedded archive. */
+const EMBEDDED_BUNDLED_SKILL_DIR_PREFIX = "bundled://";
+
+function embeddedBundledSkillDirPath(id: string): string {
+  return `${EMBEDDED_BUNDLED_SKILL_DIR_PREFIX}${id}`;
+}
+
+function embeddedBundledSkillFilePath(id: string): string {
+  return `${embeddedBundledSkillDirPath(id)}/${SKILL_ENTRY_FILE}`;
+}
+
+function hasExplicitBundledDir(options: DiscoverSkillsOptions): boolean {
+  return Boolean(
+    options.bundledDir?.trim() || options.bundledSkillsDir?.trim(),
   );
+}
+
+/**
+ * Embedded archive fallback is enabled ONLY when:
+ * - bundled discovery is on (`includeBundled !== false`),
+ * - no explicit `bundledDir` / `bundledSkillsDir` override was supplied, and
+ * - the resolved default bundled directory does not exist on disk
+ *   (e.g. single-file esbuild CJS bundle installed into an isolated plugin dir).
+ */
+function shouldUseEmbeddedBundledArchive(
+  options: DiscoverSkillsOptions,
+): boolean {
+  if (options.includeBundled === false) return false;
+  if (hasExplicitBundledDir(options)) return false;
+  return !existsSync(resolveDefaultBundledSkillsDir());
 }
 
 /**
@@ -826,7 +901,68 @@ export async function discoverSkills(
     }
   }
 
+  // Lowest-priority embedded bundled archive fallback: ONLY when bundled
+  // discovery is enabled with no explicit bundled dir override and the default
+  // bundled directory is absent on disk (e.g. single-file esbuild bundle).
+  // Any repo/global/bundled disk skill with the same id already won above.
+  if (shouldUseEmbeddedBundledArchive(options)) {
+    for (const entry of BUNDLED_SKILLS_ARCHIVE) {
+      const id = entry.id;
+      if (id.length === 0 || id.startsWith(".")) continue;
+      if (BLOCKED_KEYS.has(id) || discovered.has(id)) continue;
+
+      const parsed = parseSkillDocument(entry.content);
+      const name = parsed.name ?? id;
+      const description = parsed.description ?? collapseSingleLine(parsed.body);
+
+      discovered.set(id, {
+        id,
+        name,
+        description,
+        scope: "bundled",
+        files: [SKILL_ENTRY_FILE],
+        dirPath: embeddedBundledSkillDirPath(id),
+        skillFilePath: embeddedBundledSkillFilePath(id),
+      });
+    }
+  }
+
   return [...discovered.values()].sort((a, b) => compareLex(a.id, b.id));
+}
+
+/**
+ * Match a discovered skill back to its embedded archive entry. Requires the
+ * exact virtual `bundled://<id>` dir path marker emitted by `discoverSkills`
+ * so spoofed/disk-backed records never resolve from the archive.
+ */
+function findEmbeddedBundledSkill(
+  skill: DiscoveredSkill,
+): { readonly id: string; readonly content: string } | undefined {
+  if (skill.scope !== "bundled") return undefined;
+  if (skill.dirPath !== embeddedBundledSkillDirPath(skill.id)) return undefined;
+  if (skill.skillFilePath !== embeddedBundledSkillFilePath(skill.id)) {
+    return undefined;
+  }
+  return BUNDLED_SKILLS_ARCHIVE.find((entry) => entry.id === skill.id);
+}
+
+/** In-memory equivalent of `readBoundedUtf8` for embedded archive content. */
+function readBoundedArchiveContent(
+  content: string,
+  maxBytes: number,
+): { content: string; truncated: boolean } {
+  const buffer = Buffer.from(content, "utf8");
+  const limit = Math.max(0, Math.floor(maxBytes));
+  const truncated = buffer.length > limit;
+  if (limit <= 0 || buffer.length === 0) {
+    return { content: "", truncated };
+  }
+  const toRead = Math.min(buffer.length, limit);
+  const slice = buffer.subarray(0, toRead);
+  return {
+    content: new TextDecoder("utf-8", { fatal: false }).decode(slice),
+    truncated,
+  };
 }
 
 function isWithinDirectory(realTarget: string, realRoot: string): boolean {
@@ -939,11 +1075,43 @@ export async function readAuthorizedSkillFile(
     );
   }
 
+  const maxBytes =
+    options.maxBytes !== undefined && Number.isFinite(options.maxBytes)
+      ? options.maxBytes
+      : DEFAULT_SKILL_MAX_BYTES;
+
   const skills =
     options.discoveredSkills ?? (await discoverSkills(options.discoverOptions ?? {}));
   const skill = skills.find((candidate) => candidate.id === skillId);
   if (!skill) {
     return skillFileNotFoundError(skillId, undefined, relFile);
+  }
+
+  // Embedded bundled archive fallback (only skills materialized from
+  // BUNDLED_SKILLS_ARCHIVE carry the `bundled://<id>` marker). All allowlist,
+  // traversal, hidden/sensitive, and maxBytes checks above/below still apply.
+  // Only `SKILL.md` exists in the archive; anything else is NOT_FOUND.
+  const embeddedContent = findEmbeddedBundledSkill(skill);
+  if (embeddedContent) {
+    if (relFile !== SKILL_ENTRY_FILE) {
+      return skillFileNotFoundError(skillId, skill, relFile);
+    }
+    const embeddedRead = readBoundedArchiveContent(
+      embeddedContent.content,
+      maxBytes,
+    );
+    return {
+      ok: true,
+      value: {
+        id: skill.id,
+        name: skill.name,
+        scope: skill.scope,
+        file: relFile,
+        content: embeddedRead.content,
+        bytes: Buffer.byteLength(embeddedRead.content, "utf8"),
+        truncated: embeddedRead.truncated,
+      },
+    };
   }
 
   const dirReal = await realpathSafe(skill.dirPath);
@@ -987,10 +1155,6 @@ export async function readAuthorizedSkillFile(
     );
   }
 
-  const maxBytes =
-    options.maxBytes !== undefined && Number.isFinite(options.maxBytes)
-      ? options.maxBytes
-      : DEFAULT_SKILL_MAX_BYTES;
   const readResult = await readBoundedUtf8(targetReal, maxBytes);
   if (!readResult) {
     return skillFileNotFoundError(skillId, skill, relFile);
