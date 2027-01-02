@@ -12,6 +12,71 @@ import { computeFinalReviewTarget, type FinalReviewScope } from "./run-review.js
 
 const MAX_SCOPED_DIFF_CHARS = 48_000;
 const MAX_SCOPED_STAT_CHARS = 16_000;
+const MAX_PASSED_SLICE_REVIEWS = 40;
+const MAX_SLICE_SUMMARY_CHARS = 240;
+const MAX_PASSED_SLICE_REVIEWS_CHARS = 8_000;
+
+function extractNoteRefs(text: string): string[] {
+  const matches = text.match(/\bnote:[A-Za-z0-9._:/-]+/g);
+  return matches ? [...new Set(matches)] : [];
+}
+
+function buildPassedSliceReviewsXml(state: RunState): { xml: string; count: number } {
+  const passed = Object.values(state.tasks)
+    .filter(
+      (task) =>
+        task.kind === "review" &&
+        task.status === "done" &&
+        task.verdict?.verdict === "pass" &&
+        (task.reviewScope === "task" ||
+          (task.reviewScope === undefined && task.reviewedTaskId !== undefined)),
+    )
+    .sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id));
+  if (passed.length === 0) {
+    return { xml: "", count: 0 };
+  }
+  const lines: string[] = [];
+  let charBudget = MAX_PASSED_SLICE_REVIEWS_CHARS;
+  const shown = passed.slice(0, MAX_PASSED_SLICE_REVIEWS);
+  let included = 0;
+  for (const rev of shown) {
+    const verdict = rev.verdict!;
+    const rawSummary = verdict.summary.replace(/\s+/g, " ").trim();
+    const summary =
+      rawSummary.length > MAX_SLICE_SUMMARY_CHARS
+        ? `${rawSummary.slice(0, MAX_SLICE_SUMMARY_CHARS)}...`
+        : rawSummary;
+    const noteRefs = [
+      ...new Set([
+        ...extractNoteRefs(verdict.summary),
+        ...extractNoteRefs(rev.objective),
+      ]),
+    ].slice(0, 6);
+    const attrs = [
+      `reviewTaskId="${escapeXml(rev.id)}"`,
+      rev.reviewedTaskId ? `reviewedTaskId="${escapeXml(rev.reviewedTaskId)}"` : null,
+      `role="${escapeXml(verdict.reviewerRole)}"`,
+      verdict.verdictStartTreeHash
+        ? `treeHash="${escapeXml(verdict.verdictStartTreeHash)}"`
+        : null,
+      noteRefs.length > 0 ? `refs="${escapeXml(noteRefs.join(","))}"` : null,
+    ]
+      .filter((item): item is string => item !== null)
+      .join(" ");
+    const line = `    <slice_review ${attrs}>${escapeXml(summary)}</slice_review>`;
+    if (included > 0 && line.length > charBudget) break;
+    lines.push(line);
+    charBudget -= line.length + 1;
+    included += 1;
+  }
+  const omitted = passed.length - included;
+  const xml = [
+    `  <passed_slice_reviews total="${passed.length}" shown="${included}"${omitted > 0 ? ` omitted="${omitted}"` : ""}>`,
+    ...lines,
+    "  </passed_slice_reviews>",
+  ].join("\n");
+  return { xml, count: passed.length };
+}
 
 function escapeXml(raw: string): string {
   return raw
@@ -118,11 +183,18 @@ export async function buildScopedReviewExecutionPacket(
   const boundedPatch = patchTruncated
     ? `${escapedPatch.slice(0, MAX_SCOPED_DIFF_CHARS)}\n...[escaped diff truncated to ${MAX_SCOPED_DIFF_CHARS} chars]`
     : escapedPatch;
+  const passedSlices =
+    scope === "delivery" ? buildPassedSliceReviewsXml(state) : { xml: "", count: 0 };
+  const policyText =
+    scope === "delivery" && passedSlices.count > 0
+      ? "Passed per-slice reviews are summarized in <passed_slice_reviews>. Prioritize cross-slice seams, contract consistency, integration smoke attestations, security boundaries, test authenticity, and unreviewed changes rather than mechanically re-reading every already-passed slice file. DO NOT run builds, tests or verifyCommands; local CI and integration smoke have already been executed by the server."
+      : "Review the complete attested change set, security boundaries and test authenticity. DO NOT run builds, tests or verifyCommands; local CI and integration smoke have already been executed by the server.";
   return [
     "<ci_attestation>",
     `  <source>KernelVerifier + MergeQueue; reviewTaskId=${escapeXml(task.id)}; scope=${scope}; resultTreeHash=${escapeXml(target.head ?? "no-net-change")}; targetTreeHash=${escapeXml(target.treeHash ?? "unchanged")}</source>`,
     `  <changeCount>${diff.changedPaths.length}</changeCount>`,
-    "  <policy>Review the complete attested change set, security boundaries and test authenticity. DO NOT run builds, tests or verifyCommands; local CI and integration smoke have already been executed by the server.</policy>",
+    `  <policy>${policyText}</policy>`,
+    ...(passedSlices.xml ? [passedSlices.xml] : []),
     ...commands,
     `  <diffRange base="${escapeXml(scope === "run" ? state.runBaseSnapshotCommit ?? "" : state.runBaseHead ?? state.baseBranch)}" target="${escapeXml(target.head ?? "no-net-change")}" targetTree="${escapeXml(target.treeHash ?? "unchanged")}">`,
     "  <stat>",

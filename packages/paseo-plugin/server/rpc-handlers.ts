@@ -6,6 +6,7 @@ import type {
 import {
   buildRecipePatchOps,
   discoverSkills,
+  isLiveLease,
   resolveLaunchEnabledRoles,
   toPublicSkillSummary,
   type OrchestratorLogStore,
@@ -700,7 +701,7 @@ function summarizeRun(state: RunState) {
   );
   const stalledTaskIds = new Set(
     Object.values(state.leases)
-      .filter((lease) => lease.status === "stalled")
+      .filter((lease) => lease.status === "stalled" && isLiveLease(state, lease))
       .map((lease) => lease.taskId),
   );
   const waitingTaskIds = new Set(

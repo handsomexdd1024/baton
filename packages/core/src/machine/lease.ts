@@ -26,6 +26,30 @@ export function isNonTerminalLeaseStatus(status: AttemptLease["status"]): boolea
   return NON_TERMINAL_LEASE_STATUSES.has(status);
 }
 
+/**
+ * True when a lease still actively owns its task/slot. Historical `stalled` or
+ * `host_offline` leases remain on `state.leases` for auditability after lease
+ * renewal or task completion, so consumers must check `task.activeAttemptId`.
+ */
+export function isLiveLease(
+  state: Pick<RunState, "tasks">,
+  lease: Pick<AttemptLease, "attemptId" | "taskId" | "status">,
+): boolean {
+  if (lease.status === "active" || lease.status === "waiting_dependency") {
+    return true;
+  }
+  if (lease.status === "stalled" || lease.status === "host_offline") {
+    const task = state.tasks[lease.taskId];
+    return (
+      task !== undefined &&
+      task.activeAttemptId === lease.attemptId &&
+      task.status !== "done" &&
+      task.status !== "cancelled"
+    );
+  }
+  return false;
+}
+
 function unlockPendingDependents(
   tasks: Record<string, TaskContract>,
   now: number,

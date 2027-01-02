@@ -280,12 +280,12 @@ describe("core/prompts prefix cache & truncation", () => {
     ];
     const topology = makeTopology();
     const modes = ["none", "delegation", "team", "contract"] as const;
-    // Pinned standard-team golden FNV-1a 64-bit fingerprints (includes static tool quick reference with id?)
+    // Pinned standard-team golden FNV-1a 64-bit fingerprints (includes static tool quick reference with id?, reviewScope?, reviewTargetHead?)
     // to prevent accidental prefix cache drift.
-    const goldenZhFp = "c141155d0eb5242f";
-    const goldenEnFp = "5ce58505b0fd3ad4";
-    expect(computePromptFingerprint(buildStaticCaptainSystemPrompt([], "zh"))).toBe("904f718289a4adb0");
-    expect(computePromptFingerprint(buildStaticCaptainSystemPrompt([], "en"))).toBe("b677de319eb868a3");
+    const goldenZhFp = "cda1cf190175b2fd";
+    const goldenEnFp = "35d318026320ea6d";
+    expect(computePromptFingerprint(buildStaticCaptainSystemPrompt([], "zh"))).toBe("725285c8f2ee5566");
+    expect(computePromptFingerprint(buildStaticCaptainSystemPrompt([], "en"))).toBe("4a0f6ac7cd247b4e");
 
     for (const mode of modes) {
       // Static prefix never varies with mode or run state

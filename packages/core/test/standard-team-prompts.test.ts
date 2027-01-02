@@ -177,6 +177,20 @@ describe("flat-team Captain prompts", () => {
     );
   });
 
+  it("documents reviewScope and reviewTargetHead in static conductor prompts and L3 tail", () => {
+    const topology = makeFlatStandardTopology();
+    for (const lang of ["zh", "en"] as const) {
+      const prefix = buildStaticCaptainSystemPrompt([topology], lang);
+      expect(prefix).toContain("reviewScope?");
+      expect(prefix).toContain("reviewTargetHead?");
+      expect(prefix).toContain("reviewScope=task|run|delivery");
+
+      const tail = tailFor("contract", ["tech-lead", "engineer", "reviewer"], lang);
+      expect(tail).toContain('reviewScope="delivery"');
+      expect(tail).toContain('reviewScope="task"');
+    }
+  });
+
   it("states L2 shared-soft notes and one full review, and the L3 contract role flow", () => {
     for (const lang of ["zh", "en"] as const) {
       const l2 = tailFor(

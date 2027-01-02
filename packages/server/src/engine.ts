@@ -17,6 +17,7 @@ import {
   findExpiredTrailingReviewQuorums,
   hasRunnableOrInFlightMerge,
   isLegacyUnboundedEnabledRoles,
+  isLiveLease,
   isMergeQueueEntryReady,
   isNonTerminalLeaseStatus,
   markLeaseHostOffline,
@@ -29,6 +30,7 @@ import {
   resetInflightCaptainOutbox,
   resolveHardZeroOutputWallMs,
   resolveAllowedReviewRoles,
+  resolveFinalReviewQuorum,
   resolveLaunchEnabledRoles,
   resolveRunReviewPolicy,
   restoreHostOnline,
@@ -77,6 +79,7 @@ import { captureRunBaseSnapshot } from "./run-baseline.js";
 import {
   evaluateFinalReviewGate,
   finalReviewScopeForMode,
+  hasSliceTasksRequiringFinalReview,
   type FinalReviewBlocker,
   type FinalReviewBlockerReason,
 } from "./run-review.js";
@@ -214,6 +217,7 @@ function extractNoticeTag(message: string): string {
 export function buildAllTasksTerminalNotice(
   state: RunState,
   runId: string,
+  finalReviewBlocker?: FinalReviewBlocker | null,
 ): { message: string; dedupKey: string } | null {
   if (state.status !== "active") return null;
   const tasks = Object.values(state.tasks);
@@ -255,10 +259,45 @@ export function buildAllTasksTerminalNotice(
       ` Blocked queued merge entries: ${blockedQueuedMerges.map((e) => `${e.id}(task=${e.taskId}, mergeAfter=[${(e.mergeAfter ?? []).join(",")}])`).join(", ")}.`,
     );
   }
-  const mergeHint =
-    mergeHintParts.length > 0
-      ? mergeHintParts.join("")
-      : " Merge queue is clean and ready for delivery. Keep the run active and reuse current team members by default (do not call orch_run(close) unless the user explicitly requests disbanding or rebuilding the team).";
+  let dedupSuffix = "";
+  const keepAliveHint =
+    " Keep the run active and reuse current team members by default (do not call orch_run(close) unless the user explicitly requests disbanding or rebuilding the team).";
+  let mergeHint: string;
+  if (mergeHintParts.length > 0) {
+    mergeHint = mergeHintParts.join("");
+  } else if (finalReviewBlocker) {
+    const d = finalReviewBlocker.details;
+    const reason = typeof d.reason === "string" ? d.reason : "final_review_required";
+    const scope =
+      d.scope === "run" || d.scope === "delivery"
+        ? d.scope
+        : (finalReviewScopeForMode(state.mode) ?? "delivery");
+    const quorum = typeof d.quorum === "number" ? d.quorum : 1;
+    const passedCount = typeof d.passedCount === "number" ? d.passedCount : 0;
+    const remainingCount =
+      typeof d.remainingCount === "number"
+        ? d.remainingCount
+        : Math.max(1, quorum - passedCount);
+    const allowedRoles = Array.isArray(d.allowedRoles)
+      ? d.allowedRoles.filter((r): r is string => typeof r === "string")
+      : [];
+    const rolesText = allowedRoles.length > 0 ? allowedRoles.join(", ") : "reviewer";
+    const targetHead =
+      typeof d.targetHead === "string" ? d.targetHead : "none";
+    const actionLabel =
+      scope === "delivery" ? "calling orch_merge(deliver)" : "completing the run";
+    dedupSuffix = `:final_review_${reason}:${passedCount}/${quorum}:${targetHead}`;
+    if (reason === "final_review_target_unavailable") {
+      mergeHint = ` Merge queue is clean, but final review target is unavailable (${finalReviewBlocker.message}).${keepAliveHint}`;
+    } else {
+      mergeHint =
+        ` Merge queue is clean, but ${scope} final review gate is still pending (${passedCount}/${quorum} passed, allowedRoles=[${rolesText}]).` +
+        ` Dispatch ${remainingCount} review task(s) with kind="review", reviewScope="${scope}", and role in [${rolesText}] before ${actionLabel}.` +
+        keepAliveHint;
+    }
+  } else {
+    mergeHint = ` Merge queue is clean and ready for delivery.${keepAliveHint}`;
+  }
 
   const message =
     `[all_tasks_terminal] Run "${runId}" reached terminal state for all ${tasks.length} task(s) ` +
@@ -266,7 +305,7 @@ export function buildAllTasksTerminalNotice(
 
   return {
     message,
-    dedupKey: `all_tasks_terminal:${signature}`,
+    dedupKey: `all_tasks_terminal:${signature}${dedupSuffix}`,
   };
 }
 
@@ -284,7 +323,11 @@ export function eventToCaptainNotice(
       return {
         message: `[review_verdict] Review "${ev.taskId}" submitted verdict "${ev.verdict}" for ${ev.reviewedTaskId ? `task "${ev.reviewedTaskId}"` : `${ev.reviewScope ?? "task"} target "${ev.reviewTargetHead ?? ev.taskId}"`}.`,
         dedupKey: `review.verdict:${ev.taskId}:${ev.reviewedTaskId ?? ev.reviewTargetHead ?? ev.taskId}:${ev.verdict}`,
-        checkTerminal: ev.reviewedTaskId !== undefined && ev.verdict === "pass",
+        checkTerminal:
+          (ev.reviewedTaskId !== undefined ||
+            ev.reviewScope === "run" ||
+            ev.reviewScope === "delivery") &&
+          ev.verdict === "pass",
         taskId: ev.reviewedTaskId ?? null,
         kind: "review_verdict",
       };
@@ -1563,11 +1606,15 @@ export class OrchestratorEngine {
       const extraDedupKeys = [...(opts?.extraDedupKeys ?? [])];
 
       if (opts?.checkTerminal) {
-        const terminal = buildAllTasksTerminalNotice(state, runId);
-        if (terminal && !state.captainDedupKeys.includes(terminal.dedupKey)) {
-          finalMessage = `${finalMessage}\n${terminal.message}`;
-          extraDedupKeys.push(terminal.dedupKey);
-          wakeRequired = true;
+        const preCheck = buildAllTasksTerminalNotice(state, runId);
+        if (preCheck) {
+          const finalReviewBlocker = await this.evaluateTerminalFinalReviewBlocker(state);
+          const terminal = buildAllTasksTerminalNotice(state, runId, finalReviewBlocker);
+          if (terminal && !state.captainDedupKeys.includes(terminal.dedupKey)) {
+            finalMessage = `${finalMessage}\n${terminal.message}`;
+            extraDedupKeys.push(terminal.dedupKey);
+            wakeRequired = true;
+          }
         }
       }
 
@@ -1728,6 +1775,24 @@ export class OrchestratorEngine {
     }
   }
 
+  private async evaluateTerminalFinalReviewBlocker(
+    state: RunState,
+  ): Promise<FinalReviewBlocker | null> {
+    const scope = finalReviewScopeForMode(state.mode);
+    if (!scope) return null;
+    if (!hasSliceTasksRequiringFinalReview(state)) return null;
+    if (resolveFinalReviewQuorum(state, scope) === 0) return null;
+    const hasMergeIssues = state.mergeQueue.some(
+      (e) =>
+        e.status === "conflict" ||
+        e.status === "smoke_failed" ||
+        e.status === "failed" ||
+        (e.status === "queued" && !isMergeQueueEntryReady(state, e)),
+    );
+    if (hasMergeIssues) return null;
+    return await evaluateFinalReviewGate(this.deps.verifier, state, scope);
+  }
+
   /**
    * Notifies Captain once when every task in an active run is in a terminal
    * state and no merge queue entries remain `queued` or `merging`.
@@ -1735,7 +1800,10 @@ export class OrchestratorEngine {
   async notifyIfAllTasksTerminal(runId: string): Promise<boolean> {
     const state = await this.deps.store.loadSnapshot(runId);
     if (!state) return false;
-    const terminal = buildAllTasksTerminalNotice(state, runId);
+    const preCheck = buildAllTasksTerminalNotice(state, runId);
+    if (!preCheck) return false;
+    const finalReviewBlocker = await this.evaluateTerminalFinalReviewBlocker(state);
+    const terminal = buildAllTasksTerminalNotice(state, runId, finalReviewBlocker);
     if (!terminal) return false;
     return await this.enqueueCaptainNotice(
       runId,
@@ -2034,12 +2102,7 @@ export class OrchestratorEngine {
           if (state.status !== "active" && state.status !== "paused") continue;
           for (const lease of Object.values(state.leases)) {
             if (!lease.worktreePath) continue;
-            if (
-              lease.status === "active" ||
-              lease.status === "waiting_dependency" ||
-              lease.status === "stalled" ||
-              lease.status === "host_offline"
-            ) {
+            if (isLiveLease(state, lease)) {
               activeWorktreePaths.add(lease.worktreePath);
             }
           }
@@ -3973,18 +4036,29 @@ export class OrchestratorEngine {
             );
             return;
           }
+          const releaseClosedIdleSlot =
+            state.status === "active" &&
+            !hadActiveLease &&
+            !hasLiveLeaseRecord &&
+            memberEntry.state !== "retired";
+          const nextMembers = { ...state.members };
+          if (releaseClosedIdleSlot) {
+            // Unexpected closure of an idle session in an active run releases the
+            // role slot so later tasks can respawn cleanly; `retired` is reserved
+            // for run-close/terminal lifecycle retirement.
+            delete nextMembers[memberEntry.role];
+          } else {
+            nextMembers[memberEntry.role] = {
+              ...memberEntry,
+              state: "retired",
+              activeTaskId: null,
+              activeAttemptId: null,
+              lastSeenAt: ev.at,
+            };
+          }
           let nextState: RunState = {
             ...state,
-            members: {
-              ...state.members,
-              [memberEntry.role]: {
-                ...memberEntry,
-                state: "retired",
-                activeTaskId: null,
-                activeAttemptId: null,
-                lastSeenAt: ev.at,
-              },
-            },
+            members: nextMembers,
             updatedAt: ev.at,
           };
           const events: OrchEvent[] = [];

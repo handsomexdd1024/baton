@@ -214,12 +214,17 @@ function isStaleLeaseCaller(
   callerRef: AgentRef,
   attemptId?: string,
 ): boolean {
-  if (!attemptId) return false;
-  const lease = state.leases[attemptId];
-  return (
-    lease !== undefined &&
-    lease.status !== "active" &&
-    agentRefEquals(lease.agentRef, callerRef)
+  if (attemptId) {
+    const lease = state.leases[attemptId];
+    return (
+      lease !== undefined &&
+      lease.status !== "active" &&
+      agentRefEquals(lease.agentRef, callerRef)
+    );
+  }
+  return Object.values(state.leases).some(
+    (lease) =>
+      lease.status !== "active" && agentRefEquals(lease.agentRef, callerRef),
   );
 }
 
@@ -235,8 +240,10 @@ function resolveCallerOrFail(
         ok: false,
         result: fail(
           "ERR_LEASE_REVOKED",
-          `Attempt lease "${attemptId}" is no longer active for this caller`,
-          { attemptId },
+          attemptId
+            ? `Attempt lease "${attemptId}" is no longer active for this caller`
+            : `Caller is no longer active in run "${state.runId}"`,
+          attemptId ? { attemptId } : undefined,
         ),
       };
     }

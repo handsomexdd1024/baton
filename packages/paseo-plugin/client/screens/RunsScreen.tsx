@@ -171,7 +171,16 @@ function waitingTaskCountOf(detail: RunDetailView): number {
 }
 
 function stalledLeaseCount(detail: RunDetailView): number {
-  return Object.values(detail.leases).filter((lease) => lease.status === "stalled" || lease.status === "host_offline").length;
+  return Object.values(detail.leases).filter((lease) => {
+    if (lease.status !== "stalled" && lease.status !== "host_offline") return false;
+    const task = detail.tasks[lease.taskId];
+    return (
+      task !== undefined &&
+      task.activeAttemptId === lease.attemptId &&
+      task.status !== "done" &&
+      task.status !== "cancelled"
+    );
+  }).length;
 }
 
 function pendingApprovalCount(detail: RunDetailView): number {

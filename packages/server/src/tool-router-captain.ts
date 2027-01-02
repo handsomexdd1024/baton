@@ -12,6 +12,7 @@ import {
   finalizeNonTerminalLeases,
   hasAnyVerifyCommands,
   hasIndependentReviewPass,
+  isLiveLease,
   isRoleAllowedForReview,
   isRoleEnabledForRun,
   isRoleSkillMaskEnabled,
@@ -450,9 +451,27 @@ function summarizeRun(state: RunState): Record<string, unknown> {
   const done = tasks.filter((t) => t.status === "done").length;
   const allowedTaskIds = new Set(tasks.map((task) => task.id));
   const leases = Object.values(state.leases).filter((lease) => allowedTaskIds.has(lease.taskId));
-  const stalledTaskIds = [...new Set(leases.filter((l) => l.status === "stalled").map((l) => l.taskId))];
-  const parkedTaskIds = [...new Set(leases.filter((l) => l.status === "waiting_dependency").map((l) => l.taskId))];
-  const offlineTaskIds = [...new Set(leases.filter((l) => l.status === "host_offline").map((l) => l.taskId))];
+  const stalledTaskIds = [
+    ...new Set(
+      leases
+        .filter((l) => l.status === "stalled" && isLiveLease(state, l))
+        .map((l) => l.taskId),
+    ),
+  ];
+  const parkedTaskIds = [
+    ...new Set(
+      leases
+        .filter((l) => l.status === "waiting_dependency" && isLiveLease(state, l))
+        .map((l) => l.taskId),
+    ),
+  ];
+  const offlineTaskIds = [
+    ...new Set(
+      leases
+        .filter((l) => l.status === "host_offline" && isLiveLease(state, l))
+        .map((l) => l.taskId),
+    ),
+  ];
   const escalatedTaskIds = tasks.filter((t) => t.status === "escalated").map((t) => t.id);
   const activeMembers = Object.values(state.members).filter(
     (m) => isRoleEnabledForRun(state, m.role) && (m.state === "working" || m.state === "attention"),

@@ -17,6 +17,7 @@ import {
   hasIndependentReviewPass,
   intersectTaskSkills,
   isFullRepoScope,
+  isLiveLease,
   isMergeQueueEntryReady,
   isRoleEnabledForRun,
   isRoleSkillMaskEnabled,
@@ -435,7 +436,7 @@ export function buildReviewTargetBlock(
     coordinates.reviewScope === "delivery"
   ) {
     lines.push(
-      `  <instruction>The kernel checked out a read-only detached snapshot of the delivery candidate (commit ${escapeXml(coordinates.mergedCommit ?? "unknown")} on ${escapeXml(coordinates.integrationBranch ?? "unknown")}) at <worktreePath> (${escapeXml(worktreePath)}), which is also your cwd. Read the files directly under worktreePath for this review (relative or absolute paths); do not expect any original task worktree or branch to still exist.</instruction>`,
+      `  <instruction>The kernel checked out a read-only detached snapshot of the delivery candidate (commit ${escapeXml(coordinates.mergedCommit ?? "unknown")} on ${escapeXml(coordinates.integrationBranch ?? "unknown")}) at <worktreePath> (${escapeXml(worktreePath)}), which is also your cwd. Read the files directly under worktreePath for this review (relative or absolute paths); do not expect any original task worktree or branch to still exist. When <passed_slice_reviews> is present in <ci_attestation>, prioritize cross-slice seams, contract consistency, integration smoke attestations, security boundaries, and unreviewed changes rather than mechanically re-reading every already-passed slice file.</instruction>`,
     );
   } else {
     lines.push(
@@ -1650,12 +1651,7 @@ export interface ResolvedDispatchRole {
 function occupiedMemberKeys(state: RunState): Set<string> {
   const occupied = new Set<string>();
   for (const lease of Object.values(state.leases)) {
-    if (
-      lease.status === "active" ||
-      lease.status === "waiting_dependency" ||
-      lease.status === "stalled" ||
-      lease.status === "host_offline"
-    ) {
+    if (isLiveLease(state, lease)) {
       occupied.add(lease.role);
     }
   }
