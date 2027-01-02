@@ -2,6 +2,8 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import {
+  DEFAULT_ROLE_PROMPTS,
+  TeamTopologySchema,
   VerifyConfigSchema,
   type RunOverlay,
   type TaskKind,
@@ -963,18 +965,12 @@ describe("config-patch engine, semantic diff & 4 flat recipes", () => {
     expect(JSON.stringify(team)).toBe(beforeTeamJson);
   });
 
-  it("supports rolePrompt patch updates, clearing via null/blank string, and semantic diff", () => {
+  it("supports rolePrompt patch updates, preserving explicit blank strings, clearing via null, and semantic diff", () => {
     const { team } = makeSharedTeamsFixture();
-
-    // Clearing an already-absent rolePrompt produces no diff and keeps field absent.
-    const noopClear = applyConfigPatchOps([team], [
-      { op: "update_role_field", teamId: "agy-team", roleId: "engineer", field: "rolePrompt", value: "   " },
-      { op: "update_role_field", teamId: "agy-team", roleId: "engineer", field: "rolePrompt", value: null },
-    ]);
-    expect(noopClear.ok).toBe(true);
-    if (!noopClear.ok) return;
-    expect(noopClear.value.diff).toEqual([]);
-    expect(noopClear.value.teams[0]!.roles.find((r) => r.id === "engineer")?.rolePrompt).toBeUndefined();
+    const baselineRole = team.roles.find((r) => r.id === "engineer")!;
+    const baselinePrompt = baselineRole.rolePrompt;
+    // Built-in roles are backfilled with DEFAULT_ROLE_PROMPTS on schema parse.
+    expect(baselinePrompt).toBe(DEFAULT_ROLE_PROMPTS.engineer);
 
     // Setting rolePrompt updates role and appears in both patch diff and generateSemanticDiff.
     const setRes = applyConfigPatchOps([team], [
@@ -997,7 +993,7 @@ describe("config-patch engine, semantic diff & 4 flat recipes", () => {
         target: "engineer",
         field: "rolePrompt",
         kind: "updated",
-        before: null,
+        before: baselinePrompt,
         after: "Write focused changes with unit tests.",
       }),
     ]);
@@ -1007,19 +1003,61 @@ describe("config-patch engine, semantic diff & 4 flat recipes", () => {
         target: "engineer",
         field: "rolePrompt",
         kind: "updated",
-        before: null,
+        before: baselinePrompt,
         after: "Write focused changes with unit tests.",
       }),
     ]);
 
-    // Clearing via empty string deletes rolePrompt and records transition to null.
+    // Clearing via explicit empty string preserves "" verbatim (never deletes and never backfills a default).
     const clearBlank = applyConfigPatchOps(setRes.value.teams, [
       { op: "update_role_field", teamId: "agy-team", roleId: "engineer", field: "rolePrompt", value: "" },
     ]);
     expect(clearBlank.ok).toBe(true);
     if (!clearBlank.ok) return;
-    expect("rolePrompt" in clearBlank.value.teams[0]!.roles.find((r) => r.id === "engineer")!).toBe(false);
+    const blankRole = clearBlank.value.teams[0]!.roles.find((r) => r.id === "engineer")!;
+    expect("rolePrompt" in blankRole).toBe(true);
+    expect(blankRole.rolePrompt).toBe("");
     expect(clearBlank.value.diff).toEqual([
+      expect.objectContaining({
+        scope: "role",
+        target: "engineer",
+        field: "rolePrompt",
+        before: "Write focused changes with unit tests.",
+        after: "",
+      }),
+    ]);
+    expect(
+      TeamTopologySchema.parse(clearBlank.value.teams[0]!).roles.find((r) => r.id === "engineer")?.rolePrompt,
+    ).toBe("");
+
+    // Blank whitespace strings are also preserved verbatim rather than cleared/backfilled.
+    const whitespace = applyConfigPatchOps(clearBlank.value.teams, [
+      { op: "update_role_field", teamId: "agy-team", roleId: "engineer", field: "rolePrompt", value: "   " },
+    ]);
+    expect(whitespace.ok).toBe(true);
+    if (!whitespace.ok) return;
+    expect(whitespace.value.teams[0]!.roles.find((r) => r.id === "engineer")?.rolePrompt).toBe("   ");
+    expect(whitespace.value.diff).toEqual([
+      expect.objectContaining({
+        scope: "role",
+        target: "engineer",
+        field: "rolePrompt",
+        before: "",
+        after: "   ",
+      }),
+    ]);
+
+    // Clearing via null deletes rolePrompt from the patched role and records the transition to null;
+    // schema parsing then backfills the built-in default prompt for the now-absent field.
+    const clearNull = applyConfigPatchOps(setRes.value.teams, [
+      { op: "update_role_field", teamId: "agy-team", roleId: "engineer", field: "rolePrompt", value: null },
+    ]);
+    expect(clearNull.ok).toBe(true);
+    if (!clearNull.ok) return;
+    const clearedRole = clearNull.value.teams[0]!.roles.find((r) => r.id === "engineer")!;
+    expect("rolePrompt" in clearedRole).toBe(true);
+    expect(clearedRole.rolePrompt).toBe(DEFAULT_ROLE_PROMPTS.engineer);
+    expect(clearNull.value.diff).toEqual([
       expect.objectContaining({
         scope: "role",
         target: "engineer",
@@ -1028,14 +1066,9 @@ describe("config-patch engine, semantic diff & 4 flat recipes", () => {
         after: null,
       }),
     ]);
-
-    // Clearing via null also deletes rolePrompt.
-    const clearNull = applyConfigPatchOps(setRes.value.teams, [
-      { op: "update_role_field", teamId: "agy-team", roleId: "engineer", field: "rolePrompt", value: null },
-    ]);
-    expect(clearNull.ok).toBe(true);
-    if (!clearNull.ok) return;
-    expect("rolePrompt" in clearNull.value.teams[0]!.roles.find((r) => r.id === "engineer")!).toBe(false);
+    expect(
+      TeamTopologySchema.parse(clearNull.value.teams[0]!).roles.find((r) => r.id === "engineer")?.rolePrompt,
+    ).toBe(DEFAULT_ROLE_PROMPTS.engineer);
   });
 
   it("returns ERR_NOT_FOUND for missing targets in applyConfigPatchOps", () => {

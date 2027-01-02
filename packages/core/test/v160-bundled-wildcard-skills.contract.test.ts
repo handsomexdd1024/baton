@@ -496,6 +496,7 @@ describe("v1.6.0 wildcard skills, team skill mask switch and read sandbox", () =
     expect(
       normalizeRoleSkillMask(undefined, maskedTopology),
     ).toEqual({
+      captain: [],
       debugger: [],
       engineer: ["*"],
       reviewer: ["alpha", "beta"],
@@ -986,7 +987,7 @@ describe("v1.6.0 Captain roster skills, static prefix and rolePrompt contract", 
     expect(findRoleLine(tailTeam, "debugger")).toMatch(/skills:\s*\[\]/);
   });
 
-  it("reports all roles as unmasked in the tail when TeamTopology.skillMaskEnabled=false", () => {
+  it("reports unmasked roles with compact skills: [*] in the tail when TeamTopology.skillMaskEnabled=false", () => {
     const topology = makeTopology({
       id: "unmasked-team",
       name: "unmasked-team",
@@ -1016,7 +1017,18 @@ describe("v1.6.0 Captain roster skills, static prefix and rolePrompt contract", 
     const tail = buildRunTailInjection(state, topology);
     const unmaskedLabel = t("en", "run.tail.skillsUnmasked");
     expect(unmaskedLabel.length).toBeGreaterThan(0);
-    expect(countOccurrences(tail, unmaskedLabel)).toBe(2);
+    expect(tail).not.toContain(unmaskedLabel);
+    const wildcardSummary = "skills: [*]";
+    expect(countOccurrences(tail, wildcardSummary)).toBe(3);
+    expect(findRoleLine(tail, "engineer")).toContain(wildcardSummary);
+    expect(findRoleLine(tail, "reviewer")).toContain(wildcardSummary);
+    const captainLine = tail
+      .split("\n")
+      .find((line) =>
+        line.includes("Conductor (captain) authorized skills for this run:"),
+      );
+    expect(captainLine).toBeDefined();
+    expect(captainLine).toContain(wildcardSummary);
   });
 
   it("strictly preserves rolePrompt === '' across schema, preset prompt, member prompt and config patch while null falls back to built-in default", async () => {

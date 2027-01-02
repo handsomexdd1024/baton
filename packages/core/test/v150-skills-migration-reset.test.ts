@@ -709,7 +709,8 @@ describe("v1.5.0 skills mask resolution helpers", () => {
       } as Record<string, string[]>,
       topology,
     );
-    expect(Object.keys(mask)).toEqual(["engineer", "reviewer", "specialist"]);
+    expect(Object.keys(mask)).toEqual(["captain", "engineer", "reviewer", "specialist"]);
+    expect(mask.captain).toEqual([]);
     expect(mask.engineer).toEqual(["z"]);
     expect(mask.reviewer).toEqual([]);
     expect(mask.specialist).toEqual(["s1", "s2"]);
@@ -1716,6 +1717,7 @@ describe("Spec v2 team skillMaskEnabled switch and per-role enabledSkills contra
       ],
     });
     expect(normalizeRoleSkillMask(undefined, enabledTopology)).toEqual({
+      captain: [],
       engineer: ["*"],
       reviewer: [],
     });
@@ -1725,6 +1727,7 @@ describe("Spec v2 team skillMaskEnabled switch and per-role enabledSkills contra
         skillMaskEnabled: true,
       }),
     ).toEqual({
+      captain: [],
       engineer: ["*"],
       reviewer: [],
     });
@@ -1736,7 +1739,7 @@ describe("Spec v2 team skillMaskEnabled switch and per-role enabledSkills contra
     ).toEqual({});
   });
 
-  it("buildRunTailInjection reports all roles as unmasked when team skillMaskEnabled is false", () => {
+  it("buildRunTailInjection reports unmasked roles with compact skills: [*] in the tail when team skillMaskEnabled is false", () => {
     const topology = makeTopology({
       language: "en",
       skillMaskEnabled: false,
@@ -1761,11 +1764,25 @@ describe("Spec v2 team skillMaskEnabled switch and per-role enabledSkills contra
       roleSkillMask: { engineer: ["*"], reviewer: [] },
       teamTopology: topology,
     });
+    const wildcardSummary = "skills: [*]";
     const tailEn = buildRunTailInjection(state, topology);
     const unmaskedEn = t("en", "run.tail.skillsUnmasked");
     expect(unmaskedEn.length).toBeGreaterThan(0);
-    expect(tailEn.split(unmaskedEn).length - 1).toBe(2);
+    expect(tailEn).not.toContain(unmaskedEn);
     expect(tailEn).not.toContain("authorized skills: none");
+    expect(tailEn.split(wildcardSummary).length - 1).toBe(3);
+    const enLines = tailEn.split("\n");
+    const engineerEnLine = enLines.find((line) => line.includes("Role engineer:"));
+    const reviewerEnLine = enLines.find((line) => line.includes("Role reviewer:"));
+    expect(engineerEnLine).toBeDefined();
+    expect(reviewerEnLine).toBeDefined();
+    expect(engineerEnLine).toContain(wildcardSummary);
+    expect(reviewerEnLine).toContain(wildcardSummary);
+    const captainEnLine = enLines.find((line) =>
+      line.includes("Conductor (captain) authorized skills for this run:"),
+    );
+    expect(captainEnLine).toBeDefined();
+    expect(captainEnLine).toContain(wildcardSummary);
 
     const tailZh = buildRunTailInjection(
       { ...state, language: "zh" },
@@ -1773,7 +1790,20 @@ describe("Spec v2 team skillMaskEnabled switch and per-role enabledSkills contra
     );
     const unmaskedZh = t("zh", "run.tail.skillsUnmasked");
     expect(unmaskedZh.length).toBeGreaterThan(0);
-    expect(tailZh.split(unmaskedZh).length - 1).toBe(2);
+    expect(tailZh).not.toContain(unmaskedZh);
+    expect(tailZh.split(wildcardSummary).length - 1).toBe(3);
+    const zhLines = tailZh.split("\n");
+    const engineerZhLine = zhLines.find((line) => line.includes("角色 engineer："));
+    const reviewerZhLine = zhLines.find((line) => line.includes("角色 reviewer："));
+    expect(engineerZhLine).toBeDefined();
+    expect(reviewerZhLine).toBeDefined();
+    expect(engineerZhLine).toContain(wildcardSummary);
+    expect(reviewerZhLine).toContain(wildcardSummary);
+    const captainZhLine = zhLines.find((line) =>
+      line.includes("指挥（captain）本次 Run 授权技能："),
+    );
+    expect(captainZhLine).toBeDefined();
+    expect(captainZhLine).toContain(wildcardSummary);
   });
 
   it("applyConfigPatchOps sets and clears team skillMaskEnabled/captainSkills and role enabledSkills", () => {
