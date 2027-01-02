@@ -9,7 +9,6 @@ import {
   resetTeamInListToStandard,
   resetTeamToStandard,
   saveTeamsConfig,
-  type TeamTopology,
 } from "@baton/core";
 import {
   addTasksToRun,
@@ -35,9 +34,9 @@ import {
   resolveRunVisibleRoles,
   resolveSkillDiscoveryRoots,
   toPublicSkillSummary,
+  t,
   type DiscoveredSkill,
   type LegacyDirGitExec,
-  type PromptLanguage,
 } from "@baton/core";
 import {
   AttemptLeaseSchema,
@@ -45,10 +44,14 @@ import {
   RunStateSchema,
   TaskContractSchema,
   TeamTopologySchema,
+  resolveCaptainSkillsForMode,
+  resolveSkillMaskEnabled,
+  type PromptLanguage,
   type RunMode,
   type RunState,
   type TaskContract,
   type TeamRole,
+  type TeamTopology,
 } from "@baton/protocol";
 import {
   DEFAULT_TEST_TEAM_ROLE,
@@ -81,6 +84,18 @@ async function writeText(filePath: string, content: string): Promise<void> {
   await fs.mkdir(path.dirname(filePath), { recursive: true });
   await fs.writeFile(filePath, content, "utf8");
 }
+
+/**
+ * Local compatibility helper for the W2 DiscoverSkillsOptions extension.
+ * Passing a typed variable avoids excess-property errors on the W1 bridge while
+ * matching the extended `{ homeDir, bundledDir, includeBundled }` shape.
+ */
+type CompatibleDiscoverOptions = NonNullable<
+  Parameters<typeof discoverSkills>[0]
+> & {
+  readonly bundledDir?: string;
+  readonly includeBundled?: boolean;
+};
 
 async function pathExists(target: string): Promise<boolean> {
   try {
@@ -200,10 +215,11 @@ function makeBoundedTopology(): TeamTopology {
 }
 
 describe("v1.5.0 skills discovery, frontmatter, companion files & root priority", () => {
-  it("orders discovery roots as .baton/skills > .agents/skills > configDir/skills and overrides by id", async () => {
+  it("orders discovery roots as repo/.baton > repo/.agents > configDir global > home/.agents global > bundled and overrides by id", async () => {
     const tmp = await makeTempDir("baton-v150-skills-root-");
     const repo = path.join(tmp, "repo");
     const configDir = path.join(tmp, "config");
+    const homeDir = path.join(tmp, "home");
 
     await writeText(
       path.join(repo, ".baton", "skills", "alpha", "SKILL.md"),
@@ -230,14 +246,37 @@ describe("v1.5.0 skills discovery, frontmatter, companion files & root priority"
       "# Gamma heading\n\nGamma body\n",
     );
 
-    const roots = resolveSkillDiscoveryRoots({ repoRoot: repo, configDir });
-    expect(roots).toEqual([
+    const rootOptions: CompatibleDiscoverOptions = {
+      repoRoot: repo,
+      configDir,
+      homeDir,
+      env: {},
+    };
+    const roots = resolveSkillDiscoveryRoots(rootOptions);
+    const nonBundledRoots = roots.filter((root) => root.scope !== "bundled");
+    expect(nonBundledRoots).toEqual([
       { rootPath: path.resolve(repo, ".baton", "skills"), scope: "repo" },
       { rootPath: path.resolve(repo, ".agents", "skills"), scope: "repo" },
       { rootPath: path.resolve(configDir, "skills"), scope: "global" },
+      {
+        rootPath: path.resolve(homeDir, ".agents", "skills"),
+        scope: "global",
+      },
     ]);
+    const bundledRoots = roots.slice(nonBundledRoots.length);
+    expect(bundledRoots.length).toBeGreaterThanOrEqual(1);
+    expect(
+      bundledRoots.every((root) => root.scope === "bundled"),
+    ).toBe(true);
 
-    const skills = await discoverSkills({ repoRoot: repo, configDir });
+    const discoverOptions: CompatibleDiscoverOptions = {
+      repoRoot: repo,
+      configDir,
+      homeDir,
+      env: {},
+      includeBundled: false,
+    };
+    const skills = await discoverSkills(discoverOptions);
     expect(skills.map((skill) => skill.id)).toEqual(["alpha", "beta", "gamma"]);
 
     const alpha = skills.find((skill) => skill.id === "alpha")!;
@@ -260,6 +299,7 @@ describe("v1.5.0 skills discovery, frontmatter, companion files & root priority"
     const tmp = await makeTempDir("baton-v150-skills-files-");
     const repo = path.join(tmp, "repo");
     const configDir = path.join(tmp, "config");
+    const homeDir = path.join(tmp, "home");
     const skillDir = path.join(repo, ".baton", "skills", "enriched");
     const outsideDir = path.join(tmp, "outside");
     const outsideFile = path.join(outsideDir, "escape.txt");
@@ -308,7 +348,14 @@ describe("v1.5.0 skills discovery, frontmatter, companion files & root priority"
     await fs.mkdir(path.join(repo, ".baton", "skills", "linked-entry"), { recursive: true });
     await fs.symlink(outsideFile, path.join(repo, ".baton", "skills", "linked-entry", "SKILL.md"));
 
-    const skills = await discoverSkills({ repoRoot: repo, configDir });
+    const discoverOptions: CompatibleDiscoverOptions = {
+      repoRoot: repo,
+      configDir,
+      homeDir,
+      env: {},
+      includeBundled: false,
+    };
+    const skills = await discoverSkills(discoverOptions);
     expect(skills.map((skill) => skill.id)).toEqual(["enriched", "fallback"]);
 
     const enriched = skills.find((skill) => skill.id === "enriched")!;
@@ -368,6 +415,7 @@ describe("v1.5.0 readAuthorizedSkillFile sandbox & allowlist", () => {
     const tmp = await makeTempDir("baton-v150-skill-sandbox-");
     const repo = path.join(tmp, "repo");
     const configDir = path.join(tmp, "config");
+    const homeDir = path.join(tmp, "home");
     const skillDir = path.join(repo, ".baton", "skills", "enriched");
     const outsideDir = path.join(tmp, "outside");
     const outsideFile = path.join(outsideDir, "escape.txt");
@@ -381,7 +429,14 @@ describe("v1.5.0 readAuthorizedSkillFile sandbox & allowlist", () => {
     await fs.mkdir(path.join(skillDir, "nested"), { recursive: true });
     await fs.symlink(outsideFile, path.join(skillDir, "escape-link.md"));
     await fs.symlink(outsideDir, path.join(skillDir, "linked-dir"));
-    const skills = await discoverSkills({ repoRoot: repo, configDir });
+    const discoverOptions: CompatibleDiscoverOptions = {
+      repoRoot: repo,
+      configDir,
+      homeDir,
+      env: {},
+      includeBundled: false,
+    };
+    const skills = await discoverSkills(discoverOptions);
     return { tmp, skills, outsideFile };
   }
 
@@ -607,14 +662,22 @@ describe("v1.5.0 readAuthorizedSkillFile sandbox & allowlist", () => {
     const tmp = await makeTempDir("baton-v150-skill-discover-options-");
     const repo = path.join(tmp, "repo");
     const configDir = path.join(tmp, "config");
+    const homeDir = path.join(tmp, "home");
     await writeText(
       path.join(repo, ".baton", "skills", "only", "SKILL.md"),
       "---\nname: Only\n---\nContent\n",
     );
+    const discoverOptions: CompatibleDiscoverOptions = {
+      repoRoot: repo,
+      configDir,
+      homeDir,
+      env: {},
+      includeBundled: false,
+    };
     const res = await readAuthorizedSkillFile({
       id: "only",
       allowedSkills: ["only"],
-      discoverOptions: { repoRoot: repo, configDir },
+      discoverOptions,
     });
     expect(res.ok).toBe(true);
     if (res.ok) expect(res.value.content).toContain("Content");
@@ -868,7 +931,7 @@ describe("v1.5.0 member & Conductor prompts", () => {
     });
     const tail = buildRunTailInjection(state, topology);
     expect(tail).toContain("- Role engineer:");
-    expect(tail).toContain("authorized skills: alpha, beta");
+    expect(tail).toMatch(/skills:\s*\[alpha, beta\]/);
     expect(staticEn).not.toContain("alpha, beta");
 
     const stateNone = makeRunState({
@@ -880,7 +943,7 @@ describe("v1.5.0 member & Conductor prompts", () => {
       teamTopology: topology,
     });
     const tailNone = buildRunTailInjection(stateNone, topology);
-    expect(tailNone).toContain("authorized skills: none");
+    expect(tailNone).toMatch(/skills:\s*\[\]/);
   });
 });
 
@@ -1085,7 +1148,11 @@ describe("v1.5.0 bounded enabledRoles consistency across mode.ts, dag.ts and cap
 
     const amended = amendTaskInRun(
       added.value.state,
-      { taskId: normalized.id, skills: ["beta", " alpha "] },
+      {
+        runId: added.value.state.runId,
+        taskId: normalized.id,
+        skills: ["beta", " alpha "],
+      },
       NOW + 1,
     );
     expect(amended.ok).toBe(true);
@@ -1094,7 +1161,7 @@ describe("v1.5.0 bounded enabledRoles consistency across mode.ts, dag.ts and cap
     }
     const amendedClear = amendTaskInRun(
       added.value.state,
-      { taskId: normalized.id, skills: [] },
+      { runId: added.value.state.runId, taskId: normalized.id, skills: [] },
       NOW + 2,
     );
     expect(amendedClear.ok).toBe(true);
@@ -1103,7 +1170,11 @@ describe("v1.5.0 bounded enabledRoles consistency across mode.ts, dag.ts and cap
     }
     const amendedPreserve = amendTaskInRun(
       added.value.state,
-      { taskId: normalized.id, objective: "Objective without skills patch" },
+      {
+        runId: added.value.state.runId,
+        taskId: normalized.id,
+        objective: "Objective without skills patch",
+      },
       NOW + 3,
     );
     expect(amendedPreserve.ok).toBe(true);
@@ -1610,54 +1681,76 @@ describe("v1.5.0 single-team reset and disk persistence", () => {
   });
 });
 
-describe("skillMaskEnabled precedence across core helpers and config patch", () => {
-  it("evaluates isRoleSkillMaskEnabled with precedence team > role > default(true)", () => {
-    const inheritTeam = makeTopology({
+describe("Spec v2 team skillMaskEnabled switch and per-role enabledSkills contract", () => {
+  it("evaluates isRoleSkillMaskEnabled from team skillMaskEnabled only (default true; false unmasks every role)", () => {
+    const enabledTopology = makeTopology({
+      skillMaskEnabled: true,
       roles: [
-        makeTeamRole({ id: "engineer", skillMaskEnabled: false }),
-        makeTeamRole({ id: "reviewer", skillMaskEnabled: true }),
+        makeTeamRole({ id: "engineer", enabledSkills: ["*"] }),
+        makeTeamRole({ id: "reviewer", enabledSkills: ["alpha"] }),
         makeTeamRole({ id: "debugger" }),
       ],
     });
-    expect(isRoleSkillMaskEnabled({ role: "engineer-1", topology: inheritTeam })).toBe(false);
-    expect(isRoleSkillMaskEnabled({ role: "reviewer", topology: inheritTeam })).toBe(true);
-    expect(isRoleSkillMaskEnabled({ role: "debugger", topology: inheritTeam })).toBe(true);
+    expect(resolveSkillMaskEnabled(enabledTopology.skillMaskEnabled)).toBe(true);
+    expect(resolveSkillMaskEnabled(undefined)).toBe(true);
+    for (const role of ["engineer", "engineer-1", "reviewer", "debugger"]) {
+      expect(
+        isRoleSkillMaskEnabled({ role, topology: enabledTopology }),
+      ).toBe(true);
+    }
 
-    const forceOnTeam = { ...inheritTeam, skillMaskEnabled: true };
-    expect(isRoleSkillMaskEnabled({ role: "engineer-1", topology: forceOnTeam })).toBe(true);
-
-    const forceOffTeam = { ...inheritTeam, skillMaskEnabled: false };
-    expect(isRoleSkillMaskEnabled({ role: "reviewer", topology: forceOffTeam })).toBe(false);
-    expect(isRoleSkillMaskEnabled({ role: "debugger", topology: forceOffTeam })).toBe(false);
+    const disabledTopology = { ...enabledTopology, skillMaskEnabled: false };
+    expect(resolveSkillMaskEnabled(false)).toBe(false);
+    for (const role of ["engineer", "engineer-1", "reviewer", "debugger"]) {
+      expect(
+        isRoleSkillMaskEnabled({ role, topology: disabledTopology }),
+      ).toBe(false);
+    }
   });
 
-  it("normalizeRoleSkillMask skips topology seeding only for effectively unmasked roles", () => {
-    const inheritTeam = makeTopology({
+  it("normalizeRoleSkillMask seeds topology roles when team mask is enabled and stays empty when the team switch is false", () => {
+    const enabledTopology = makeTopology({
       roles: [
-        makeTeamRole({ id: "engineer", enabledSkills: ["alpha"], skillMaskEnabled: false }),
+        makeTeamRole({ id: "engineer", enabledSkills: ["*"] }),
         makeTeamRole({ id: "reviewer", enabledSkills: [] }),
       ],
     });
-    expect(normalizeRoleSkillMask(undefined, inheritTeam)).toEqual({ reviewer: [] });
-
-    expect(
-      normalizeRoleSkillMask(undefined, { ...inheritTeam, skillMaskEnabled: true }),
-    ).toEqual({
-      engineer: ["alpha"],
+    expect(normalizeRoleSkillMask(undefined, enabledTopology)).toEqual({
+      engineer: ["*"],
       reviewer: [],
     });
-
     expect(
-      normalizeRoleSkillMask(undefined, { ...inheritTeam, skillMaskEnabled: false }),
+      normalizeRoleSkillMask(undefined, {
+        ...enabledTopology,
+        skillMaskEnabled: true,
+      }),
+    ).toEqual({
+      engineer: ["*"],
+      reviewer: [],
+    });
+    expect(
+      normalizeRoleSkillMask(undefined, {
+        ...enabledTopology,
+        skillMaskEnabled: false,
+      }),
     ).toEqual({});
   });
 
-  it("buildRunTailInjection reports unmasked roles explicitly without claiming none", () => {
+  it("buildRunTailInjection reports all roles as unmasked when team skillMaskEnabled is false", () => {
     const topology = makeTopology({
       language: "en",
+      skillMaskEnabled: false,
       roles: [
-        makeTeamRole({ id: "engineer", skillMaskEnabled: false, enabledInModes: ["contract"] }),
-        makeTeamRole({ id: "reviewer", enabledSkills: [], enabledInModes: ["contract"] }),
+        makeTeamRole({
+          id: "engineer",
+          enabledSkills: ["*"],
+          enabledInModes: ["contract"],
+        }),
+        makeTeamRole({
+          id: "reviewer",
+          enabledSkills: [],
+          enabledInModes: ["contract"],
+        }),
       ],
     });
     const state = makeRunState({
@@ -1665,18 +1758,25 @@ describe("skillMaskEnabled precedence across core helpers and config patch", () 
       language: "en",
       enabledRoles: ["engineer", "reviewer"],
       enabledRolesBounded: true,
-      roleSkillMask: { reviewer: [] },
+      roleSkillMask: { engineer: ["*"], reviewer: [] },
       teamTopology: topology,
     });
-    const tailEn = buildRunTailInjection(state, topology, "en");
-    expect(tailEn).toContain("all (skill mask disabled)");
-    expect(tailEn).toContain("authorized skills: none");
+    const tailEn = buildRunTailInjection(state, topology);
+    const unmaskedEn = t("en", "run.tail.skillsUnmasked");
+    expect(unmaskedEn.length).toBeGreaterThan(0);
+    expect(tailEn.split(unmaskedEn).length - 1).toBe(2);
+    expect(tailEn).not.toContain("authorized skills: none");
 
-    const tailZh = buildRunTailInjection({ ...state, language: "zh" }, topology, "zh");
-    expect(tailZh).toContain("全部（未启用技能遮罩）");
+    const tailZh = buildRunTailInjection(
+      { ...state, language: "zh" },
+      topology,
+    );
+    const unmaskedZh = t("zh", "run.tail.skillsUnmasked");
+    expect(unmaskedZh.length).toBeGreaterThan(0);
+    expect(tailZh.split(unmaskedZh).length - 1).toBe(2);
   });
 
-  it("applyConfigPatchOps sets and clears team and role skillMaskEnabled", () => {
+  it("applyConfigPatchOps sets and clears team skillMaskEnabled/captainSkills and role enabledSkills", () => {
     const base = [
       makeTopology({
         id: "t1",
@@ -1685,33 +1785,71 @@ describe("skillMaskEnabled precedence across core helpers and config patch", () 
       }),
     ];
     const patched = applyConfigPatchOps(base, [
-      { op: "set_team_field", teamId: "t1", field: "skillMaskEnabled", value: false },
+      {
+        op: "set_team_field",
+        teamId: "t1",
+        field: "skillMaskEnabled",
+        value: false,
+      },
+      {
+        op: "set_team_field",
+        teamId: "t1",
+        field: "captainSkills",
+        value: {
+          delegation: ["billion-context-compression"],
+          contract: ["wave-decomposition", "billion-context-compression"],
+        },
+      },
       {
         op: "update_role_field",
         teamId: "t1",
         roleId: "engineer",
-        field: "skillMaskEnabled",
-        value: true,
+        field: "enabledSkills",
+        value: ["*"],
       },
     ]);
     expect(patched.ok).toBe(true);
     if (!patched.ok) return;
-    expect(patched.value.teams[0]?.skillMaskEnabled).toBe(false);
-    expect(patched.value.teams[0]?.roles[0]?.skillMaskEnabled).toBe(true);
+    const patchedTeam = patched.value.teams[0]!;
+    expect(patchedTeam.skillMaskEnabled).toBe(false);
+    expect(patchedTeam.captainSkills).toEqual({
+      delegation: ["billion-context-compression"],
+      contract: ["wave-decomposition", "billion-context-compression"],
+    });
+    expect(patchedTeam.roles[0]?.enabledSkills).toEqual(["*"]);
+    expect(
+      resolveCaptainSkillsForMode(patchedTeam.captainSkills, "contract"),
+    ).toEqual([
+      "billion-context-compression",
+      "wave-decomposition",
+    ]);
 
     const cleared = applyConfigPatchOps(patched.value.teams, [
-      { op: "set_team_field", teamId: "t1", field: "skillMaskEnabled", value: null },
+      {
+        op: "set_team_field",
+        teamId: "t1",
+        field: "skillMaskEnabled",
+        value: null,
+      },
+      {
+        op: "set_team_field",
+        teamId: "t1",
+        field: "captainSkills",
+        value: null,
+      },
       {
         op: "update_role_field",
         teamId: "t1",
         roleId: "engineer",
-        field: "skillMaskEnabled",
+        field: "enabledSkills",
         value: null,
       },
     ]);
     expect(cleared.ok).toBe(true);
     if (!cleared.ok) return;
-    expect(cleared.value.teams[0]?.skillMaskEnabled).toBeUndefined();
-    expect(cleared.value.teams[0]?.roles[0]?.skillMaskEnabled).toBeUndefined();
+    const clearedTeam = cleared.value.teams[0]!;
+    expect(clearedTeam.skillMaskEnabled).toBeUndefined();
+    expect(clearedTeam.captainSkills).toBeUndefined();
+    expect(clearedTeam.roles[0]?.enabledSkills).toBeUndefined();
   });
 });

@@ -12,9 +12,11 @@ import {
   t,
 } from "@baton/core";
 import {
+  DEFAULT_ROLE_PROMPTS,
   SHARED_NOTE_MAX_BYTES,
   TeamRoleSchema,
   TeamTopologySchema,
+  getDefaultRolePrompt,
 } from "@baton/protocol";
 import type { ConfigPatchOp, TeamRole, TeamTopology } from "@baton/protocol";
 import { makeRunState } from "./fixtures.js";
@@ -80,9 +82,14 @@ describe("config patch rolePrompt set/update/clear and semantic diff", () => {
   const teamId = "prompt-team";
   const roleId = "engineer";
 
-  it("adds rolePrompt via update_role_field without mutating the base team", () => {
+  it("updates the built-in default rolePrompt via update_role_field without mutating the base team", () => {
     const baseTeams = [makeTeam([makeDirectRole()])];
-    expect(baseTeams[0]?.roles[0]?.rolePrompt).toBeUndefined();
+    expect(baseTeams[0]?.roles[0]?.rolePrompt).toBe(
+      DEFAULT_ROLE_PROMPTS.engineer,
+    );
+    expect(getDefaultRolePrompt("engineer")).toBe(
+      DEFAULT_ROLE_PROMPTS.engineer,
+    );
 
     const result = applyConfigPatchOps(baseTeams, [
       {
@@ -105,12 +112,14 @@ describe("config patch rolePrompt set/update/clear and semantic diff", () => {
       target: roleId,
       field: "rolePrompt",
       kind: "updated",
-      before: null,
+      before: DEFAULT_ROLE_PROMPTS.engineer,
       after: "Focus on minimal diffs and explicit evidence.",
     });
 
     // Inputs are never mutated.
-    expect(baseTeams[0]?.roles[0]?.rolePrompt).toBeUndefined();
+    expect(baseTeams[0]?.roles[0]?.rolePrompt).toBe(
+      DEFAULT_ROLE_PROMPTS.engineer,
+    );
   });
 
   it("updates an existing rolePrompt and reports before/after values", () => {
@@ -146,14 +155,46 @@ describe("config patch rolePrompt set/update/clear and semantic diff", () => {
     });
   });
 
-  it("clears rolePrompt with null and removes the optional field", () => {
-    const baseTeams = [
+  it("clears rolePrompt with null: removes optional field for custom roles and falls back to default for built-in roles", () => {
+    const customBase = [
       makeTeam([
-        makeDirectRole({ rolePrompt: "Prompt to clear." }),
+        makeDirectRole({ id: "custom-role", rolePrompt: "Prompt to clear." }),
       ]),
     ];
+    const customResult = applyConfigPatchOps(customBase, [
+      {
+        op: "update_role_field",
+        teamId,
+        roleId: "custom-role",
+        field: "rolePrompt",
+        value: null,
+      },
+    ]);
+    expect(customResult.ok).toBe(true);
+    if (!customResult.ok) return;
+    const customRole = customResult.value.teams[0]?.roles[0];
+    expect(customRole?.rolePrompt).toBeUndefined();
+    expect(
+      Object.prototype.hasOwnProperty.call(customRole, "rolePrompt"),
+    ).toBe(false);
+    expect(customResult.value.diff).toHaveLength(1);
+    expect(customResult.value.diff[0]).toMatchObject({
+      scope: "role",
+      target: "custom-role",
+      field: "rolePrompt",
+      kind: "updated",
+      before: "Prompt to clear.",
+      after: null,
+    });
+    // Resulting topology still validates without the optional field.
+    expect(
+      TeamTopologySchema.safeParse(customResult.value.teams[0]).success,
+    ).toBe(true);
 
-    const result = applyConfigPatchOps(baseTeams, [
+    const builtinBase = [
+      makeTeam([makeDirectRole({ rolePrompt: "Built-in prompt to clear." })]),
+    ];
+    const builtinResult = applyConfigPatchOps(builtinBase, [
       {
         op: "update_role_field",
         teamId,
@@ -162,32 +203,61 @@ describe("config patch rolePrompt set/update/clear and semantic diff", () => {
         value: null,
       },
     ]);
-    expect(result.ok).toBe(true);
-    if (!result.ok) return;
-
-    const role = result.value.teams[0]?.roles[0];
-    expect(role?.rolePrompt).toBeUndefined();
-    expect(result.value.diff).toHaveLength(1);
-    expect(result.value.diff[0]).toMatchObject({
+    expect(builtinResult.ok).toBe(true);
+    if (!builtinResult.ok) return;
+    const builtinRole = builtinResult.value.teams[0]?.roles[0];
+    expect(builtinRole?.rolePrompt).toBe(DEFAULT_ROLE_PROMPTS.engineer);
+    expect(builtinResult.value.diff).toHaveLength(1);
+    expect(builtinResult.value.diff[0]).toMatchObject({
       scope: "role",
       target: roleId,
       field: "rolePrompt",
       kind: "updated",
-      before: "Prompt to clear.",
+      before: "Built-in prompt to clear.",
       after: null,
     });
-    // Resulting topology still validates without the optional field.
-    expect(TeamTopologySchema.safeParse(result.value.teams[0]).success).toBe(true);
+    expect(
+      TeamTopologySchema.safeParse(builtinResult.value.teams[0]).success,
+    ).toBe(true);
   });
 
-  it("normalizes blank/whitespace rolePrompt to a clear (null semantics)", () => {
+  it("preserves explicit empty and whitespace-only rolePrompt verbatim because only null clears", () => {
     const baseTeams = [
       makeTeam([
-        makeDirectRole({ rolePrompt: "Prompt before whitespace clear." }),
+        makeDirectRole({ rolePrompt: "Prompt before empty string." }),
       ]),
     ];
 
-    const result = applyConfigPatchOps(baseTeams, [
+    const emptyResult = applyConfigPatchOps(baseTeams, [
+      {
+        op: "update_role_field",
+        teamId,
+        roleId,
+        field: "rolePrompt",
+        value: "",
+      },
+    ]);
+    expect(emptyResult.ok).toBe(true);
+    if (!emptyResult.ok) return;
+    const emptyRole = emptyResult.value.teams[0]?.roles[0]!;
+    expect(emptyRole.rolePrompt).toBe("");
+    expect(Object.prototype.hasOwnProperty.call(emptyRole, "rolePrompt")).toBe(
+      true,
+    );
+    expect(emptyResult.value.diff).toHaveLength(1);
+    expect(emptyResult.value.diff[0]).toMatchObject({
+      scope: "role",
+      target: roleId,
+      field: "rolePrompt",
+      kind: "updated",
+      before: "Prompt before empty string.",
+      after: "",
+    });
+    expect(TeamTopologySchema.safeParse(emptyResult.value.teams[0]).success).toBe(
+      true,
+    );
+
+    const whitespaceResult = applyConfigPatchOps(emptyResult.value.teams, [
       {
         op: "update_role_field",
         teamId,
@@ -196,66 +266,84 @@ describe("config patch rolePrompt set/update/clear and semantic diff", () => {
         value: "   \n\t  ",
       },
     ]);
-    expect(result.ok).toBe(true);
-    if (!result.ok) return;
-
-    expect(result.value.teams[0]?.roles[0]?.rolePrompt).toBeUndefined();
-    expect(result.value.diff).toHaveLength(1);
-    expect(result.value.diff[0]).toMatchObject({
-      scope: "role",
-      target: roleId,
+    expect(whitespaceResult.ok).toBe(true);
+    if (!whitespaceResult.ok) return;
+    const whitespaceRole = whitespaceResult.value.teams[0]?.roles[0]!;
+    expect(whitespaceRole.rolePrompt).toBe("   \n\t  ");
+    expect(
+      Object.prototype.hasOwnProperty.call(whitespaceRole, "rolePrompt"),
+    ).toBe(true);
+    expect(whitespaceResult.value.diff).toHaveLength(1);
+    expect(whitespaceResult.value.diff[0]).toMatchObject({
       field: "rolePrompt",
-      kind: "updated",
-      before: "Prompt before whitespace clear.",
-      after: null,
+      before: "",
+      after: "   \n\t  ",
     });
   });
 
-  it("emits no diff when setting rolePrompt to the same value or blanking an unset prompt", () => {
-    const baseTeams = [makeTeam([makeDirectRole()])];
+  it("emits no diff when setting rolePrompt to the same value or removing an already unset custom prompt with null", () => {
+    const customBase = [makeTeam([makeDirectRole({ id: "custom-role" })])];
 
-    const sameUnset = applyConfigPatchOps(baseTeams, [
+    const sameUnset = applyConfigPatchOps(customBase, [
       {
         op: "update_role_field",
         teamId,
-        roleId,
+        roleId: "custom-role",
         field: "rolePrompt",
         value: null,
-      },
-      {
-        op: "update_role_field",
-        teamId,
-        roleId,
-        field: "rolePrompt",
-        value: "   ",
       },
     ]);
     expect(sameUnset.ok).toBe(true);
     if (!sameUnset.ok) return;
     expect(sameUnset.value.diff).toEqual([]);
     expect(sameUnset.value.teams[0]?.roles[0]?.rolePrompt).toBeUndefined();
+    expect(
+      Object.prototype.hasOwnProperty.call(
+        sameUnset.value.teams[0]?.roles[0],
+        "rolePrompt",
+      ),
+    ).toBe(false);
 
-    const withPrompt = [
-      makeTeam([makeDirectRole({ rolePrompt: "Stable prompt." })]),
+    const customPrompt = [
+      makeTeam([
+        makeDirectRole({ id: "custom-role", rolePrompt: "Stable prompt." }),
+      ]),
     ];
-    const sameValue = applyConfigPatchOps(withPrompt, [
+    const sameCustomValue = applyConfigPatchOps(customPrompt, [
+      {
+        op: "update_role_field",
+        teamId,
+        roleId: "custom-role",
+        field: "rolePrompt",
+        value: "Stable prompt.",
+      },
+    ]);
+    expect(sameCustomValue.ok).toBe(true);
+    if (!sameCustomValue.ok) return;
+    expect(sameCustomValue.value.diff).toEqual([]);
+    expect(sameCustomValue.value.teams[0]?.roles[0]?.rolePrompt).toBe(
+      "Stable prompt.",
+    );
+
+    const builtinBase = [makeTeam([makeDirectRole()])];
+    const sameBuiltinDefault = applyConfigPatchOps(builtinBase, [
       {
         op: "update_role_field",
         teamId,
         roleId,
         field: "rolePrompt",
-        value: "Stable prompt.",
+        value: DEFAULT_ROLE_PROMPTS.engineer!,
       },
     ]);
-    expect(sameValue.ok).toBe(true);
-    if (!sameValue.ok) return;
-    expect(sameValue.value.diff).toEqual([]);
-    expect(sameValue.value.teams[0]?.roles[0]?.rolePrompt).toBe(
-      "Stable prompt.",
+    expect(sameBuiltinDefault.ok).toBe(true);
+    if (!sameBuiltinDefault.ok) return;
+    expect(sameBuiltinDefault.value.diff).toEqual([]);
+    expect(sameBuiltinDefault.value.teams[0]?.roles[0]?.rolePrompt).toBe(
+      DEFAULT_ROLE_PROMPTS.engineer,
     );
   });
 
-  it("preserves non-blank whitespace-padded rolePrompt text", () => {
+  it("preserves non-blank whitespace-padded rolePrompt text against the built-in default", () => {
     const baseTeams = [makeTeam([makeDirectRole()])];
 
     const padded = applyConfigPatchOps(baseTeams, [
@@ -275,12 +363,12 @@ describe("config patch rolePrompt set/update/clear and semantic diff", () => {
     expect(padded.value.diff).toHaveLength(1);
     expect(padded.value.diff[0]).toMatchObject({
       field: "rolePrompt",
-      before: null,
+      before: DEFAULT_ROLE_PROMPTS.engineer,
       after: "  padded prompt  ",
     });
   });
 
-  it("records rolePrompt changes through upsert_role diffs", () => {
+  it("records rolePrompt changes through upsert_role diffs, backfilling built-in defaults and removing custom prompts", () => {
     const baseTeams = [
       makeTeam([
         makeDirectRole({ rolePrompt: "Old upsert prompt." }),
@@ -318,25 +406,63 @@ describe("config patch rolePrompt set/update/clear and semantic diff", () => {
       "New upsert prompt.",
     );
 
-    // Upsert removing rolePrompt yields before value -> null.
-    const removedPrompt = applyConfigPatchOps(result.value.teams, [
+    // Upserting a built-in role without rolePrompt backfills the default.
+    const backfilled = applyConfigPatchOps(result.value.teams, [
       {
         op: "upsert_role",
         teamId,
         role: makeDirectRole(),
       },
     ]);
-    expect(removedPrompt.ok).toBe(true);
-    if (!removedPrompt.ok) return;
-    const removedDiffs = removedPrompt.value.diff.filter(
+    expect(backfilled.ok).toBe(true);
+    if (!backfilled.ok) return;
+    const backfilledDiffs = backfilled.value.diff.filter(
       (entry) => entry.field === "rolePrompt",
     );
-    expect(removedDiffs).toHaveLength(1);
-    expect(removedDiffs[0]).toMatchObject({
+    expect(backfilledDiffs).toHaveLength(1);
+    expect(backfilledDiffs[0]).toMatchObject({
       before: "New upsert prompt.",
+      after: DEFAULT_ROLE_PROMPTS.engineer,
+    });
+    expect(backfilled.value.teams[0]?.roles[0]?.rolePrompt).toBe(
+      DEFAULT_ROLE_PROMPTS.engineer,
+    );
+
+    // Upserting a custom role without rolePrompt removes the optional field.
+    const customBase = [
+      makeTeam([
+        makeDirectRole({
+          id: "custom-role",
+          rolePrompt: "Custom old prompt.",
+        }),
+      ]),
+    ];
+    const customRemoved = applyConfigPatchOps(customBase, [
+      {
+        op: "upsert_role",
+        teamId,
+        role: makeDirectRole({ id: "custom-role" }),
+      },
+    ]);
+    expect(customRemoved.ok).toBe(true);
+    if (!customRemoved.ok) return;
+    const customDiffs = customRemoved.value.diff.filter(
+      (entry) => entry.field === "rolePrompt",
+    );
+    expect(customDiffs).toHaveLength(1);
+    expect(customDiffs[0]).toMatchObject({
+      scope: "role",
+      target: "custom-role",
+      field: "rolePrompt",
+      kind: "updated",
+      before: "Custom old prompt.",
       after: null,
     });
-    expect(removedPrompt.value.teams[0]?.roles[0]?.rolePrompt).toBeUndefined();
+    const customRole = customRemoved.value.teams[0]?.roles[0];
+    expect(customRole?.rolePrompt).toBeUndefined();
+    expect(
+      Object.prototype.hasOwnProperty.call(customRole, "rolePrompt"),
+    ).toBe(false);
   });
 
   it("rejects non-string rolePrompt values through applyConfigPatchOps", () => {
@@ -354,13 +480,19 @@ describe("config patch rolePrompt set/update/clear and semantic diff", () => {
     if (!invalid.ok) {
       expect(invalid.error.code).toBe("ERR_CONTRACT_VIOLATION");
     }
-    expect(baseTeams[0]?.roles[0]?.rolePrompt).toBeUndefined();
+    expect(baseTeams[0]?.roles[0]?.rolePrompt).toBe(
+      DEFAULT_ROLE_PROMPTS.engineer,
+    );
   });
 
   it("generateSemanticDiff detects rolePrompt added, updated, and removed, and stays empty when unchanged", () => {
     const before = [
       makeTeam([
-        makeDirectRole({ id: "engineer" }),
+        makeDirectRole({ id: "custom-added" }),
+        makeDirectRole({
+          id: "custom-removed",
+          rolePrompt: "Removed prompt.",
+        }),
         makeDirectRole({ id: "debugger", rolePrompt: "Debug prompt." }),
         makeDirectRole({ id: "researcher", rolePrompt: "Research prompt." }),
       ]),
@@ -368,9 +500,10 @@ describe("config patch rolePrompt set/update/clear and semantic diff", () => {
     const after = [
       makeTeam([
         makeDirectRole({
-          id: "engineer",
+          id: "custom-added",
           rolePrompt: "Added prompt.",
         }),
+        makeDirectRole({ id: "custom-removed" }),
         makeDirectRole({ id: "debugger", rolePrompt: "Changed debug prompt." }),
         makeDirectRole({ id: "researcher" }),
       ]),
@@ -381,16 +514,24 @@ describe("config patch rolePrompt set/update/clear and semantic diff", () => {
 
     const diff = generateSemanticDiff(before, after);
     const promptDiffs = diff.filter((entry) => entry.field === "rolePrompt");
-    expect(promptDiffs).toHaveLength(3);
+    expect(promptDiffs).toHaveLength(4);
     expect(promptDiffs).toEqual(
       expect.arrayContaining([
         expect.objectContaining({
           scope: "role",
-          target: "engineer",
+          target: "custom-added",
           field: "rolePrompt",
           kind: "updated",
           before: null,
           after: "Added prompt.",
+        }),
+        expect.objectContaining({
+          scope: "role",
+          target: "custom-removed",
+          field: "rolePrompt",
+          kind: "updated",
+          before: "Removed prompt.",
+          after: null,
         }),
         expect.objectContaining({
           scope: "role",
@@ -406,7 +547,7 @@ describe("config patch rolePrompt set/update/clear and semantic diff", () => {
           field: "rolePrompt",
           kind: "updated",
           before: "Research prompt.",
-          after: null,
+          after: DEFAULT_ROLE_PROMPTS.researcher,
         }),
       ]),
     );
