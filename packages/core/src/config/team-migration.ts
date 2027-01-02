@@ -55,6 +55,7 @@ const LegacyTopologySchema = z
     orchestratorTier: z.string().optional(),
     maxActiveMembers: z.number().int().positive().default(10),
     stallAlertsEnabled: z.boolean().optional(),
+    skillMaskEnabled: z.boolean().optional(),
     tiers: z.record(z.string(), z.unknown()).optional(),
     anchors: z.array(LegacyAnchorRoleSchema).default([]),
     dynamicRoles: z.array(LegacyDynamicRoleSchema).default([]),
@@ -467,6 +468,9 @@ export function migrateLegacyTeams(
       maxActiveMembers: legacyTeam.maxActiveMembers,
       ...(typeof legacyTeam.stallAlertsEnabled === "boolean"
         ? { stallAlertsEnabled: legacyTeam.stallAlertsEnabled }
+        : {}),
+      ...(typeof legacyTeam.skillMaskEnabled === "boolean"
+        ? { skillMaskEnabled: legacyTeam.skillMaskEnabled }
         : {}),
       roles,
     });

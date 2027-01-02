@@ -82,6 +82,7 @@ const ROLE_FIELDS: readonly (keyof TeamRole)[] = [
   "thinking",
   "whenToUse",
   "rolePrompt",
+  "skillMaskEnabled",
 ];
 
 function roleFieldValue(role: TeamRole, field: keyof TeamRole): unknown {
@@ -132,6 +133,10 @@ function setRoleField(
         role.rolePrompt = String(value);
       }
       break;
+    case "skillMaskEnabled":
+      if (value === null) delete role.skillMaskEnabled;
+      else role.skillMaskEnabled = Boolean(value);
+      break;
     default:
       break;
   }
@@ -156,6 +161,7 @@ function getTeamFieldValue(team: TeamTopology, field: string): unknown {
     case "language":
     case "maxActiveMembers":
     case "stallAlertsEnabled":
+    case "skillMaskEnabled":
       return team[field];
     default:
       return undefined;
@@ -187,6 +193,10 @@ function applyTeamField(
       break;
     case "stallAlertsEnabled":
       team.stallAlertsEnabled = op.value;
+      break;
+    case "skillMaskEnabled":
+      if (op.value === null) delete team.skillMaskEnabled;
+      else team.skillMaskEnabled = op.value;
       break;
   }
 }
@@ -419,6 +429,7 @@ export function generateSemanticDiff(
       "language",
       "maxActiveMembers",
       "stallAlertsEnabled",
+      "skillMaskEnabled",
     ] as const) {
       if (valuesEqual(prev[field], next[field])) continue;
       diff.push({

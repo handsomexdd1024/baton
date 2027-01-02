@@ -16,6 +16,7 @@ const rpcHandlers: Record<string, RpcHandler> = {};
 const mockInvalidateQueries = vi.fn(async (_args?: unknown) => undefined);
 let mockTeamsQueryResult: Record<string, unknown> = {};
 let mockCatalogQueryResult: Record<string, unknown> = {};
+let mockSkillsQueryResult: Record<string, unknown> = {};
 let mockLocale: "en" | "zh" = "en";
 let translateImpl: (key: string, options?: Record<string, unknown>) => string = (
   key,
@@ -155,6 +156,7 @@ vi.mock("@tanstack/react-query", () => ({
     const key = options.queryKey ?? [];
     if (key[1] === "teams") return mockTeamsQueryResult;
     if (key[1] === "catalog") return mockCatalogQueryResult;
+    if (key[1] === "skills") return mockSkillsQueryResult;
     return {
       data: undefined,
       isPending: false,
@@ -606,6 +608,16 @@ function setCatalogResponse(data: unknown, options: { isPending?: boolean; isErr
   };
 }
 
+function setSkillsResponse(skills: ReadonlyArray<{ id: string; name: string; description: string; scope: "repo" | "global"; files: string[] }> = []): void {
+  mockSkillsQueryResult = {
+    data: { skills },
+    isPending: false,
+    isError: false,
+    error: null,
+    refetch: vi.fn(async () => ({ data: { skills } })),
+  };
+}
+
 function defaultSaveHandler() {
   const save = vi.fn(async (input: unknown) => {
     const payload = input as {
@@ -632,6 +644,7 @@ beforeEach(() => {
   mockInvalidateQueries.mockClear();
   setTeamsResponse(createTeamsFixture(), "rev-1");
   setCatalogResponse(createCatalog());
+  setSkillsResponse([]);
   rpcHandlers["orch.teams.read"] = vi.fn(async () => ({
     teams: createTeamsFixture(),
     revision: "rev-9",
@@ -1796,6 +1809,14 @@ describe("TeamsScreen helpers and i18n", () => {
       "teamWorkbench.stallAlertsDisabled",
       "teamWorkbench.stallAlertsHint",
       "teamWorkbench.stallAlertsInactiveNotice",
+      "teamWorkbench.skillMaskTeamLabel",
+      "teamWorkbench.skillMaskTeamInherit",
+      "teamWorkbench.skillMaskTeamOn",
+      "teamWorkbench.skillMaskTeamOff",
+      "teamWorkbench.skillMaskRoleLabel",
+      "teamWorkbench.bulkSkillsModeEnable",
+      "teamWorkbench.bulkSkillsModeDisable",
+      "teamWorkbench.bulkSkillsApply",
       "teamWorkbench.rolePromptLabel",
       "teamWorkbench.rolePromptPlaceholder",
       "teamWorkbench.rolePromptHint",
@@ -1958,6 +1979,145 @@ describe("TeamsScreen helpers and i18n", () => {
       } finally {
         app.dispose();
       }
+    }
+  });
+
+  it("normalizes boolean skillMaskEnabled on teams and roles and drops non-booleans", () => {
+    const fixture = createTeamsFixture();
+    const normalized = normalizeWorkbenchTeams([
+      {
+        ...fixture[0],
+        skillMaskEnabled: false,
+        roles: fixture[0]!.roles.map((role, idx) =>
+          idx === 0 ? { ...role, skillMaskEnabled: true } : { ...role, skillMaskEnabled: "bad" },
+        ),
+      },
+      { ...fixture[1], skillMaskEnabled: "invalid" },
+    ]);
+    expect(normalized[0]!.skillMaskEnabled).toBe(false);
+    expect(normalized[0]!.roles[0]!.skillMaskEnabled).toBe(true);
+    expect(normalized[0]!.roles[1]).not.toHaveProperty("skillMaskEnabled");
+    expect(normalized[1]).not.toHaveProperty("skillMaskEnabled");
+  });
+
+  it("renders team/role skill mask switches with team override notice and autosaves changes", async () => {
+    vi.useFakeTimers();
+    const save = defaultSaveHandler();
+    const app = mount();
+    try {
+      findOne(app.tree, "teams-team-defaults-entry").props.onPress();
+      app.render();
+      expect(findOne(app.tree, "teams-skill-mask-inherit").props.selected).toBe(true);
+      expect(findOne(app.tree, "teams-skill-mask-on").props.selected).toBe(false);
+      expect(findOne(app.tree, "teams-skill-mask-off").props.selected).toBe(false);
+
+      // Force team mask OFF and verify autosave + role override notice.
+      findOne(app.tree, "teams-skill-mask-off").props.onPress();
+      app.render();
+      expect(findOne(app.tree, "teams-skill-mask-off").props.selected).toBe(true);
+      await vi.advanceTimersByTimeAsync(500);
+      await flushPromises();
+      expect(save).toHaveBeenCalledTimes(1);
+      expect(
+        (save.mock.calls[0]![0] as { teams: Array<{ skillMaskEnabled?: boolean }> }).teams[0]!
+          .skillMaskEnabled,
+      ).toBe(false);
+
+      // Switch to role editor and verify override + unmasked notices appear.
+      findOne(app.tree, "teams-role-option-researcher").props.onPress();
+      app.render();
+      expect(findOne(app.tree, "teams-role-skill-mask-override-note")).toBeDefined();
+      expect(findOne(app.tree, "teams-role-skills-unmasked-note")).toBeDefined();
+
+      // Switch team back to inherit and toggle role mask OFF.
+      findOne(app.tree, "teams-team-defaults-entry").props.onPress();
+      app.render();
+      findOne(app.tree, "teams-skill-mask-inherit").props.onPress();
+      app.render();
+      await vi.advanceTimersByTimeAsync(500);
+      await flushPromises();
+      expect(
+        (save.mock.calls[1]![0] as { teams: Array<{ skillMaskEnabled?: boolean }> }).teams[0]!,
+      ).not.toHaveProperty("skillMaskEnabled");
+
+      findOne(app.tree, "teams-role-option-researcher").props.onPress();
+      app.render();
+      expect(findAll(app.tree, "teams-role-skill-mask-override-note")).toHaveLength(0);
+      findOne(app.tree, "teams-role-skill-mask-off").props.onPress();
+      app.render();
+      expect(findOne(app.tree, "teams-role-skills-unmasked-note")).toBeDefined();
+      await vi.advanceTimersByTimeAsync(500);
+      await flushPromises();
+      expect(
+        (save.mock.calls[2]![0] as {
+          teams: Array<{ roles: Array<{ skillMaskEnabled?: boolean }> }>;
+        }).teams[0]!.roles[0]!.skillMaskEnabled,
+      ).toBe(false);
+    } finally {
+      app.dispose();
+      vi.useRealTimers();
+    }
+  });
+
+  it("bulk enables and disables selected skills for all roles in the team template", async () => {
+    vi.useFakeTimers();
+    setSkillsResponse([
+      { id: "alpha", name: "Alpha", description: "Alpha skill", scope: "repo", files: [] },
+      { id: "beta", name: "Beta", description: "Beta skill", scope: "global", files: [] },
+      { id: "gamma", name: "Gamma", description: "Gamma skill", scope: "repo", files: [] },
+    ]);
+    const fixture = createTeamsFixture();
+    fixture[0]!.roles = fixture[0]!.roles.map((role, index) => ({
+      ...role,
+      enabledSkills: index === 0 ? ["gamma"] : ["alpha", "gamma"],
+    }));
+    setTeamsResponse(fixture, "rev-1");
+    const save = defaultSaveHandler();
+    const app = mount();
+    try {
+      findOne(app.tree, "teams-team-defaults-entry").props.onPress();
+      app.render();
+      expect(findOne(app.tree, "teams-bulk-skills-mode-enable").props.selected).toBe(true);
+      expect(findOne(app.tree, "teams-bulk-skills-apply").props.disabled).toBe(true);
+
+      // Select alpha & beta and enable for all roles.
+      findOne(app.tree, "teams-bulk-skill-alpha").props.onPress();
+      findOne(app.tree, "teams-bulk-skill-beta").props.onPress();
+      app.render();
+      expect(findOne(app.tree, "teams-bulk-skills-apply").props.disabled).toBe(false);
+      findOne(app.tree, "teams-bulk-skills-apply").props.onPress();
+      app.render();
+      expect(findOne(app.tree, "teams-bulk-skills-feedback")).toBeDefined();
+      await vi.advanceTimersByTimeAsync(500);
+      await flushPromises();
+      const afterEnable = (
+        save.mock.calls[0]![0] as {
+          teams: Array<{ roles: Array<{ enabledSkills?: string[] }> }>;
+        }
+      ).teams[0]!.roles;
+      for (const role of afterEnable) {
+        expect(role.enabledSkills).toEqual(["alpha", "beta", "gamma"]);
+      }
+
+      // Switch to disable mode, select gamma, and apply to all roles.
+      findOne(app.tree, "teams-bulk-skills-mode-disable").props.onPress();
+      findOne(app.tree, "teams-bulk-skill-gamma").props.onPress();
+      app.render();
+      findOne(app.tree, "teams-bulk-skills-apply").props.onPress();
+      app.render();
+      await vi.advanceTimersByTimeAsync(500);
+      await flushPromises();
+      const afterDisable = (
+        save.mock.calls[1]![0] as {
+          teams: Array<{ roles: Array<{ enabledSkills?: string[] }> }>;
+        }
+      ).teams[0]!.roles;
+      for (const role of afterDisable) {
+        expect(role.enabledSkills).toEqual(["alpha", "beta"]);
+      }
+    } finally {
+      app.dispose();
+      vi.useRealTimers();
     }
   });
 });

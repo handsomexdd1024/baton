@@ -5,7 +5,10 @@ import type {
   TeamTopology,
 } from "@baton/protocol";
 import { resolveRunVisibleRoles } from "../machine/mode.js";
-import { resolveRoleAllowedSkills } from "../store/skills.js";
+import {
+  isRoleSkillMaskEnabled,
+  resolveRoleAllowedSkills,
+} from "../store/skills.js";
 import { t } from "./i18n.js";
 
 function compareStrings(a: string, b: string): number {
@@ -142,14 +145,24 @@ export function buildRunTailInjection(
     compareStrings(a.id, b.id),
   );
   const roleLines = modeRoles.map((role) => {
-    const authorizedSkills = resolveRoleAllowedSkills({
+    const maskEnabled = isRoleSkillMaskEnabled({
       role: role.id,
-      roleSkillMask: state.roleSkillMask,
       topology,
       roleSpec: role,
     });
-    const skillList =
-      authorizedSkills.length > 0 ? authorizedSkills.join(", ") : none;
+    const skillList = maskEnabled
+      ? (() => {
+          const authorizedSkills = resolveRoleAllowedSkills({
+            role: role.id,
+            roleSkillMask: state.roleSkillMask,
+            topology,
+            roleSpec: role,
+          });
+          return authorizedSkills.length > 0
+            ? authorizedSkills.join(", ")
+            : none;
+        })()
+      : t(lang, "run.tail.skillsUnmasked");
     return (
       t(lang, "run.tail.roleLine", {
         role: role.id,

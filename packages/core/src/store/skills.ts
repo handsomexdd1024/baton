@@ -3,6 +3,7 @@ import { homedir } from "node:os";
 import path from "node:path";
 import {
   err,
+  resolveSkillMaskEnabled,
   type KernelResult,
   type TeamRole,
   type TeamTopology,
@@ -221,9 +222,30 @@ export interface ResolveRoleAllowedSkillsInput {
   /** Run-level frozen role-to-skill-id allowlist mask (takes precedence when own key is present). */
   readonly roleSkillMask?: Readonly<Record<string, readonly string[]>>;
   /** Frozen team topology snapshot (used for role-family resolution and role.enabledSkills fallback). */
-  readonly topology?: Pick<TeamTopology, "roles">;
+  readonly topology?: Pick<TeamTopology, "roles"> & {
+    readonly skillMaskEnabled?: boolean;
+  };
   /** Optional pre-resolved TeamRole (used when topology is not provided). */
-  readonly roleSpec?: Pick<TeamRole, "id" | "enabledSkills">;
+  readonly roleSpec?: Pick<TeamRole, "id" | "enabledSkills"> & {
+    readonly skillMaskEnabled?: boolean;
+  };
+}
+
+/**
+ * Determine whether skill masking is enabled for the given role within the
+ * given team topology. Precedence: team template > role template > default (`true`).
+ */
+export function isRoleSkillMaskEnabled(
+  input: Pick<ResolveRoleAllowedSkillsInput, "role" | "topology" | "roleSpec">,
+): boolean {
+  const role = input.role.trim();
+  const teamEnabled = input.topology?.skillMaskEnabled;
+  const roleSpec =
+    input.roleSpec ??
+    (role.length > 0 && !BLOCKED_KEYS.has(role)
+      ? resolveTeamRole(input.topology, role)
+      : undefined);
+  return resolveSkillMaskEnabled(teamEnabled, roleSpec?.skillMaskEnabled);
 }
 
 export interface ReadAuthorizedSkillFileOptions {
@@ -301,7 +323,7 @@ export function normalizeSkillIds(
  */
 export function normalizeRoleSkillMask(
   mask: Readonly<Record<string, readonly string[]>> | undefined,
-  topology?: Pick<TeamTopology, "roles">,
+  topology?: Pick<TeamTopology, "roles"> & { readonly skillMaskEnabled?: boolean },
 ): Record<string, string[]> {
   const acc = new Map<string, string[]>();
 
@@ -309,6 +331,9 @@ export function normalizeRoleSkillMask(
     for (const role of topology.roles) {
       const id = role.id.trim();
       if (id.length === 0 || BLOCKED_KEYS.has(id)) continue;
+      if (!resolveSkillMaskEnabled(topology.skillMaskEnabled, role.skillMaskEnabled)) {
+        continue;
+      }
       acc.set(id, normalizeSkillIds(role.enabledSkills));
     }
   }

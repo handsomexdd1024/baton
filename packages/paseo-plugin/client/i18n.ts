@@ -1170,6 +1170,33 @@ const en = {
     skillsMissingBadge: "Missing",
     skillsMissingHint: "Saved on this role but not discovered on disk. Tap to remove.",
     skillsMissingA11y: "Remove missing skill {{id}}",
+    skillMaskTeamLabel: "Skill mask policy",
+    skillMaskTeamInherit: "Follow role",
+    skillMaskTeamOn: "Force on",
+    skillMaskTeamOff: "Force off",
+    skillMaskTeamHint:
+      "Team template overrides every role template (Team > Role). When set to Follow role, each role defaults to enabled unless turned off individually.",
+    skillMaskRoleLabel: "Role skill mask",
+    skillMaskRoleOn: "Enabled",
+    skillMaskRoleOff: "Disabled",
+    skillMaskRoleOverrideNote:
+      "Overridden by team setting: currently forced {{state}} (Team > Role).",
+    skillMaskRoleUnmaskedNote:
+      "Skill mask is currently disabled for this role, so all discovered skills are accessible without allowlist restriction. Saved skill selections below are kept and take effect if masking is re-enabled.",
+    bulkSkillsTitle: "Batch apply skills to all roles",
+    bulkSkillsHint:
+      "Select skills below, choose an action, and apply to every role in this team template.",
+    bulkSkillsModeEnable: "Enable for all roles",
+    bulkSkillsModeDisable: "Disable for all roles",
+    bulkSkillsSelectedCount: "{{count}} selected",
+    bulkSkillsApply: "Apply to all roles",
+    bulkSkillsApplyA11y: "Apply selected skills to all roles in this team",
+    bulkSkillsAppliedEnable:
+      "Enabled {{skillCount}} skill(s) for all {{roleCount}} role(s).",
+    bulkSkillsAppliedDisable:
+      "Disabled {{skillCount}} skill(s) for all {{roleCount}} role(s).",
+    bulkSkillsTeamMaskOffNotice:
+      "Note: Team skill mask is currently forced off, so role allowlists only take effect when skill masking is enabled.",
     roleIdLabel: "Role ID",
     roleIdPlaceholder: "Unique role ID",
     teamNameLabel: "Team name",
@@ -2569,6 +2596,33 @@ const zh = {
     skillsMissingBadge: "未发现",
     skillsMissingHint: "该技能 ID 已保存在角色上，但磁盘上未发现；点击可移除。",
     skillsMissingA11y: "移除缺失技能 {{id}}",
+    skillMaskTeamLabel: "技能遮罩开关（Skill Mask）",
+    skillMaskTeamInherit: "跟随角色",
+    skillMaskTeamOn: "全部开启",
+    skillMaskTeamOff: "全部关闭",
+    skillMaskTeamHint:
+      "优先级为 团队模板 > 角色模板。选择「跟随角色」时，各角色默认开启，可按角色单独关闭。",
+    skillMaskRoleLabel: "角色技能遮罩",
+    skillMaskRoleOn: "开启",
+    skillMaskRoleOff: "关闭",
+    skillMaskRoleOverrideNote:
+      "已被团队模板覆盖：当前强制{{state}}（团队模板 > 角色模板）。",
+    skillMaskRoleUnmaskedNote:
+      "当前角色未启用技能遮罩，默认可访问全部已发现技能；下方已勾选的技能列表会保留，重新开启后生效。",
+    bulkSkillsTitle: "批量应用技能到所有角色",
+    bulkSkillsHint:
+      "勾选需要操作的技能，选择启用或禁用后应用到当前团队模板的所有角色。",
+    bulkSkillsModeEnable: "为所有角色启用",
+    bulkSkillsModeDisable: "为所有角色禁用",
+    bulkSkillsSelectedCount: "已勾选 {{count}} 个",
+    bulkSkillsApply: "应用到所有角色",
+    bulkSkillsApplyA11y: "将已勾选技能应用到当前团队模板的所有角色",
+    bulkSkillsAppliedEnable:
+      "已为全部 {{roleCount}} 个角色启用 {{skillCount}} 个技能。",
+    bulkSkillsAppliedDisable:
+      "已为全部 {{roleCount}} 个角色禁用 {{skillCount}} 个技能。",
+    bulkSkillsTeamMaskOffNotice:
+      "提示：当前团队模板已强制关闭技能遮罩，角色技能白名单仅在启用遮罩时生效。",
     roleIdLabel: "角色 ID",
     roleIdPlaceholder: "唯一角色 ID",
     teamNameLabel: "团队名称",

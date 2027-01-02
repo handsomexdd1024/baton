@@ -14,6 +14,7 @@ import {
   intersectTaskSkills,
   isRoleAllowedForReview,
   isRoleEnabledForRun,
+  isRoleSkillMaskEnabled,
   isMergeableTaskKind,
   isWorkspaceWriterKind,
   loadVerifyConfig,
@@ -281,6 +282,14 @@ function validateTaskSkillsForRole(
   extraDetails?: Record<string, unknown>,
 ): ToolError | null {
   if (!skills || skills.length === 0) return null;
+  if (
+    !isRoleSkillMaskEnabled({
+      role,
+      topology: state.teamTopology,
+    })
+  ) {
+    return null;
+  }
   const requested = normalizeSkillIds(skills);
   if (requested.length === 0) return null;
   const allowedSkills = resolveRoleAllowedSkills({
@@ -1738,20 +1747,34 @@ async function handleTasks(
           current.status === "pending"
             ? (depsDone ? "todo" : "pending")
             : current.status;
-        const targetAllowed = resolveRoleAllowedSkills({
+        const targetMaskEnabled = isRoleSkillMaskEnabled({
           role: input.targetRole,
-          roleSkillMask: state.roleSkillMask,
           topology: state.teamTopology,
         });
+        const targetAllowed = targetMaskEnabled
+          ? resolveRoleAllowedSkills({
+              role: input.targetRole,
+              roleSkillMask: state.roleSkillMask,
+              topology: state.teamTopology,
+            })
+          : [];
         const roleFamily = resolveRoleFamily(input.targetRole, state.teamTopology);
-        const intersected = intersectReassignTaskSkills({
-          taskId: input.taskId,
-          fromRole: current.role,
-          targetRole: input.targetRole,
-          roleFamily,
-          targetAllowed,
-          taskSkills: current.skills,
-        });
+        const intersected = targetMaskEnabled
+          ? intersectReassignTaskSkills({
+              taskId: input.taskId,
+              fromRole: current.role,
+              targetRole: input.targetRole,
+              roleFamily,
+              targetAllowed,
+              taskSkills: current.skills,
+            })
+          : {
+              skills:
+                current.skills === undefined
+                  ? undefined
+                  : normalizeSkillIds(current.skills),
+              warning: null,
+            };
         if (intersected.warning) {
           reassignSkillWarnings.push(intersected.warning);
           engine.logger.warn(

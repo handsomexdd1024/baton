@@ -104,6 +104,7 @@ export interface LogicalTeamSummary {
   readonly defaultGate: HumanGate;
   readonly reviewPolicy?: ReviewPolicy;
   readonly stallAlertsEnabled?: boolean;
+  readonly skillMaskEnabled?: boolean;
   readonly roleIds: ReadonlyArray<string>;
   /** Actual flat role definitions; no profile or tier projection. */
   readonly roles: ReadonlyArray<TeamRole>;

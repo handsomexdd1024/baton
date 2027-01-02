@@ -1,4 +1,7 @@
-import { resolveRoleAllowedSkills } from "@baton/core";
+import {
+  isRoleSkillMaskEnabled,
+  resolveRoleAllowedSkills,
+} from "@baton/core";
 import {
   CAPTAIN_TOOL_NAMES,
   ERROR_HINT_MAX_CHARS,
@@ -218,6 +221,14 @@ function roleSkillAllowlistForGuidance(
   roleName: string | undefined,
 ): readonly string[] | undefined {
   if (!state || !roleName) return undefined;
+  if (
+    !isRoleSkillMaskEnabled({
+      role: roleName,
+      topology: state.teamTopology,
+    })
+  ) {
+    return undefined;
+  }
   return resolveRoleAllowedSkills({
     role: roleName,
     ...(state.roleSkillMask !== undefined

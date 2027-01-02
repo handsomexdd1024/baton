@@ -19,6 +19,7 @@ import {
   isFullRepoScope,
   isMergeQueueEntryReady,
   isRoleEnabledForRun,
+  isRoleSkillMaskEnabled,
   isNonTerminalLeaseStatus,
   isPhase2WriteKind,
   isReadOnlyTaskKind,
@@ -112,6 +113,14 @@ function intersectSkillsForDebuggerTakeover(params: {
 }): { skills: string[] | undefined; warning: SkillMaskIntersectionWarning | null } {
   const { taskSkills, state } = params;
   if (taskSkills === undefined) return { skills: undefined, warning: null };
+  if (
+    !isRoleSkillMaskEnabled({
+      role: "debugger",
+      topology: state.teamTopology,
+    })
+  ) {
+    return { skills: normalizeSkillIds(taskSkills), warning: null };
+  }
   const allowedSkills = resolveRoleAllowedSkills({
     role: "debugger",
     roleSkillMask: state.roleSkillMask,
@@ -150,7 +159,41 @@ async function loadRoleAuthorizedSkillSummaries(
     roleSkillMask?: RunState["roleSkillMask"];
     topology?: RunState["teamTopology"];
   },
-): Promise<{ roleAllowedSkills: string[]; skills: PublicSkillSummary[] }> {
+): Promise<{
+  maskEnabled: boolean;
+  roleAllowedSkills: string[];
+  skills: PublicSkillSummary[];
+}> {
+  const maskEnabled = isRoleSkillMaskEnabled({
+    role,
+    ...(maskContext.topology !== undefined
+      ? { topology: maskContext.topology }
+      : {}),
+  });
+  if (!maskEnabled) {
+    try {
+      const discovered = await discoverSkills({ repoRoot });
+      const skills = discovered
+        .map((skill) => toPublicSkillSummary(skill))
+        .sort((a, b) => a.id.localeCompare(b.id));
+      return {
+        maskEnabled: false,
+        roleAllowedSkills: skills.map((skill) => skill.id),
+        skills,
+      };
+    } catch (error) {
+      engine.logger.warn(
+        "dispatch",
+        "skill_discovery_failed",
+        `Failed to discover skills for unmasked role "${role}": ${error instanceof Error ? error.message : String(error)}`,
+        {
+          runId: maskContext.runId,
+          role,
+        },
+      );
+      return { maskEnabled: false, roleAllowedSkills: [], skills: [] };
+    }
+  }
   const roleAllowedSkills = resolveRoleAllowedSkills({
     role,
     ...(maskContext.roleSkillMask !== undefined
@@ -160,7 +203,9 @@ async function loadRoleAuthorizedSkillSummaries(
       ? { topology: maskContext.topology }
       : {}),
   });
-  if (roleAllowedSkills.length === 0) return { roleAllowedSkills, skills: [] };
+  if (roleAllowedSkills.length === 0) {
+    return { maskEnabled: true, roleAllowedSkills, skills: [] };
+  }
   try {
     const allowedSet = new Set(roleAllowedSkills);
     const discovered = await discoverSkills({ repoRoot });
@@ -168,7 +213,7 @@ async function loadRoleAuthorizedSkillSummaries(
       .filter((skill) => allowedSet.has(skill.id))
       .map((skill) => toPublicSkillSummary(skill))
       .sort((a, b) => a.id.localeCompare(b.id));
-    return { roleAllowedSkills, skills };
+    return { maskEnabled: true, roleAllowedSkills, skills };
   } catch (error) {
     engine.logger.warn(
       "dispatch",
@@ -176,7 +221,7 @@ async function loadRoleAuthorizedSkillSummaries(
       `Authorized skill discovery failed for role "${role}" (non-fatal): ${error instanceof Error ? error.message : String(error)}`,
       { runId: maskContext.runId, role },
     );
-    return { roleAllowedSkills, skills: [] };
+    return { maskEnabled: true, roleAllowedSkills, skills: [] };
   }
 }
 
@@ -3373,8 +3418,13 @@ export async function dispatchReadyTasks(
       );
       const batonSkillMaskEnv: Record<string, string> = {
         ...(ws.env ?? {}),
-        BATON_SKILL_MASK: roleSkills.roleAllowedSkills.join(","),
       };
+      if (roleSkills.maskEnabled) {
+        batonSkillMaskEnv.BATON_SKILL_MASK =
+          roleSkills.roleAllowedSkills.join(",");
+      } else {
+        delete batonSkillMaskEnv.BATON_SKILL_MASK;
+      }
       const initialPrompt = await buildTaskPacketWithExecutionEvidence(
         engine,
         snapshot,

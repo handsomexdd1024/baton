@@ -15,12 +15,14 @@ import {
   MemberSkillInputSchema,
   resetTeamInListToStandard,
   resolveMemberSkillReadId,
+  resolveSkillMaskEnabled,
   RoleSkillMaskSchema,
   RunStateSchema,
   sanitizeRemediation,
   TaskContractSchema,
   TeamRoleSchema,
   TeamTopologySchema,
+  ConfigPatchOpSchema,
   type TeamTopology,
 } from "../src/index.js";
 
@@ -387,5 +389,70 @@ describe("v1.5.0 protocol contracts: resetTeamInListToStandard pure helper", () 
     expect(() => resetTeamInListToStandard(original, "  ")).toThrow(
       /ERR_NOT_FOUND: Target team id must not be empty/,
     );
+  });
+});
+
+describe("skillMaskEnabled switches and precedence (team > role)", () => {
+  it("resolves team > role > default(true)", () => {
+    expect(resolveSkillMaskEnabled(undefined, undefined)).toBe(true);
+    expect(resolveSkillMaskEnabled(undefined, true)).toBe(true);
+    expect(resolveSkillMaskEnabled(undefined, false)).toBe(false);
+    expect(resolveSkillMaskEnabled(true, undefined)).toBe(true);
+    expect(resolveSkillMaskEnabled(true, true)).toBe(true);
+    expect(resolveSkillMaskEnabled(true, false)).toBe(true);
+    expect(resolveSkillMaskEnabled(false, undefined)).toBe(false);
+    expect(resolveSkillMaskEnabled(false, true)).toBe(false);
+    expect(resolveSkillMaskEnabled(false, false)).toBe(false);
+  });
+
+  it("validates optional boolean skillMaskEnabled on TeamTopology, TeamRole, and ConfigPatchOp", () => {
+    const role = makeRole({ skillMaskEnabled: false });
+    expect(role.skillMaskEnabled).toBe(false);
+    expect(() => makeRole({ skillMaskEnabled: "off" })).toThrow();
+
+    const team = TeamTopologySchema.parse({
+      id: "mask-team",
+      name: "Mask Team",
+      skillMaskEnabled: false,
+      roles: [role],
+    });
+    expect(team.skillMaskEnabled).toBe(false);
+    expect(() =>
+      TeamTopologySchema.parse({
+        id: "mask-team",
+        name: "Mask Team",
+        skillMaskEnabled: 0,
+        roles: [role],
+      }),
+    ).toThrow();
+
+    expect(
+      ConfigPatchOpSchema.parse({
+        op: "set_team_field",
+        teamId: "mask-team",
+        field: "skillMaskEnabled",
+        value: null,
+      }),
+    ).toEqual({
+      op: "set_team_field",
+      teamId: "mask-team",
+      field: "skillMaskEnabled",
+      value: null,
+    });
+    expect(
+      ConfigPatchOpSchema.parse({
+        op: "update_role_field",
+        teamId: "mask-team",
+        roleId: "engineer",
+        field: "skillMaskEnabled",
+        value: false,
+      }),
+    ).toEqual({
+      op: "update_role_field",
+      teamId: "mask-team",
+      roleId: "engineer",
+      field: "skillMaskEnabled",
+      value: false,
+    });
   });
 });

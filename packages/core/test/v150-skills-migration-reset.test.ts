@@ -14,6 +14,7 @@ import {
 import {
   addTasksToRun,
   amendTaskInRun,
+  applyConfigPatchOps,
   applyReviewVerdict,
   buildInitialTaskPacket,
   buildMemberSystemPrompt,
@@ -24,6 +25,7 @@ import {
   isIgnoredSkillCompanionPath,
   isLegacyUnboundedEnabledRoles,
   isRoleEnabledForRun,
+  isRoleSkillMaskEnabled,
   normalizeRoleSkillMask,
   normalizeSkillIds,
   readAuthorizedSkillFile,
@@ -1605,5 +1607,111 @@ describe("v1.5.0 single-team reset and disk persistence", () => {
     expect(byId.teams[0]?.roles).toEqual(DEFAULT_STANDARD_TEAM.roles);
     expect(byId.teams[1]?.id).toBe("exp-team");
     expect(byId.teams[1]?.roles).toEqual(DEFAULT_STANDARD_TEAM.roles);
+  });
+});
+
+describe("skillMaskEnabled precedence across core helpers and config patch", () => {
+  it("evaluates isRoleSkillMaskEnabled with precedence team > role > default(true)", () => {
+    const inheritTeam = makeTopology({
+      roles: [
+        makeTeamRole({ id: "engineer", skillMaskEnabled: false }),
+        makeTeamRole({ id: "reviewer", skillMaskEnabled: true }),
+        makeTeamRole({ id: "debugger" }),
+      ],
+    });
+    expect(isRoleSkillMaskEnabled({ role: "engineer-1", topology: inheritTeam })).toBe(false);
+    expect(isRoleSkillMaskEnabled({ role: "reviewer", topology: inheritTeam })).toBe(true);
+    expect(isRoleSkillMaskEnabled({ role: "debugger", topology: inheritTeam })).toBe(true);
+
+    const forceOnTeam = { ...inheritTeam, skillMaskEnabled: true };
+    expect(isRoleSkillMaskEnabled({ role: "engineer-1", topology: forceOnTeam })).toBe(true);
+
+    const forceOffTeam = { ...inheritTeam, skillMaskEnabled: false };
+    expect(isRoleSkillMaskEnabled({ role: "reviewer", topology: forceOffTeam })).toBe(false);
+    expect(isRoleSkillMaskEnabled({ role: "debugger", topology: forceOffTeam })).toBe(false);
+  });
+
+  it("normalizeRoleSkillMask skips topology seeding only for effectively unmasked roles", () => {
+    const inheritTeam = makeTopology({
+      roles: [
+        makeTeamRole({ id: "engineer", enabledSkills: ["alpha"], skillMaskEnabled: false }),
+        makeTeamRole({ id: "reviewer", enabledSkills: [] }),
+      ],
+    });
+    expect(normalizeRoleSkillMask(undefined, inheritTeam)).toEqual({ reviewer: [] });
+
+    expect(
+      normalizeRoleSkillMask(undefined, { ...inheritTeam, skillMaskEnabled: true }),
+    ).toEqual({
+      engineer: ["alpha"],
+      reviewer: [],
+    });
+
+    expect(
+      normalizeRoleSkillMask(undefined, { ...inheritTeam, skillMaskEnabled: false }),
+    ).toEqual({});
+  });
+
+  it("buildRunTailInjection reports unmasked roles explicitly without claiming none", () => {
+    const topology = makeTopology({
+      language: "en",
+      roles: [
+        makeTeamRole({ id: "engineer", skillMaskEnabled: false, enabledInModes: ["contract"] }),
+        makeTeamRole({ id: "reviewer", enabledSkills: [], enabledInModes: ["contract"] }),
+      ],
+    });
+    const state = makeRunState({
+      mode: "contract",
+      language: "en",
+      enabledRoles: ["engineer", "reviewer"],
+      enabledRolesBounded: true,
+      roleSkillMask: { reviewer: [] },
+      teamTopology: topology,
+    });
+    const tailEn = buildRunTailInjection(state, topology, "en");
+    expect(tailEn).toContain("all (skill mask disabled)");
+    expect(tailEn).toContain("authorized skills: none");
+
+    const tailZh = buildRunTailInjection({ ...state, language: "zh" }, topology, "zh");
+    expect(tailZh).toContain("全部（未启用技能遮罩）");
+  });
+
+  it("applyConfigPatchOps sets and clears team and role skillMaskEnabled", () => {
+    const base = [
+      makeTopology({
+        id: "t1",
+        name: "t1",
+        roles: [makeTeamRole({ id: "engineer" })],
+      }),
+    ];
+    const patched = applyConfigPatchOps(base, [
+      { op: "set_team_field", teamId: "t1", field: "skillMaskEnabled", value: false },
+      {
+        op: "update_role_field",
+        teamId: "t1",
+        roleId: "engineer",
+        field: "skillMaskEnabled",
+        value: true,
+      },
+    ]);
+    expect(patched.ok).toBe(true);
+    if (!patched.ok) return;
+    expect(patched.value.teams[0]?.skillMaskEnabled).toBe(false);
+    expect(patched.value.teams[0]?.roles[0]?.skillMaskEnabled).toBe(true);
+
+    const cleared = applyConfigPatchOps(patched.value.teams, [
+      { op: "set_team_field", teamId: "t1", field: "skillMaskEnabled", value: null },
+      {
+        op: "update_role_field",
+        teamId: "t1",
+        roleId: "engineer",
+        field: "skillMaskEnabled",
+        value: null,
+      },
+    ]);
+    expect(cleared.ok).toBe(true);
+    if (!cleared.ok) return;
+    expect(cleared.value.teams[0]?.skillMaskEnabled).toBeUndefined();
+    expect(cleared.value.teams[0]?.roles[0]?.skillMaskEnabled).toBeUndefined();
   });
 });

@@ -401,10 +401,17 @@ export const TeamRoleSchema = z
     /**
      * Explicit skill id allowlist mounted for this role (canonical directory `id`s).
      * IMPORTANT: Both unset (`undefined`) and empty array (`[]`) mean 0 skills
-     * mounted — NEVER interpret omitted or empty as allow-all.
-     * 未设置或空数组 [] 均代表挂载 0 个 Skill，严禁解释为全部放行。
+     * mounted when skill masking is enabled — NEVER interpret omitted or empty
+     * as allow-all.
+     * 未设置或空数组 [] 在启用技能遮罩时均代表挂载 0 个 Skill，严禁解释为全部放行。
      */
     enabledSkills: z.array(z.string().min(1)).optional(),
+    /**
+     * Role-level skill mask enable switch. Unset (`undefined`) defaults to
+     * enabled (`true`) for zero-trust backward compatibility. Team-level
+     * `TeamTopology.skillMaskEnabled` always takes precedence over this value.
+     */
+    skillMaskEnabled: z.boolean().optional(),
   })
   .strict()
   .superRefine((role, ctx) => {
@@ -443,6 +450,13 @@ export const TeamTopologySchema = z
      * L0/L1 always resolve to false via `resolveStallAlertsEnabled`.
      */
     stallAlertsEnabled: z.boolean().optional(),
+    /**
+     * Team-level skill mask enable switch (precedence: team > role).
+     * - `true`: force skill masking ON for all roles (overrides role `false`).
+     * - `false`: force skill masking OFF for all roles (overrides role `true`).
+     * - `undefined`: inherit each role's `skillMaskEnabled` (defaulting to `true`).
+     */
+    skillMaskEnabled: z.boolean().optional(),
     roles: z.array(TeamRoleSchema).min(1),
   })
   .strict()
@@ -472,6 +486,21 @@ export function resolveStallAlertsEnabled(
 ): boolean {
   if (mode !== "team" && mode !== "contract") return false;
   return stallAlertsEnabled !== false;
+}
+
+/**
+ * Resolve whether skill masking is enabled for a role under a team template.
+ * Precedence: team template (`teamSkillMaskEnabled`) > role template
+ * (`roleSkillMaskEnabled`) > default (`true`).
+ */
+export function resolveSkillMaskEnabled(
+  teamSkillMaskEnabled?: boolean,
+  roleSkillMaskEnabled?: boolean,
+): boolean {
+  if (typeof teamSkillMaskEnabled === "boolean") {
+    return teamSkillMaskEnabled;
+  }
+  return roleSkillMaskEnabled !== false;
 }
 
 /** Stable lookup key for a team template; `name` is its display name. */

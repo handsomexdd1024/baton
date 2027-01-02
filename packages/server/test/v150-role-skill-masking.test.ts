@@ -1399,6 +1399,207 @@ describe("v1.5.0 role-Skill masking and Conductor recovery", () => {
       ),
     ).toBe(false);
   });
+
+  it("enforces team > role skillMaskEnabled precedence across dispatch, member_skill, and task validation", async () => {
+    // 1. Team forced OFF overrides role ON: all discovered skills accessible, BATON_SKILL_MASK omitted.
+    const teamOffTopology: TeamTopology = {
+      ...skillTopology({ engineerSkills: [] }),
+      skillMaskEnabled: false,
+      roles: skillTopology({ engineerSkills: [] }).roles.map((r) => ({
+        ...r,
+        skillMaskEnabled: true,
+      })),
+    };
+    const rigOff = await setupRig({ topology: teamOffTopology });
+    await writeSkill(rigOff.repoRoot, "alpha", {
+      name: "Alpha Display",
+      description: "ALPHA_DESCRIPTION deterministic skill",
+    });
+    await writeSkill(rigOff.repoRoot, "beta", {
+      description: "BETA_DESCRIPTION deterministic skill",
+    });
+    await writeSkill(rigOff.repoRoot, "gamma", {
+      name: "Gamma Secret Display",
+      description: "GAMMA_SECRET_DESCRIPTION unauthorised secret skill",
+    });
+    await git(rigOff.repoRoot, ["add", "-A"]);
+    await git(rigOff.repoRoot, ["commit", "-m", "add skill fixtures"]);
+    const runOff = await createRunInRig(rigOff, { runId: "run-team-mask-off" });
+
+    // orch_tasks(add) accepts any skill when team mask is off.
+    const addOff = await routeCaptainTool(
+      rigOff.engine,
+      "orch_tasks",
+      {
+        action: "add",
+        runId: runOff.runId,
+        tasks: [
+          makeTaskInput({
+            id: "t-unmasked",
+            title: "Unmasked task",
+            role: "engineer-1",
+            kind: "research",
+            isolation: "read-only",
+            inScope: [],
+            verifyCommands: [],
+            reviewQuorum: 0,
+            skills: ["gamma"],
+          }),
+        ],
+      },
+      CAPTAIN_REF,
+    );
+    expect(addOff.isError, addOff.text).toBeFalsy();
+
+    await rigOff.engine.advanceRun(runOff.runId);
+    const spawnOff = rigOff.driver.calls.find(
+      (call) =>
+        call.method === "spawnAgent" &&
+        call.spec.runId === runOff.runId &&
+        call.spec.role === "engineer-1",
+    );
+    expect(spawnOff).toBeDefined();
+    if (spawnOff?.method === "spawnAgent") {
+      expect(Object.prototype.hasOwnProperty.call(spawnOff.spec.env, "BATON_SKILL_MASK")).toBe(false);
+      expect(spawnOff.spec.systemPrompt).toContain("ALPHA_DESCRIPTION deterministic skill");
+      expect(spawnOff.spec.systemPrompt).toContain("GAMMA_SECRET_DESCRIPTION");
+    }
+
+    // Also test member_skill(list/read) directly on an unmasked role with no task.skills narrowing.
+    const unmaskedMember = await setupMemberSkillMember(rigOff, {
+      runId: "run-team-mask-off-list",
+      taskRole: "researcher",
+    });
+    const listAll = await routeMemberTool(
+      rigOff.engine,
+      "member_skill",
+      { runId: unmaskedMember.run.runId, action: "list" },
+      unmaskedMember.agentRef,
+    );
+    expect(listAll.isError, listAll.text).toBeFalsy();
+    const listedIds = ((parsePayload(listAll).skills as Array<{ id: string }>) ?? []).map(
+      (s) => s.id,
+    );
+    expect(listedIds).toEqual(["alpha", "beta", "gamma"]);
+    const readGamma = await routeMemberTool(
+      rigOff.engine,
+      "member_skill",
+      { runId: unmaskedMember.run.runId, action: "read", id: "gamma" },
+      unmaskedMember.agentRef,
+    );
+    expect(readGamma.isError, readGamma.text).toBeFalsy();
+    expect(parsePayload(readGamma).id).toBe("gamma");
+
+    // 2. Team forced ON overrides role OFF: still masked to enabledSkills (0 skills for engineer).
+    const teamOnTopology: TeamTopology = {
+      ...skillTopology({ engineerSkills: [] }),
+      skillMaskEnabled: true,
+      roles: skillTopology({ engineerSkills: [] }).roles.map((r) =>
+        r.id === "engineer" ? { ...r, skillMaskEnabled: false } : r,
+      ),
+    };
+    const rigOn = await setupRig({ topology: teamOnTopology });
+    await installSkillFixtures(rigOn);
+    const runOn = await createRunInRig(rigOn, { runId: "run-team-mask-on" });
+    const addOn = await routeCaptainTool(
+      rigOn.engine,
+      "orch_tasks",
+      {
+        action: "add",
+        runId: runOn.runId,
+        tasks: [
+          makeTaskInput({
+            id: "t-blocked-by-team",
+            title: "Blocked task",
+            role: "engineer-1",
+            kind: "research",
+            isolation: "read-only",
+            inScope: [],
+            verifyCommands: [],
+            reviewQuorum: 0,
+            skills: ["alpha"],
+          }),
+        ],
+      },
+      CAPTAIN_REF,
+    );
+    expect(addOn.isError).toBe(true);
+    expect(parsePayload(addOn).code).toBe("ERR_SKILL_MASKED");
+
+    // 3. Team undefined inherits per-role switch: engineer OFF is unmasked, researcher default ON stays masked.
+    const inheritTopology: TeamTopology = {
+      ...skillTopology({ engineerSkills: [], researcherSkills: [] }),
+      roles: skillTopology({ engineerSkills: [], researcherSkills: [] }).roles.map((r) =>
+        r.id === "engineer" ? { ...r, skillMaskEnabled: false } : r,
+      ),
+    };
+    const rigInherit = await setupRig({ topology: inheritTopology });
+    await writeSkill(rigInherit.repoRoot, "alpha", {
+      name: "Alpha Display",
+      description: "ALPHA_DESCRIPTION deterministic skill",
+    });
+    await writeSkill(rigInherit.repoRoot, "beta", {
+      description: "BETA_DESCRIPTION deterministic skill",
+    });
+    await writeSkill(rigInherit.repoRoot, "gamma", {
+      name: "Gamma Secret Display",
+      description: "GAMMA_SECRET_DESCRIPTION unauthorised secret skill",
+    });
+    await git(rigInherit.repoRoot, ["add", "-A"]);
+    await git(rigInherit.repoRoot, ["commit", "-m", "add skill fixtures"]);
+    const runInherit = await createRunInRig(rigInherit, { runId: "run-inherit-role-mask" });
+    expect(runInherit.roleSkillMask).not.toHaveProperty("engineer");
+    expect(runInherit.roleSkillMask?.researcher).toEqual([]);
+
+    const addEng = await routeCaptainTool(
+      rigInherit.engine,
+      "orch_tasks",
+      {
+        action: "add",
+        runId: runInherit.runId,
+        tasks: [
+          makeTaskInput({
+            id: "t-eng-unmasked",
+            title: "Engineer unmasked",
+            role: "engineer-1",
+            kind: "research",
+            isolation: "read-only",
+            inScope: [],
+            verifyCommands: [],
+            reviewQuorum: 0,
+            skills: ["gamma"],
+          }),
+        ],
+      },
+      CAPTAIN_REF,
+    );
+    expect(addEng.isError, addEng.text).toBeFalsy();
+
+    const addRes = await routeCaptainTool(
+      rigInherit.engine,
+      "orch_tasks",
+      {
+        action: "add",
+        runId: runInherit.runId,
+        tasks: [
+          makeTaskInput({
+            id: "t-res-masked",
+            title: "Researcher masked",
+            role: "researcher",
+            kind: "research",
+            isolation: "read-only",
+            inScope: [],
+            verifyCommands: [],
+            reviewQuorum: 0,
+            skills: ["gamma"],
+          }),
+        ],
+      },
+      CAPTAIN_REF,
+    );
+    expect(addRes.isError).toBe(true);
+    expect(parsePayload(addRes).code).toBe("ERR_SKILL_MASKED");
+  });
 });
 
 async function installSkillFixtures(rig: Rig): Promise<{ alphaDir: string; outsideDir: string }> {

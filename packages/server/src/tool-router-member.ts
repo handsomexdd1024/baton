@@ -45,6 +45,7 @@ import {
   isMergeQueueEntryReady,
   isPhase2WriteKind,
   isRoleAllowedForReview,
+  isRoleSkillMaskEnabled,
   isWorkspaceWriterKind,
   issueLease,
   readAuthorizedSkillFile,
@@ -3292,11 +3293,28 @@ async function handleSkill(
     );
   }
 
-  const roleAllowed = resolveRoleAllowedSkills({
+  const maskEnabled = isRoleSkillMaskEnabled({
     role,
-    roleSkillMask: state.roleSkillMask,
     topology: state.teamTopology,
   });
+  const discovered =
+    !maskEnabled || input.action === "list"
+      ? await discoverSkills({ repoRoot: state.repoRoot }).catch(() => null)
+      : null;
+  if ((!maskEnabled || input.action === "list") && !discovered) {
+    return fail(
+      "ERR_PERMISSION_DENIED",
+      "Skill access denied: unable to enumerate authorized skills.",
+      { runId: input.runId, role },
+    );
+  }
+  const roleAllowed = maskEnabled
+    ? resolveRoleAllowedSkills({
+        role,
+        roleSkillMask: state.roleSkillMask,
+        topology: state.teamTopology,
+      })
+    : discovered!.map((skill) => skill.id);
   const allowedSkills = intersectTaskSkills(roleAllowed, activeTask.skills);
 
   if (input.action === "list") {
@@ -3305,17 +3323,7 @@ async function handleSkill(
     // every entry is projected through `toPublicSkillSummary` (no dirPath /
     // skillFilePath / host filesystem paths).
     const allowedSet = new Set(allowedSkills);
-    const discovered = await discoverSkills({ repoRoot: state.repoRoot }).catch(
-      () => null,
-    );
-    if (!discovered) {
-      return fail(
-        "ERR_PERMISSION_DENIED",
-        "Skill access denied: unable to enumerate authorized skills.",
-        { runId: input.runId, role },
-      );
-    }
-    const skills: PublicSkillSummary[] = discovered
+    const skills: PublicSkillSummary[] = discovered!
       .filter((skill) => allowedSet.has(skill.id))
       .map((skill) => toPublicSkillSummary(skill))
       .sort((a, b) => a.id.localeCompare(b.id));
@@ -3332,6 +3340,7 @@ async function handleSkill(
     file: input.file,
     allowedSkills,
     discoverOptions: { repoRoot: state.repoRoot },
+    ...(discovered ? { discoveredSkills: discovered } : {}),
   });
   if (!readRes.ok) {
     if (readRes.error.code === "ERR_SKILL_MASKED") {

@@ -23,6 +23,7 @@ export const RoleFieldPatchSchema = z.discriminatedUnion("field", [
   }),
   z.object({ field: z.literal("whenToUse"), value: z.string() }),
   z.object({ field: z.literal("rolePrompt"), value: z.string().nullable() }),
+  z.object({ field: z.literal("skillMaskEnabled"), value: z.boolean().nullable() }),
 ]);
 export type RoleFieldPatch = z.infer<typeof RoleFieldPatchSchema>;
 
@@ -34,6 +35,7 @@ export const TeamFieldPatchSchema = z.discriminatedUnion("field", [
   z.object({ field: z.literal("language"), value: PromptLanguageSchema }),
   z.object({ field: z.literal("maxActiveMembers"), value: z.number().int().positive() }),
   z.object({ field: z.literal("stallAlertsEnabled"), value: z.boolean() }),
+  z.object({ field: z.literal("skillMaskEnabled"), value: z.boolean().nullable() }),
 ]);
 export type TeamFieldPatch = z.infer<typeof TeamFieldPatchSchema>;
 

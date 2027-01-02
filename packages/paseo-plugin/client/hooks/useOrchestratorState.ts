@@ -664,6 +664,9 @@ function buildTeamSummary(topology: TeamTopology): LogicalTeamSummary {
     ...(typeof topology.stallAlertsEnabled === "boolean"
       ? { stallAlertsEnabled: topology.stallAlertsEnabled }
       : {}),
+    ...(typeof topology.skillMaskEnabled === "boolean"
+      ? { skillMaskEnabled: topology.skillMaskEnabled }
+      : {}),
     roleIds,
     // Pass through flat TeamRole values untouched (no legacy tier/profile reshaping).
     roles: topology.roles,
