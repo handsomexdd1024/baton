@@ -9,6 +9,7 @@ import {
   addTasksToRun,
   buildMemberSystemPrompt,
   buildStaticCaptainSystemPrompt,
+  discoverSkills,
   isRoleEnabledForRun,
   issueLease,
   readAuthorizedSkillFile,
@@ -264,6 +265,7 @@ describe("v1.5.0 role-Skill masking and Conductor recovery", () => {
       roleSkillMask: { engineer: ["gamma", "alpha"], debugger: [] },
     });
     expect(overridden.roleSkillMask).toEqual({
+      captain: [],
       debugger: [],
       engineer: ["alpha", "gamma"],
       researcher: ["alpha", "beta"],
@@ -274,6 +276,7 @@ describe("v1.5.0 role-Skill masking and Conductor recovery", () => {
 
     const seeded = await createRunInRig(rig, { runId: "run-mask-unset" });
     expect(seeded.roleSkillMask).toEqual({
+      captain: [],
       debugger: [],
       engineer: [],
       researcher: ["alpha", "beta"],
@@ -371,6 +374,7 @@ describe("v1.5.0 role-Skill masking and Conductor recovery", () => {
     const runId = createdPayload.runId as string;
     const state = (await rig.engine.getRun(runId))!;
     expect(state.roleSkillMask).toEqual({
+      captain: [],
       debugger: ["alpha"],
       engineer: ["beta"],
       researcher: [],
@@ -386,9 +390,17 @@ describe("v1.5.0 role-Skill masking and Conductor recovery", () => {
     expect(statusPayload.roleSkillMask).toEqual(state.roleSkillMask);
   });
 
-  it("orch_tasks(add) hard-rejects unauthorized skills with ERR_SKILL_MASKED and allowed list, including zero mounts", async () => {
+  it("orch_tasks(add) hard-rejects known unauthorized skills with ERR_SKILL_NOT_ALLOWED and allowed list, including zero mounts", async () => {
     const topology = skillTopology({ engineerSkills: ["alpha"], debuggerSkills: ["alpha"] });
     const rig = await setupRig({ topology });
+    await writeSkill(rig.repoRoot, "alpha", {
+      name: "Alpha Display",
+      description: "ALPHA_DESCRIPTION deterministic skill",
+    });
+    await writeSkill(rig.repoRoot, "gamma", {
+      name: "Gamma Secret Display",
+      description: "GAMMA_SECRET_DESCRIPTION unauthorised secret skill",
+    });
     const run = await createRunInRig(rig, { runId: "run-add-skill" });
 
     const denied = await routeCaptainTool(rig.engine, "orch_tasks", {
@@ -408,11 +420,13 @@ describe("v1.5.0 role-Skill masking and Conductor recovery", () => {
     }, CAPTAIN_REF);
     expect(denied.isError).toBe(true);
     const deniedPayload = parsePayload(denied);
-    expect(deniedPayload.code).toBe("ERR_SKILL_MASKED");
+    expect(deniedPayload.code).toBe("ERR_SKILL_NOT_ALLOWED");
     expect(deniedPayload.details).toMatchObject({
       runId: run.runId,
       role: "engineer-1",
       roleFamily: "engineer",
+      taskId: "t-add-denied",
+      disallowedSkills: ["gamma"],
       unauthorizedSkills: ["gamma"],
       allowedSkills: ["alpha"],
     });
@@ -459,19 +473,27 @@ describe("v1.5.0 role-Skill masking and Conductor recovery", () => {
     }, CAPTAIN_REF);
     expect(zeroMount.isError).toBe(true);
     const zeroPayload = parsePayload(zeroMount);
-    expect(zeroPayload.code).toBe("ERR_SKILL_MASKED");
+    expect(zeroPayload.code).toBe("ERR_SKILL_NOT_ALLOWED");
     expect(zeroPayload.details).toMatchObject({
       role: "researcher",
       roleFamily: "researcher",
-      allowedSkills: [],
+      taskId: "t-add-researcher",
+      disallowedSkills: ["alpha"],
       unauthorizedSkills: ["alpha"],
+      allowedSkills: [],
     });
     expect(String(zeroPayload.hint)).toContain("0 skills mounted");
   });
 
-  it("orch_tasks(amend) hard-rejects unauthorized skills and still allows authorized narrowing", async () => {
+  it("orch_tasks(amend) hard-rejects unauthorized/unknown skills, allows authorized narrowing and explicit clear", async () => {
     const topology = skillTopology({ engineerSkills: ["alpha"] });
     const rig = await setupRig({ topology });
+    await writeSkill(rig.repoRoot, "alpha", {
+      description: "ALPHA_DESCRIPTION deterministic skill",
+    });
+    await writeSkill(rig.repoRoot, "gamma", {
+      description: "GAMMA_DESCRIPTION deterministic skill",
+    });
     const run = await createRunInRig(rig, { runId: "run-amend-skill" });
     await seedTasks(rig, run.runId, [makeTaskInput({
       id: "t-amend",
@@ -492,15 +514,36 @@ describe("v1.5.0 role-Skill masking and Conductor recovery", () => {
     }, CAPTAIN_REF);
     expect(denied.isError).toBe(true);
     const deniedPayload = parsePayload(denied);
-    expect(deniedPayload.code).toBe("ERR_SKILL_MASKED");
+    expect(deniedPayload.code).toBe("ERR_SKILL_NOT_ALLOWED");
     expect(deniedPayload.details).toMatchObject({
+      runId: run.runId,
       taskId: "t-amend",
       role: "engineer-1",
       roleFamily: "engineer",
+      disallowedSkills: ["gamma"],
       unauthorizedSkills: ["gamma"],
       allowedSkills: ["alpha"],
     });
     expect(String(deniedPayload.hint)).toContain("alpha");
+    expect((await rig.engine.getRun(run.runId))!.tasks["t-amend"]!.skills).toBeUndefined();
+
+    const unknown = await routeCaptainTool(rig.engine, "orch_tasks", {
+      action: "amend",
+      runId: run.runId,
+      taskId: "t-amend",
+      skills: ["theta"],
+    }, CAPTAIN_REF);
+    expect(unknown.isError).toBe(true);
+    const unknownPayload = parsePayload(unknown);
+    expect(unknownPayload.code).toBe("ERR_UNKNOWN_SKILL");
+    expect(unknownPayload.details).toMatchObject({
+      runId: run.runId,
+      taskId: "t-amend",
+      role: "engineer-1",
+      roleFamily: "engineer",
+      unknownSkills: ["theta"],
+      allowedSkills: ["alpha"],
+    });
     expect((await rig.engine.getRun(run.runId))!.tasks["t-amend"]!.skills).toBeUndefined();
 
     const allowed = await routeCaptainTool(rig.engine, "orch_tasks", {
@@ -511,14 +554,30 @@ describe("v1.5.0 role-Skill masking and Conductor recovery", () => {
     }, CAPTAIN_REF);
     expect(allowed.isError, allowed.text).toBeFalsy();
     expect((await rig.engine.getRun(run.runId))!.tasks["t-amend"]!.skills).toEqual(["alpha"]);
+
+    const cleared = await routeCaptainTool(rig.engine, "orch_tasks", {
+      action: "amend",
+      runId: run.runId,
+      taskId: "t-amend",
+      skills: [],
+    }, CAPTAIN_REF);
+    expect(cleared.isError, cleared.text).toBeFalsy();
+    expect((await rig.engine.getRun(run.runId))!.tasks["t-amend"]!.skills).toEqual([]);
   });
 
-  it("orch_tasks(reassign) intersects task.skills with target roleSkillMask, warns, and never deadlocks at zero retained", async () => {
+  it("orch_tasks(reassign) hard-rejects skills not allowed for the target role and preserves valid task.skills verbatim", async () => {
     const topology = skillTopology({
       engineerSkills: ["alpha", "gamma"],
       debuggerSkills: ["alpha"],
+      researcherSkills: [],
     });
     const rig = await setupRig({ topology });
+    await writeSkill(rig.repoRoot, "alpha", {
+      description: "ALPHA_DESCRIPTION deterministic skill",
+    });
+    await writeSkill(rig.repoRoot, "gamma", {
+      description: "GAMMA_DESCRIPTION deterministic skill",
+    });
     const run = await createRunInRig(rig, {
       runId: "run-reassign-skill",
       roleSkillMask: {
@@ -540,8 +599,8 @@ describe("v1.5.0 role-Skill masking and Conductor recovery", () => {
         skills: ["alpha", "gamma"],
       }),
       makeTaskInput({
-        id: "t-reassign-researcher",
-        title: "Reassign to zero-mount researcher",
+        id: "t-reassign-allowed",
+        title: "Reassign allowed subset",
         role: "engineer-1",
         kind: "research",
         isolation: "read-only",
@@ -550,9 +609,22 @@ describe("v1.5.0 role-Skill masking and Conductor recovery", () => {
         reviewQuorum: 0,
         skills: ["alpha"],
       }),
+      makeTaskInput({
+        id: "t-reassign-researcher",
+        title: "Reassign zero-mount task",
+        role: "engineer-1",
+        kind: "research",
+        isolation: "read-only",
+        inScope: [],
+        verifyCommands: [],
+        reviewQuorum: 0,
+        skills: [],
+      }),
     ]);
     const warnSpy = vi.spyOn(rig.engine.logger, "warn");
 
+    // 1. Target role debugger only allows ["alpha"]; task carries ["alpha","gamma"]
+    //    -> hard ERR_SKILL_NOT_ALLOWED, never silently intersect to ["alpha"].
     const reassigned = await routeCaptainTool(rig.engine, "orch_tasks", {
       action: "reassign",
       runId: run.runId,
@@ -560,67 +632,83 @@ describe("v1.5.0 role-Skill masking and Conductor recovery", () => {
       targetRole: "debugger",
       reason: "CI keeps failing",
     }, CAPTAIN_REF);
-    expect(reassigned.isError, reassigned.text).toBeFalsy();
+    expect(reassigned.isError).toBe(true);
     const reassignedPayload = parsePayload(reassigned);
-    const warnings = reassignedPayload.warnings as Array<Record<string, unknown>>;
-    expect(warnings).toHaveLength(1);
-    expect(warnings[0]).toMatchObject({
-      code: "WARN_SKILL_MASK_INTERSECTION",
-      taskId: "t-reassign-debugger",
-      fromRole: "engineer-1",
-      targetRole: "debugger",
-      roleFamily: "debugger",
-      droppedSkills: ["gamma"],
-      retainedSkills: ["alpha"],
-      allowedSkills: ["alpha"],
-    });
-    expect(String(warnings[0]!.message)).toContain("gamma");
-    expect(String(warnings[0]!.message)).toContain("alpha");
-    const stateAfterDebugger = (await rig.engine.getRun(run.runId))!;
-    expect(stateAfterDebugger.tasks["t-reassign-debugger"]!.role).toBe("debugger");
-    expect(stateAfterDebugger.tasks["t-reassign-debugger"]!.skills).toEqual(["alpha"]);
-
-    const reassignCall = warnSpy.mock.calls.find(
-      (call) => call[0] === "captain-tool" && call[1] === "skill_mask_intersection",
-    );
-    expect(reassignCall).toBeDefined();
-    const warnFields = reassignCall![3] as {
-      runId?: string;
-      taskId?: string;
-      role?: string;
-      details?: Record<string, unknown>;
-    };
-    expect(warnFields).toMatchObject({
+    expect(reassignedPayload.code).toBe("ERR_SKILL_NOT_ALLOWED");
+    expect(reassignedPayload.details).toMatchObject({
       runId: run.runId,
       taskId: "t-reassign-debugger",
       role: "debugger",
+      roleFamily: "debugger",
+      disallowedSkills: ["gamma"],
+      unauthorizedSkills: ["gamma"],
+      allowedSkills: ["alpha"],
     });
-    expect(warnFields.details).toMatchObject({
-      code: "WARN_SKILL_MASK_INTERSECTION",
-      droppedSkills: ["gamma"],
-      retainedSkills: ["alpha"],
-    });
+    const stateAfterRejected = (await rig.engine.getRun(run.runId))!;
+    expect(stateAfterRejected.tasks["t-reassign-debugger"]!.role).toBe("engineer-1");
+    expect(stateAfterRejected.tasks["t-reassign-debugger"]!.skills).toEqual(["alpha", "gamma"]);
+    expect(warnSpy).not.toHaveBeenCalledWith(
+      "captain-tool",
+      "skill_mask_intersection",
+      expect.anything(),
+      expect.anything(),
+    );
 
-    const zeroRetained = await routeCaptainTool(rig.engine, "orch_tasks", {
+    // 2. Target role researcher has 0 skills mounted -> hard ERR_SKILL_NOT_ALLOWED.
+    const zeroTarget = await routeCaptainTool(rig.engine, "orch_tasks", {
+      action: "reassign",
+      runId: run.runId,
+      taskId: "t-reassign-debugger",
+      targetRole: "researcher",
+      reason: "Research follow-up",
+    }, CAPTAIN_REF);
+    expect(zeroTarget.isError).toBe(true);
+    const zeroTargetPayload = parsePayload(zeroTarget);
+    expect(zeroTargetPayload.code).toBe("ERR_SKILL_NOT_ALLOWED");
+    expect(zeroTargetPayload.details).toMatchObject({
+      runId: run.runId,
+      taskId: "t-reassign-debugger",
+      role: "researcher",
+      roleFamily: "researcher",
+      disallowedSkills: ["alpha", "gamma"],
+      unauthorizedSkills: ["alpha", "gamma"],
+      allowedSkills: [],
+    });
+    const stateAfterZeroReject = (await rig.engine.getRun(run.runId))!;
+    expect(stateAfterZeroReject.tasks["t-reassign-debugger"]!.role).toBe("engineer-1");
+    expect(stateAfterZeroReject.tasks["t-reassign-debugger"]!.skills).toEqual(["alpha", "gamma"]);
+
+    // 3. Allowed reassignment preserves task.skills verbatim (no silent narrowing).
+    const allowedReassign = await routeCaptainTool(rig.engine, "orch_tasks", {
+      action: "reassign",
+      runId: run.runId,
+      taskId: "t-reassign-allowed",
+      targetRole: "debugger",
+      reason: "CI triage",
+    }, CAPTAIN_REF);
+    expect(allowedReassign.isError, allowedReassign.text).toBeFalsy();
+    const stateAfterDebugger = (await rig.engine.getRun(run.runId))!;
+    expect(stateAfterDebugger.tasks["t-reassign-allowed"]!.role).toBe("debugger");
+    expect(stateAfterDebugger.tasks["t-reassign-allowed"]!.skills).toEqual(["alpha"]);
+
+    // 4. Explicit [] (0 skills) remains legal when reassigned to a 0-skill role.
+    const clearedReassign = await routeCaptainTool(rig.engine, "orch_tasks", {
       action: "reassign",
       runId: run.runId,
       taskId: "t-reassign-researcher",
       targetRole: "researcher",
-      reason: "Research-only follow-up with zero mounted skills",
+      reason: "Explicit zero-skill research",
     }, CAPTAIN_REF);
-    expect(zeroRetained.isError, zeroRetained.text).toBeFalsy();
-    const zeroPayload = parsePayload(zeroRetained);
-    const zeroWarnings = zeroPayload.warnings as Array<Record<string, unknown>>;
-    expect(zeroWarnings).toHaveLength(1);
-    expect(zeroWarnings[0]).toMatchObject({
-      code: "WARN_SKILL_MASK_INTERSECTION",
-      droppedSkills: ["alpha"],
-      retainedSkills: [],
-      allowedSkills: [],
-    });
+    expect(clearedReassign.isError, clearedReassign.text).toBeFalsy();
     const stateAfterResearch = (await rig.engine.getRun(run.runId))!;
     expect(stateAfterResearch.tasks["t-reassign-researcher"]!.role).toBe("researcher");
     expect(stateAfterResearch.tasks["t-reassign-researcher"]!.skills).toEqual([]);
+    expect(warnSpy).not.toHaveBeenCalledWith(
+      "captain-tool",
+      "skill_mask_intersection",
+      expect.anything(),
+      expect.anything(),
+    );
   });
 
   it("CI verification failure takeover to debugger intersects skills, logs warning, and injects only debugger skills", async () => {
@@ -1400,15 +1488,11 @@ describe("v1.5.0 role-Skill masking and Conductor recovery", () => {
     ).toBe(false);
   });
 
-  it("enforces team > role skillMaskEnabled precedence across dispatch, member_skill, and task validation", async () => {
-    // 1. Team forced OFF overrides role ON: all discovered skills accessible, BATON_SKILL_MASK omitted.
+  it("enforces team-level skillMaskEnabled gate and role enabledSkills wildcard full access across dispatch, member_skill, and task validation", async () => {
+    // 1. Team mask OFF: all discovered skills accessible, BATON_SKILL_MASK omitted.
     const teamOffTopology: TeamTopology = {
-      ...skillTopology({ engineerSkills: [] }),
+      ...skillTopology({ engineerSkills: [], researcherSkills: [] }),
       skillMaskEnabled: false,
-      roles: skillTopology({ engineerSkills: [] }).roles.map((r) => ({
-        ...r,
-        skillMaskEnabled: true,
-      })),
     };
     const rigOff = await setupRig({ topology: teamOffTopology });
     await writeSkill(rigOff.repoRoot, "alpha", {
@@ -1425,8 +1509,9 @@ describe("v1.5.0 role-Skill masking and Conductor recovery", () => {
     await git(rigOff.repoRoot, ["add", "-A"]);
     await git(rigOff.repoRoot, ["commit", "-m", "add skill fixtures"]);
     const runOff = await createRunInRig(rigOff, { runId: "run-team-mask-off" });
+    expect(runOff.roleSkillMask).toEqual({});
 
-    // orch_tasks(add) accepts any skill when team mask is off.
+    // orch_tasks(add) accepts any discovered skill when team mask is off.
     const addOff = await routeCaptainTool(
       rigOff.engine,
       "orch_tasks",
@@ -1465,7 +1550,7 @@ describe("v1.5.0 role-Skill masking and Conductor recovery", () => {
       expect(spawnOff.spec.systemPrompt).toContain("GAMMA_SECRET_DESCRIPTION");
     }
 
-    // Also test member_skill(list/read) directly on an unmasked role with no task.skills narrowing.
+    // member_skill(list/read) on a team-unmasked run exposes every discovered skill.
     const unmaskedMember = await setupMemberSkillMember(rigOff, {
       runId: "run-team-mask-off-list",
       taskRole: "researcher",
@@ -1480,7 +1565,13 @@ describe("v1.5.0 role-Skill masking and Conductor recovery", () => {
     const listedIds = ((parsePayload(listAll).skills as Array<{ id: string }>) ?? []).map(
       (s) => s.id,
     );
-    expect(listedIds).toEqual(["alpha", "beta", "gamma"]);
+    const expectedIds = (await discoverSkills({ repoRoot: rigOff.repoRoot }))
+      .map((skill) => skill.id)
+      .sort();
+    expect(expectedIds.length).toBeGreaterThan(3);
+    expect([...listedIds].sort()).toEqual(expectedIds);
+    expect(listedIds).toContain("alpha");
+    expect(listedIds).toContain("gamma");
     const readGamma = await routeMemberTool(
       rigOff.engine,
       "member_skill",
@@ -1490,26 +1581,89 @@ describe("v1.5.0 role-Skill masking and Conductor recovery", () => {
     expect(readGamma.isError, readGamma.text).toBeFalsy();
     expect(parsePayload(readGamma).id).toBe("gamma");
 
-    // 2. Team forced ON overrides role OFF: still masked to enabledSkills (0 skills for engineer).
-    const teamOnTopology: TeamTopology = {
-      ...skillTopology({ engineerSkills: [] }),
+    // 2. Team mask ON (explicit true) with role enabledSkills ["*"]: every discovered
+    //    skill is allowed for that role while a zero-skill role stays masked.
+    const wildcardTopology: TeamTopology = {
+      ...skillTopology({ engineerSkills: ["*"], researcherSkills: [] }),
       skillMaskEnabled: true,
-      roles: skillTopology({ engineerSkills: [] }).roles.map((r) =>
-        r.id === "engineer" ? { ...r, skillMaskEnabled: false } : r,
-      ),
     };
-    const rigOn = await setupRig({ topology: teamOnTopology });
-    await installSkillFixtures(rigOn);
-    const runOn = await createRunInRig(rigOn, { runId: "run-team-mask-on" });
-    const addOn = await routeCaptainTool(
-      rigOn.engine,
+    const rigWildcard = await setupRig({ topology: wildcardTopology });
+    await writeSkill(rigWildcard.repoRoot, "alpha", {
+      name: "Alpha Display",
+      description: "ALPHA_DESCRIPTION deterministic skill",
+    });
+    await writeSkill(rigWildcard.repoRoot, "beta", {
+      description: "BETA_DESCRIPTION deterministic skill",
+    });
+    await writeSkill(rigWildcard.repoRoot, "gamma", {
+      name: "Gamma Secret Display",
+      description: "GAMMA_SECRET_DESCRIPTION unauthorised secret skill",
+    });
+    await git(rigWildcard.repoRoot, ["add", "-A"]);
+    await git(rigWildcard.repoRoot, ["commit", "-m", "add wildcard fixtures"]);
+    const runWildcard = await createRunInRig(rigWildcard, { runId: "run-role-wildcard" });
+    expect(runWildcard.roleSkillMask?.engineer).toEqual(["*"]);
+    expect(runWildcard.roleSkillMask?.researcher).toEqual([]);
+    expect(runWildcard.roleSkillMask?.["captain"]).toEqual([]);
+
+    const addWildcard = await routeCaptainTool(
+      rigWildcard.engine,
       "orch_tasks",
       {
         action: "add",
-        runId: runOn.runId,
+        runId: runWildcard.runId,
         tasks: [
           makeTaskInput({
-            id: "t-blocked-by-team",
+            id: "t-wildcard-allowed",
+            title: "Wildcard task",
+            role: "engineer-1",
+            kind: "research",
+            isolation: "read-only",
+            inScope: [],
+            verifyCommands: [],
+            reviewQuorum: 0,
+            skills: ["gamma"],
+          }),
+        ],
+      },
+      CAPTAIN_REF,
+    );
+    expect(addWildcard.isError, addWildcard.text).toBeFalsy();
+
+    await rigWildcard.engine.advanceRun(runWildcard.runId);
+    const spawnWildcard = rigWildcard.driver.calls.find(
+      (call) =>
+        call.method === "spawnAgent" &&
+        call.spec.runId === runWildcard.runId &&
+        call.spec.role === "engineer-1",
+    );
+    expect(spawnWildcard).toBeDefined();
+    if (spawnWildcard?.method === "spawnAgent") {
+      expect(spawnWildcard.spec.env.BATON_SKILL_MASK).toBe("*");
+      expect(spawnWildcard.spec.systemPrompt).toContain("ALPHA_DESCRIPTION deterministic skill");
+      expect(spawnWildcard.spec.systemPrompt).toContain("GAMMA_SECRET_DESCRIPTION");
+    }
+
+    // 3. Team mask ON with zero-skill roles: authorization hard-fails with ERR_SKILL_NOT_ALLOWED.
+    const zeroTopology: TeamTopology = {
+      ...skillTopology({ engineerSkills: [], researcherSkills: [] }),
+      skillMaskEnabled: true,
+    };
+    const rigZero = await setupRig({ topology: zeroTopology });
+    await installSkillFixtures(rigZero);
+    const runZero = await createRunInRig(rigZero, { runId: "run-team-mask-on" });
+    expect(runZero.roleSkillMask?.engineer).toEqual([]);
+    expect(runZero.roleSkillMask?.researcher).toEqual([]);
+
+    const addZeroEng = await routeCaptainTool(
+      rigZero.engine,
+      "orch_tasks",
+      {
+        action: "add",
+        runId: runZero.runId,
+        tasks: [
+          makeTaskInput({
+            id: "t-blocked-eng",
             title: "Blocked task",
             role: "engineer-1",
             kind: "research",
@@ -1523,44 +1677,89 @@ describe("v1.5.0 role-Skill masking and Conductor recovery", () => {
       },
       CAPTAIN_REF,
     );
-    expect(addOn.isError).toBe(true);
-    expect(parsePayload(addOn).code).toBe("ERR_SKILL_MASKED");
+    expect(addZeroEng.isError).toBe(true);
+    const zeroEngPayload = parsePayload(addZeroEng);
+    expect(zeroEngPayload.code).toBe("ERR_SKILL_NOT_ALLOWED");
+    expect(zeroEngPayload.details).toMatchObject({
+      runId: runZero.runId,
+      taskId: "t-blocked-eng",
+      role: "engineer-1",
+      roleFamily: "engineer",
+      disallowedSkills: ["alpha"],
+      unauthorizedSkills: ["alpha"],
+      allowedSkills: [],
+    });
 
-    // 3. Team undefined inherits per-role switch: engineer OFF is unmasked, researcher default ON stays masked.
-    const inheritTopology: TeamTopology = {
-      ...skillTopology({ engineerSkills: [], researcherSkills: [] }),
-      roles: skillTopology({ engineerSkills: [], researcherSkills: [] }).roles.map((r) =>
-        r.id === "engineer" ? { ...r, skillMaskEnabled: false } : r,
-      ),
-    };
-    const rigInherit = await setupRig({ topology: inheritTopology });
-    await writeSkill(rigInherit.repoRoot, "alpha", {
-      name: "Alpha Display",
-      description: "ALPHA_DESCRIPTION deterministic skill",
-    });
-    await writeSkill(rigInherit.repoRoot, "beta", {
-      description: "BETA_DESCRIPTION deterministic skill",
-    });
-    await writeSkill(rigInherit.repoRoot, "gamma", {
-      name: "Gamma Secret Display",
-      description: "GAMMA_SECRET_DESCRIPTION unauthorised secret skill",
-    });
-    await git(rigInherit.repoRoot, ["add", "-A"]);
-    await git(rigInherit.repoRoot, ["commit", "-m", "add skill fixtures"]);
-    const runInherit = await createRunInRig(rigInherit, { runId: "run-inherit-role-mask" });
-    expect(runInherit.roleSkillMask).not.toHaveProperty("engineer");
-    expect(runInherit.roleSkillMask?.researcher).toEqual([]);
-
-    const addEng = await routeCaptainTool(
-      rigInherit.engine,
+    const addZeroRes = await routeCaptainTool(
+      rigZero.engine,
       "orch_tasks",
       {
         action: "add",
-        runId: runInherit.runId,
+        runId: runZero.runId,
         tasks: [
           makeTaskInput({
-            id: "t-eng-unmasked",
-            title: "Engineer unmasked",
+            id: "t-blocked-res",
+            title: "Blocked researcher task",
+            role: "researcher",
+            kind: "research",
+            isolation: "read-only",
+            inScope: [],
+            verifyCommands: [],
+            reviewQuorum: 0,
+            skills: ["alpha"],
+          }),
+        ],
+      },
+      CAPTAIN_REF,
+    );
+    expect(addZeroRes.isError).toBe(true);
+    const zeroResPayload = parsePayload(addZeroRes);
+    expect(zeroResPayload.code).toBe("ERR_SKILL_NOT_ALLOWED");
+    expect(zeroResPayload.details).toMatchObject({
+      runId: runZero.runId,
+      taskId: "t-blocked-res",
+      role: "researcher",
+      roleFamily: "researcher",
+      disallowedSkills: ["alpha"],
+      unauthorizedSkills: ["alpha"],
+      allowedSkills: [],
+    });
+
+    // 4. Team skillMaskEnabled undefined defaults to enabled: wildcard role accepts
+    //    every discovered skill while zero-skill role still hard-rejects.
+    const defaultMaskTopology: TeamTopology = skillTopology({
+      engineerSkills: ["*"],
+      researcherSkills: [],
+    });
+    expect(defaultMaskTopology.skillMaskEnabled).toBeUndefined();
+    const rigDefault = await setupRig({ topology: defaultMaskTopology });
+    await writeSkill(rigDefault.repoRoot, "alpha", {
+      name: "Alpha Display",
+      description: "ALPHA_DESCRIPTION deterministic skill",
+    });
+    await writeSkill(rigDefault.repoRoot, "beta", {
+      description: "BETA_DESCRIPTION deterministic skill",
+    });
+    await writeSkill(rigDefault.repoRoot, "gamma", {
+      name: "Gamma Secret Display",
+      description: "GAMMA_SECRET_DESCRIPTION unauthorised secret skill",
+    });
+    await git(rigDefault.repoRoot, ["add", "-A"]);
+    await git(rigDefault.repoRoot, ["commit", "-m", "add default-mask fixtures"]);
+    const runDefault = await createRunInRig(rigDefault, { runId: "run-default-team-mask" });
+    expect(runDefault.roleSkillMask?.engineer).toEqual(["*"]);
+    expect(runDefault.roleSkillMask?.researcher).toEqual([]);
+
+    const addDefaultEng = await routeCaptainTool(
+      rigDefault.engine,
+      "orch_tasks",
+      {
+        action: "add",
+        runId: runDefault.runId,
+        tasks: [
+          makeTaskInput({
+            id: "t-default-eng",
+            title: "Wildcard engineer task",
             role: "engineer-1",
             kind: "research",
             isolation: "read-only",
@@ -1573,32 +1772,55 @@ describe("v1.5.0 role-Skill masking and Conductor recovery", () => {
       },
       CAPTAIN_REF,
     );
-    expect(addEng.isError, addEng.text).toBeFalsy();
+    expect(addDefaultEng.isError, addDefaultEng.text).toBeFalsy();
+    await rigDefault.engine.advanceRun(runDefault.runId);
+    const spawnDefault = rigDefault.driver.calls.find(
+      (call) =>
+        call.method === "spawnAgent" &&
+        call.spec.runId === runDefault.runId &&
+        call.spec.role === "engineer-1",
+    );
+    expect(spawnDefault).toBeDefined();
+    if (spawnDefault?.method === "spawnAgent") {
+      expect(spawnDefault.spec.env.BATON_SKILL_MASK).toBe("*");
+      expect(spawnDefault.spec.systemPrompt).toContain("ALPHA_DESCRIPTION deterministic skill");
+      expect(spawnDefault.spec.systemPrompt).toContain("GAMMA_SECRET_DESCRIPTION");
+      expect(spawnDefault.spec.systemPrompt).toContain("BETA_DESCRIPTION deterministic skill");
+    }
 
-    const addRes = await routeCaptainTool(
-      rigInherit.engine,
+    const addDefaultRes = await routeCaptainTool(
+      rigDefault.engine,
       "orch_tasks",
       {
         action: "add",
-        runId: runInherit.runId,
+        runId: runDefault.runId,
         tasks: [
           makeTaskInput({
-            id: "t-res-masked",
-            title: "Researcher masked",
+            id: "t-default-res",
+            title: "Zero-skill researcher task",
             role: "researcher",
             kind: "research",
             isolation: "read-only",
             inScope: [],
             verifyCommands: [],
             reviewQuorum: 0,
-            skills: ["gamma"],
+            skills: ["alpha"],
           }),
         ],
       },
       CAPTAIN_REF,
     );
-    expect(addRes.isError).toBe(true);
-    expect(parsePayload(addRes).code).toBe("ERR_SKILL_MASKED");
+    expect(addDefaultRes.isError).toBe(true);
+    const defaultResPayload = parsePayload(addDefaultRes);
+    expect(defaultResPayload.code).toBe("ERR_SKILL_NOT_ALLOWED");
+    expect(defaultResPayload.details).toMatchObject({
+      runId: runDefault.runId,
+      taskId: "t-default-res",
+      role: "researcher",
+      roleFamily: "researcher",
+      disallowedSkills: ["alpha"],
+      allowedSkills: [],
+    });
   });
 });
 
