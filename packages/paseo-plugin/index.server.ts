@@ -51,7 +51,10 @@ import {
   configRevision,
   registerOrchestratorRpcHandlers,
 } from "./server/rpc-handlers.js";
-import { createWorkspaceTeamStore } from "./server/workspace-teams.js";
+import {
+  createWorkspaceTeamStore,
+  resolveWorkspaceRoleSkillsFromPaseo,
+} from "./server/workspace-teams.js";
 import {
   orchApprovalResolveRpc,
   orchCaptainCreateRpc,
@@ -590,6 +593,21 @@ export default function contribute(server: PluginServerContext) {
     resolveWorkspaceTeam: async (workspaceId) => {
       await legacyMigrationReady;
       return workspaceTeams.loadCached(workspaceId);
+    },
+    resolveWorkspaceRoleSkills: async ({ workspaceId, repoRoot, teamId }) => {
+      await legacyMigrationReady;
+      try {
+        return await resolveWorkspaceRoleSkillsFromPaseo(
+          serverPaseo ?? tryLivePaseo() ?? undefined,
+          {
+            ...(workspaceId !== undefined ? { workspaceId } : {}),
+            repoRoot,
+            teamId,
+          },
+        );
+      } catch {
+        return undefined;
+      }
     },
     logger,
   });

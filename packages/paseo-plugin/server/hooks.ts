@@ -14,7 +14,10 @@ import {
   ConfigProposePatchInputSchema,
   isTerminalRunStatus,
   ReviewPolicySchema,
+  teamDisplayName,
+  teamKey,
   TeamTopologySchema,
+  WorkspaceRoleSkillsSchema,
   type AgentRef,
   type ConfigProposePatchInput,
   type OrchEvent,
@@ -51,8 +54,10 @@ import {
   CAPTAIN_ENABLED_ROLES_METADATA_KEY,
 } from "../shared/rpc.js";
 import {
+  WORKSPACE_ROLE_SKILL_OVERRIDES_METADATA_KEY,
   parseWorkspaceTeamMetadata,
 } from "../shared/settings.js";
+import { normalizeWorkspaceRoleSkills } from "./workspace-teams.js";
 import {
   createCaptainAgentTools,
   createMemberAgentTools,
@@ -225,10 +230,28 @@ export function buildSessionBindingNote(
   lang: PromptLanguage,
   workspaceTeam?: WorkspaceTeamConfig | null,
 ): string | null {
-  let team =
+  const rawTeam =
     typeof metadata["orchestrator.team"] === "string"
       ? (metadata["orchestrator.team"] as string).trim()
       : "";
+  const rawTeamId =
+    typeof metadata["orchestrator.teamId"] === "string"
+      ? (metadata["orchestrator.teamId"] as string).trim()
+      : "";
+  const topology = workspaceTeam?.topology;
+  const workspaceMatched =
+    topology !== undefined &&
+    (rawTeam.length === 0 ||
+      rawTeam === topology.name ||
+      rawTeam === teamKey(topology) ||
+      (rawTeamId.length > 0 && rawTeamId === teamKey(topology)));
+  // Display copy uses the human-readable team name; the technical orch_run
+  // teamName argument keeps the authoritative team id so the engine/tool router
+  // can resolve the exact topology.
+  const displayTeam = workspaceMatched && topology ? teamDisplayName(topology) : rawTeam;
+  const technicalTeam =
+    rawTeamId ||
+    (workspaceMatched && topology ? teamKey(topology) : rawTeam);
   let mode =
     typeof metadata["orchestrator.mode"] === "string"
       ? (metadata["orchestrator.mode"] as string).trim()
@@ -243,8 +266,7 @@ export function buildSessionBindingNote(
   let reviewPolicy: ReviewPolicy | undefined = parsedPolicy.success
     ? parsedPolicy.data
     : undefined;
-  if (workspaceTeam && (!team || team === workspaceTeam.topology.name)) {
-    if (!team) team = workspaceTeam.topology.name;
+  if (workspaceMatched && workspaceTeam) {
     if (!mode) mode = workspaceTeam.topology.defaultMode;
     if (!gate) gate = workspaceTeam.topology.defaultGate;
     if (!reviewPolicy && workspaceTeam.topology.reviewPolicy) {
@@ -262,17 +284,33 @@ export function buildSessionBindingNote(
         ),
       ]
     : [];
-  if (!team && !mode && !gate && !reviewPolicy && enabledRoles.length === 0) {
+  const parsedRoleSkills = WorkspaceRoleSkillsSchema.safeParse(
+    metadata[WORKSPACE_ROLE_SKILL_OVERRIDES_METADATA_KEY],
+  );
+  const workspaceRoleSkills = parsedRoleSkills.success
+    ? normalizeWorkspaceRoleSkills(parsedRoleSkills.data)
+    : null;
+  if (
+    !displayTeam &&
+    !mode &&
+    !gate &&
+    !reviewPolicy &&
+    enabledRoles.length === 0 &&
+    workspaceRoleSkills === null
+  ) {
     return null;
   }
 
   const exampleArgs = [
     'action="create"',
-    ...(team ? [`teamName=${JSON.stringify(team)}`] : []),
+    ...(technicalTeam ? [`teamName=${JSON.stringify(technicalTeam)}`] : []),
     ...(mode ? [`mode=${JSON.stringify(mode)}`] : []),
     ...(gate ? [`gate=${JSON.stringify(gate)}`] : []),
     ...(enabledRoles.length > 0
       ? [`enabledRoles=${JSON.stringify(enabledRoles)}`]
+      : []),
+    ...(workspaceRoleSkills !== null
+      ? [`workspaceRoleSkills=${JSON.stringify(workspaceRoleSkills)}`]
       : []),
   ].join(", ");
 
@@ -292,11 +330,14 @@ export function buildSessionBindingNote(
     const lines = [
       "[Conductor 指挥 · 会话预设绑定]",
       "用户在发起本 Conductor（指挥）会话时已在输入框明确选择以下默认编排配置：",
-      ...(team ? [`- 团队模板 (teamName): "${team}"`] : []),
+      ...(displayTeam ? [`- 团队模板 (teamName): "${displayTeam}"`] : []),
       ...(mode ? [`- 协作策略 (mode): "${mode}"`] : []),
       ...(gate ? [`- 验收门禁 (gate): "${gate}"`] : []),
       ...(enabledRoles.length > 0
         ? [`- 启用角色 (enabledRoles): ${JSON.stringify(enabledRoles)}`]
+        : []),
+      ...(workspaceRoleSkills !== null
+        ? [`- 工作区技能追加 (workspaceRoleSkills): ${JSON.stringify(workspaceRoleSkills)}`]
         : []),
       ...(policySummaryLine ? [policySummaryLine] : []),
       `作为 Conductor（指挥），调用 \`orch_run(${exampleArgs})\` 建队时，除非用户在对话中明确改口，否则必须直接使用上述参数。`,
@@ -306,11 +347,14 @@ export function buildSessionBindingNote(
   const lines = [
     "[Conductor Session Preset Binding]",
     "The user selected these orchestration defaults in the composer for this Conductor session:",
-    ...(team ? [`- teamName: "${team}"`] : []),
+    ...(displayTeam ? [`- teamName: "${displayTeam}"`] : []),
     ...(mode ? [`- mode: "${mode}"`] : []),
     ...(gate ? [`- gate: "${gate}"`] : []),
     ...(enabledRoles.length > 0
       ? [`- enabledRoles: ${JSON.stringify(enabledRoles)}`]
+      : []),
+    ...(workspaceRoleSkills !== null
+      ? [`- workspaceRoleSkills: ${JSON.stringify(workspaceRoleSkills)}`]
       : []),
     ...(policySummaryLine ? [policySummaryLine] : []),
     `As the Conductor, when calling \`orch_run(${exampleArgs})\`, use these exact parameters unless the user overrides them in conversation.`,

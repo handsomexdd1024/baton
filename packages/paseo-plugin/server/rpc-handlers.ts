@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import type {
   PluginServerContext,
   PluginSettings,
@@ -16,7 +16,10 @@ import {
 import {
   isTerminalRunStatus,
   resolveEffectiveReviewPolicy,
+  teamDisplayName,
   teamKey,
+  TeamTopologySaveInputSchema,
+  TeamTopologySchema,
   validateReviewPolicyForTopology,
   validateTeamName,
   type ConfigPatchOp,
@@ -28,6 +31,7 @@ import {
   type SemanticDiffEntry,
   type TeamTopology,
   type ToolCallResult,
+  type WorkspaceRoleSkills,
   type WorkspaceTeamConfig,
 } from "@baton/protocol";
 import {
@@ -44,12 +48,21 @@ import {
   parseWorkspaceReviewPolicyOverridesMetadata,
   parseWorkspaceTeamMetadata,
   WORKSPACE_REVIEW_POLICY_OVERRIDES_METADATA_KEY,
+  WORKSPACE_ROLE_SKILL_OVERRIDES_METADATA_KEY,
   WORKSPACE_TEAM_METADATA_KEY,
   type TeamsSettings,
   type WorkspaceReviewPolicyOverrides,
+  type WorkspaceRoleSkillOverrides,
   type WorkspaceTeamReadResult,
   type WorkspaceTeamSaveResult,
 } from "../shared/settings.js";
+import {
+  mergeWorkspaceRoleSkillOverrides,
+  normalizeWorkspaceRoleSkills,
+  readWorkspaceRoleSkillOverridesMetadata,
+  writeWorkspaceRoleSkillOverridesMetadata,
+  type WorkspaceRoleSkillMetadataHandle,
+} from "./workspace-teams.js";
 import {
   deriveStaticFinalReviewStatus,
   type DiscoveredSkillSummary,
@@ -237,12 +250,18 @@ export interface ExistingCaptainLike {
  */
 export function formatCaptainSessionTitle(input: {
   readonly teamName?: string;
+  readonly teamAliases?: readonly string[];
   readonly mode: string;
   readonly workspaceId?: string;
   readonly existingAgents?: ReadonlyArray<ExistingCaptainLike>;
 }): string {
   const tierCode = CAPTAIN_TIER_CODES[input.mode] ?? "L3";
   const team = input.teamName?.trim() || "";
+  const teamAliases = new Set(
+    [team, ...(input.teamAliases ?? [])]
+      .map((alias) => (typeof alias === "string" ? alias.trim() : ""))
+      .filter((alias) => alias.length > 0),
+  );
   const targetWorkspaceId =
     typeof input.workspaceId === "string" ? input.workspaceId.trim() : "";
   const formatWithSeq = (seq?: number) => {
@@ -311,7 +330,7 @@ export function formatCaptainSessionTitle(input: {
         ? (meta["orchestrator.team"] as string).trim()
         : "";
     const titleTeam = normalizedTitle !== null ? teamFromTitle(normalizedTitle) : "";
-    if (metaTeam === team || (team.length > 0 && titleTeam === team)) {
+    if (teamAliases.has(metaTeam) || teamAliases.has(titleTeam)) {
       sameTeamCount += 1;
     }
   }
@@ -1484,6 +1503,17 @@ export function registerOrchestratorRpcHandlers(
       : selectedTeam
         ? teamKey(selectedTeam)
         : requestedTeamName;
+    const displayTeamName = workspaceTeam
+      ? teamDisplayName(workspaceTeam.topology)
+      : selectedTeam
+        ? teamDisplayName(selectedTeam)
+        : requestedTeamName;
+    const technicalTeamId = workspaceTeam
+      ? teamKey(workspaceTeam.topology)
+      : selectedTeam
+        ? teamKey(selectedTeam)
+        : undefined;
+    const sessionDisplayTeamName = displayTeamName || teamName;
     const defaultTeam = selectedTeam ?? teamsRead.teams[0];
     const mode =
       input.mode ??
@@ -1499,15 +1529,27 @@ export function registerOrchestratorRpcHandlers(
     const wsPolicyOverrides = wsMetaForPolicy.available
       ? parseWorkspaceReviewPolicyOverridesMetadata(wsMetaForPolicy.metadata)
       : {};
+    const wsRoleSkillOverrides: WorkspaceRoleSkillOverrides =
+      wsMetaForPolicy.available
+        ? readWorkspaceRoleSkillOverridesMetadata(wsMetaForPolicy.metadata)
+        : {};
     const effectiveTeamId =
-      (selectedTeam ? teamKey(selectedTeam) : undefined) ??
       (workspaceTeam ? teamKey(workspaceTeam.topology) : undefined) ??
+      (selectedTeam ? teamKey(selectedTeam) : undefined) ??
       teamName;
     const effectiveReviewPolicy: ReviewPolicy | undefined =
       input.reviewPolicy ??
       (effectiveTeamId ? wsPolicyOverrides[effectiveTeamId] : undefined) ??
       workspaceTeam?.topology.reviewPolicy ??
       selectedTeam?.reviewPolicy;
+    const effectiveWorkspaceRoleSkills: WorkspaceRoleSkills | null =
+      input.workspaceRoleSkills !== undefined
+        ? normalizeWorkspaceRoleSkills(input.workspaceRoleSkills)
+        : effectiveTeamId
+          ? normalizeWorkspaceRoleSkills(
+              wsRoleSkillOverrides[effectiveTeamId],
+            )
+          : null;
     const resolvedTopologyForMask =
       workspaceTeam?.topology ??
       selectedTeam ??
@@ -1595,8 +1637,19 @@ export function registerOrchestratorRpcHandlers(
           existingAgents = [];
         }
       }
+      const titleTeamAliases = [
+        ...new Set(
+          [teamName, technicalTeamId].filter(
+            (alias): alias is string =>
+              typeof alias === "string" && alias.trim().length > 0,
+          ),
+        ),
+      ];
       title = formatCaptainSessionTitle({
-        teamName,
+        teamName: sessionDisplayTeamName || teamName,
+        ...(titleTeamAliases.length > 0
+          ? { teamAliases: titleTeamAliases }
+          : {}),
         mode,
         workspaceId: workspace.id,
         existingAgents,
@@ -1610,7 +1663,9 @@ export function registerOrchestratorRpcHandlers(
       ...(prompt ? { prompt } : {}),
       labels: {
         "orchestrator": "conductor",
-        ...(teamName ? { "orchestrator.team": teamName } : {}),
+        ...(sessionDisplayTeamName
+          ? { "orchestrator.team": sessionDisplayTeamName }
+          : {}),
         "orchestrator.mode": mode,
         "orchestrator.gate": gate,
         ...(captainProfileId ? { "orchestrator.captainProfileId": captainProfileId } : {}),
@@ -1620,11 +1675,22 @@ export function registerOrchestratorRpcHandlers(
       },
       metadata: {
         "orchestrator.captain": true,
-        ...(teamName ? { "orchestrator.team": teamName } : {}),
+        ...(sessionDisplayTeamName
+          ? { "orchestrator.team": sessionDisplayTeamName }
+          : {}),
+        ...(technicalTeamId
+          ? { "orchestrator.teamId": technicalTeamId }
+          : {}),
         "orchestrator.mode": mode,
         "orchestrator.gate": gate,
         ...(normalizedEnabledRoles !== undefined
           ? { [CAPTAIN_ENABLED_ROLES_METADATA_KEY]: normalizedEnabledRoles }
+          : {}),
+        ...(effectiveWorkspaceRoleSkills !== null
+          ? {
+              [WORKSPACE_ROLE_SKILL_OVERRIDES_METADATA_KEY]:
+                effectiveWorkspaceRoleSkills,
+            }
           : {}),
         ...(effectiveReviewPolicy
           ? { "orchestrator.reviewPolicy": effectiveReviewPolicy }
@@ -1659,6 +1725,18 @@ export function registerOrchestratorRpcHandlers(
         authoritative.available
           ? parseWorkspaceReviewPolicyOverridesMetadata(authoritative.metadata)
           : {};
+      const workspaceRoleSkillOverrides: WorkspaceRoleSkillOverrides =
+        authoritative.available
+          ? readWorkspaceRoleSkillOverridesMetadata(authoritative.metadata)
+          : {};
+      const hasRoleSkillMetadataKey =
+        authoritative.available &&
+        authoritative.metadata !== null &&
+        typeof authoritative.metadata === "object" &&
+        Object.prototype.hasOwnProperty.call(
+          authoritative.metadata,
+          WORKSPACE_ROLE_SKILL_OVERRIDES_METADATA_KEY,
+        );
       let result: WorkspaceTeamReadResult;
       if (deps.loadWorkspaceTeam) {
         result = await deps.loadWorkspaceTeam(input.workspaceId, context.paseo);
@@ -1677,6 +1755,10 @@ export function registerOrchestratorRpcHandlers(
         revision: result.revision,
         ...(Object.keys(reviewPolicyOverrides).length > 0
           ? { reviewPolicyOverrides }
+          : {}),
+        ...(Object.keys(workspaceRoleSkillOverrides).length > 0 ||
+        hasRoleSkillMetadataKey
+          ? { workspaceRoleSkillOverrides }
           : {}),
       };
     } catch (error) {
@@ -1711,12 +1793,37 @@ export function registerOrchestratorRpcHandlers(
           } as never);
         }
       }
+      const authoritative = await readWorkspaceMetadataForRpc(
+        context.paseo,
+        input.workspaceId,
+      );
+      const currentRoleSkillOverrides: WorkspaceRoleSkillOverrides =
+        authoritative.available
+          ? readWorkspaceRoleSkillOverridesMetadata(authoritative.metadata)
+          : {};
+      let latestRoleSkillOverrides: WorkspaceRoleSkillOverrides =
+        currentRoleSkillOverrides;
+      if (input.workspaceRoleSkillOverrides !== undefined) {
+        const nextRoleSkillOverrides = mergeWorkspaceRoleSkillOverrides(
+          currentRoleSkillOverrides,
+          input.workspaceRoleSkillOverrides,
+        );
+        const handle = context.paseo?.workspaces?.ref?.(input.workspaceId);
+        latestRoleSkillOverrides = await writeWorkspaceRoleSkillOverridesMetadata(
+          handle as unknown as WorkspaceRoleSkillMetadataHandle | null | undefined,
+          nextRoleSkillOverrides,
+        );
+      }
       return {
         workspaceId: input.workspaceId,
         config: saved.config,
         revision: saved.revision,
         ...(input.reviewPolicyOverrides !== undefined
           ? { reviewPolicyOverrides: input.reviewPolicyOverrides }
+          : {}),
+        ...(input.workspaceRoleSkillOverrides !== undefined ||
+        Object.keys(latestRoleSkillOverrides).length > 0
+          ? { workspaceRoleSkillOverrides: latestRoleSkillOverrides }
           : {}),
         saved: true,
       };
@@ -2051,10 +2158,96 @@ export function registerOrchestratorRpcHandlers(
 
   server.handle(orchTeamsSaveRpc, async (input, context) => {
     capturing(context);
-    const saved = await withConfigWriteLock(() =>
-      persistTeams(input.teams, input.revision),
-    );
-    return { teams: saved.teams, saved: true, revision: saved.revision };
+    const generatedIds = new Set<string>();
+    const saved = await withConfigWriteLock(async () => {
+      const current = await readTeams();
+      const usedIds = new Set<string>();
+      for (const team of current.teams) {
+        const existingId = team.id?.trim();
+        if (existingId) usedIds.add(existingId);
+        usedIds.add(teamKey(team));
+      }
+      for (const rawTeam of input.teams) {
+        const rawId =
+          typeof (rawTeam as { id?: unknown })?.id === "string"
+            ? (rawTeam as { id: string }).id.trim()
+            : "";
+        if (rawId) usedIds.add(rawId);
+      }
+      const validatedTeams: TeamTopology[] = [];
+      for (const rawTeam of input.teams) {
+        const rawName =
+          typeof (rawTeam as { name?: unknown })?.name === "string"
+            ? (rawTeam as { name: string }).name
+            : undefined;
+        if (rawName !== undefined) {
+          const nameValidation = validateTeamName(rawName);
+          if (!nameValidation.ok) {
+            throw rpcError("ERR_CONTRACT_VIOLATION", nameValidation.message);
+          }
+        }
+        const parsedInput = TeamTopologySaveInputSchema.safeParse(rawTeam);
+        if (!parsedInput.success) {
+          const issue = parsedInput.error.issues[0];
+          throw rpcError(
+            "ERR_CONTRACT_VIOLATION",
+            issue
+              ? `${issue.path.join(".") || "team"}: ${issue.message}`
+              : "Invalid team topology payload",
+          );
+        }
+        const nameValidation = validateTeamName(parsedInput.data.name);
+        if (!nameValidation.ok) {
+          throw rpcError("ERR_CONTRACT_VIOLATION", nameValidation.message);
+        }
+        let teamId = parsedInput.data.id.trim();
+        if (!teamId) {
+          let attempts = 0;
+          do {
+            teamId = `team-${randomBytes(4).toString("hex")}`;
+            attempts += 1;
+          } while (usedIds.has(teamId) && attempts < 1024);
+          if (usedIds.has(teamId)) {
+            throw rpcError(
+              "ERR_INTERNAL",
+              "Unable to generate a unique team id; retry the save.",
+            );
+          }
+          usedIds.add(teamId);
+          generatedIds.add(teamId);
+        } else {
+          usedIds.add(teamId);
+        }
+        const parsedTopology = TeamTopologySchema.safeParse({
+          ...parsedInput.data,
+          id: teamId,
+          name: nameValidation.name,
+        });
+        if (!parsedTopology.success) {
+          const issue = parsedTopology.error.issues[0];
+          throw rpcError(
+            "ERR_CONTRACT_VIOLATION",
+            issue
+              ? `${issue.path.join(".") || "team"}: ${issue.message}`
+              : "Invalid team topology payload",
+          );
+        }
+        validatedTeams.push(parsedTopology.data);
+      }
+      return persistTeams(validatedTeams, input.revision);
+    });
+    const savedTeam =
+      saved.teams.find((team) => generatedIds.has(team.id)) ?? saved.teams[0];
+    // Include both the new authoritative result fields (ok/id/team) and the
+    // legacy response fields (teams/saved/revision) for existing callers.
+    const result = {
+      ok: true as const,
+      ...(savedTeam ? { id: savedTeam.id, team: savedTeam } : {}),
+      teams: saved.teams,
+      saved: true as const,
+      revision: saved.revision,
+    };
+    return result;
   });
 
   server.handle(orchTeamsRenameRpc, async (input, context) => {
@@ -2805,7 +2998,7 @@ export function registerOrchestratorRpcHandlers(
     const fallbackRepoRoot =
       deps.defaultRepoRoot?.trim() ||
       engine.deps.worktrees?.repoRoot ||
-      process.cwd();
+      undefined;
     let repoRoot: string | undefined = fallbackRepoRoot;
     const workspaceId = input.workspaceId?.trim();
     if (workspaceId) {
@@ -2813,9 +3006,13 @@ export function registerOrchestratorRpcHandlers(
         paseo,
         workspaceId,
       );
-      // Never fall back to another repository's fallbackRepoRoot when an
-      // explicit workspaceId cannot be resolved: global skills only.
+      // Strict isolation: an explicit workspaceId that cannot resolve a local
+      // directory must only return global + bundled skills (never scan another
+      // repository or process.cwd()).
       repoRoot = workspaceDirectory || undefined;
+    } else if (!fallbackRepoRoot) {
+      // No workspaceId and no explicit repo root: global + bundled only.
+      repoRoot = undefined;
     }
     try {
       const discovered = await discoverSkills({ repoRoot });
@@ -2824,7 +3021,12 @@ export function registerOrchestratorRpcHandlers(
       );
       const uiSkills: DiscoveredSkillSummary[] = coreSkills;
       const rpcSkills: RpcDiscoveredSkill[] = uiSkills;
-      return { skills: rpcSkills };
+      return {
+        skills: rpcSkills.map((skill) => ({
+          ...skill,
+          scope: skill.scope,
+        })),
+      };
     } catch (error) {
       logWarn("skills_list_failed", "skill discovery failed", error);
       rethrowAsRpcError(error);
